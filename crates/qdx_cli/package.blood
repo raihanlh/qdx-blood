@@ -1,0 +1,16 @@
+/// `qdx.cli`: the command line of `qdx`, for PostgreSQL and MongoDB.
+///
+/// It holds what a command line is read into, the help text of every command, and the text
+/// a command prints. Nothing here talks to a database, a file or a terminal: the root binary
+/// opens the stores and wires the drivers, the MCP server and the remote API, prints what
+/// this package lays out, and ends with the status it gives.
+///
+/// `qdx.core` reaches `qdx.crypto`, `qdx.keychain` and `qdx.mongo_wire` through their C shims,
+/// so the edge to it is opted in with `allow_ffi: true`, as it is for every package that
+/// depends on the core. This package compiles no C of its own and names no extern service.
+Package {
+    name: "qdx.cli"
+    deps: [
+        Dep { name: "qdx.core", source: .Path { path: "../qdx_core" }, allow_ffi: true }
+    ]
+}

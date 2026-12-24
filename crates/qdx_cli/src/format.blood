@@ -1,0 +1,1019 @@
+/// How the CLI prints what a command found: the four output layouts, the table renderer
+/// behind `table`, and one function for each thing `qdx` lists.
+///
+/// Nothing here talks to a database, a file or a terminal: a function returns the text a
+/// command writes. Text that came from a database, a remote host or an agent is escaped
+/// before it is laid out, so a value cannot smuggle control sequences into the operator's
+/// terminal. A CSV cell a spreadsheet would read as a formula is made literal: through the
+/// exporter of `qdx.core` for a result set, and by the same rule for every other table.
+namespace qdx.cli
+
+/// Most characters of a draft's query the draft listing shows.
+priv const DRAFT_QUERY_PREVIEW_CHARS: u64 = 80
+
+/// The layout a command prints its results in.
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    /// An aligned table with Unicode box-drawing borders.
+    Table
+    /// One pretty-printed JSON document.
+    Json
+    /// One compact JSON document per line.
+    Jsonl
+    /// Comma-separated values with a header row, a cell quoted when it needs to be.
+    Csv
+}
+
+/// The name of `f`, as the `--format` option spells it.
+pub fn OutputFormat.label(f: OutputFormat) -> str {
+    match f {
+        .Table => "table"
+        .Json => "json"
+        .Jsonl => "jsonl"
+        .Csv => "csv"
+    }
+}
+
+/// The format `value` names, in any letter case: `table`, `json`, `jsonl` or `csv`.
+pub fn OutputFormat.parse(value: str) -> OutputFormat fails { qdx.core.QdxError } {
+    let lower = std.text.ascii_lower_str(value.trim())
+    if lower == "table" {
+        return .Table
+    }
+    if lower == "json" {
+        return .Json
+    }
+    if lower == "jsonl" {
+        return .Jsonl
+    }
+    if lower == "csv" {
+        return .Csv
+    }
+    fail .InvalidInput("unknown output format '$value' (expected table, json, jsonl or csv)")
+}
+
+/// Escapes terminal control characters (C0, C1 and DEL) in text that originates from a
+/// database, a remote host or an agent, so a value cannot smuggle escape sequences into the
+/// operator's terminal (hidden or forged rows, OSC 52 clipboard writes, OSC 8 links).
+/// Newlines are preserved so multi-line cells still render.
+pub fn sanitize_terminal_text(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == 0x0a {
+            out.push("\n")
+        } else if c < 0x20 || c == 0x7f {
+            out.push("\\x")
+            out.push(std.text.fmt_hex_u64(c.to_u64(), 2))
+        } else if c >= 0x80 && c <= 0x9f {
+            out.push("\\u{")
+            out.push(std.text.fmt_hex_u64(c.to_u64(), 2))
+            out.push("}")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+/// Where the text of a cell sits in its column.
+@derive(Copy, Eq)
+pub enum CellAlign {
+    /// Text, at the left.
+    Left
+    /// Numbers, at the right, so digits line up under each other.
+    Right
+}
+
+/// One cell of a table. `text` is what the cell says, already escaped.
+pub struct TableCell {
+    pub text: str
+    pub align: CellAlign = .Left
+}
+
+/// A cell that says `text`, at the left of its column.
+pub fn TableCell.of(move text: str) -> TableCell {
+    TableCell { text: text }
+}
+
+/// A cell that says `text`, at the right of its column.
+pub fn TableCell.numeric(move text: str) -> TableCell {
+    TableCell { text: text, align: .Right }
+}
+
+/// A table as the `table` format prints it: a row of headers and the rows under them.
+pub struct Table {
+    pub headers: Vec<str> = []
+    pub rows: Vec<Vec<TableCell>> = []
+}
+
+/// A table with `headers` and no row.
+pub fn Table.with_headers(headers: [str]) -> Table {
+    Table { headers: std.slice.to_vec(headers) }
+}
+
+/// Adds `cells` as the next row.
+pub fn Table.add_row(mut t: Table, cells: [TableCell]) {
+    t.rows.push(std.slice.to_vec(cells))
+}
+
+/// `t` with Unicode box-drawing borders and a rule between rows. A column is as wide as its
+/// widest line, a number sits at the right, and a cell with a line break in it makes its row
+/// as many lines tall as the tallest cell needs.
+pub fn Table.render(t: Table) -> str {
+    let count = t.column_count()
+    let widths = t.column_widths(count)
+    let head: Vec<TableCell> = []
+    for header in t.headers {
+        head.push(TableCell.of(header.clone()))
+    }
+    let out = border(widths, "╭", "─", "┬", "╮")
+    out.push("\n")
+    out.push(row_lines(head, widths))
+    out.push(border(widths, "╞", "═", "╪", "╡"))
+    out.push("\n")
+    for i in 0..t.rows.len() {
+        if i > 0 {
+            out.push(border(widths, "├", "─", "┼", "┤"))
+            out.push("\n")
+        }
+        out.push(row_lines(t.rows[i], widths))
+    }
+    out.push(border(widths, "╰", "─", "┴", "╯"))
+    out.push("\n")
+    out
+}
+
+/// How many columns `t` has: one per header, or per cell of its longest row.
+fn Table.column_count(t: Table) -> u64 {
+    let count = t.headers.len()
+    for row in t.rows {
+        if row.len() > count {
+            count = row.len()
+        }
+    }
+    count
+}
+
+/// How many characters each of the `count` columns of `t` is wide: its widest header line
+/// or cell line. A row too short for a column leaves the width of that column alone.
+fn Table.column_widths(t: Table, count: u64) -> Vec<u64> {
+    let widths: Vec<u64> = []
+    for i in 0..count {
+        let header = if i < t.headers.len() { t.headers[i] } else { "" }
+        widths.push(text_width(header))
+    }
+    for row in t.rows {
+        for i in 0..row.len() {
+            let width = text_width(row[i].text)
+            if width > widths[i] {
+                widths[i] = width
+            }
+        }
+    }
+    widths
+}
+
+/// How many characters the widest line of `text` takes.
+fn text_width(text: str) -> u64 {
+    let widest: u64 = 0
+    for line in text.split("\n") {
+        let width = line.char_count()
+        if width > widest {
+            widest = width
+        }
+    }
+    widest
+}
+
+/// One border line of the table: `left`, a run of `fill` as wide as each column with its
+/// padding, `join` between the columns, and `right`.
+fn border(widths: [u64], left: str, fill: str, join: str, right: str) -> str {
+    let runs: Vec<str> = []
+    for w in widths {
+        runs.push(std.text.repeat(fill, w + 2))
+    }
+    "$left${std.text.join(runs, join)}$right"
+}
+
+/// The lines of one row: as many as its tallest cell has, each `cells` in its column.
+fn row_lines(cells: [TableCell], widths: [u64]) -> str {
+    let height: u64 = 1
+    for cell in cells {
+        let lines = cell.text.split("\n").len()
+        if lines > height {
+            height = lines
+        }
+    }
+    let out = ""
+    for line in 0..height {
+        out.push(body_line(cells, line, widths))
+        out.push("\n")
+    }
+    out
+}
+
+/// Line `line` of the row `cells`: that line of each cell, nothing once a cell has no more
+/// lines or for a column the row lacks, each padded to its column's width.
+fn body_line(cells: [TableCell], line: u64, widths: [u64]) -> str {
+    let out = "│"
+    for i in 0..widths.len() {
+        let text = if i < cells.len() { line_of(cells[i].text, line) } else { "" }
+        let right = i < cells.len() && cells[i].align == .Right
+        let pad = std.text.repeat(" ", widths[i] - text.char_count())
+        if right {
+            out.push(" ")
+            out.push(pad)
+            out.push(text)
+        } else {
+            out.push(" ")
+            out.push(text)
+            out.push(pad)
+        }
+        out.push(" │")
+    }
+    out
+}
+
+/// Line `line` of `text`, and nothing when it has no such line.
+fn line_of(text: str, line: u64) -> str {
+    let lines = text.split("\n")
+    if line < lines.len() {
+        return lines[line].clone()
+    }
+    ""
+}
+
+/// `results`, what one query returned (one per statement), as `format` lays it out.
+pub fn format_query_result(results: [qdx.core.QueryResult], format: OutputFormat) -> str fails { qdx.core.QdxError } {
+    match format {
+        .Json => "${std.json.encode_pretty(query_results_json(results))}\n"
+        .Jsonl => query_results_jsonl(results)
+        .Csv => query_results_csv(results)?
+        .Table => query_results_table(results)
+    }
+}
+
+/// `results` as the JSON of the JSON format: the records of the one result, or an array of
+/// the records of each when there are several.
+fn query_results_json(results: [qdx.core.QueryResult]) -> std.json.Value {
+    let each: Vec<std.json.Value> = []
+    for res in results {
+        each.push(json_array(res.to_json_records()))
+    }
+    if each.len() == 1 {
+        return each[0].clone()
+    }
+    json_array(move each)
+}
+
+fn query_results_jsonl(results: [qdx.core.QueryResult]) -> str {
+    let out = ""
+    for res in results {
+        for record in res.to_json_records() {
+            out.push(std.json.Value.encode(record))
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// A result with rows or documents goes through the exporter of `qdx.core`, which makes
+/// every text cell literal. A mutation is the one record it becomes, its summary made
+/// literal the same way.
+fn query_results_csv(results: [qdx.core.QueryResult]) -> str fails { qdx.core.QdxError } {
+    let out = ""
+    for res in results {
+        if res.as_tabular() is .Some(_) {
+            out.push(qdx.core.export_result_to_string(res, qdx.core.ExportOptions { format: .Csv })?)
+        } else if res.result is .Mutation(m) {
+            out.push(csv_record(["affected_rows", "summary"]))
+            out.push(csv_record(["${m.affected_rows}", m.summary.clone()]))
+        }
+    }
+    out
+}
+
+fn query_results_table(results: [qdx.core.QueryResult]) -> str {
+    let out = ""
+    for i in 0..results.len() {
+        let res = results[i]
+        if results.len() > 1 {
+            out.push("-- Result ${i + 1} (${res.elapsed_ms} ms) --\n")
+        }
+        match res.result {
+            .Tabular(tab) => out.push(tabular_table(tab)),
+            .Documents(docs) => out.push(tabular_table(docs.to_tabular())),
+            .Mutation(m) => out.push("${sanitize_terminal_text(m.summary)} (${res.elapsed_ms} ms)\n"),
+        }
+        for warning in res.warnings {
+            out.push("Warning: ${sanitize_terminal_text(warning)}\n")
+        }
+    }
+    out
+}
+
+/// `tab` as a table, a cell per column with numbers at the right, and how many rows there are.
+fn tabular_table(tab: qdx.core.TabularResult) -> str {
+    if tab.columns.is_empty() {
+        return "(0 columns)\n"
+    }
+    let headers: Vec<str> = []
+    for col in tab.columns {
+        headers.push(sanitize_terminal_text(col.name))
+    }
+    let table = Table.with_headers(headers)
+    for row in tab.rows {
+        let cells: Vec<TableCell> = []
+        for value in row {
+            let text = sanitize_terminal_text(value.to_display_string())
+            if value.is_numeric() {
+                cells.push(TableCell.numeric(text))
+            } else {
+                cells.push(TableCell.of(text))
+            }
+        }
+        table.add_row(cells)
+    }
+    let truncated = if tab.truncated { ", truncated" } else { "" }
+    "${table.render()}(${tab.rows.len()} row(s)$truncated)\n"
+}
+
+/// The schema of a connection, as `format` lays it out.
+pub fn format_schema_tree(tree: qdx.core.SchemaTree, format: OutputFormat) -> str {
+    match format {
+        .Json => "${std.json.encode_pretty(schema_tree_json(tree))}\n"
+        .Jsonl => "${std.json.Value.encode(schema_tree_json(tree))}\n"
+        .Csv => schema_tree_csv(tree)
+        .Table => schema_tree_table(tree)
+    }
+}
+
+/// The lower-case name of `k`, as a manifest and the CSV layout spell it.
+fn namespace_kind_label(k: qdx.core.NamespaceKind) -> str {
+    match k {
+        .Schema => "schema"
+        .Database => "database"
+    }
+}
+
+/// How many rows the server estimates an object holds, `-` when it does not say.
+fn rows_text(estimated: Option<u64>) -> str {
+    if estimated is .Some(n) {
+        return "$n"
+    }
+    "-"
+}
+
+fn schema_tree_json(tree: qdx.core.SchemaTree) -> std.json.Value {
+    let namespaces: Vec<std.json.Value> = []
+    for ns in tree.namespaces {
+        let containers: Vec<std.json.Value> = []
+        for obj in ns.containers {
+            let container = std.json.object()
+            container.push("name", jstr(obj.name))
+            container.push("kind", jstr(qdx.core.ContainerKind.label(obj.kind)))
+            container.push("estimated_rows", jopt_u64(obj.estimated_rows))
+            containers.push(container.finish())
+        }
+        let node = std.json.object()
+        node.push("name", jstr(ns.name))
+        node.push("kind", jstr(namespace_kind_label(ns.kind)))
+        node.push("containers", json_array(move containers))
+        namespaces.push(node.finish())
+    }
+    let out = std.json.object()
+    out.push("namespaces", json_array(move namespaces))
+    out.finish()
+}
+
+fn schema_tree_csv(tree: qdx.core.SchemaTree) -> str {
+    let out = csv_record(["namespace", "kind", "object", "object_kind", "estimated_rows"])
+    for ns in tree.namespaces {
+        for obj in ns.containers {
+            out.push(csv_record([
+                ns.name.clone(),
+                namespace_kind_label(ns.kind),
+                obj.name.clone(),
+                qdx.core.ContainerKind.label(obj.kind),
+                count_text(obj.estimated_rows),
+            ]))
+        }
+    }
+    out
+}
+
+fn schema_tree_table(tree: qdx.core.SchemaTree) -> str {
+    let table = Table.with_headers(["Namespace", "Object", "Kind", "Est. Rows"])
+    for ns in tree.namespaces {
+        for obj in ns.containers {
+            table.add_row([
+                TableCell.of(sanitize_terminal_text(ns.name)),
+                TableCell.of(sanitize_terminal_text(obj.name)),
+                TableCell.of(qdx.core.ContainerKind.label(obj.kind)),
+                TableCell.numeric(rows_text(obj.estimated_rows)),
+            ])
+        }
+    }
+    table.render()
+}
+
+/// The structure of one table, view or collection, as `format` lays it out.
+pub fn format_object_schema(schema: qdx.core.ObjectSchema, format: OutputFormat) -> str {
+    match format {
+        .Json => "${std.json.encode_pretty(object_schema_json(schema))}\n"
+        .Jsonl => "${std.json.Value.encode(object_schema_json(schema))}\n"
+        .Csv => object_schema_csv(schema)
+        .Table => object_schema_table(schema)
+    }
+}
+
+fn object_schema_json(schema: qdx.core.ObjectSchema) -> std.json.Value {
+    let fields: Vec<std.json.Value> = []
+    for f in schema.fields {
+        let field = std.json.object()
+        field.push("name", jstr(f.name))
+        field.push("data_type", jstr(f.data_type))
+        field.push("nullable", jbool(f.nullable))
+        field.push("default_value", jopt_str(f.default_value))
+        field.push("is_primary_key", jbool(f.is_primary_key))
+        field.push("comment", jopt_str(f.comment))
+        fields.push(field.finish())
+    }
+    let keys: Vec<std.json.Value> = []
+    for column in schema.primary_key {
+        keys.push(jstr(column))
+    }
+    let foreign_keys: Vec<std.json.Value> = []
+    for fk in schema.foreign_keys {
+        let key = std.json.object()
+        key.push("name", jstr(fk.name))
+        key.push("column", jstr(fk.column))
+        key.push("referenced_schema", jstr(fk.referenced_schema))
+        key.push("referenced_table", jstr(fk.referenced_table))
+        key.push("referenced_column", jstr(fk.referenced_column))
+        foreign_keys.push(key.finish())
+    }
+    let indexes: Vec<std.json.Value> = []
+    for idx in schema.indexes {
+        let index = std.json.object()
+        index.push("name", jstr(idx.name))
+        index.push("columns", json_strs(idx.columns))
+        index.push("is_unique", jbool(idx.is_unique))
+        index.push("is_primary", jbool(idx.is_primary))
+        index.push("index_type", jopt_str(idx.index_type))
+        indexes.push(index.finish())
+    }
+    let out = std.json.object()
+    out.push("namespace", jstr(schema.r#namespace))
+    out.push("name", jstr(schema.name))
+    out.push("kind", jstr(qdx.core.ContainerKind.label(schema.kind)))
+    out.push("fields", json_array(move fields))
+    out.push("primary_key", json_array(move keys))
+    out.push("foreign_keys", json_array(move foreign_keys))
+    out.push("indexes", json_array(move indexes))
+    out.push("estimated_rows", jopt_u64(schema.estimated_rows))
+    out.push("sampled_docs", jopt_u64(schema.sampled_docs))
+    out.finish()
+}
+
+fn object_schema_csv(schema: qdx.core.ObjectSchema) -> str {
+    let out = csv_record(["field", "type", "nullable", "primary_key", "default"])
+    for f in schema.fields {
+        out.push(csv_record([
+            f.name.clone(),
+            f.data_type.clone(),
+            jbool_text(f.nullable),
+            jbool_text(f.is_primary_key),
+            text_or(f.default_value, ""),
+        ]))
+    }
+    out
+}
+
+fn object_schema_table(schema: qdx.core.ObjectSchema) -> str {
+    let out = "${sanitize_terminal_text(schema.r#namespace)}.${sanitize_terminal_text(schema.name)} (${qdx.core.ContainerKind.label(schema.kind)})\n"
+    let table = Table.with_headers(["Field", "Type", "Nullable", "PK", "Default"])
+    for f in schema.fields {
+        table.add_row([
+            TableCell.of(sanitize_terminal_text(f.name)),
+            TableCell.of(sanitize_terminal_text(f.data_type)),
+            TableCell.of(if f.nullable { "yes" } else { "no" }),
+            TableCell.of(if f.is_primary_key { "PK" } else { "" }),
+            TableCell.of(sanitize_terminal_text(text_or(f.default_value, "-"))),
+        ])
+    }
+    out.push(table.render())
+    if !schema.foreign_keys.is_empty() {
+        out.push("\nForeign keys:\n")
+        for fk in schema.foreign_keys {
+            out.push("  ${sanitize_terminal_text(fk.name)} (${sanitize_terminal_text(fk.column)}) -> ${sanitize_terminal_text(fk.referenced_schema)}.${sanitize_terminal_text(fk.referenced_table)}.${sanitize_terminal_text(fk.referenced_column)}\n")
+        }
+    }
+    if !schema.indexes.is_empty() {
+        out.push("\nIndexes:\n")
+        for idx in schema.indexes {
+            let unique = if idx.is_unique { " [unique]" } else { "" }
+            out.push("  ${sanitize_terminal_text(idx.name)} (${sanitize_terminal_text(std.text.join(idx.columns, ", "))})$unique\n")
+        }
+    }
+    out
+}
+
+/// The connection profiles, as `format` lays them out. A profile never holds a secret, so
+/// there is none to leave out here.
+pub fn format_profiles(profiles: [qdx.core.SanitizedProfile], format: OutputFormat) -> str {
+    match format {
+        .Json => "${std.json.encode_pretty(json_array(profiles_json(profiles)))}\n"
+        .Jsonl => {
+            let out = ""
+            for p in profiles {
+                out.push(std.json.Value.encode(profile_json(p)))
+                out.push("\n")
+            }
+            out
+        }
+        .Csv => profiles_csv(profiles)
+        .Table => profiles_table(profiles)
+    }
+}
+
+/// The source column of `p`: `local`, or the remote host it was discovered through.
+fn profile_source(p: qdx.core.SanitizedProfile) -> str {
+    if p.remote is .Some(r) {
+        return "remote:${r.remote_name}"
+    }
+    "local"
+}
+
+/// `host:port`, or the host alone when no port is named.
+fn endpoint(host: str, port: Option<u16>) -> str {
+    if port is .Some(p) {
+        return "$host:$p"
+    }
+    host.clone()
+}
+
+/// `host:port`, or the host alone, with a control sequence in either escaped.
+fn endpoint_text(host: str, port: Option<u16>) -> str {
+    sanitize_terminal_text(endpoint(host, port))
+}
+
+fn profile_json(p: qdx.core.SanitizedProfile) -> std.json.Value {
+    let remote: std.json.Value = if p.remote is .Some(r) { remote_origin_json(r) } else { .Null }
+    let out = std.json.object()
+    out.push("name", jstr(p.name))
+    out.push("driver", jstr(qdx.core.DriverKind.label(p.driver)))
+    out.push("env", jstr(qdx.core.EnvironmentTag.label(p.env)))
+    out.push("readonly", jbool(p.readonly))
+    out.push("show_all_databases", jbool(p.show_all_databases))
+    out.push("host", jstr(p.host))
+    out.push("port", jopt_u16(p.port))
+    out.push("database", jopt_str(p.database))
+    out.push("username", jopt_str(p.username))
+    out.push("tls_mode", jstr(qdx.core.TlsMode.label(p.tls_mode)))
+    out.push("remote", remote)
+    out.finish()
+}
+
+fn remote_origin_json(r: qdx.core.RemoteOrigin) -> std.json.Value {
+    let out = std.json.object()
+    out.push("remote_name", jstr(r.remote_name))
+    out.push("connection_name", jstr(r.connection_name))
+    out.push("base_url", jstr(r.base_url))
+    out.finish()
+}
+
+/// The JSON object of every profile of `profiles`.
+fn profiles_json(profiles: [qdx.core.SanitizedProfile]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for p in profiles {
+        out.push(profile_json(p))
+    }
+    out
+}
+
+fn profiles_csv(profiles: [qdx.core.SanitizedProfile]) -> str {
+    let out = csv_record(["name", "source", "driver", "env", "readonly", "host", "port", "database", "username", "tls_mode"])
+    for p in profiles {
+        out.push(csv_record([
+            p.name.clone(),
+            profile_source(p),
+            qdx.core.DriverKind.label(p.driver),
+            qdx.core.EnvironmentTag.label(p.env),
+            jbool_text(p.readonly),
+            p.host.clone(),
+            port_text(p.port),
+            text_or(p.database, ""),
+            text_or(p.username, ""),
+            qdx.core.TlsMode.label(p.tls_mode),
+        ]))
+    }
+    out
+}
+
+fn profiles_table(profiles: [qdx.core.SanitizedProfile]) -> str {
+    if profiles.is_empty() {
+        return "No connection profiles configured.\n"
+    }
+    let table = Table.with_headers(["Name", "Source", "Driver", "Env", "Readonly", "Endpoint", "Database"])
+    for p in profiles {
+        let readonly = if p.readonly { "readonly" } else { "rw" }
+        table.add_row([
+            TableCell.of(sanitize_terminal_text(p.name)),
+            TableCell.of(sanitize_terminal_text(profile_source(p))),
+            TableCell.of(qdx.core.DriverKind.display_name(p.driver)),
+            TableCell.of(qdx.core.EnvironmentTag.label(p.env)),
+            TableCell.of(readonly),
+            // A federated profile's name, host and database are chosen by the remote host.
+            TableCell.of(endpoint_text(p.host, p.port)),
+            TableCell.of(sanitize_terminal_text(text_or(p.database, "-"))),
+        ])
+    }
+    table.render()
+}
+
+/// The query drafts, as `format` lays them out.
+pub fn format_drafts(drafts: [qdx.core.QueryDraft], format: OutputFormat) -> str {
+    match format {
+        .Json => "${std.json.encode_pretty(json_array(drafts_json(drafts)))}\n"
+        .Jsonl => {
+            let out = ""
+            for d in drafts {
+                out.push(std.json.Value.encode(draft_json(d)))
+                out.push("\n")
+            }
+            out
+        }
+        .Csv => drafts_csv(drafts)
+        .Table => drafts_table(drafts)
+    }
+}
+
+/// Single-line, bounded preview of a draft query for the table listing: control characters
+/// are escaped (CRLF line breaks are normalised first), whitespace is collapsed so
+/// multi-line SQL stays on one row, and long queries are cut with an ellipsis.
+fn draft_query_preview(query: str) -> str {
+    let flattened = std.text.join(std.text.split_whitespace(sanitize_terminal_text(query.replace("\r\n", "\n"))), " ")
+    let preview = ""
+    let count: u64 = 0
+    let more = false
+    for c in flattened.chars() {
+        if count == DRAFT_QUERY_PREVIEW_CHARS {
+            more = true
+            break
+        }
+        preview.push_scalar(c)
+        count += 1
+    }
+    if more {
+        preview.push("…")
+    }
+    preview
+}
+
+/// The JSON object `drafts.json` keeps for `d`, with its fields in the order the store
+/// writes them.
+fn draft_json(d: qdx.core.QueryDraft) -> std.json.Value {
+    let params = std.json.object()
+    for pair in d.params {
+        params.push(pair.0.clone(), jstr(pair.1))
+    }
+    let hazards: Vec<std.json.Value> = []
+    for h in d.hazards {
+        let hazard = std.json.object()
+        hazard.push("code", jstr(h.code))
+        hazard.push("message", jstr(h.message))
+        hazard.push("severity", jstr(qdx.core.QueryRiskLevel.name(h.severity)))
+        hazards.push(hazard.finish())
+    }
+    let out = std.json.object()
+    out.push("id", jstr(d.id))
+    out.push("connection", jstr(d.connection))
+    out.push("title", jstr(d.title))
+    out.push("query", jstr(d.query))
+    out.push("params", params.finish())
+    out.push("rationale", jstr(d.rationale))
+    out.push("risk", jstr(qdx.core.QueryRiskLevel.name(d.risk)))
+    out.push("hazards", json_array(move hazards))
+    out.push("requires_typed_confirmation", jbool(d.requires_typed_confirmation))
+    out.push("status", jstr(qdx.core.DraftStatus.name(d.status)))
+    out.push("created_at", jstr(d.created_at))
+    out.push("updated_at", jstr(d.updated_at))
+    out.finish()
+}
+
+/// The JSON object of every draft of `drafts`.
+fn drafts_json(drafts: [qdx.core.QueryDraft]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for d in drafts {
+        out.push(draft_json(d))
+    }
+    out
+}
+
+fn drafts_csv(drafts: [qdx.core.QueryDraft]) -> str {
+    let out = csv_record(["id", "connection", "title", "risk", "status", "query"])
+    for d in drafts {
+        out.push(csv_record([
+            d.id.clone(),
+            d.connection.clone(),
+            d.title.clone(),
+            qdx.core.QueryRiskLevel.label(d.risk),
+            qdx.core.DraftStatus.name(d.status),
+            d.query.clone(),
+        ]))
+    }
+    out
+}
+
+fn drafts_table(drafts: [qdx.core.QueryDraft]) -> str {
+    if drafts.is_empty() {
+        return "No MCP query drafts.\n"
+    }
+    let table = Table.with_headers(["ID", "Connection", "Title", "Risk", "Status", "Rationale", "Query"])
+    for d in drafts {
+        table.add_row([
+            TableCell.of(sanitize_terminal_text(d.id)),
+            TableCell.of(sanitize_terminal_text(d.connection)),
+            TableCell.of(sanitize_terminal_text(d.title)),
+            TableCell.of(qdx.core.QueryRiskLevel.label(d.risk)),
+            TableCell.of(qdx.core.DraftStatus.name(d.status)),
+            TableCell.of(sanitize_terminal_text(d.rationale)),
+            TableCell.of(draft_query_preview(d.query)),
+        ])
+    }
+    table.render()
+}
+
+/// The host API keys, as `format` lays them out. A raw key was only ever printed where it
+/// was created; here a key shows its preview, its scope and whether `now` (RFC 3339) finds
+/// it active, expired or disabled.
+pub fn format_api_keys(keys: [qdx.core.ApiKeyRecord], format: OutputFormat, now: str) -> str {
+    match format {
+        .Json => "${std.json.encode_pretty(std.slice.to_vec(keys))}\n"
+        .Jsonl => {
+            let out = ""
+            for k in keys {
+                out.push(std.json.encode(k.clone()))
+                out.push("\n")
+            }
+            out
+        }
+        .Csv => api_keys_csv(keys)
+        .Table => api_keys_table(keys, now)
+    }
+}
+
+/// The connections a key may reach: `* (all)`, or their names.
+fn api_key_scope(k: qdx.core.ApiKeyRecord) -> str {
+    if k.is_all_connections() {
+        return "* (all)"
+    }
+    std.text.join(k.connections, ", ")
+}
+
+/// `disabled`, `expired` or `active`, as `now` (RFC 3339) finds `k`.
+fn api_key_status(k: qdx.core.ApiKeyRecord, now: str) -> str {
+    if !k.enabled {
+        return "disabled"
+    }
+    if !k.is_active_at(now) {
+        return "expired"
+    }
+    "active"
+}
+
+fn api_keys_csv(keys: [qdx.core.ApiKeyRecord]) -> str {
+    let out = csv_record(["id", "label", "key_prefix", "connections", "allow_write", "enabled", "expires_at"])
+    for k in keys {
+        let connections = if k.is_all_connections() { "*" } else { std.text.join(k.connections, ",") }
+        out.push(csv_record([
+            k.id.clone(),
+            k.label.clone(),
+            k.key_prefix.clone(),
+            connections,
+            jbool_text(k.allow_write),
+            jbool_text(k.enabled),
+            text_or(k.expires_at, ""),
+        ]))
+    }
+    out
+}
+
+fn api_keys_table(keys: [qdx.core.ApiKeyRecord], now: str) -> str {
+    if keys.is_empty() {
+        return "No API keys configured.\n"
+    }
+    let table = Table.with_headers(["ID", "Label", "Prefix", "Connections", "Access", "Status", "Expires"])
+    for k in keys {
+        let access = if k.allow_write { "read/write" } else { "read-only" }
+        table.add_row([
+            TableCell.of(sanitize_terminal_text(k.id)),
+            TableCell.of(sanitize_terminal_text(k.label)),
+            TableCell.of(sanitize_terminal_text(k.key_prefix)),
+            TableCell.of(sanitize_terminal_text(api_key_scope(k))),
+            TableCell.of(access),
+            TableCell.of(api_key_status(k, now)),
+            TableCell.of(sanitize_terminal_text(text_or(k.expires_at, "-"))),
+        ])
+    }
+    table.render()
+}
+
+/// The remote `qdx` hosts, as `format` lays them out. No secret is among them: a host names
+/// the environment variable or the vault entry that holds its key.
+pub fn format_remotes(remotes: [qdx.core.RemoteHostConfig], format: OutputFormat) -> str {
+    match format {
+        .Json => "${std.json.encode_pretty(json_array(remotes_json(remotes)))}\n"
+        .Jsonl => {
+            let out = ""
+            for r in remotes {
+                out.push(std.json.Value.encode(remote_json(r)))
+                out.push("\n")
+            }
+            out
+        }
+        .Csv => remotes_csv(remotes)
+        .Table => remotes_table(remotes)
+    }
+}
+
+/// How a remote host's bearer key is found: `env:NAME`, the vault, or nothing.
+fn remote_auth(r: qdx.core.RemoteHostConfig) -> str {
+    if r.api_key_env is .Some(env_name) {
+        return "env:$env_name"
+    }
+    if r.secret_key is .Some(_) {
+        return "vault"
+    }
+    "missing"
+}
+
+/// How a remote host's certificate is checked.
+fn remote_tls(r: qdx.core.RemoteHostConfig) -> str {
+    if r.insecure_skip_verify {
+        return "insecure-skip-verify"
+    }
+    if r.ca_cert_path is .Some(ca) {
+        return "ca:$ca"
+    }
+    "system"
+}
+
+fn remote_json(r: qdx.core.RemoteHostConfig) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", jstr(r.name))
+    out.push("url", jstr(r.url))
+    out.push("api_key_env", jopt_str(r.api_key_env))
+    out.push("secret_key", jopt_str(r.secret_key))
+    out.push("ca_cert_path", jopt_str(r.ca_cert_path))
+    out.push("insecure_skip_verify", jbool(r.insecure_skip_verify))
+    out.push("enabled", jbool(r.enabled))
+    out.push("created_at", jstr(r.created_at))
+    out.push("updated_at", jstr(r.updated_at))
+    out.finish()
+}
+
+/// The JSON object of every host of `remotes`.
+fn remotes_json(remotes: [qdx.core.RemoteHostConfig]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for r in remotes {
+        out.push(remote_json(r))
+    }
+    out
+}
+
+fn remotes_csv(remotes: [qdx.core.RemoteHostConfig]) -> str {
+    let out = csv_record(["name", "url", "auth", "tls", "enabled"])
+    for r in remotes {
+        out.push(csv_record([
+            r.name.clone(),
+            r.url.clone(),
+            remote_auth(r),
+            remote_tls(r),
+            jbool_text(r.enabled),
+        ]))
+    }
+    out
+}
+
+fn remotes_table(remotes: [qdx.core.RemoteHostConfig]) -> str {
+    if remotes.is_empty() {
+        return "No remote qdx hosts configured.\n"
+    }
+    let table = Table.with_headers(["Name", "URL", "Auth", "TLS", "Enabled"])
+    for r in remotes {
+        let enabled = if r.enabled { "yes" } else { "no" }
+        // `url`, `api_key_env` and `ca_cert_path` may come from an imported manifest, so the
+        // TLS column cannot be overwritten to display an insecure host as trusted.
+        table.add_row([
+            TableCell.of(sanitize_terminal_text(r.name)),
+            TableCell.of(sanitize_terminal_text(r.url)),
+            TableCell.of(sanitize_terminal_text(remote_auth(r))),
+            TableCell.of(sanitize_terminal_text(remote_tls(r))),
+            TableCell.of(enabled),
+        ])
+    }
+    table.render()
+}
+
+/// `cells` as one CSV record: every cell made literal for a spreadsheet, quoted when it
+/// holds a quote, a comma or a line break, and ended by a newline. It is the rule the
+/// exporter of `qdx.core` writes a result set with, so one reader parses both alike.
+fn csv_record(cells: [str]) -> str {
+    let out = ""
+    for i in 0..cells.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let cell = qdx.core.neutralize_spreadsheet_cell(cells[i])
+        if cell.contains("\"") || cell.contains(",") || cell.contains("\n") || cell.contains("\r") {
+            out.push("\"")
+            out.push(cell.replace("\"", "\"\""))
+            out.push("\"")
+        } else {
+            out.push(cell)
+        }
+    }
+    out.push("\n")
+    out
+}
+
+/// `values` as a JSON array.
+fn json_array(move values: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for value in move values {
+        out.push(value)
+    }
+    .List { items: out }
+}
+
+/// `values` as a JSON array of strings.
+fn json_strs(values: [str]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for value in values {
+        out.push(jstr(value))
+    }
+    .List { items: out }
+}
+
+fn jstr(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+fn jbool(value: bool) -> std.json.Value {
+    .Bool { value: value }
+}
+
+/// `true` or `false`, as a CSV cell writes a boolean.
+fn jbool_text(value: bool) -> str {
+    if value {
+        return "true"
+    }
+    "false"
+}
+
+fn jopt_str(text: Option<str>) -> std.json.Value {
+    if text is .Some(value) {
+        return .Str { value: value.clone() }
+    }
+    .Null
+}
+
+fn jopt_u64(n: Option<u64>) -> std.json.Value {
+    if n is .Some(value) {
+        return std.json.Value.from_u64(value)
+    }
+    .Null
+}
+
+fn jopt_u16(n: Option<u16>) -> std.json.Value {
+    if n is .Some(value) {
+        return std.json.Value.from_u64(value.to_u64())
+    }
+    .Null
+}
+
+/// The text, or `fallback` when there is none.
+fn text_or(text: Option<str>, fallback: str) -> str {
+    if text is .Some(value) {
+        return value.clone()
+    }
+    fallback.clone()
+}
+
+/// A count that may be absent, as a CSV cell writes it: the number, or nothing.
+fn count_text(n: Option<u64>) -> str {
+    if n is .Some(value) {
+        return "$value"
+    }
+    ""
+}
+
+/// A port as a CSV cell writes it: the number, or nothing.
+fn port_text(n: Option<u16>) -> str {
+    if n is .Some(value) {
+        return "$value"
+    }
+    ""
+}

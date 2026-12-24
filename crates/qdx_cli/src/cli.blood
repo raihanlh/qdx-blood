@@ -1,0 +1,1659 @@
+/// The command line of `qdx`: what it ends with, how a command line is read into the command
+/// it names, the help text of every command, and the two guards a dangerous operation
+/// passes through.
+///
+/// Nothing here talks to a database, a file or a terminal. `parse_args` turns the arguments
+/// into a `CliCommand`, with every value typed and every refusal a usage error, and the root
+/// binary does the rest: it opens the stores, wires the drivers, the MCP server and the
+/// remote API, prints what `format.blood` lays out, and ends with the status
+/// `exit_code_for_error` gives.
+namespace qdx.cli
+
+/// The version `qdx --version` prints.
+pub const VERSION: str = "0.1.0"
+
+/// The command finished as asked.
+pub const EXIT_OK: i32 = 0
+
+/// The command failed while it ran: a connection, a query, a timeout.
+pub const EXIT_RUNTIME_ERROR: i32 = 1
+
+/// The command was asked for something it cannot do: an argument, a profile or a setting is
+/// missing, malformed or not supported.
+pub const EXIT_USAGE_ERROR: i32 = 2
+
+/// The policy stopped the command before anything ran.
+pub const EXIT_POLICY_BLOCKED: i32 = 3
+
+/// The loopback address: where `qdx` listens unless told otherwise, and the host an
+/// installed MCP entry points at.
+pub const DEFAULT_HOST: str = "127.0.0.1"
+
+/// The path of the Streamable HTTP endpoint of the MCP server.
+pub const MCP_HTTP_PATH: str = "/mcp"
+
+/// Most rows an export writes unless a limit is given.
+pub const DEFAULT_EXPORT_LIMIT: u64 = 10_000
+
+/// The status `qdx` ends with for `e`: the three-way split of `qdx.core`, through the names
+/// of this package.
+pub fn exit_code_for_error(e: qdx.core.QdxError) -> i32 {
+    qdx.core.QdxError.exit_code(e)
+}
+
+/// The message `qdx` prints for `e`, in the form a person reads.
+pub fn error_message(e: qdx.core.QdxError) -> str {
+    qdx.core.QdxError.display(e)
+}
+
+/// What a command line came to: text to print and a status of 0, or a command to run.
+pub enum ParsedCli {
+    /// `--help`: print the text.
+    Help(str)
+    /// `--version`: print the text.
+    Version(str)
+    /// A command, with every value read and checked.
+    Run(CliCommand)
+}
+
+/// What `qdx` was asked to do.
+pub enum CliCommand {
+    Connections(ConnectionsCommand)
+    Schema(SchemaArgs)
+    Query(QueryArgs)
+    Export(ExportArgs)
+    Draft(DraftCommand)
+    ApiKeys(ApiKeysCommand)
+    Remotes(RemotesCommand)
+    Mcp(McpCommand)
+    Serve(ServeCommand)
+}
+
+/// What `qdx connections` was asked to do.
+pub enum ConnectionsCommand {
+    List(ConnectionsListArgs)
+    Add(AddConnectionArgs)
+    Remove(ProfileNameArgs)
+    ImportDbeaver(DbeaverImportArgs)
+}
+
+/// `qdx connections list`.
+pub struct ConnectionsListArgs {
+    pub format: OutputFormat = .Table
+    /// The local profiles only, without asking the remote hosts.
+    pub local_only: bool = false
+    /// Only the connections discovered from this remote host.
+    pub remote: Option<str> = .None
+}
+
+/// One connection profile, by name.
+pub struct ProfileNameArgs {
+    pub name: str
+}
+
+/// `qdx connections add`.
+pub struct AddConnectionArgs {
+    pub name: str
+    pub driver: qdx.core.DriverKind
+    /// The connection URI with its credential, as it was typed. The root wraps it in a
+    /// `SecretString` before anything else reads it.
+    pub uri: Option<str> = .None
+    /// The connection URI is to be read from stdin.
+    pub uri_stdin: bool = false
+    pub read_only: bool = false
+    pub allow_write: bool = false
+    pub env: qdx.core.EnvironmentTag = .Local
+    pub tls: Option<qdx.core.TlsMode> = .None
+    pub replace: bool = false
+}
+
+/// `qdx connections import dbeaver`.
+pub struct DbeaverImportArgs {
+    pub dry_run: bool = false
+    pub no_passwords: bool = false
+    pub path: Option<str> = .None
+    pub replace: bool = false
+}
+
+/// `qdx schema <connection> [object]`.
+pub struct SchemaArgs {
+    pub profile: str
+    /// A table (`schema.table`) or a collection (`db.collection`); the whole schema when omitted.
+    pub object: Option<str> = .None
+    pub database: Option<str> = .None
+    pub format: OutputFormat = .Table
+}
+
+/// `qdx query <connection> [sql_or_mql]`.
+pub struct QueryArgs {
+    pub profile: str
+    /// The SQL or the MongoDB command; `.None` reads it from stdin.
+    pub query: Option<str> = .None
+    pub database: Option<str> = .None
+    pub format: OutputFormat = .Table
+    pub limit: Option<u64> = .None
+    pub timeout_ms: Option<u64> = .None
+    pub allow_write: bool = false
+}
+
+/// `qdx export <connection> <object>`.
+pub struct ExportArgs {
+    pub profile: str
+    pub object: str
+    /// A `WHERE` clause or a MongoDB filter, without the keyword.
+    pub filter: Option<str> = .None
+    pub limit: u64 = DEFAULT_EXPORT_LIMIT
+    pub format: OutputFormat = .Csv
+    /// The file to write; stdout when omitted.
+    pub output: Option<str> = .None
+}
+
+/// What `qdx draft` was asked to do.
+pub enum DraftCommand {
+    List(DraftListArgs)
+    Show(DraftShowArgs)
+    Run(DraftRunArgs)
+    Delete(DraftDeleteArgs)
+}
+
+/// `qdx draft list`.
+pub struct DraftListArgs {
+    /// Include executed and dismissed drafts.
+    pub all: bool = false
+    pub format: OutputFormat = .Table
+}
+
+/// `qdx draft show <id>`.
+pub struct DraftShowArgs {
+    pub id: str
+    pub format: OutputFormat = .Table
+}
+
+/// `qdx draft run <id>`.
+pub struct DraftRunArgs {
+    pub id: str
+    pub format: OutputFormat = .Table
+    /// Run without asking for confirmation.
+    pub yes: bool = false
+}
+
+/// `qdx draft delete <id>`.
+pub struct DraftDeleteArgs {
+    pub id: str
+}
+
+/// What `qdx api-keys` was asked to do.
+pub enum ApiKeysCommand {
+    List(ApiKeysListArgs)
+    Create(CreateApiKeyArgs)
+    Revoke(ApiKeyIdArgs)
+}
+
+/// `qdx api-keys list`.
+pub struct ApiKeysListArgs {
+    pub format: OutputFormat = .Table
+}
+
+/// `qdx api-keys create`.
+pub struct CreateApiKeyArgs {
+    pub label: str
+    pub id: Option<str> = .None
+    pub connections: Vec<str> = []
+    pub allow_write: bool = false
+    pub max_rows: Option<u64> = .None
+    pub timeout_ms: Option<u64> = .None
+    /// RFC 3339 text, when the key stops working.
+    pub expires_at: Option<str> = .None
+    pub format: OutputFormat = .Table
+}
+
+/// `qdx api-keys revoke <id>`.
+pub struct ApiKeyIdArgs {
+    pub id: str
+}
+
+/// What `qdx remotes` was asked to do.
+pub enum RemotesCommand {
+    List(RemotesListArgs)
+    Add(AddRemoteArgs)
+    Remove(RemoteNameArgs)
+    Sync(RemotesSyncArgs)
+}
+
+/// `qdx remotes list`.
+pub struct RemotesListArgs {
+    pub format: OutputFormat = .Table
+}
+
+/// `qdx remotes add <name>`.
+pub struct AddRemoteArgs {
+    pub name: str
+    /// The base URL of the host, normalised.
+    pub url: str
+    /// The bearer key is to be read from stdin.
+    pub api_key_stdin: bool = false
+    /// The explicit opt-in to skip certificate verification, the only thing that lets the
+    /// key travel over plaintext `http://`.
+    pub insecure_skip_verify: bool = false
+    pub replace: bool = false
+}
+
+/// One remote host, by name.
+pub struct RemoteNameArgs {
+    pub name: str
+}
+
+/// `qdx remotes sync [name]`.
+pub struct RemotesSyncArgs {
+    /// One host, or every enabled host when omitted.
+    pub name: Option<str> = .None
+    pub format: OutputFormat = .Table
+}
+
+/// The transport a client reaches the MCP server over.
+@derive(Copy, Eq, Show)
+pub enum McpTransport {
+    /// The client starts `qdx mcp` as a child process and talks over its pipes.
+    Stdio
+    /// The client posts to the Streamable HTTP endpoint.
+    Http
+}
+
+/// The name of `t`, as the `--transport` option spells it.
+pub fn McpTransport.label(t: McpTransport) -> str {
+    match t {
+        .Stdio => "stdio"
+        .Http => "http"
+    }
+}
+
+/// The transport `value` names, in any letter case: `stdio` or `http`.
+pub fn McpTransport.parse(value: str) -> McpTransport fails { qdx.core.QdxError } {
+    let lower = std.text.ascii_lower_str(value.trim())
+    if lower == "stdio" {
+        return .Stdio
+    }
+    if lower == "http" {
+        return .Http
+    }
+    fail .InvalidInput("unknown MCP transport '$value' (expected stdio or http)")
+}
+
+/// The coding agent `qdx mcp install` writes its server entry for.
+@derive(Copy, Eq, Show)
+pub enum McpClient {
+    ClaudeCode
+    Codex
+    Cursor
+    Antigravity
+}
+
+/// The name of `c`, as the command line spells it.
+pub fn McpClient.label(c: McpClient) -> str {
+    match c {
+        .ClaudeCode => "claude-code"
+        .Codex => "codex"
+        .Cursor => "cursor"
+        .Antigravity => "antigravity"
+    }
+}
+
+/// The client `value` names, in any letter case.
+pub fn McpClient.parse(value: str) -> McpClient fails { qdx.core.QdxError } {
+    let lower = std.text.ascii_lower_str(value.trim())
+    if lower == "claude-code" {
+        return .ClaudeCode
+    }
+    if lower == "codex" {
+        return .Codex
+    }
+    if lower == "cursor" {
+        return .Cursor
+    }
+    if lower == "antigravity" {
+        return .Antigravity
+    }
+    fail .InvalidInput("unknown MCP client '$value' (expected claude-code, codex, cursor or antigravity)")
+}
+
+/// What `qdx mcp` was asked to do.
+pub enum McpCommand {
+    /// Start the MCP server.
+    Run(McpArgs)
+    Install(McpInstallArgs)
+}
+
+/// `qdx mcp`.
+pub struct McpArgs {
+    pub connections: Vec<str> = []
+    pub transport: McpTransport = .Stdio
+    pub bind: BindAddr
+    pub tls: bool = false
+    pub timeout_ms: Option<u64> = .None
+}
+
+/// `qdx mcp install <client>`.
+pub struct McpInstallArgs {
+    pub client: McpClient
+    pub transport: McpTransport = .Stdio
+    /// Write `https://` for the HTTP transport.
+    pub tls: bool = false
+    pub port: u16 = qdx.core.DEFAULT_MCP_PORT
+    /// The explicit opt-in to write a plaintext `http://` entry, over which the bearer
+    /// token would travel.
+    pub allow_insecure_http: bool = false
+    /// Remove the entry instead of writing it.
+    pub remove: bool = false
+}
+
+/// What `qdx serve` was asked to do.
+pub enum ServeCommand {
+    /// Serve the local connections.
+    Run(ServeArgs)
+    /// Print or write a starter configuration.
+    Init(ServeInitArgs)
+}
+
+/// `qdx serve`.
+pub struct ServeArgs {
+    pub bind: BindAddr
+    pub tls: bool = false
+    pub config: Option<str> = .None
+    /// Validate the configuration and exit without listening.
+    pub check: bool = false
+    pub allow_insecure_http: bool = false
+    pub connections: Vec<str> = []
+}
+
+/// `qdx serve init`.
+pub struct ServeInitArgs {
+    pub output: Option<str> = .None
+}
+
+/// Where a listener takes connections: a host and a port.
+pub struct BindAddr {
+    pub host: str
+    pub port: u16
+}
+
+/// The loopback address and `port`: where `qdx` listens unless told otherwise.
+pub fn BindAddr.loopback(port: u16) -> BindAddr {
+    BindAddr { host: DEFAULT_HOST, port: port }
+}
+
+/// `b` as it is typed: `host:port`.
+pub fn BindAddr.label(b: BindAddr) -> str {
+    "${b.host}:${b.port}"
+}
+
+/// The address `value` names, `host:port`, with an IPv6 host in brackets and surrounding
+/// whitespace ignored.
+pub fn BindAddr.parse(value: str) -> BindAddr fails { qdx.core.QdxError } {
+    let split = try { std.text.rsplit_once(value.trim(), ":")? }
+    if split is .Err(_) {
+        fail .InvalidInput("invalid address '$value' for --bind: expected <host>:<port>")
+    }
+    if split is .Ok(pair) {
+        let host = pair.before.trim()
+        if host.is_empty() {
+            fail .InvalidInput("invalid address '$value' for --bind: it is missing a host")
+        }
+        return BindAddr { host: host, port: parse_port("bind", pair.after)? }
+    }
+    fail .InvalidInput("invalid address '$value' for --bind: expected <host>:<port>")
+}
+
+/// The driver `value` names, in any letter case: PostgreSQL (`postgres`, `postgresql` or
+/// `pg`) or MongoDB (`mongo` or `mongodb`). This build speaks to no other.
+pub fn parse_driver(value: str) -> qdx.core.DriverKind fails { qdx.core.QdxError } {
+    let lower = std.text.ascii_lower_str(value.trim())
+    if lower == "postgres" || lower == "postgresql" || lower == "pg" {
+        return .Postgres
+    }
+    if lower == "mongo" || lower == "mongodb" {
+        return .Mongo
+    }
+    fail .InvalidInput("unsupported driver '$value': this build connects to postgres and mongo")
+}
+
+/// Splits `schema.table` or `db.collection` into its namespace and its object. A name with a
+/// dot is `namespace.object`; without one, PostgreSQL uses the `public` schema and MongoDB
+/// `default_db`, or `test` when the profile names no database. A driver this build does not
+/// speak to gets no namespace.
+pub fn split_object_name(object: str, driver: qdx.core.DriverKind, default_db: Option<str>) -> (str, str) {
+    let split = try { std.text.split_once(object, ".")? }
+    if split is .Ok(pair) {
+        return (pair.before.clone(), pair.after.clone())
+    }
+    let default_namespace = match driver {
+        .Postgres => "public",
+        .Mongo => text_or(default_db, "test"),
+        _ => "",
+    }
+    (default_namespace.clone(), object.clone())
+}
+
+/// The address a client reaches the MCP server over for the HTTP transport: `https://` with
+/// `tls`, else `http://`.
+pub fn mcp_endpoint_url(tls: bool, port: u16) -> str {
+    let scheme = if tls { "https" } else { "http" }
+    "$scheme://$DEFAULT_HOST:$port$MCP_HTTP_PATH"
+}
+
+/// Checks the entry `mcp install` would write for the HTTP transport. A plaintext `http://`
+/// entry is refused unless `allow_insecure_http` explicitly allows it, because the bearer
+/// token would then travel unencrypted. `stdio` has no endpoint, so the opt-in means
+/// nothing there and is refused too.
+pub fn check_mcp_endpoint(transport: McpTransport, tls: bool, port: u16, allow_insecure_http: bool) fails { qdx.core.QdxError } {
+    if transport == .Stdio {
+        if allow_insecure_http {
+            fail .InvalidInput("--allow-insecure-http only applies to --transport http")
+        }
+        return
+    }
+    let url = mcp_endpoint_url(tls, port)
+    if qdx.core.is_plaintext_http(url) && !allow_insecure_http {
+        fail .Config("refusing to write a plaintext MCP entry ($url): the bearer token would travel unencrypted; use --tls for https://, or pass --allow-insecure-http to allow plaintext")
+    }
+}
+
+/// Checks `a` as a whole, as `check_mcp_endpoint` does for its transport.
+pub fn McpInstallArgs.validate(a: McpInstallArgs) fails { qdx.core.QdxError } {
+    check_mcp_endpoint(a.transport, a.tls, a.port, a.allow_insecure_http)?
+}
+
+/// The endpoint the installed entry points at, for the HTTP transport; `.None` for `stdio`.
+pub fn McpInstallArgs.endpoint_url(a: McpInstallArgs) -> Option<str> {
+    if a.transport == .Http {
+        return .Some(mcp_endpoint_url(a.tls, a.port))
+    }
+    .None
+}
+
+/// How asking the operator to type a name ended.
+pub enum Confirmation {
+    /// The name was typed exactly: the operation may run.
+    Confirmed
+    /// Something else was typed: nothing runs.
+    Mismatch
+    /// There is no terminal to ask on: nothing runs.
+    NotInteractive
+}
+
+/// True only for `Confirmed`.
+pub fn Confirmation.is_confirmed(c: Confirmation) -> bool {
+    c is .Confirmed
+}
+
+/// The refusal of `c` as the error the CLI exits with (`EXIT_POLICY_BLOCKED`), or `.None`
+/// when the operation may run.
+pub fn Confirmation.refusal(c: Confirmation) -> Option<qdx.core.QdxError> {
+    match c {
+        .Confirmed => .None
+        .NotInteractive => .Some(.PolicyBlocked("this operation changes data and needs a typed confirmation; re-run it in a terminal, or pass --yes"))
+        .Mismatch => .Some(.PolicyBlocked("the confirmation did not match; nothing was run"))
+    }
+}
+
+/// The prompt that asks for `expected` to be typed.
+pub fn confirmation_prompt(expected: str) -> str {
+    "Type '$expected' to confirm execution: "
+}
+
+/// True when an operation of risk `risk` must ask before it runs: anything but a safe read,
+/// unless `yes` was given on the command line.
+pub fn confirmation_needed(risk: qdx.core.QueryRiskLevel, yes: bool) -> bool {
+    risk != .SafeRead && !yes
+}
+
+/// The guard in front of a destructive or a production mutation: the operator approves it by
+/// typing `expected`, the profile's name, and `typed` is the line that was entered.
+///
+/// Without a terminal there is nobody to ask, so the operation is refused: a script cannot
+/// confirm anything. An empty `expected` can never be confirmed, and the typed line is
+/// compared whole, with only whitespace at its ends ignored.
+pub fn confirm_typed_name(interactive: bool, expected: str, typed: Option<str>) -> Confirmation {
+    if !interactive {
+        return .NotInteractive
+    }
+    if expected.is_empty() {
+        return .Mismatch
+    }
+    if typed is .Some(line) && line.trim() == expected {
+        return .Confirmed
+    }
+    .Mismatch
+}
+
+/// Reads the arguments of `qdx`, without the name of the program itself. Every refusal is a
+/// usage error: an unknown command or option, a missing or malformed value, or a
+/// combination that cannot run.
+pub fn parse_args(args: [str]) -> ParsedCli fails { qdx.core.QdxError } {
+    if args.len() == 0 {
+        return .Help(root_help())
+    }
+    let first = args[0]
+    if first == "-h" || first == "--help" {
+        return .Help(root_help())
+    }
+    if first == "-V" || first == "--version" {
+        return .Version(version_text())
+    }
+    if is_option(first) {
+        fail .InvalidInput("unknown option '$first' for 'qdx'; try 'qdx --help'")
+    }
+    let rest = args[1..]
+    match root_topic(first) {
+        .Some(topic) => parse_command(topic, rest)?
+        .None => fail .InvalidInput("unrecognized command '$first'; try 'qdx --help'"),
+    }
+}
+
+/// The text `qdx --version` prints.
+pub fn version_text() -> str {
+    "qdx $VERSION"
+}
+
+/// The top-level command called `name`.
+fn root_topic(name: str) -> Option<Topic> {
+    for topic in root_topics() {
+        if topic.path() == name {
+            return .Some(topic)
+        }
+    }
+    .None
+}
+
+/// Every top-level command, in the order the help lists them.
+fn root_topics() -> Vec<Topic> {
+    [.Connections, .Schema, .Query, .Export, .Draft, .ApiKeys, .Remotes, .Mcp, .Serve]
+}
+
+/// Reads the rest of the line for `topic`. A command that branches into other commands
+/// reads `--help` itself, so that the page is the one of the command it was asked for.
+fn parse_command(topic: Topic, rest: [str]) -> ParsedCli fails { qdx.core.QdxError } {
+    match topic {
+        .Connections => parse_connections(rest)?
+        .Schema => parse_schema(rest)?
+        .Query => parse_query(rest)?
+        .Export => parse_export(rest)?
+        .Draft => parse_draft(rest)?
+        .ApiKeys => parse_api_keys(rest)?
+        .Remotes => parse_remotes(rest)?
+        .Mcp => parse_mcp(rest)?
+        .Serve => parse_serve(rest)?
+        _ => fail .InvalidInput("unrecognized command; try 'qdx --help'"),
+    }
+}
+
+/// The first word of `rest`, which names a command under `topic`; `choices` says which, for
+/// the refusal when there is none.
+fn action_of(topic: Topic, choices: str, rest: [str]) -> str fails { qdx.core.QdxError } {
+    if rest.len() == 0 {
+        fail .InvalidInput("qdx ${topic.path()} needs a command: $choices; try 'qdx ${topic.path()} --help'")
+    }
+    rest[0].clone()
+}
+
+/// The refusal for a word that names no command under `topic`. The word is the operator's
+/// own input and may hold anything, so it is escaped before it reaches the terminal.
+fn unrecognized(topic: Topic, action: str) -> qdx.core.QdxError {
+    .InvalidInput("unrecognized command 'qdx ${topic.path()} ${sanitize_terminal_text(action)}'; try 'qdx ${topic.path()} --help'")
+}
+
+/// The help page of the command `action` names under `topic`, or of `topic` itself.
+fn child_help(topic: Topic, action: str) -> str {
+    command_help(child_topic(topic, action) ?? topic)
+}
+
+fn parse_connections(rest: [str]) -> ParsedCli fails { qdx.core.QdxError } {
+    let action = action_of(.Connections, "list, add, remove or import dbeaver", rest)?
+    let tail = rest[1..]
+    if asks_for_help(rest) {
+        return .Help(child_help(.Connections, action))
+    }
+    if action == "list" {
+        let scan = scan("connections list", tail, connections_list_options())?
+        nothing_positional(scan, "connections list")?
+        let args = ConnectionsListArgs { format: scan.format()?, local_only: scan.on("local-only"), remote: scan.text("remote") }
+        return .Run(.Connections(.List(args)))
+    }
+    if action == "add" {
+        return .Run(.Connections(.Add(parse_connection_add(tail)?)))
+    }
+    if action == "remove" {
+        let scan = scan("connections remove", tail, [])?
+        let pos = positionals(scan, "connections remove", 1, 1, ["<NAME>"])?
+        qdx.core.validate_profile_name(pos[0])?
+        return .Run(.Connections(.Remove(ProfileNameArgs { name: pos[0].clone() })))
+    }
+    if action == "import" {
+        if tail.len() == 0 || tail[0] != "dbeaver" {
+            fail .InvalidInput("qdx connections import reads a DBeaver workspace: qdx connections import dbeaver [OPTIONS]")
+        }
+        let scan = scan("connections import dbeaver", tail[1..], dbeaver_options())?
+        nothing_positional(scan, "connections import dbeaver")?
+        let args = DbeaverImportArgs { dry_run: scan.on("dry-run"), no_passwords: scan.on("no-passwords"), path: scan.text("path"), replace: scan.on("replace") }
+        return .Run(.Connections(.ImportDbeaver(args)))
+    }
+    fail unrecognized(.Connections, action)
+}
+
+/// `qdx connections add`: a name the keychain can hold, a driver this build speaks, and a
+/// URI that driver accepts, given exactly once and never together with `--uri-stdin`.
+fn parse_connection_add(tail: [str]) -> AddConnectionArgs fails { qdx.core.QdxError } {
+    let scan = scan("connections add", tail, connections_add_options())?
+    let pos = positionals(scan, "connections add", 1, 1, ["<NAME>"])?
+    let name = pos[0].clone()
+    qdx.core.validate_profile_name(name)?
+    let driver = match scan.text("driver") {
+        .Some(value) => parse_driver(value)?,
+        .None => fail .InvalidInput("qdx connections add needs --driver <postgres|mongo>"),
+    }
+    let uri_stdin = scan.on("uri-stdin")
+    let uri = scan.text("uri")
+    if uri_stdin && uri is .Some(_) {
+        fail .InvalidInput("give the connection URI with either --uri or --uri-stdin, not both")
+    }
+    if !uri_stdin && uri is .None {
+        fail .InvalidInput("qdx connections add needs --uri <URI>, or --uri-stdin to keep it out of the shell history")
+    }
+    if uri is .Some(text) {
+        let _ = qdx.core.parse_connection_uri(driver, text)?
+    }
+    if scan.on("read-only") && scan.on("allow-write") {
+        fail .InvalidInput("choose either --read-only or --allow-write, not both")
+    }
+    let env: qdx.core.EnvironmentTag = if scan.text("env") is .Some(value) { qdx.core.EnvironmentTag.parse(value)? } else { .Local }
+    let tls: Option<qdx.core.TlsMode> = if scan.text("tls") is .Some(value) { .Some(qdx.core.TlsMode.parse(value)?) } else { .None }
+    AddConnectionArgs {
+        name: name,
+        driver: driver,
+        uri: uri,
+        uri_stdin: uri_stdin,
+        read_only: scan.on("read-only"),
+        allow_write: scan.on("allow-write"),
+        env: env,
+        tls: tls,
+        replace: scan.on("replace"),
+    }
+}
+
+fn parse_schema(rest: [str]) -> ParsedCli fails { qdx.core.QdxError } {
+    if asks_for_help(rest) {
+        return .Help(command_help(.Schema))
+    }
+    .Run(.Schema(read_schema(rest)?))
+}
+
+fn read_schema(rest: [str]) -> SchemaArgs fails { qdx.core.QdxError } {
+    let scan = scan("schema", rest, schema_options())?
+    let pos = positionals(scan, "schema", 1, 2, ["<CONNECTION>", "[OBJECT]"])?
+    SchemaArgs {
+        profile: pos[0].clone(),
+        object: second_or_none(pos),
+        database: scan.text("database"),
+        format: scan.format()?,
+    }
+}
+
+/// `qdx query`: the statement is the second positional argument, or stdin when it is
+/// omitted or given as `-`.
+fn parse_query(rest: [str]) -> ParsedCli fails { qdx.core.QdxError } {
+    if asks_for_help(rest) {
+        return .Help(command_help(.Query))
+    }
+    .Run(.Query(read_query(rest)?))
+}
+
+fn read_query(rest: [str]) -> QueryArgs fails { qdx.core.QdxError } {
+    let scan = scan("query", rest, query_options())?
+    let pos = positionals(scan, "query", 1, 2, ["<CONNECTION>", "[SQL_OR_MQL]"])?
+    let text = second_or_none(pos)
+    let query: Option<str> = if text is .Some(statement) && statement != "-" { .Some(statement.clone()) } else { .None }
+    QueryArgs {
+        profile: pos[0].clone(),
+        query: query,
+        database: scan.text("database"),
+        format: scan.format()?,
+        limit: scan.count("limit")?,
+        timeout_ms: scan.count("timeout-ms")?,
+        allow_write: scan.on("allow-write"),
+    }
+}
+
+/// `qdx export`: `table` is no file format, so it is refused here rather than at the write.
+fn parse_export(rest: [str]) -> ParsedCli fails { qdx.core.QdxError } {
+    if asks_for_help(rest) {
+        return .Help(command_help(.Export))
+    }
+    .Run(.Export(read_export(rest)?))
+}
+
+fn read_export(rest: [str]) -> ExportArgs fails { qdx.core.QdxError } {
+    let scan = scan("export", rest, export_options())?
+    let pos = positionals(scan, "export", 2, 2, ["<CONNECTION>", "<OBJECT>"])?
+    let format: OutputFormat = if scan.text("format") is .Some(value) { export_format(value)? } else { .Csv }
+    ExportArgs {
+        profile: pos[0].clone(),
+        object: pos[1].clone(),
+        filter: scan.text("where"),
+        limit: scan.count("limit")? ?? DEFAULT_EXPORT_LIMIT,
+        format: format,
+        output: scan.text("output"),
+    }
+}
+
+fn export_format(value: str) -> OutputFormat fails { qdx.core.QdxError } {
+    let format = OutputFormat.parse(value)?
+    if format == .Table {
+        fail .InvalidInput("qdx export writes csv, json or jsonl, not table")
+    }
+    format
+}
+
+fn parse_draft(rest: [str]) -> ParsedCli fails { qdx.core.QdxError } {
+    let action = action_of(.Draft, "list, show, run or delete", rest)?
+    let tail = rest[1..]
+    if asks_for_help(rest) {
+        return .Help(child_help(.Draft, action))
+    }
+    if action == "list" {
+        let scan = scan("draft list", tail, draft_list_options())?
+        nothing_positional(scan, "draft list")?
+        return .Run(.Draft(.List(DraftListArgs { all: scan.on("all"), format: scan.format()? })))
+    }
+    if action == "show" {
+        let scan = scan("draft show", tail, draft_show_options())?
+        let pos = positionals(scan, "draft show", 1, 1, ["<ID>"])?
+        return .Run(.Draft(.Show(DraftShowArgs { id: pos[0].clone(), format: scan.format()? })))
+    }
+    if action == "run" {
+        let scan = scan("draft run", tail, draft_run_options())?
+        let pos = positionals(scan, "draft run", 1, 1, ["<ID>"])?
+        return .Run(.Draft(.Run(DraftRunArgs { id: pos[0].clone(), format: scan.format()?, yes: scan.on("yes") })))
+    }
+    if action == "delete" {
+        let scan = scan("draft delete", tail, [])?
+        let pos = positionals(scan, "draft delete", 1, 1, ["<ID>"])?
+        return .Run(.Draft(.Delete(DraftDeleteArgs { id: pos[0].clone() })))
+    }
+    fail unrecognized(.Draft, action)
+}
+
+fn parse_api_keys(rest: [str]) -> ParsedCli fails { qdx.core.QdxError } {
+    let action = action_of(.ApiKeys, "list, create or revoke", rest)?
+    let tail = rest[1..]
+    if asks_for_help(rest) {
+        return .Help(child_help(.ApiKeys, action))
+    }
+    if action == "list" {
+        let scan = scan("api-keys list", tail, api_keys_list_options())?
+        nothing_positional(scan, "api-keys list")?
+        return .Run(.ApiKeys(.List(ApiKeysListArgs { format: scan.format()? })))
+    }
+    if action == "create" {
+        return .Run(.ApiKeys(.Create(parse_api_key_create(tail)?)))
+    }
+    if action == "revoke" {
+        let scan = scan("api-keys revoke", tail, [])?
+        let pos = positionals(scan, "api-keys revoke", 1, 1, ["<ID>"])?
+        return .Run(.ApiKeys(.Revoke(ApiKeyIdArgs { id: pos[0].clone() })))
+    }
+    fail unrecognized(.ApiKeys, action)
+}
+
+/// `qdx api-keys create`: a key has to have a label, never a blank one.
+fn parse_api_key_create(tail: [str]) -> CreateApiKeyArgs fails { qdx.core.QdxError } {
+    let scan = scan("api-keys create", tail, api_key_create_options())?
+    nothing_positional(scan, "api-keys create")?
+    let label = match scan.text("label") {
+        .Some(value) => value.trim(),
+        .None => fail .InvalidInput("qdx api-keys create needs --label <LABEL>"),
+    }
+    if label.is_empty() {
+        fail .InvalidInput("--label of 'qdx api-keys create' must not be blank")
+    }
+    CreateApiKeyArgs {
+        label: label,
+        id: scan.text("id"),
+        connections: scan.list("connections"),
+        allow_write: scan.on("allow-write"),
+        max_rows: scan.count("max-rows")?,
+        timeout_ms: scan.count("timeout-ms")?,
+        expires_at: scan.text("expires-at"),
+        format: scan.format()?,
+    }
+}
+
+fn parse_remotes(rest: [str]) -> ParsedCli fails { qdx.core.QdxError } {
+    let action = action_of(.Remotes, "list, add, remove or sync", rest)?
+    let tail = rest[1..]
+    if asks_for_help(rest) {
+        return .Help(child_help(.Remotes, action))
+    }
+    if action == "list" {
+        let scan = scan("remotes list", tail, remotes_list_options())?
+        nothing_positional(scan, "remotes list")?
+        return .Run(.Remotes(.List(RemotesListArgs { format: scan.format()? })))
+    }
+    if action == "add" {
+        return .Run(.Remotes(.Add(parse_remote_add(tail)?)))
+    }
+    if action == "remove" {
+        let scan = scan("remotes remove", tail, [])?
+        let pos = positionals(scan, "remotes remove", 1, 1, ["<NAME>"])?
+        qdx.core.validate_profile_name(pos[0])?
+        return .Run(.Remotes(.Remove(RemoteNameArgs { name: pos[0].clone() })))
+    }
+    if action == "sync" {
+        let scan = scan("remotes sync", tail, remotes_sync_options())?
+        let pos = positionals(scan, "remotes sync", 0, 1, ["[NAME]"])?
+        return .Run(.Remotes(.Sync(RemotesSyncArgs { name: first_or_none(pos), format: scan.format()? })))
+    }
+    fail unrecognized(.Remotes, action)
+}
+
+/// `qdx remotes add`: the URL is normalised, and a plaintext host is refused here, before
+/// anything is stored, by the rule `qdx.core` applies to every request, since each one
+/// carries the host's bearer key.
+fn parse_remote_add(tail: [str]) -> AddRemoteArgs fails { qdx.core.QdxError } {
+    let scan = scan("remotes add", tail, remote_add_options())?
+    let pos = positionals(scan, "remotes add", 1, 1, ["<NAME>"])?
+    let name = pos[0].clone()
+    qdx.core.validate_profile_name(name)?
+    let url = match scan.text("url") {
+        .Some(value) => qdx.core.normalize_remote_url(value)?,
+        .None => fail .InvalidInput("qdx remotes add needs --url <URL>"),
+    }
+    let insecure_skip_verify = scan.on("insecure-skip-verify")
+    let _ = qdx.core.validate_remote_transport(qdx.core.RemoteHostConfig {
+        name: name.clone(),
+        url: url.clone(),
+        insecure_skip_verify: insecure_skip_verify,
+        created_at: "",
+        updated_at: "",
+    })?
+    AddRemoteArgs {
+        name: name,
+        url: url,
+        api_key_stdin: scan.on("api-key-stdin"),
+        insecure_skip_verify: insecure_skip_verify,
+        replace: scan.on("replace"),
+    }
+}
+
+fn parse_mcp(rest: [str]) -> ParsedCli fails { qdx.core.QdxError } {
+    if rest.len() > 0 && rest[0] == "install" {
+        let tail = rest[1..]
+        if asks_for_help(tail) {
+            return .Help(command_help(.McpInstall))
+        }
+        let scan = scan("mcp install", tail, mcp_install_options())?
+        let pos = positionals(scan, "mcp install", 1, 1, ["<CLIENT>"])?
+        let port = if scan.text("port") is .Some(value) { parse_port("port", value)? } else { qdx.core.DEFAULT_MCP_PORT }
+        let args = McpInstallArgs {
+            client: McpClient.parse(pos[0])?,
+            transport: transport_of(scan)?,
+            tls: scan.on("tls"),
+            port: port,
+            allow_insecure_http: scan.on("allow-insecure-http"),
+            remove: scan.on("remove"),
+        }
+        McpInstallArgs.validate(args)?
+        return .Run(.Mcp(.Install(args)))
+    }
+    if asks_for_help(rest) {
+        return .Help(command_help(.Mcp))
+    }
+    let scan = scan("mcp", rest, mcp_options())?
+    nothing_positional(scan, "mcp")?
+    let args = McpArgs {
+        connections: scan.list("connections"),
+        transport: transport_of(scan)?,
+        bind: bind_of(scan, qdx.core.DEFAULT_MCP_PORT)?,
+        tls: scan.on("tls"),
+        timeout_ms: scan.count("timeout-ms")?,
+    }
+    .Run(.Mcp(.Run(args)))
+}
+
+fn parse_serve(rest: [str]) -> ParsedCli fails { qdx.core.QdxError } {
+    if rest.len() > 0 && rest[0] == "init" {
+        let tail = rest[1..]
+        if asks_for_help(tail) {
+            return .Help(command_help(.ServeInit))
+        }
+        let scan = scan("serve init", tail, serve_init_options())?
+        nothing_positional(scan, "serve init")?
+        return .Run(.Serve(.Init(ServeInitArgs { output: scan.text("output") })))
+    }
+    if asks_for_help(rest) {
+        return .Help(command_help(.Serve))
+    }
+    let scan = scan("serve", rest, serve_options())?
+    nothing_positional(scan, "serve")?
+    let args = ServeArgs {
+        bind: bind_of(scan, qdx.core.DEFAULT_REMOTE_API_PORT)?,
+        tls: scan.on("tls"),
+        config: scan.text("config"),
+        check: scan.on("check"),
+        allow_insecure_http: scan.on("allow-insecure-http"),
+        connections: scan.list("connections"),
+    }
+    .Run(.Serve(.Run(args)))
+}
+
+fn transport_of(scan: Scan) -> McpTransport fails { qdx.core.QdxError } {
+    if scan.text("transport") is .Some(value) {
+        return McpTransport.parse(value)?
+    }
+    .Stdio
+}
+
+/// Where to listen: `--bind` when it is given, else the loopback address on `port`.
+fn bind_of(scan: Scan, port: u16) -> BindAddr fails { qdx.core.QdxError } {
+    if scan.text("bind") is .Some(value) {
+        return BindAddr.parse(value)?
+    }
+    BindAddr.loopback(port)
+}
+
+/// The first positional argument, and `.None` when there is none.
+fn first_or_none(pos: [str]) -> Option<str> {
+    if pos.len() > 0 {
+        return .Some(pos[0].clone())
+    }
+    .None
+}
+
+/// The second of two positional arguments, and `.None` when there is one.
+fn second_or_none(pos: [str]) -> Option<str> {
+    if pos.len() > 1 {
+        return .Some(pos[1].clone())
+    }
+    .None
+}
+
+/// The whole number of 1 or more that the option `name` was given with.
+fn parse_count(name: str, value: str) -> u64 fails { qdx.core.QdxError } {
+    let parsed: Option<u64> = try std.num.parse_u64(value.trim())
+    if parsed is .Some(n) {
+        if n == 0 {
+            fail .InvalidInput("invalid value '$value' for '--$name': expected a whole number of 1 or more")
+        }
+        return n
+    }
+    fail .InvalidInput("invalid value '$value' for '--$name': expected a whole number of 1 or more")
+}
+
+/// The TCP port the option `name` was given with: 1 to 65535.
+fn parse_port(name: str, value: str) -> u16 fails { qdx.core.QdxError } {
+    let parsed: Option<u64> = try std.num.parse_u64(value.trim())
+    if parsed is .Some(n) {
+        if n >= 1 && n <= 65535 {
+            return n.to_u16()
+        }
+    }
+    fail .InvalidInput("invalid value '$value' for '--$name': expected a port from 1 to 65535")
+}
+
+/// True when `args` ask for help: `-h` or `--help` before any `--`.
+fn asks_for_help(args: [str]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            return false
+        }
+        if arg == "-h" || arg == "--help" {
+            return true
+        }
+    }
+    false
+}
+
+/// Reads the arguments of `command` (the path after `qdx`): every option of `specs`, its
+/// value after the option or after an `=`, and everything that is no option as a positional
+/// argument. A `--` ends the options, so what follows is positional even when it starts
+/// with a dash; a lone `-` is an argument.
+fn scan(command: str, args: [str], specs: [FlagSpec]) -> Scan fails { qdx.core.QdxError } {
+    let scan = Scan { given: [], positional: [] }
+    let i: u64 = 0
+    let options_end = false
+    while i < args.len() {
+        let arg = args[i]
+        if options_end || !is_option(arg) {
+            scan.positional.push(arg.clone())
+            i += 1
+        } else if arg == "--" {
+            options_end = true
+            i += 1
+        } else {
+            i += read_option(mut scan, command, args, i, specs)?
+        }
+    }
+    scan
+}
+
+/// True when `arg` is written like an option: a dash and more. A lone `-` is an argument.
+fn is_option(arg: str) -> bool {
+    arg.len() > 1 && arg.starts_with("-")
+}
+
+/// Reads the option at `at`, checked against `specs`, and returns how many arguments it took.
+fn read_option(mut scan: Scan, command: str, args: [str], at: u64, specs: [FlagSpec]) -> u64 fails { qdx.core.QdxError } {
+    let arg = args[at]
+    let cut = arg.find("=") ?? arg.len()
+    let inline: Option<str> = if cut < arg.len() { .Some(arg[cut + 1..].trim()) } else { .None }
+    if find_spec(specs, arg[..cut]) is .Some(flag) {
+        return read_value(mut scan, command, args, at, flag, inline)?
+    }
+    fail .InvalidInput("unknown option '${arg[..cut]}' for 'qdx $command'; try 'qdx $command --help'")
+}
+
+/// Notes the option `flag` read at `at`, `inline` being its value when one followed an `=`,
+/// and returns how many arguments the option took.
+fn read_value(mut scan: Scan, command: str, args: [str], at: u64, flag: FlagSpec, inline: Option<str>) -> u64 fails { qdx.core.QdxError } {
+    if flag.value is .None {
+        if inline is .Some(_) {
+            fail .InvalidInput("option '--${flag.name}' of 'qdx $command' takes no value")
+        }
+        record(mut scan, command, flag, "")?
+        return 1
+    }
+    let attached: Option<str> = if at + 1 < args.len() { .Some(args[at + 1].clone()) } else { .None }
+    let value: Option<str> = if inline is .Some(text) { .Some(text.clone()) } else { attached }
+    let taken: u64 = if inline is .Some(_) { 1 } else { 2 }
+    match value {
+        .Some(text) => record(mut scan, command, flag, text)?,
+        .None => fail .InvalidInput("option '--${flag.name}' of 'qdx $command' needs a value: --${flag.name} <${text_or(flag.value, "")}>"),
+    }
+    taken
+}
+
+/// The option `spelling` names in `specs`: `--name`, or the one-letter `-o`.
+fn find_spec(specs: [FlagSpec], spelling: str) -> Option<view FlagSpec> {
+    for flag in specs {
+        if spelling == "--${flag.name}" {
+            return .Some(flag)
+        }
+        if flag.short is .Some(letter) && spelling == "-$letter" {
+            return .Some(flag)
+        }
+    }
+    .None
+}
+
+/// Notes that `flag` was given with `text`, nothing for a switch. An option that may not
+/// repeat refuses a second occurrence, and a value that is blank is no value.
+fn record(mut scan: Scan, command: str, flag: FlagSpec, text: str) fails { qdx.core.QdxError } {
+    if !flag.many && scan.on(flag.name) {
+        fail .InvalidInput("option '--${flag.name}' of 'qdx $command' was given more than once")
+    }
+    if flag.value is .Some(placeholder) && text.is_empty() {
+        fail .InvalidInput("option '--${flag.name}' of 'qdx $command' needs a value: --${flag.name} <$placeholder>")
+    }
+    scan.given.push((flag.name.clone(), text.clone()))
+}
+
+/// The positional arguments of `command`, which must be at least `min` and at most `max`
+/// of them; `names` is how each is written, for the refusals.
+fn positionals(scan: Scan, command: str, min: u64, max: u64, names: [str]) -> Vec<str> fails { qdx.core.QdxError } {
+    let count = scan.positional.len()
+    if count < min {
+        fail .InvalidInput("qdx $command is missing ${names[count]}; try 'qdx $command --help'")
+    }
+    if count > max {
+        fail .InvalidInput("unexpected argument '${sanitize_terminal_text(scan.positional[max])}' for 'qdx $command'; try 'qdx $command --help'")
+    }
+    scan.positional.clone()
+}
+
+/// Refuses a command that takes no positional argument when it was given one.
+fn nothing_positional(scan: Scan, command: str) fails { qdx.core.QdxError } {
+    let _ = positionals(scan, command, 0, 0, ["<ARGUMENT>"])?
+}
+
+/// What the options and the positional arguments of one command line came to.
+struct Scan {
+    /// Every option in the order it was given, with its value: nothing for a switch.
+    given: Vec<(str, str)>
+    /// The arguments that are no option.
+    positional: Vec<str>
+}
+
+/// True when `name` was given.
+fn Scan.on(s: Scan, name: str) -> bool {
+    for pair in s.given {
+        if pair.0 == name {
+            return true
+        }
+    }
+    false
+}
+
+/// The value `name` was given with, when it was.
+fn Scan.text(s: Scan, name: str) -> Option<str> {
+    for pair in s.given {
+        if pair.0 == name {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// Every value `name` was given with, each split on commas and blank pieces dropped.
+fn Scan.list(s: Scan, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in s.given {
+        if pair.0 == name {
+            for piece in std.text.split(pair.1, ",") {
+                if !piece.trim().is_empty() {
+                    out.push(piece.trim())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The output format `--format` names, `table` when it is not given.
+fn Scan.format(s: Scan) -> OutputFormat fails { qdx.core.QdxError } {
+    if s.text("format") is .Some(value) {
+        return OutputFormat.parse(value)?
+    }
+    .Table
+}
+
+/// The whole number `--name` was given with, when it was.
+fn Scan.count(s: Scan, name: str) -> Option<u64> fails { qdx.core.QdxError } {
+    if s.text(name) is .Some(value) {
+        return .Some(parse_count(name, value)?)
+    }
+    .None
+}
+
+/// One option a command takes: what its parser accepts and what its help text says.
+struct FlagSpec {
+    /// The long name, without the dashes.
+    name: str
+    /// The one-letter short name, when it has one.
+    short: Option<str> = .None
+    /// The placeholder of the value that follows it, when one does.
+    value: Option<str> = .None
+    /// True when it may be given more than once, every value kept.
+    many: bool = false
+    /// What it does, for `--help`.
+    help: str = ""
+    /// The value it has when it is not given, for `--help`.
+    default: str = ""
+}
+
+/// An option that takes a value: `--name <VALUE>`.
+fn opt(move name: str, move value: str, move help: str, move default: str) -> FlagSpec {
+    FlagSpec { name: name, value: .Some(value), help: help, default: default }
+}
+
+/// An option that takes a value and has a one-letter short name: `-n <VALUE>`.
+fn opt_short(move name: str, move short: str, move value: str, move help: str, move default: str) -> FlagSpec {
+    FlagSpec { name: name, short: .Some(short), value: .Some(value), help: help, default: default }
+}
+
+/// An option that may be given more than once, every value kept.
+fn opt_many(move name: str, move value: str, move help: str, move default: str) -> FlagSpec {
+    FlagSpec { name: name, value: .Some(value), many: true, help: help, default: default }
+}
+
+/// An option that takes no value: it is either given or not.
+fn switch(move name: str, move help: str) -> FlagSpec {
+    FlagSpec { name: name, help: help }
+}
+
+/// The format option of every command that lists or prints something.
+fn format_option() -> FlagSpec {
+    opt("format", "FORMAT", "Output format: table, json, jsonl or csv", "table")
+}
+
+/// How the help writes `flag`: `-o, --output <FILE>`, `    --limit <LIMIT>` or `    --tls`.
+fn FlagSpec.usage(f: FlagSpec) -> str {
+    let long = if f.value is .Some(placeholder) { "--${f.name} <$placeholder>" } else { "--${f.name}" }
+    if f.short is .Some(letter) {
+        return "-$letter, $long"
+    }
+    "    $long"
+}
+
+fn connections_list_options() -> Vec<FlagSpec> {
+    [
+        format_option(),
+        switch("local-only", "The local profiles only, without asking the remote hosts"),
+        opt("remote", "REMOTE", "Only the connections discovered from this remote host", ""),
+    ]
+}
+
+fn connections_add_options() -> Vec<FlagSpec> {
+    [
+        opt("driver", "DRIVER", "The database: postgres or mongo", ""),
+        opt("uri", "URI", "The connection URI, with its credential", ""),
+        switch("uri-stdin", "Read the connection URI from stdin, keeping it out of the shell history"),
+        switch("read-only", "Enforce readonly mode on the profile"),
+        switch("allow-write", "Allow writes on the profile"),
+        opt("env", "ENV", "Environment tag: local, staging or prod", "local"),
+        opt("tls", "TLS", "TLS mode: prefer, require, disable or verify-full", "the environment's default"),
+        switch("replace", "Replace an existing profile with the same name"),
+    ]
+}
+
+fn dbeaver_options() -> Vec<FlagSpec> {
+    [
+        switch("dry-run", "Preview the discovered connections without changing anything"),
+        switch("no-passwords", "Import the metadata only, without the saved passwords"),
+        opt("path", "PATH", "The DBeaver workspace folder, or its data-sources.json", ""),
+        switch("replace", "Overwrite profiles that have the same name"),
+    ]
+}
+
+fn schema_options() -> Vec<FlagSpec> {
+    [
+        format_option(),
+        opt("database", "DATABASE", "A database of the connection's server, when it is not the profile's own", ""),
+    ]
+}
+
+fn query_options() -> Vec<FlagSpec> {
+    [
+        format_option(),
+        opt("database", "DATABASE", "A database of the connection's server, when it is not the profile's own", ""),
+        opt("limit", "LIMIT", "The most rows or documents to return", "the profile's setting"),
+        opt("timeout-ms", "TIMEOUT_MS", "How long one statement may run, in milliseconds", "the profile's setting"),
+        switch("allow-write", "Allow write statements on a profile that is not readonly"),
+    ]
+}
+
+fn export_options() -> Vec<FlagSpec> {
+    [
+        opt("where", "WHERE", "A SQL WHERE clause or a MongoDB filter, without the keyword", ""),
+        opt("limit", "LIMIT", "The most rows or documents to export", "10000"),
+        opt("format", "FORMAT", "File format: csv, json or jsonl", "csv"),
+        opt_short("output", "o", "FILE", "The file to write; stdout when omitted", ""),
+    ]
+}
+
+fn draft_list_options() -> Vec<FlagSpec> {
+    [
+        format_option(),
+        switch("all", "Include executed and dismissed drafts"),
+    ]
+}
+
+fn draft_show_options() -> Vec<FlagSpec> {
+    [format_option()]
+}
+
+fn draft_run_options() -> Vec<FlagSpec> {
+    [
+        format_option(),
+        switch("yes", "Run without asking for a confirmation"),
+    ]
+}
+
+fn api_keys_list_options() -> Vec<FlagSpec> {
+    [format_option()]
+}
+
+fn api_key_create_options() -> Vec<FlagSpec> {
+    [
+        opt("label", "LABEL", "A name for the key", ""),
+        opt("id", "ID", "The id to file the key under; derived from the label when omitted", ""),
+        opt_many("connections", "CONNECTIONS", "Comma-separated profile names the key may reach; all when omitted", ""),
+        switch("allow-write", "Let the key run write statements"),
+        opt("max-rows", "MAX_ROWS", "The most rows the key gets from one query", ""),
+        opt("timeout-ms", "TIMEOUT_MS", "How long one query of the key may run, in milliseconds", ""),
+        opt("expires-at", "EXPIRES_AT", "When the key stops working, as an RFC 3339 timestamp", ""),
+        format_option(),
+    ]
+}
+
+fn remotes_list_options() -> Vec<FlagSpec> {
+    [format_option()]
+}
+
+fn remote_add_options() -> Vec<FlagSpec> {
+    [
+        opt("url", "URL", "The base URL of the remote host", ""),
+        switch("api-key-stdin", "Read the API key from stdin"),
+        switch("insecure-skip-verify", "Skip certificate verification, and allow a plaintext http:// host"),
+        switch("replace", "Replace a remote host with the same name"),
+    ]
+}
+
+fn remotes_sync_options() -> Vec<FlagSpec> {
+    [format_option()]
+}
+
+fn mcp_options() -> Vec<FlagSpec> {
+    [
+        opt_many("connections", "CONNECTIONS", "Comma-separated profile names to expose; all when omitted", ""),
+        opt("transport", "TRANSPORT", "The transport: stdio or http", "stdio"),
+        opt("bind", "BIND", "Where the HTTP transport listens", "127.0.0.1:${qdx.core.DEFAULT_MCP_PORT}"),
+        switch("tls", "Serve HTTPS over a self-signed certificate"),
+        opt("timeout-ms", "TIMEOUT_MS", "How long one query may run, in milliseconds", "the profile's setting"),
+    ]
+}
+
+fn mcp_install_options() -> Vec<FlagSpec> {
+    [
+        opt("transport", "TRANSPORT", "The transport written into the client's configuration: stdio or http", "stdio"),
+        opt("port", "PORT", "The HTTP port of this qdx, for the http transport", "${qdx.core.DEFAULT_MCP_PORT}"),
+        switch("tls", "Write https:// for the http transport"),
+        switch("allow-insecure-http", "Allow a plaintext http:// entry, over which the bearer token would travel"),
+        switch("remove", "Remove the entry instead of writing it"),
+    ]
+}
+
+fn serve_options() -> Vec<FlagSpec> {
+    [
+        opt("bind", "BIND", "Where to listen when no --config is given", "127.0.0.1:${qdx.core.DEFAULT_REMOTE_API_PORT}"),
+        switch("tls", "Serve HTTPS"),
+        opt("config", "CONFIG", "The YAML server configuration file", ""),
+        switch("check", "Validate the configuration and exit without listening"),
+        switch("allow-insecure-http", "Listen over plain HTTP on an address other than loopback"),
+        opt_many("connections", "CONNECTIONS", "Comma-separated profile names to expose; all when omitted", ""),
+    ]
+}
+
+fn serve_init_options() -> Vec<FlagSpec> {
+    [opt_short("output", "o", "FILE", "The file to write; stdout when omitted", "")]
+}
+
+/// A command `--help` can describe, by the path it is typed as.
+@derive(Copy, Eq)
+pub enum Topic {
+    Connections
+    ConnectionsList
+    ConnectionsAdd
+    ConnectionsRemove
+    ConnectionsImportDbeaver
+    Schema
+    Query
+    Export
+    Draft
+    DraftList
+    DraftShow
+    DraftRun
+    DraftDelete
+    ApiKeys
+    ApiKeysList
+    ApiKeysCreate
+    ApiKeysRevoke
+    Remotes
+    RemotesList
+    RemotesAdd
+    RemotesRemove
+    RemotesSync
+    Mcp
+    McpInstall
+    Serve
+    ServeInit
+}
+
+/// The path of `t` as it is typed after `qdx`, with a space between a command and its subcommand.
+pub fn Topic.path(t: Topic) -> str {
+    match t {
+        .Connections => "connections"
+        .ConnectionsList => "connections list"
+        .ConnectionsAdd => "connections add"
+        .ConnectionsRemove => "connections remove"
+        .ConnectionsImportDbeaver => "connections import dbeaver"
+        .Schema => "schema"
+        .Query => "query"
+        .Export => "export"
+        .Draft => "draft"
+        .DraftList => "draft list"
+        .DraftShow => "draft show"
+        .DraftRun => "draft run"
+        .DraftDelete => "draft delete"
+        .ApiKeys => "api-keys"
+        .ApiKeysList => "api-keys list"
+        .ApiKeysCreate => "api-keys create"
+        .ApiKeysRevoke => "api-keys revoke"
+        .Remotes => "remotes"
+        .RemotesList => "remotes list"
+        .RemotesAdd => "remotes add"
+        .RemotesRemove => "remotes remove"
+        .RemotesSync => "remotes sync"
+        .Mcp => "mcp"
+        .McpInstall => "mcp install"
+        .Serve => "serve"
+        .ServeInit => "serve init"
+    }
+}
+
+/// The word that selects `t` under the command before it, as the help lists it.
+pub fn Topic.word(t: Topic) -> str {
+    let path = t.path()
+    let cut = path.rfind(" ") ?? 0
+    if cut == 0 {
+        return path
+    }
+    let word: view str = path[cut + 1..]
+    if t == .ConnectionsImportDbeaver {
+        return "import $word"
+    }
+    word.clone()
+}
+
+/// What `t` does, in one line.
+pub fn Topic.about(t: Topic) -> str {
+    match t {
+        .Connections => "Manage local connection profiles (secrets are kept in the OS keychain)"
+        .ConnectionsList => "List the configured connection profiles, local and remote; never a secret"
+        .ConnectionsAdd => "Add a connection profile, or replace one with the same name"
+        .ConnectionsRemove => "Remove a connection profile and its keychain secret"
+        .ConnectionsImportDbeaver => "Import connections from a DBeaver workspace"
+        .Schema => "Inspect the schema of a connection, or of one table or collection"
+        .Query => "Run SQL or a MongoDB command, from the argument or from stdin"
+        .Export => "Export a table or a collection, as CSV, JSON or JSON lines"
+        .Draft => "Inspect and run the query drafts an agent left for review"
+        .DraftList => "List the query drafts waiting for review"
+        .DraftShow => "Print one query draft"
+        .DraftRun => "Run a reviewed query draft"
+        .DraftDelete => "Delete a query draft"
+        .ApiKeys => "Manage the scoped API keys `qdx serve` accepts"
+        .ApiKeysList => "List the API keys; a raw key is never shown"
+        .ApiKeysCreate => "Mint an API key; its raw form is printed once"
+        .ApiKeysRevoke => "Revoke an API key for good"
+        .Remotes => "Manage the remote `qdx` hosts this instance reaches"
+        .RemotesList => "List the remote hosts"
+        .RemotesAdd => "Add a remote host, or replace one with the same name"
+        .RemotesRemove => "Remove a remote host and its key"
+        .RemotesSync => "Discover the connections a remote host exposes"
+        .Mcp => "Start the MCP server over the chosen connections"
+        .McpInstall => "Write the MCP server entry into a coding agent's configuration, or remove it"
+        .Serve => "Serve the local connections over the HTTP API for other qdx instances"
+        .ServeInit => "Print or write a starter server configuration"
+    }
+}
+
+/// The commands `t` branches into, in the order the help lists them.
+fn child_topics(t: Topic) -> Vec<Topic> {
+    match t {
+        .Connections => [.ConnectionsList, .ConnectionsAdd, .ConnectionsRemove, .ConnectionsImportDbeaver]
+        .Draft => [.DraftList, .DraftShow, .DraftRun, .DraftDelete]
+        .ApiKeys => [.ApiKeysList, .ApiKeysCreate, .ApiKeysRevoke]
+        .Remotes => [.RemotesList, .RemotesAdd, .RemotesRemove, .RemotesSync]
+        .Mcp => [.McpInstall]
+        .Serve => [.ServeInit]
+        _ => []
+    }
+}
+
+/// The command `action` names under `topic`, when it is one: its own word, or the first word
+/// of a name of several (`import` for `import dbeaver`).
+fn child_topic(topic: Topic, action: str) -> Option<Topic> {
+    for child in child_topics(topic) {
+        let word = child.word()
+        if word == action || word.starts_with("$action ") {
+            return .Some(child)
+        }
+    }
+    .None
+}
+
+/// The line after `Usage: ` of `t`.
+fn usage_of(t: Topic) -> str {
+    let path = "qdx ${t.path()}"
+    match t {
+        .Connections => "$path <COMMAND>"
+        .ConnectionsAdd => "$path <NAME> --driver <DRIVER> (--uri <URI> | --uri-stdin) [OPTIONS]"
+        .ConnectionsRemove => "$path <NAME>"
+        .Schema => "$path <CONNECTION> [OBJECT] [OPTIONS]"
+        .Query => "$path <CONNECTION> [SQL_OR_MQL] [OPTIONS]"
+        .Export => "$path <CONNECTION> <OBJECT> [OPTIONS]"
+        .DraftShow => "$path <ID> [OPTIONS]"
+        .DraftRun => "$path <ID> [OPTIONS]"
+        .DraftDelete => "$path <ID>"
+        .ApiKeysRevoke => "$path <ID>"
+        .RemotesAdd => "$path <NAME> --url <URL> [OPTIONS]"
+        .RemotesRemove => "$path <NAME>"
+        .RemotesSync => "$path [NAME] [OPTIONS]"
+        .McpInstall => "$path <CLIENT> [OPTIONS]"
+        _ => "$path [OPTIONS]"
+    }
+}
+
+/// Each positional argument of `t`: how it is written, and what it is.
+fn arguments_of(t: Topic) -> Vec<(str, str)> {
+    match t {
+        .ConnectionsAdd => [("<NAME>", "Profile name: lower-case letters, digits, '-' or '_'")]
+        .ConnectionsRemove => [("<NAME>", "The profile to remove")]
+        .Schema => [
+            ("<CONNECTION>", "Connection profile name"),
+            ("[OBJECT]", "A table (schema.table) or a collection (db.collection); the whole schema when omitted"),
+        ]
+        .Query => [
+            ("<CONNECTION>", "Connection profile name"),
+            ("[SQL_OR_MQL]", "SQL or a MongoDB JSON command; omit it, or pass `-`, to read from stdin"),
+        ]
+        .Export => [
+            ("<CONNECTION>", "Connection profile name"),
+            ("<OBJECT>", "A table (schema.table) or a collection (db.collection)"),
+        ]
+        .DraftShow => [("<ID>", "The draft, e.g. draft-a1b2c3d4")]
+        .DraftRun => [("<ID>", "The draft, e.g. draft-a1b2c3d4")]
+        .DraftDelete => [("<ID>", "The draft, e.g. draft-a1b2c3d4")]
+        .ApiKeysRevoke => [("<ID>", "The key to revoke")]
+        .RemotesAdd => [("<NAME>", "The local name of the host, used as <name>/<connection>")]
+        .RemotesRemove => [("<NAME>", "The remote host to remove")]
+        .RemotesSync => [("[NAME]", "One remote host; every enabled host when omitted")]
+        .McpInstall => [("<CLIENT>", "The coding agent: claude-code, codex, cursor or antigravity")]
+        _ => []
+    }
+}
+
+/// The options `t` takes, the same list its parser reads.
+fn options_of(t: Topic) -> Vec<FlagSpec> {
+    match t {
+        .ConnectionsList => connections_list_options()
+        .ConnectionsAdd => connections_add_options()
+        .ConnectionsImportDbeaver => dbeaver_options()
+        .Schema => schema_options()
+        .Query => query_options()
+        .Export => export_options()
+        .DraftList => draft_list_options()
+        .DraftShow => draft_show_options()
+        .DraftRun => draft_run_options()
+        .ApiKeysList => api_keys_list_options()
+        .ApiKeysCreate => api_key_create_options()
+        .RemotesList => remotes_list_options()
+        .RemotesAdd => remote_add_options()
+        .RemotesSync => remotes_sync_options()
+        .Mcp => mcp_options()
+        .McpInstall => mcp_install_options()
+        .Serve => serve_options()
+        .ServeInit => serve_init_options()
+        _ => []
+    }
+}
+
+/// One page of help.
+struct HelpPage {
+    /// The first line: what the command is, and what it does.
+    heading: str
+    /// The line after `Usage: `.
+    usage: str
+    /// Each positional argument: how it is written, and what it is.
+    arguments: Vec<(str, str)> = []
+    /// The options, in the order the help lists them.
+    options: Vec<FlagSpec> = []
+    /// Each subcommand: its name, and what it does.
+    children: Vec<(str, str)> = []
+    /// True for the root, which also takes `--version`.
+    version: bool = false
+}
+
+/// The text `qdx --help` prints.
+pub fn root_help() -> str {
+    let children: Vec<(str, str)> = []
+    for topic in root_topics() {
+        children.push((topic.path(), topic.about()))
+    }
+    render_help(HelpPage {
+        heading: "qdx $VERSION — Fast, safe universal database connector for PostgreSQL and MongoDB",
+        usage: "qdx [COMMAND]",
+        children: children,
+        version: true,
+    })
+}
+
+/// The text `qdx <topic> --help` prints.
+pub fn command_help(topic: Topic) -> str {
+    let children: Vec<(str, str)> = []
+    for child in child_topics(topic) {
+        children.push((child.word(), child.about()))
+    }
+    render_help(HelpPage {
+        heading: "qdx ${topic.path()} — ${topic.about()}",
+        usage: usage_of(topic),
+        arguments: arguments_of(topic),
+        options: options_of(topic),
+        children: children,
+    })
+}
+
+/// `page` as text: the heading, the usage, then a section for what the page has and none
+/// for what it lacks. Every page ends with its options, `--help` among them.
+fn render_help(page: HelpPage) -> str {
+    let options: Vec<(str, str)> = []
+    for flag in page.options {
+        let default = if flag.default.is_empty() { "" } else { " [default: ${flag.default}]" }
+        options.push((FlagSpec.usage(flag), "${flag.help}$default"))
+    }
+    options.push(("-h, --help", "Print help"))
+    if page.version {
+        options.push(("-V, --version", "Print version"))
+    }
+    let out = "${page.heading}\n\nUsage: ${page.usage}\n"
+    out.push(section("Commands:", page.children))
+    out.push(section("Arguments:", page.arguments))
+    out.push(section("Options:", options))
+    out
+}
+
+/// One section of a help page, each entry's name padded to the widest; nothing when the
+/// section is empty.
+fn section(title: str, entries: Vec<(str, str)>) -> str {
+    if entries.is_empty() {
+        return ""
+    }
+    let width: u64 = 0
+    for entry in entries {
+        if entry.0.char_count() > width {
+            width = entry.0.char_count()
+        }
+    }
+    let out = "\n$title\n"
+    for entry in entries {
+        out.push("  ${entry.0}${std.text.repeat(" ", width - entry.0.char_count())}  ${entry.1}\n")
+    }
+    out
+}

@@ -1,0 +1,1020 @@
+/// Tests for the command line of `qdx`: how the arguments of every command are read and
+/// refused, what each output layout prints, the status each failure ends with, and the two
+/// guards in front of a dangerous operation.
+///
+/// Nothing here reaches a database, a file or a terminal: a command line is a list of
+/// strings, and what a layout prints is compared as text.
+namespace qdx.cli
+
+/// The error `args` are refused with, and `.None` when they are accepted.
+fn refusal(args: [str]) -> Option<qdx.core.QdxError> {
+    let parsed = try parse_args(args)
+    match move parsed {
+        .Err(e) => .Some(e),
+        .Ok(_) => .None,
+    }
+}
+
+/// The status `qdx` ends with for `args`: 0 when they are accepted.
+fn exit_of(args: [str]) -> i32 {
+    if refusal(args) is .Some(e) {
+        return exit_code_for_error(e)
+    }
+    EXIT_OK
+}
+
+/// True when `args` are refused with a message that holds `part`.
+fn refused_with(args: [str], part: str) -> bool {
+    if refusal(args) is .Some(e) {
+        return qdx.core.QdxError.display(e).contains(part)
+    }
+    false
+}
+
+/// The command `args` come to, when they come to one.
+fn command_of(args: [str]) -> CliCommand fails { qdx.core.QdxError } {
+    let parsed = parse_args(args)?
+    match move parsed {
+        .Run(command) => command,
+        _ => fail .InvalidInput("the arguments came to no command"),
+    }
+}
+
+/// The text `args` print, when they come to help or to a version.
+fn printed(args: [str]) -> str fails { qdx.core.QdxError } {
+    let parsed = parse_args(args)?
+    match move parsed {
+        .Help(text) => text,
+        .Version(text) => text,
+        .Run(_) => fail .InvalidInput("the arguments came to a command"),
+    }
+}
+
+/// The status a confirmation ends with: 0 when the operation may run.
+fn confirmation_exit(c: Confirmation) -> i32 {
+    let refused = Confirmation.refusal(c)
+    match move refused {
+        .Some(e) => exit_code_for_error(e),
+        .None => EXIT_OK,
+    }
+}
+
+/// The JSON value `text` parses to, and `.Null` when it parses to nothing.
+fn json(text: str) -> std.json.Value {
+    let parsed = try std.json.Value.parse(text)
+    if parsed is .Ok(value) {
+        return value.clone()
+    }
+    .Null
+}
+
+/// `text` as JSON on one line, without spaces.
+fn compact(text: str) -> str {
+    std.json.Value.encode(json(text))
+}
+
+/// The JSON `format_profiles` writes for the profile `profile(name)`.
+fn profile_json_text(name: str) -> str {
+    "{\"name\": \"$name\", \"driver\": \"postgres\", \"env\": \"prod\", \"readonly\": true, \"show_all_databases\": false, \"host\": \"h\", \"port\": 5432, \"database\": \"app\", \"username\": null, \"tls_mode\": \"require\", \"remote\": null}"
+}
+
+/// A text column called `name`.
+fn column(name: str) -> qdx.core.ColumnMeta {
+    qdx.core.ColumnMeta { name: name.clone(), data_type: "text", nullable: true, is_primary_key: false }
+}
+
+/// `cells` as one row.
+fn row(cells: [qdx.core.DataValue]) -> Vec<qdx.core.DataValue> {
+    std.slice.to_vec(cells)
+}
+
+/// A result of two rows: a text and a number, then a text with a comma and a NULL.
+fn sample_result() -> qdx.core.QueryResult {
+    qdx.core.QueryResult {
+        statement_index: 0,
+        elapsed_ms: 3,
+        result: .Tabular(qdx.core.TabularResult {
+            columns: [column("name"), qdx.core.ColumnMeta { name: "amount", data_type: "int8", nullable: false, is_primary_key: true }],
+            rows: [row([.String("=1+1"), .Int(-5)]), row([.String("a,b"), .Null])],
+        }),
+    }
+}
+
+/// A result that says a statement changed two rows, in words a spreadsheet would read as
+/// a formula.
+fn mutation_result() -> qdx.core.QueryResult {
+    qdx.core.QueryResult {
+        elapsed_ms: 12,
+        result: .Mutation(qdx.core.MutationResult { affected_rows: 2, summary: "=cmd" }),
+    }
+}
+
+/// A result of two documents, with the columns a table view infers from them.
+fn documents_result() -> qdx.core.QueryResult {
+    qdx.core.QueryResult {
+        elapsed_ms: 5,
+        result: .Documents(qdx.core.DocumentResult {
+            documents: [json("{\"_id\": 1, \"name\": \"Ann\"}"), json("{\"_id\": 2}")],
+            inferred_columns: [
+                qdx.core.ColumnMeta { name: "_id", data_type: "int8", nullable: false, is_primary_key: true },
+                column("name"),
+            ],
+        }),
+    }
+}
+
+/// The schema tree of one PostgreSQL schema holding a table and a view.
+fn sample_tree() -> qdx.core.SchemaTree {
+    qdx.core.SchemaTree {
+        namespaces: [
+            qdx.core.NamespaceNode {
+                name: "public",
+                kind: .Schema,
+                containers: [
+                    qdx.core.ContainerNode { name: "users", kind: .Table, estimated_rows: .Some(12) },
+                    qdx.core.ContainerNode { name: "events", kind: .View },
+                ],
+            },
+        ],
+    }
+}
+
+/// The structure of `public.users`: two columns, a foreign key and an index.
+fn sample_object() -> qdx.core.ObjectSchema {
+    qdx.core.ObjectSchema {
+        r#namespace: "public",
+        name: "users",
+        kind: .Table,
+        fields: [
+            qdx.core.FieldInfo { name: "@x", data_type: "text", nullable: false, default_value: .Some("=now()"), is_primary_key: false },
+            qdx.core.FieldInfo { name: "id", data_type: "int8", nullable: false, default_value: .Some("-1"), is_primary_key: true },
+        ],
+        primary_key: ["id"],
+        foreign_keys: [
+            qdx.core.ForeignKeyInfo { name: "fk", column: "user_id", referenced_schema: "public", referenced_table: "users", referenced_column: "id" },
+        ],
+        indexes: [qdx.core.IndexInfo { name: "users_pkey", columns: ["id"], is_unique: true, is_primary: true }],
+    }
+}
+
+/// The profile of a production PostgreSQL connection that may only read.
+fn profile(name: str) -> qdx.core.SanitizedProfile {
+    qdx.core.SanitizedProfile {
+        name: name.clone(),
+        driver: .Postgres,
+        env: .Prod,
+        readonly: true,
+        host: "h",
+        port: .Some(5432),
+        database: .Some("app"),
+        username: .None,
+        tls_mode: .Require,
+    }
+}
+
+/// A pending draft of a mutating query for `dev-pg`.
+fn draft(id: str, title: str, query: str) -> qdx.core.QueryDraft {
+    qdx.core.QueryDraft {
+        id: id.clone(),
+        connection: "dev-pg",
+        title: title.clone(),
+        params: [],
+        query: query.clone(),
+        rationale: "cleanup",
+        risk: .Mutating,
+        hazards: [],
+        requires_typed_confirmation: false,
+        status: .Pending,
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+    }
+}
+
+/// A remote host that keeps its key in the vault, and checks the host's certificate.
+fn remote(name: str, url: str) -> qdx.core.RemoteHostConfig {
+    qdx.core.RemoteHostConfig {
+        name: name.clone(),
+        url: url.clone(),
+        api_key_env: .None,
+        secret_key: .Some("remote:$name:api_key"),
+        ca_cert_path: .None,
+        insecure_skip_verify: false,
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+    }
+}
+
+/// A key that is enabled, never expires and may reach every connection.
+fn api_key(id: str) -> qdx.core.ApiKeyRecord {
+    qdx.core.ApiKeyRecord {
+        id: id.clone(),
+        label: "$id-runner",
+        key_prefix: "qdx_ak_abcd12…",
+        key_sha256: "00",
+        connections: [],
+        allow_write: false,
+        max_rows: .None,
+        timeout_ms: .None,
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z",
+        expires_at: .None,
+        last_used_at: .None,
+    }
+}
+
+test "the status is 0 when all went well, and 1, 2 or 3 after the error that stopped it" {
+    assert EXIT_OK == 0 && EXIT_RUNTIME_ERROR == 1 && EXIT_USAGE_ERROR == 2 && EXIT_POLICY_BLOCKED == 3
+    assert exit_code_for_error(.ReadOnlyViolation("prod is readonly")) == EXIT_POLICY_BLOCKED
+    assert exit_code_for_error(.PolicyBlocked("DROP without a confirmation")) == EXIT_POLICY_BLOCKED
+    assert exit_code_for_error(.InvalidInput("blank profile name")) == EXIT_USAGE_ERROR
+    assert exit_code_for_error(.NotFound("profile 'prod'")) == EXIT_USAGE_ERROR
+    assert exit_code_for_error(.Config("no such setting")) == EXIT_USAGE_ERROR
+    assert exit_code_for_error(.Query("syntax error")) == EXIT_RUNTIME_ERROR
+    assert exit_code_for_error(.Connection("refused")) == EXIT_RUNTIME_ERROR
+    assert exit_code_for_error(.Timeout(1500)) == EXIT_RUNTIME_ERROR
+    assert error_message(.ReadOnlyViolation("prod is readonly")) == "operation blocked by readonly policy: prod is readonly"
+    // The split is the one `qdx.core` makes, under the names of this package.
+    assert EXIT_POLICY_BLOCKED == qdx.core.EXIT_BLOCKED && EXIT_USAGE_ERROR == qdx.core.EXIT_USAGE && EXIT_RUNTIME_ERROR == qdx.core.EXIT_RUNTIME
+}
+
+test "a bare qdx and --help print the help, --version the version, and none of them runs a command" {
+    assert printed([])? == root_help()
+    assert printed(["-h"])? == root_help()
+    assert printed(["--help"])? == root_help()
+    assert printed(["-V"])? == "qdx 0.1.0"
+    assert printed(["--version"])? == "qdx $VERSION"
+    let help = root_help()
+    for topic in root_topics() {
+        assert help.contains("  ${topic.path()} ") && help.contains(topic.about())
+    }
+    assert help.contains("Usage: qdx [COMMAND]") && help.contains("-h, --help") && help.contains("-V, --version")
+}
+
+test "every help page says how its command is typed, what it takes, and how to get help again" {
+    // Every topic there is: a new one makes this count wrong, and so gets its page checked too.
+    let topics: Vec<Topic> = [.Connections, .ConnectionsList, .ConnectionsAdd, .ConnectionsRemove, .ConnectionsImportDbeaver, .Schema, .Query, .Export, .Draft, .DraftList, .DraftShow, .DraftRun, .DraftDelete, .ApiKeys, .ApiKeysList, .ApiKeysCreate, .ApiKeysRevoke, .Remotes, .RemotesList, .RemotesAdd, .RemotesRemove, .RemotesSync, .Mcp, .McpInstall, .Serve, .ServeInit]
+    assert topics.len() == 26
+    for topic in topics {
+        let help = command_help(topic)
+        assert help.contains("Usage: qdx ${topic.path()}") && help.contains(topic.about())
+        assert help.contains("  -h, --help") && help.contains("Options:") && !help.contains("--version")
+    }
+    let add = command_help(.ConnectionsAdd)
+    assert add.contains("Usage: qdx connections add <NAME> --driver <DRIVER> (--uri <URI> | --uri-stdin) [OPTIONS]")
+    assert add.contains("--driver <DRIVER>") && add.contains("--uri-stdin") && add.contains("--env <ENV> ") && add.contains("[default: local]")
+    assert add.contains("<NAME>") && !add.contains("Commands:")
+    // A command that branches lists what it branches into, by the word that selects it.
+    let connections = command_help(.Connections)
+    assert connections.contains("Usage: qdx connections <COMMAND>") && connections.contains("Commands:")
+    assert connections.contains("  import dbeaver ") && connections.contains("  remove ") && !connections.contains("Arguments:")
+    assert command_help(.Mcp).contains("  install ") && command_help(.Mcp).contains("--transport <TRANSPORT>")
+    assert command_help(.Export).contains("-o, --output <FILE>") && command_help(.Export).contains("[default: csv]")
+    assert command_help(.Query).contains("[SQL_OR_MQL]") && command_help(.Query).contains("--timeout-ms <TIMEOUT_MS>")
+    assert command_help(.McpInstall).contains("claude-code, codex, cursor or antigravity") && command_help(.McpInstall).contains("--allow-insecure-http")
+    // `--help` anywhere on a command line prints that command's page.
+    assert printed(["query", "--help"])? == command_help(.Query)
+    assert printed(["connections", "--help"])? == command_help(.Connections)
+    assert printed(["connections", "add", "-h"])? == command_help(.ConnectionsAdd)
+    assert printed(["connections", "import", "--help"])? == command_help(.ConnectionsImportDbeaver)
+    assert printed(["draft", "run", "--help"])? == command_help(.DraftRun)
+    assert printed(["mcp", "install", "--help"])? == command_help(.McpInstall)
+    assert printed(["serve", "init", "--help"])? == command_help(.ServeInit)
+}
+
+test "connections are read: list, remove and the DBeaver import" {
+    let listed = command_of(["connections", "list", "--format", "json", "--local-only", "--remote", "bastion"])?
+    match listed {
+        .Connections(.List(args)) => {
+            assert args.format == .Json && args.local_only && args.remote == .Some("bastion")
+        }
+        _ => assert false,
+    }
+    let plain = command_of(["connections", "list"])?
+    match plain {
+        .Connections(.List(args)) => {
+            assert args.format == .Table && !args.local_only && args.remote is .None
+        }
+        _ => assert false,
+    }
+    let removed = command_of(["connections", "remove", "old"])?
+    match removed {
+        .Connections(.Remove(args)) => assert args.name == "old",
+        _ => assert false,
+    }
+    let imported = command_of(["connections", "import", "dbeaver", "--dry-run", "--no-passwords", "--path", "/Users/ada/.dbeaver", "--replace"])?
+    match imported {
+        .Connections(.ImportDbeaver(args)) => {
+            assert args.dry_run && args.no_passwords && args.replace && args.path == .Some("/Users/ada/.dbeaver")
+        }
+        _ => assert false,
+    }
+    let preview = command_of(["connections", "import", "dbeaver", "--dry-run"])?
+    match preview {
+        .Connections(.ImportDbeaver(args)) => {
+            assert args.dry_run && !args.no_passwords && !args.replace && args.path is .None
+        }
+        _ => assert false,
+    }
+    assert exit_of(["connections"]) == EXIT_USAGE_ERROR
+    assert exit_of(["connections", "list", "extra"]) == EXIT_USAGE_ERROR
+    assert exit_of(["connections", "import", "mysql"]) == EXIT_USAGE_ERROR
+    assert refused_with(["connections", "copy"], "unrecognized command 'qdx connections copy'")
+    assert refused_with(["connections", "remove", "Bad_Name"], "invalid profile name")
+    assert refused_with(["connections", "list", "--local-only", "--local-only"], "was given more than once")
+}
+
+test "a connection is added with a name the keychain holds, a driver of this build and one URI" {
+    let added = command_of(["connections", "add", "warehouse", "--driver=postgres", "--uri", "postgres://u:pw@localhost:5432/app", "--env", "prod", "--tls", "verify-full", "--read-only", "--replace"])?
+    match added {
+        .Connections(.Add(args)) => {
+            assert args.name == "warehouse" && args.driver == .Postgres && args.replace
+            assert args.uri == .Some("postgres://u:pw@localhost:5432/app") && !args.uri_stdin
+            assert args.env == .Prod && args.tls == .Some(.VerifyFull)
+            assert args.read_only && !args.allow_write
+        }
+        _ => assert false,
+    }
+    let from_stdin = command_of(["connections", "add", "shop", "--driver", "MongoDB", "--uri-stdin", "--allow-write", "--env=staging"])?
+    match from_stdin {
+        .Connections(.Add(args)) => {
+            assert args.driver == .Mongo && args.uri is .None && args.uri_stdin
+            assert args.allow_write && !args.read_only && args.env == .Staging && args.tls is .None && !args.replace
+        }
+        _ => assert false,
+    }
+    // Everything that cannot run is refused before a store is ever opened.
+    assert exit_of(["connections", "add", "warehouse", "--uri", "postgres://localhost/app"]) == EXIT_USAGE_ERROR
+    assert exit_of(["connections", "add", "warehouse", "--driver", "postgres"]) == EXIT_USAGE_ERROR
+    assert exit_of(["connections", "add", "warehouse", "--driver", "postgres", "--uri", "postgres://localhost/app", "--uri-stdin"]) == EXIT_USAGE_ERROR
+    assert exit_of(["connections", "add", "warehouse", "--driver", "postgres", "--read-only", "--allow-write", "--uri-stdin"]) == EXIT_USAGE_ERROR
+    assert exit_of(["connections", "add", "Bad_Name", "--driver", "postgres", "--uri-stdin"]) == EXIT_USAGE_ERROR
+    assert exit_of(["connections", "add", "warehouse", "--driver", "postgres", "--uri", "mysql://localhost/app", "--uri-stdin"]) == EXIT_USAGE_ERROR
+    assert exit_of(["connections", "add", "warehouse", "--driver", "postgres", "--uri", "postgres://localhost/app", "--env", "qa"]) == EXIT_USAGE_ERROR
+    assert exit_of(["connections", "add", "warehouse", "--driver", "postgres", "--uri", "postgres://localhost/app", "--tls", "maybe"]) == EXIT_USAGE_ERROR
+    // This build speaks to PostgreSQL and MongoDB only.
+    for other in ["mysql", "sqlite", "redis", "clickhouse", "duckdb", "pgsql"] {
+        assert refused_with(["connections", "add", "warehouse", "--driver", other.clone(), "--uri-stdin"], "unsupported driver")
+    }
+    assert exit_of(["connections", "add", "--driver", "postgres", "--uri-stdin"]) == EXIT_USAGE_ERROR
+    // A blank value is no value at all.
+    assert refused_with(["connections", "add", "warehouse", "--driver=", "--uri-stdin"], "option '--driver' of 'qdx connections add' needs a value")
+}
+
+test "schema, query and export are read" {
+    let schema = command_of(["schema", "prod", "analytics.events", "--format", "json", "--database", "other"])?
+    match schema {
+        .Schema(args) => {
+            assert args.profile == "prod" && args.object == .Some("analytics.events")
+            assert args.format == .Json && args.database == .Some("other")
+        }
+        _ => assert false,
+    }
+    let whole = command_of(["schema", "prod"])?
+    match whole {
+        .Schema(args) => {
+            assert args.object is .None && args.format == .Table && args.database is .None
+        }
+        _ => assert false,
+    }
+    let query = command_of(["query", "dev", "SELECT 1", "--limit", "10", "--timeout-ms", "2000", "--allow-write", "--format", "jsonl", "--database", "analytics"])?
+    match query {
+        .Query(args) => {
+            assert args.profile == "dev" && args.query == .Some("SELECT 1")
+            assert args.limit == .Some(10) && args.timeout_ms == .Some(2000)
+            assert args.allow_write && args.format == .Jsonl && args.database == .Some("analytics")
+        }
+        _ => assert false,
+    }
+    let plain = command_of(["query", "dev", "SELECT 1"])?
+    match plain {
+        .Query(args) => {
+            assert args.format == .Table && args.limit is .None && args.timeout_ms is .None && !args.allow_write
+        }
+        _ => assert false,
+    }
+    let exported = command_of(["export", "dev", "public.users", "--where", "id > 5", "--limit", "100", "--format", "jsonl", "-o", "out.jsonl"])?
+    match exported {
+        .Export(args) => {
+            assert args.profile == "dev" && args.object == "public.users" && args.filter == .Some("id > 5")
+            assert args.limit == 100 && args.format == .Jsonl && args.output == .Some("out.jsonl")
+        }
+        _ => assert false,
+    }
+    let by_default = command_of(["export", "dev", "users", "--output", "out.csv"])?
+    match by_default {
+        .Export(args) => {
+            assert args.limit == DEFAULT_EXPORT_LIMIT && args.format == .Csv && args.filter is .None
+        }
+        _ => assert false,
+    }
+    assert exit_of(["schema"]) == EXIT_USAGE_ERROR
+    assert exit_of(["schema", "a", "b", "c"]) == EXIT_USAGE_ERROR
+    assert exit_of(["query", "a", "b", "c"]) == EXIT_USAGE_ERROR
+    assert exit_of(["export", "dev"]) == EXIT_USAGE_ERROR
+    // `table` is no file format.
+    assert refused_with(["export", "dev", "users", "--format", "table"], "qdx export writes csv, json or jsonl, not table")
+}
+
+test "a query comes from stdin when it is omitted or is `-`, and `--` keeps a dash from being read as an option" {
+    let omitted = command_of(["query", "dev"])?
+    match omitted {
+        .Query(args) => assert args.query is .None,
+        _ => assert false,
+    }
+    let dash = command_of(["query", "dev", "-", "--format", "json"])?
+    match dash {
+        .Query(args) => {
+            assert args.query is .None && args.format == .Json
+        }
+        _ => assert false,
+    }
+    let verbatim = command_of(["query", "dev", "--", "--format"])?
+    match verbatim {
+        .Query(args) => {
+            assert args.query == .Some("--format") && args.format == .Table
+        }
+        _ => assert false,
+    }
+    let after_dash_dash = command_of(["query", "dev", "--", "-h"])?
+    match after_dash_dash {
+        .Query(args) => {
+            assert args.query == .Some("-h") && args.format == .Table
+        }
+        _ => assert false,
+    }
+}
+
+test "drafts, API keys and remote hosts are read" {
+    let drafts = command_of(["draft", "list", "--all", "--format", "csv"])?
+    match drafts {
+        .Draft(.List(args)) => assert args.all && args.format == .Csv,
+        _ => assert false,
+    }
+    let pending = command_of(["draft", "list"])?
+    match pending {
+        .Draft(.List(args)) => assert !args.all && args.format == .Table,
+        _ => assert false,
+    }
+    let shown = command_of(["draft", "show", "draft-a1b2c3d4", "--format", "json"])?
+    match shown {
+        .Draft(.Show(args)) => assert args.id == "draft-a1b2c3d4" && args.format == .Json,
+        _ => assert false,
+    }
+    let run = command_of(["draft", "run", "draft-a1b2c3d4", "--yes"])?
+    match run {
+        .Draft(.Run(args)) => assert args.id == "draft-a1b2c3d4" && args.yes && args.format == .Table,
+        _ => assert false,
+    }
+    let asked = command_of(["draft", "run", "draft-a1b2c3d4"])?
+    match asked {
+        .Draft(.Run(args)) => assert !args.yes,
+        _ => assert false,
+    }
+    let deleted = command_of(["draft", "delete", "draft-a1b2c3d4"])?
+    match deleted {
+        .Draft(.Delete(args)) => assert args.id == "draft-a1b2c3d4",
+        _ => assert false,
+    }
+    let keys = command_of(["api-keys", "list", "--format", "jsonl"])?
+    match keys {
+        .ApiKeys(.List(args)) => assert args.format == .Jsonl,
+        _ => assert false,
+    }
+    let created = command_of(["api-keys", "create", "--label", " ci runner ", "--id", "ci-key", "--connections", "a,b", "--connections", "c", "--allow-write", "--max-rows", "10", "--timeout-ms", "500", "--expires-at", "2027-01-01T00:00:00Z", "--format", "json"])?
+    match created {
+        .ApiKeys(.Create(args)) => {
+            assert args.label == "ci runner" && args.id == .Some("ci-key")
+            assert args.connections.len() == 3 && args.connections[0] == "a" && args.connections[1] == "b" && args.connections[2] == "c"
+            assert args.allow_write && args.max_rows == .Some(10) && args.timeout_ms == .Some(500)
+            assert args.expires_at == .Some("2027-01-01T00:00:00Z") && args.format == .Json
+        }
+        _ => assert false,
+    }
+    let revoked = command_of(["api-keys", "revoke", "ci-key"])?
+    match revoked {
+        .ApiKeys(.Revoke(args)) => assert args.id == "ci-key",
+        _ => assert false,
+    }
+    let bastion = command_of(["remotes", "add", "bastion", "--url", "https://db-bastion.internal:28431///", "--api-key-stdin", "--replace"])?
+    match bastion {
+        .Remotes(.Add(args)) => {
+            assert args.name == "bastion" && args.url == "https://db-bastion.internal:28431"
+            assert args.api_key_stdin && args.replace && !args.insecure_skip_verify
+        }
+        _ => assert false,
+    }
+    let listed = command_of(["remotes", "list"])?
+    match listed {
+        .Remotes(.List(args)) => assert args.format == .Table,
+        _ => assert false,
+    }
+    let removed = command_of(["remotes", "remove", "bastion"])?
+    match removed {
+        .Remotes(.Remove(args)) => assert args.name == "bastion",
+        _ => assert false,
+    }
+    let one = command_of(["remotes", "sync", "bastion", "--format", "json"])?
+    match one {
+        .Remotes(.Sync(args)) => {
+            assert args.name == .Some("bastion") && args.format == .Json
+        }
+        _ => assert false,
+    }
+    let every = command_of(["remotes", "sync"])?
+    match every {
+        .Remotes(.Sync(args)) => {
+            assert args.name is .None && args.format == .Table
+        }
+        _ => assert false,
+    }
+    assert exit_of(["draft"]) == EXIT_USAGE_ERROR
+    assert exit_of(["api-keys"]) == EXIT_USAGE_ERROR
+    assert exit_of(["remotes"]) == EXIT_USAGE_ERROR
+    assert refused_with(["draft", "bogus"], "unrecognized command 'qdx draft bogus'")
+    assert refused_with(["api-keys", "update", "k"], "unrecognized command 'qdx api-keys update'")
+    assert refused_with(["remotes", "export"], "unrecognized command 'qdx remotes export'")
+    assert refused_with(["api-keys", "create"], "qdx api-keys create needs --label <LABEL>")
+    assert refused_with(["api-keys", "create", "--label", "   "], "must not be blank")
+    assert refused_with(["api-keys", "create", "--label"], "needs a value")
+    assert exit_of(["draft", "show"]) == EXIT_USAGE_ERROR
+    assert exit_of(["draft", "run", "a", "--format", "json", "--format", "csv"]) == EXIT_USAGE_ERROR
+    assert exit_of(["remotes", "add", "Bad_Name", "--url", "https://h"]) == EXIT_USAGE_ERROR
+    assert refused_with(["remotes", "add", "bastion"], "qdx remotes add needs --url <URL>")
+    assert refused_with(["remotes", "add", "bastion", "--url", "ftp://h"], "invalid remote URL")
+}
+
+test "a remote host is not stored for a plaintext URL unless skipping verification was asked for" {
+    // Every request carries the host's bearer key, so plaintext is refused before anything is stored.
+    assert refused_with(["remotes", "add", "bastion", "--url", "http://127.0.0.1:28431", "--api-key-stdin"], "refusing to send the API key of remote host 'bastion' over plaintext HTTP")
+    assert exit_of(["remotes", "add", "bastion", "--url", "http://127.0.0.1:28431", "--api-key-stdin"]) == EXIT_USAGE_ERROR
+    let allowed = command_of(["remotes", "add", "bastion", "--url", "http://127.0.0.1:28431/", "--insecure-skip-verify"])?
+    match allowed {
+        .Remotes(.Add(args)) => {
+            assert args.insecure_skip_verify && args.url == "http://127.0.0.1:28431" && !args.api_key_stdin
+        }
+        _ => assert false,
+    }
+}
+
+test "mcp and serve are read, with the client an install writes for" {
+    let served = command_of(["mcp", "--connections", "a,b", "--connections", "c", "--transport", "http", "--bind", "[::1]:28431", "--tls", "--timeout-ms", "1000"])?
+    match served {
+        .Mcp(.Run(args)) => {
+            assert args.connections.len() == 3 && args.connections[0] == "a" && args.connections[1] == "b" && args.connections[2] == "c"
+            assert args.transport == .Http && args.tls && args.timeout_ms == .Some(1000)
+            assert BindAddr.label(args.bind) == "[::1]:28431"
+        }
+        _ => assert false,
+    }
+    let plain = command_of(["mcp"])?
+    match plain {
+        .Mcp(.Run(args)) => {
+            assert args.transport == .Stdio && !args.tls && args.connections.is_empty() && args.timeout_ms is .None
+            assert BindAddr.label(args.bind) == "127.0.0.1:${qdx.core.DEFAULT_MCP_PORT}"
+        }
+        _ => assert false,
+    }
+    let clients: Vec<(str, McpClient)> = [("claude-code", .ClaudeCode), ("Codex", .Codex), ("cursor", .Cursor), ("antigravity", .Antigravity)]
+    for client in clients {
+        let install = command_of(["mcp", "install", client.0.clone()])?
+        match install {
+            .Mcp(.Install(args)) => {
+                assert args.client == client.1 && args.transport == .Stdio && !args.tls && !args.allow_insecure_http && !args.remove
+                assert args.port == qdx.core.DEFAULT_MCP_PORT && McpInstallArgs.endpoint_url(args) is .None
+            }
+            _ => assert false,
+        }
+    }
+    let removed = command_of(["mcp", "install", "codex", "--remove", "--port", "28444"])?
+    match removed {
+        .Mcp(.Install(args)) => {
+            assert args.remove && args.port == 28444
+        }
+        _ => assert false,
+    }
+    let serving = command_of(["serve", "--bind", "0.0.0.0:28431", "--tls", "--config", "qdx-server.yaml", "--check", "--allow-insecure-http", "--connections", "a"])?
+    match serving {
+        .Serve(.Run(args)) => {
+            assert BindAddr.label(args.bind) == "0.0.0.0:28431" && args.tls && args.check && args.allow_insecure_http
+            assert args.config == .Some("qdx-server.yaml") && args.connections.len() == 1 && args.connections[0] == "a"
+        }
+        _ => assert false,
+    }
+    let defaults = command_of(["serve"])?
+    match defaults {
+        .Serve(.Run(args)) => {
+            assert BindAddr.label(args.bind) == "127.0.0.1:${qdx.core.DEFAULT_REMOTE_API_PORT}"
+            assert !args.tls && !args.check && !args.allow_insecure_http && args.config is .None && args.connections.is_empty()
+        }
+        _ => assert false,
+    }
+    let written = command_of(["serve", "init", "--output", "qdx-server.yaml"])?
+    match written {
+        .Serve(.Init(args)) => assert args.output == .Some("qdx-server.yaml"),
+        _ => assert false,
+    }
+    let short = command_of(["serve", "init", "-o", "x.yaml"])?
+    match short {
+        .Serve(.Init(args)) => assert args.output == .Some("x.yaml"),
+        _ => assert false,
+    }
+    let to_stdout = command_of(["serve", "init"])?
+    match to_stdout {
+        .Serve(.Init(args)) => assert args.output is .None,
+        _ => assert false,
+    }
+    assert exit_of(["mcp", "bogus"]) == EXIT_USAGE_ERROR
+    assert exit_of(["mcp", "install"]) == EXIT_USAGE_ERROR
+    assert exit_of(["mcp", "install", "vscode"]) == EXIT_USAGE_ERROR
+    assert exit_of(["mcp", "install", "codex", "--transport", "tcp"]) == EXIT_USAGE_ERROR
+    assert exit_of(["mcp", "install", "codex", "--port", "0"]) == EXIT_USAGE_ERROR
+    assert exit_of(["mcp", "--bind", "nonsense"]) == EXIT_USAGE_ERROR
+    assert exit_of(["mcp", "--bind", "host:99999"]) == EXIT_USAGE_ERROR
+    assert exit_of(["mcp", "--bind", ":28430"]) == EXIT_USAGE_ERROR
+    // The options of `serve` are not those of `serve init`.
+    assert exit_of(["serve", "init", "--check"]) == EXIT_USAGE_ERROR
+    assert exit_of(["serve", "--check", "extra"]) == EXIT_USAGE_ERROR
+}
+
+test "an unknown command or option is a usage error, and so is a malformed or contradictory value" {
+    assert exit_of(["bogus"]) == EXIT_USAGE_ERROR
+    assert refused_with(["bogus"], "unrecognized command 'bogus'")
+    assert exit_of(["--bogus"]) == EXIT_USAGE_ERROR
+    assert exit_of(["--format", "json", "query", "dev"]) == EXIT_USAGE_ERROR
+    assert refused_with(["query", "dev", "--bogus", "1"], "unknown option '--bogus' for 'qdx query'")
+    assert refused_with(["query", "dev", "-x"], "unknown option '-x' for 'qdx query'")
+    assert refused_with(["query", "dev", "--limit"], "option '--limit' of 'qdx query' needs a value")
+    assert refused_with(["query", "dev", "--limit="], "option '--limit' of 'qdx query' needs a value")
+    assert refused_with(["query", "dev", "--allow-write=yes"], "takes no value")
+    assert exit_of(["query", "dev", "--limit", "abc"]) == EXIT_USAGE_ERROR
+    assert exit_of(["query", "dev", "--limit", "0"]) == EXIT_USAGE_ERROR
+    assert exit_of(["query", "dev", "--limit", "-1"]) == EXIT_USAGE_ERROR
+    assert exit_of(["query", "dev", "--timeout-ms", "0"]) == EXIT_USAGE_ERROR
+    assert refused_with(["query", "dev", "--format", "xml"], "unknown output format 'xml'")
+    assert refused_with(["query"], "qdx query is missing <CONNECTION>")
+    assert refused_with(["query", "a", "b", "c"], "unexpected argument 'c' for 'qdx query'")
+    assert refused_with(["query", "dev", "--format", "json", "--format", "csv"], "was given more than once")
+    // An unknown word is echoed escaped, whatever it holds.
+    assert refused_with(["connections", "\u{1b}[31m"], "unrecognized command 'qdx connections \\x1b[31m'")
+}
+
+test "a format is named in any letter case, and an address is a host and a port" {
+    assert OutputFormat.parse("Table")? == .Table && OutputFormat.parse("JSON")? == .Json
+    assert OutputFormat.parse(" jsonl ")? == .Jsonl && OutputFormat.parse("csv")? == .Csv
+    assert OutputFormat.label(.Jsonl) == "jsonl" && OutputFormat.label(.Table) == "table"
+    assert exit_of(["query", "dev", "--format", "yaml"]) == EXIT_USAGE_ERROR
+    let v6 = BindAddr.parse(" [::1]:28430 ")?
+    assert v6.host == "[::1]" && v6.port == 28430 && BindAddr.label(v6) == "[::1]:28430"
+    let v4 = BindAddr.parse("127.0.0.1:1")?
+    assert v4.host == "127.0.0.1" && v4.port == 1
+    assert BindAddr.label(BindAddr.parse("localhost:65535")?) == "localhost:65535"
+    assert BindAddr.label(BindAddr.loopback(28430)) == "127.0.0.1:28430"
+    for bad in ["nonsense", "host:", ":28430", "host:0", "host:65536", "host:http"] {
+        let parsed = try BindAddr.parse(bad)
+        match move parsed {
+            .Err(e) => assert exit_code_for_error(e) == EXIT_USAGE_ERROR,
+            .Ok(_) => assert false,
+        }
+    }
+    assert McpTransport.parse("HTTP")? == .Http && McpTransport.label(.Stdio) == "stdio"
+    assert McpClient.parse("Claude-Code")? == .ClaudeCode && McpClient.label(.Antigravity) == "antigravity"
+    assert parse_driver("PostgreSQL")? == .Postgres && parse_driver("pg")? == .Postgres && parse_driver("mongodb")? == .Mongo
+}
+
+test "an object name splits by the rules of its driver" {
+    // PostgreSQL: any dotted name is `<schema>.<table>`; MongoDB, `<db>.<collection>`.
+    let plain = split_object_name("orders", .Postgres, .None)
+    assert plain.0 == "public" && plain.1 == "orders"
+    let qualified = split_object_name("analytics.events", .Postgres, .None)
+    assert qualified.0 == "analytics" && qualified.1 == "events"
+    let in_shop = split_object_name("orders", .Mongo, .Some("shop"))
+    assert in_shop.0 == "shop" && in_shop.1 == "orders"
+    let in_test = split_object_name("orders", .Mongo, .None)
+    assert in_test.0 == "test" && in_test.1 == "orders"
+    let named = split_object_name("shop.orders", .Mongo, .Some("other"))
+    assert named.0 == "shop" && named.1 == "orders"
+}
+
+test "a typed confirmation passes only when the name is typed at a terminal" {
+    // Without a terminal there is nobody to ask, and a script cannot confirm anything.
+    let scripted = confirm_typed_name(false, "prod", .Some("prod"))
+    assert scripted is .NotInteractive && !Confirmation.is_confirmed(scripted)
+    assert Confirmation.refusal(scripted) is .Some(.PolicyBlocked(_))
+    assert confirmation_exit(scripted) == EXIT_POLICY_BLOCKED
+    // The name, typed exactly, confirms.
+    let typed = confirm_typed_name(true, "prod", .Some("prod"))
+    assert typed is .Confirmed && Confirmation.is_confirmed(typed) && Confirmation.refusal(typed) is .None
+    assert confirmation_exit(typed) == EXIT_OK
+    // The newline the terminal adds, and space at the ends, are not part of the answer.
+    assert Confirmation.is_confirmed(confirm_typed_name(true, "prod", .Some("prod\n")))
+    assert Confirmation.is_confirmed(confirm_typed_name(true, "prod", .Some("  prod ")))
+    // Anything else does not, and ends with the same status as no terminal at all.
+    for wrong in ["staging", "Prod", "prod2", "pr od", "", "yes", "prod prod"] {
+        let mismatch = confirm_typed_name(true, "prod", .Some(wrong.clone()))
+        assert mismatch is .Mismatch && !Confirmation.is_confirmed(mismatch)
+        assert confirmation_exit(mismatch) == EXIT_POLICY_BLOCKED
+    }
+    // An end of input, and a name that is empty.
+    assert confirm_typed_name(true, "prod", .None) is .Mismatch
+    assert !Confirmation.is_confirmed(confirm_typed_name(true, "", .Some("")))
+    assert confirmation_prompt("prod") == "Type 'prod' to confirm execution: "
+    // Anything but a safe read asks, unless --yes was given.
+    assert confirmation_needed(.Mutating, false) && confirmation_needed(.Destructive, false)
+    assert !confirmation_needed(.SafeRead, false) && !confirmation_needed(.Destructive, true)
+}
+
+test "an installed MCP entry never sends the bearer token over plaintext HTTP unless that was allowed" {
+    assert mcp_endpoint_url(false, 28430) == "http://127.0.0.1:28430/mcp"
+    assert mcp_endpoint_url(true, 28430) == "https://127.0.0.1:28430/mcp"
+    // `--transport http` over plaintext, with neither --tls nor --allow-insecure-http, is refused.
+    assert refused_with(["mcp", "install", "codex", "--transport", "http"], "refusing to write a plaintext MCP entry (http://127.0.0.1:28430/mcp)")
+    assert exit_of(["mcp", "install", "codex", "--transport", "http"]) == EXIT_USAGE_ERROR
+    assert exit_of(["mcp", "install", "codex", "--transport=http", "--port", "28444"]) == EXIT_USAGE_ERROR
+    // --tls makes the entry https, which needs no opt-in.
+    let secured = command_of(["mcp", "install", "codex", "--transport", "http", "--tls", "--port", "28444"])?
+    match secured {
+        .Mcp(.Install(args)) => {
+            assert args.tls && !args.allow_insecure_http
+            assert McpInstallArgs.endpoint_url(args) == .Some("https://127.0.0.1:28444/mcp")
+        }
+        _ => assert false,
+    }
+    // The explicit opt-in is honoured.
+    let allowed = command_of(["mcp", "install", "cursor", "--transport", "http", "--allow-insecure-http"])?
+    match allowed {
+        .Mcp(.Install(args)) => {
+            assert args.allow_insecure_http && !args.tls
+            assert McpInstallArgs.endpoint_url(args) == .Some("http://127.0.0.1:28430/mcp")
+        }
+        _ => assert false,
+    }
+    // Over stdio there is no URL to send a token over, so the opt-in means nothing.
+    assert exit_of(["mcp", "install", "cursor", "--allow-insecure-http"]) == EXIT_USAGE_ERROR
+    // The guard on its own: a usage error for a plaintext entry, nothing otherwise.
+    let refused = try check_mcp_endpoint(.Http, false, 28430, false)
+    match move refused {
+        .Err(e) => assert exit_code_for_error(e) == EXIT_USAGE_ERROR,
+        .Ok(_) => assert false,
+    }
+    let _ = check_mcp_endpoint(.Http, true, 28430, false)?
+    let _ = check_mcp_endpoint(.Http, false, 28430, true)?
+    let misapplied = try check_mcp_endpoint(.Stdio, false, 28430, true)
+    match move misapplied {
+        .Err(e) => assert exit_code_for_error(e) == EXIT_USAGE_ERROR,
+        .Ok(_) => assert false,
+    }
+}
+
+test "table output aligns its columns, puts numbers at the right and says how many rows there are" {
+    let out = format_query_result([sample_result()], .Table)?
+    assert out == "╭──────┬────────╮\n│ name │ amount │\n╞══════╪════════╡\n│ =1+1 │     -5 │\n├──────┼────────┤\n│ a,b  │ NULL   │\n╰──────┴────────╯\n(2 row(s))\n"
+    // Documents are laid out as the table view a grid shows.
+    let docs = format_query_result([documents_result()], .Table)?
+    assert docs == "╭─────┬──────╮\n│ _id │ name │\n╞═════╪══════╡\n│   1 │ Ann  │\n├─────┼──────┤\n│   2 │ NULL │\n╰─────┴──────╯\n(2 row(s))\n"
+    // A mutation is one line, in the server's words.
+    assert format_query_result([mutation_result()], .Table)? == "=cmd (12 ms)\n"
+    // Several statements are told apart, and each says what the server added.
+    let both = format_query_result([sample_result(), mutation_result()], .Table)?
+    assert both.contains("-- Result 1 (3 ms) --\n") && both.contains("-- Result 2 (12 ms) --\n")
+    assert both.contains("(2 row(s))\n") && both.contains("=cmd (12 ms)\n")
+    assert format_query_result([], .Table)? == ""
+    let truncated = qdx.core.QueryResult {
+        result: .Tabular(qdx.core.TabularResult { columns: [column("id")], rows: [row([.Int(7)])], truncated: true }),
+        warnings: ["\u{7f}notice"],
+    }
+    let cut = format_query_result([truncated], .Table)?
+    assert cut.contains("(1 row(s), truncated)\n") && cut.contains("Warning: \\x7fnotice\n")
+    // A result with no columns says so instead of drawing an empty box.
+    let empty = qdx.core.QueryResult { result: .Tabular(qdx.core.TabularResult { columns: [] }) }
+    assert format_query_result([empty], .Table)? == "(0 columns)\n"
+}
+
+test "table output escapes control sequences that came from the server" {
+    let forged = qdx.core.QueryResult {
+        result: .Tabular(qdx.core.TabularResult {
+            columns: [column("\u{1b}[2Kforged"), column("id")],
+            rows: [row([.String("\u{1b}[31mred\u{1b}]0;pwned\u{7f}\rhidden"), .Int(1)])],
+        }),
+        warnings: ["\u{7}notice\u{1b}[31m"],
+    }
+    let out = format_query_result([forged], .Table)?
+    for raw in ["\u{1b}", "\r", "\u{7}", "\u{7f}"] {
+        assert !out.contains(raw)
+    }
+    assert out.contains("\\x1b[2Kforged") && out.contains("\\x1b[31mred\\x1b]0;pwned\\x7f\\x0dhidden")
+    assert out.contains("Warning: \\x07notice\\x1b[31m\n")
+    // The same holds for everything a listing shows.
+    let remote_table = format_remotes([remote("ci", "https://h/\u{1b}[2K")], .Table)
+    assert !remote_table.contains("\u{1b}") && remote_table.contains("\\x1b[2K")
+    let profile_table = format_profiles([profile("\u{1b}]0;pwned")], .Table)
+    assert !profile_table.contains("\u{1b}") && profile_table.contains("\\x1b]0;pwned")
+}
+
+test "the table renderer pads a cell with several lines and keeps a number at the right" {
+    let table = Table.with_headers(["ID", "Name"])
+    table.add_row([TableCell.numeric("1"), TableCell.of("Ann\nSmith")])
+    table.add_row([TableCell.numeric("22"), TableCell.of("Bo")])
+    assert table.render() == "╭────┬───────╮\n│ ID │ Name  │\n╞════╪═══════╡\n│  1 │ Ann   │\n│    │ Smith │\n├────┼───────┤\n│ 22 │ Bo    │\n╰────┴───────╯\n"
+    // A header with no row under it is still a table.
+    assert Table.with_headers(["Name", "Age"]).render() == "╭──────┬─────╮\n│ Name │ Age │\n╞══════╪═════╡\n╰──────┴─────╯\n"
+}
+
+test "sanitize_terminal_text escapes control characters but keeps newlines" {
+    // C0 controls, including ESC, CR, TAB, BEL and NUL, become `\xNN`.
+    assert sanitize_terminal_text("\u{1b}[31m") == "\\x1b[31m"
+    assert sanitize_terminal_text("\u{1b}]52;c;ZXZpbA==\u{7}") == "\\x1b]52;c;ZXZpbA==\\x07"
+    assert sanitize_terminal_text("a\rb") == "a\\x0db"
+    assert sanitize_terminal_text("a\tb") == "a\\x09b"
+    assert sanitize_terminal_text("a\u{0}b") == "a\\x00b"
+    // DEL and the C1 range become escapes as well.
+    assert sanitize_terminal_text("a\u{7f}b") == "a\\x7fb"
+    assert sanitize_terminal_text("a\u{9b}b") == "a\\u{9b}b"
+    assert sanitize_terminal_text("a\u{85}b") == "a\\u{85}b"
+    // Newlines are kept so multi-line cells still render; everything else is untouched.
+    assert sanitize_terminal_text("a\r\nb") == "a\\x0d\nb"
+    assert sanitize_terminal_text("héllo → ✓") == "héllo → ✓"
+    assert sanitize_terminal_text("") == ""
+}
+
+test "the schema tree, the profiles and the drafts are laid out as tables" {
+    assert format_schema_tree(sample_tree(), .Table) == "╭───────────┬────────┬───────┬───────────╮\n│ Namespace │ Object │ Kind  │ Est. Rows │\n╞═══════════╪════════╪═══════╪═══════════╡\n│ public    │ users  │ table │        12 │\n├───────────┼────────┼───────┼───────────┤\n│ public    │ events │ view  │         - │\n╰───────────┴────────┴───────┴───────────╯\n"
+    assert format_profiles([profile("wh")], .Table) == "╭──────┬────────┬────────────┬──────┬──────────┬──────────┬──────────╮\n│ Name │ Source │ Driver     │ Env  │ Readonly │ Endpoint │ Database │\n╞══════╪════════╪════════════╪══════╪══════════╪══════════╪══════════╡\n│ wh   │ local  │ PostgreSQL │ prod │ readonly │ h:5432   │ app      │\n╰──────┴────────┴────────────┴──────┴──────────┴──────────┴──────────╯\n"
+    // A profile a remote host discovered is named `<remote>/<connection>` and says where it
+    // came from; a profile without a port shows its host alone.
+    let federated = profile("bastion/shop")
+    federated.remote = .Some(qdx.core.RemoteOrigin { remote_name: "bastion", connection_name: "shop", base_url: "https://h" })
+    federated.port = .None
+    federated.readonly = false
+    let discovered = format_profiles([federated], .Table)
+    assert discovered.contains("│ bastion/shop ") && discovered.contains("│ remote:bastion ") && discovered.contains("│ rw ") && discovered.contains("│ h ")
+    assert format_drafts([draft("draft-1", "-2+3", "SELECT 1")], .Table) == "╭─────────┬────────────┬───────┬──────────┬─────────┬───────────┬──────────╮\n│ ID      │ Connection │ Title │ Risk     │ Status  │ Rationale │ Query    │\n╞═════════╪════════════╪═══════╪══════════╪═════════╪═══════════╪══════════╡\n│ draft-1 │ dev-pg     │ -2+3  │ Mutating │ pending │ cleanup   │ SELECT 1 │\n╰─────────┴────────────┴───────┴──────────┴─────────┴───────────┴──────────╯\n"
+    // An empty listing says so rather than drawing a box around nothing.
+    assert format_profiles([], .Table) == "No connection profiles configured.\n"
+    assert format_drafts([], .Table) == "No MCP query drafts.\n"
+    assert format_api_keys([], .Table, "2026-01-01T00:00:00Z") == "No API keys configured.\n"
+    assert format_remotes([], .Table) == "No remote qdx hosts configured.\n"
+}
+
+test "a draft's query is shown on one line, escaped, and cut with an ellipsis" {
+    // Whitespace is collapsed and a control character is escaped.
+    let multiline = format_drafts([draft("draft-1", "t", "SELECT\r\n  1\tFROM t")], .Table)
+    assert multiline.contains("│ SELECT 1\\x09FROM t │")
+    // The listing shows the first 80 characters and an ellipsis for the rest.
+    let run = std.text.repeat("x", 85)
+    let long = format_drafts([draft("draft-1", "t", run)], .Table)
+    assert long.contains("│ ${std.text.repeat("x", 80)}… │") && !long.contains(std.text.repeat("x", 81))
+    // Exactly 80 characters is the whole query, with nothing cut.
+    assert format_drafts([draft("draft-1", "t", std.text.repeat("x", 80))], .Table).contains("│ ${std.text.repeat("x", 80)} │")
+}
+
+test "an object's structure is laid out with its foreign keys and its indexes" {
+    let out = format_object_schema(sample_object(), .Table)
+    assert out == "public.users (table)\n╭───────┬──────┬──────────┬────┬─────────╮\n│ Field │ Type │ Nullable │ PK │ Default │\n╞═══════╪══════╪══════════╪════╪═════════╡\n│ @x    │ text │ no       │    │ =now()  │\n├───────┼──────┼──────────┼────┼─────────┤\n│ id    │ int8 │ no       │ PK │ -1      │\n╰───────┴──────┴──────────┴────┴─────────╯\n\nForeign keys:\n  fk (user_id) -> public.users.id\n\nIndexes:\n  users_pkey (id) [unique]\n"
+    // Without either, the table is the whole of it.
+    let bare = sample_object()
+    bare.foreign_keys = []
+    bare.indexes = []
+    assert !format_object_schema(bare, .Table).contains("Foreign keys:") && !format_object_schema(bare, .Table).contains("Indexes:")
+}
+
+test "API keys and remote hosts are laid out without a raw key, saying how each is reached" {
+    assert format_api_keys([api_key("ci")], .Table, "2026-01-01T00:00:00Z") == "╭────┬───────────┬────────────────┬─────────────┬───────────┬────────┬─────────╮\n│ ID │ Label     │ Prefix         │ Connections │ Access    │ Status │ Expires │\n╞════╪═══════════╪════════════════╪═════════════╪═══════════╪════════╪═════════╡\n│ ci │ ci-runner │ qdx_ak_abcd12… │ * (all)     │ read-only │ active │ -       │\n╰────┴───────────┴────────────────┴─────────────┴───────────┴────────┴─────────╯\n"
+    // A key is disabled, expired or active as `now` finds it.
+    let disabled = api_key("off")
+    disabled.enabled = false
+    let expired = api_key("old")
+    expired.expires_at = .Some("2026-12-31T00:00:00Z")
+    let keys = format_api_keys([disabled.clone(), expired.clone(), api_key("ci")], .Table, "2027-01-01T00:00:00Z")
+    assert keys.contains("│ disabled ") && keys.contains("│ expired ") && keys.contains("│ active ")
+    assert format_api_keys([expired], .Table, "2026-06-01T00:00:00Z").contains("│ active ")
+    assert !format_api_keys([api_key("ci")], .Table, "2026-01-01T00:00:00Z").contains("00")
+    assert format_remotes([remote("ci", "https://h:1")], .Table) == "╭──────┬─────────────┬───────┬────────┬─────────╮\n│ Name │ URL         │ Auth  │ TLS    │ Enabled │\n╞══════╪═════════════╪═══════╪════════╪═════════╡\n│ ci   │ https://h:1 │ vault │ system │ yes     │\n╰──────┴─────────────┴───────┴────────┴─────────╯\n"
+}
+
+test "JSON output is one document: the records of a result, the tree, the profiles and the drafts" {
+    let one = format_query_result([sample_result()], .Json)?
+    let records = json("[{\"name\": \"=1+1\", \"amount\": -5}, {\"name\": \"a,b\", \"amount\": null}]")
+    assert one == "${std.json.encode_pretty(records)}\n"
+    // Several statements give an array of what each returned; a mutation is its one record.
+    let two = format_query_result([sample_result(), mutation_result()], .Json)?
+    let nested = json("[[{\"name\": \"=1+1\", \"amount\": -5}, {\"name\": \"a,b\", \"amount\": null}], [{\"affected_rows\": 2, \"summary\": \"=cmd\"}]]")
+    assert two == "${std.json.encode_pretty(nested)}\n"
+    assert format_query_result([documents_result()], .Json)? == "${std.json.encode_pretty(json("[{\"_id\": 1, \"name\": \"Ann\"}, {\"_id\": 2}]"))}\n"
+    assert format_query_result([], .Json)? == "${std.json.encode_pretty(json("[]"))}\n"
+    // The schema tree names each namespace's kind and says when the server estimated nothing.
+    let tree = json(format_schema_tree(sample_tree(), .Json))
+    assert tree.get("namespaces")?.at(0)?.get("kind")?.as_str() == .Some("schema")
+    assert tree.get("namespaces")?.at(0)?.get("name")?.as_str() == .Some("public")
+    assert tree.get("namespaces")?.at(0)?.get("containers")?.at(1)?.get("name")?.as_str() == .Some("events")
+    assert tree.get("namespaces")?.at(0)?.get("containers")?.at(0)?.get("estimated_rows")?.as_u64() == .Some(12)
+    assert tree.get("namespaces")?.at(0)?.get("containers")?.at(1)?.get("estimated_rows")?.is_null()
+    // A profile carries no secret, and says where a federated one comes from.
+    let profiles = json(format_profiles([profile("warehouse")], .Json))
+    let first = profiles.at(0)?
+    assert first.get("name")?.as_str() == .Some("warehouse") && first.get("driver")?.as_str() == .Some("postgres")
+    assert first.get("env")?.as_str() == .Some("prod") && first.get("readonly")?.as_bool() == .Some(true)
+    assert first.get("port")?.as_u64() == .Some(5432) && first.get("tls_mode")?.as_str() == .Some("require")
+    assert first.get("username")?.is_null() && first.get("remote")?.is_null() && first.get("database")?.as_str() == .Some("app")
+    let federated = profile("shop")
+    federated.remote = .Some(qdx.core.RemoteOrigin { remote_name: "bastion", connection_name: "shop", base_url: "https://h" })
+    let origin = json(format_profiles([federated], .Json)).at(0)?.get("remote")?
+    assert origin.get("remote_name")?.as_str() == .Some("bastion") && origin.get("base_url")?.as_str() == .Some("https://h")
+    // A draft is the object the store keeps, risk and status by name.
+    let drafted = draft("draft-1", "Cleanup", "DELETE FROM t WHERE id = :id")
+    drafted.params = [("id", "7")]
+    drafted.hazards = [qdx.core.QueryHazard { code: "delete", message: "DELETE modifies live table rows", severity: .Mutating }]
+    let pending = json(format_drafts([drafted], .Json)).at(0)?
+    assert pending.get("id")?.as_str() == .Some("draft-1") && pending.get("connection")?.as_str() == .Some("dev-pg")
+    assert pending.get("status")?.as_str() == .Some("pending") && pending.get("risk")?.as_str() == .Some("mutating")
+    assert pending.get("params")?.get("id")?.as_str() == .Some("7")
+    assert pending.get("hazards")?.at(0)?.get("severity")?.as_str() == .Some("mutating")
+    assert pending.get("requires_typed_confirmation")?.as_bool() == .Some(false)
+    // An object's structure carries its fields, keys and indexes.
+    let object = json(format_object_schema(sample_object(), .Json))
+    assert object.get("namespace")?.as_str() == .Some("public") && object.get("kind")?.as_str() == .Some("table")
+    assert object.get("fields")?.at(0)?.get("default_value")?.as_str() == .Some("=now()")
+    assert object.get("fields")?.at(1)?.get("is_primary_key")?.as_bool() == .Some(true)
+    assert object.get("fields")?.at(0)?.get("comment")?.is_null()
+    assert object.get("primary_key")?.at(0)?.as_str() == .Some("id")
+    assert object.get("foreign_keys")?.at(0)?.get("referenced_table")?.as_str() == .Some("users")
+    assert object.get("indexes")?.at(0)?.get("columns")?.at(0)?.as_str() == .Some("id")
+    assert object.get("indexes")?.at(0)?.get("is_unique")?.as_bool() == .Some(true)
+    // A key shows its preview and never its raw form; a host names where its key is kept.
+    let key = json(format_api_keys([api_key("ci")], .Json, "2026-01-01T00:00:00Z")).at(0)?
+    assert key.get("id")?.as_str() == .Some("ci") && key.get("label")?.as_str() == .Some("ci-runner")
+    assert key.get("key_prefix")?.as_str() == .Some("qdx_ak_abcd12…") && key.get("connections")?.is_array()
+    assert key.get("enabled")?.as_bool() == .Some(true) && key.get("expires_at")?.is_null()
+    let host = json(format_remotes([remote("ci", "https://h:1")], .Json)).at(0)?
+    assert host.get("name")?.as_str() == .Some("ci") && host.get("url")?.as_str() == .Some("https://h:1")
+    assert host.get("secret_key")?.as_str() == .Some("remote:ci:api_key") && host.get("api_key_env")?.is_null()
+    assert host.get("insecure_skip_verify")?.as_bool() == .Some(false) && host.get("enabled")?.as_bool() == .Some(true)
+}
+
+test "JSON lines output is one compact document per line" {
+    let lines = format_query_result([sample_result(), mutation_result()], .Jsonl)?
+    assert lines == "${compact("{\"name\": \"=1+1\", \"amount\": -5}")}\n${compact("{\"name\": \"a,b\", \"amount\": null}")}\n${compact("{\"affected_rows\": 2, \"summary\": \"=cmd\"}")}\n"
+    // A tree, a profile or a draft is one line too: the document the JSON layout prints, compact.
+    let tree = format_schema_tree(sample_tree(), .Jsonl)
+    assert tree == "${compact("{\"namespaces\": [{\"name\": \"public\", \"kind\": \"schema\", \"containers\": [{\"name\": \"users\", \"kind\": \"table\", \"estimated_rows\": 12}, {\"name\": \"events\", \"kind\": \"view\", \"estimated_rows\": null}]}]}")}\n"
+    assert format_profiles([profile("a"), profile("b")], .Jsonl) == "${compact(profile_json_text("a"))}\n${compact(profile_json_text("b"))}\n"
+    assert format_object_schema(sample_object(), .Jsonl) == "${compact("{\"namespace\": \"public\", \"name\": \"users\", \"kind\": \"table\", \"fields\": [{\"name\": \"@x\", \"data_type\": \"text\", \"nullable\": false, \"default_value\": \"=now()\", \"is_primary_key\": false, \"comment\": null}, {\"name\": \"id\", \"data_type\": \"int8\", \"nullable\": false, \"default_value\": \"-1\", \"is_primary_key\": true, \"comment\": null}], \"primary_key\": [\"id\"], \"foreign_keys\": [{\"name\": \"fk\", \"column\": \"user_id\", \"referenced_schema\": \"public\", \"referenced_table\": \"users\", \"referenced_column\": \"id\"}], \"indexes\": [{\"name\": \"users_pkey\", \"columns\": [\"id\"], \"is_unique\": true, \"is_primary\": true, \"index_type\": null}], \"estimated_rows\": null, \"sampled_docs\": null}")}\n"
+    assert format_drafts([draft("draft-1", "t", "SELECT 1")], .Jsonl) == "${compact("{\"id\": \"draft-1\", \"connection\": \"dev-pg\", \"title\": \"t\", \"query\": \"SELECT 1\", \"params\": {}, \"rationale\": \"cleanup\", \"risk\": \"mutating\", \"hazards\": [], \"requires_typed_confirmation\": false, \"status\": \"pending\", \"created_at\": \"2026-01-01T00:00:00Z\", \"updated_at\": \"2026-01-01T00:00:00Z\"}")}\n"
+    assert format_api_keys([api_key("ci")], .Jsonl, "2026-01-01T00:00:00Z") == "${compact("{\"id\": \"ci\", \"label\": \"ci-runner\", \"key_prefix\": \"qdx_ak_abcd12…\", \"key_sha256\": \"00\", \"connections\": [], \"allow_write\": false, \"max_rows\": null, \"timeout_ms\": null, \"enabled\": true, \"created_at\": \"2026-01-01T00:00:00Z\", \"expires_at\": null, \"last_used_at\": null}")}\n"
+    assert format_remotes([remote("ci", "https://h:1")], .Jsonl) == "${compact("{\"name\": \"ci\", \"url\": \"https://h:1\", \"api_key_env\": null, \"secret_key\": \"remote:ci:api_key\", \"ca_cert_path\": null, \"insecure_skip_verify\": false, \"enabled\": true, \"created_at\": \"2026-01-01T00:00:00Z\", \"updated_at\": \"2026-01-01T00:00:00Z\"}")}\n"
+    // The same document as the JSON layout, on one line.
+    let listed = json(format_remotes([remote("ci", "https://h:1")], .Json))
+    assert std.json.Value.encode(listed.at(0)?) == format_remotes([remote("ci", "https://h:1")], .Jsonl).trim()
+    // Nothing listed is nothing printed.
+    assert format_query_result([], .Jsonl)? == "" && format_profiles([], .Jsonl) == "" && format_drafts([], .Jsonl) == ""
+}
+
+test "CSV output makes formula cells literal and quotes what needs it" {
+    // A result set goes through the exporter of `qdx.core`: text is neutralised, numbers stay
+    // numeric and a NULL is an empty cell.
+    let csv = format_query_result([sample_result()], .Csv)?
+    assert csv == "name,amount\n'=1+1,-5\n\"a,b\",\n"
+    // A mutation is the one record it becomes; its summary is neutralised like any text.
+    assert format_query_result([mutation_result()], .Csv)? == "affected_rows,summary\n2,'=cmd\n"
+    let plain = qdx.core.QueryResult { result: .Mutation(qdx.core.MutationResult { affected_rows: 3, summary: "UPDATE 3" }) }
+    assert format_query_result([plain], .Csv)? == "affected_rows,summary\n3,UPDATE 3\n"
+    // The header is neutralised too, and a decimal keeps its form only when it is a plain number.
+    let decimals = qdx.core.QueryResult {
+        result: .Tabular(qdx.core.TabularResult {
+            columns: [column("=header"), column("amount")],
+            rows: [row([.String(" +1"), .Decimal("-3.14")]), row([.String("@cmd"), .Decimal("=1+1")])],
+        }),
+    }
+    assert format_query_result([decimals], .Csv)? == "'=header,amount\n' +1,-3.14\n'@cmd,'=1+1\n"
+    assert format_query_result([documents_result()], .Csv)? == "_id,name\n1,Ann\n2,\n"
+    assert format_query_result([], .Csv)? == ""
+    // Every other table follows the same rule, so one reader parses them all alike.
+    assert format_profiles([profile("=HYPERLINK(\"http://evil.example\")")], .Csv) == "name,source,driver,env,readonly,host,port,database,username,tls_mode\n\"'=HYPERLINK(\"\"http://evil.example\"\")\",local,postgres,prod,true,h,5432,app,,require\n"
+    assert format_schema_tree(sample_tree(), .Csv) == "namespace,kind,object,object_kind,estimated_rows\npublic,schema,users,table,12\npublic,schema,events,view,\n"
+    let odd = qdx.core.SchemaTree {
+        namespaces: [
+            qdx.core.NamespaceNode {
+                name: "=cmd",
+                kind: .Database,
+                containers: [qdx.core.ContainerNode { name: "+1", kind: .Collection, estimated_rows: .Some(12) }],
+            },
+        ],
+    }
+    assert format_schema_tree(odd, .Csv) == "namespace,kind,object,object_kind,estimated_rows\n'=cmd,database,'+1,collection,12\n"
+    assert format_object_schema(sample_object(), .Csv) == "field,type,nullable,primary_key,default\n'@x,text,false,false,'=now()\nid,int8,false,true,'-1\n"
+    let drafts = format_drafts([draft("draft-1", "-2+3", "=cmd|'calc'!A0"), draft("draft-2", "Safe read", "SELECT 1")], .Csv)
+    assert drafts == "id,connection,title,risk,status,query\ndraft-1,dev-pg,'-2+3,Mutating,pending,'=cmd|'calc'!A0\ndraft-2,dev-pg,Safe read,Mutating,pending,SELECT 1\n"
+    assert format_api_keys([api_key("ci")], .Csv, "2026-01-01T00:00:00Z") == "id,label,key_prefix,connections,allow_write,enabled,expires_at\nci,ci-runner,qdx_ak_abcd12…,*,false,true,\n"
+    // A host says how its key is found and how its certificate is checked.
+    assert format_remotes([remote("ci", "https://h:1")], .Csv) == "name,url,auth,tls,enabled\nci,https://h:1,vault,system,true\n"
+    let from_env = remote("ops", "http://h:1")
+    from_env.api_key_env = .Some("QDX_REMOTE_OPS")
+    from_env.secret_key = .None
+    from_env.insecure_skip_verify = true
+    from_env.enabled = false
+    let with_ca = remote("ca", "https://h")
+    with_ca.ca_cert_path = .Some("/etc/qdx.pem")
+    let unauthenticated = remote("none", "https://h")
+    unauthenticated.secret_key = .None
+    assert format_remotes([from_env, with_ca, unauthenticated], .Csv) == "name,url,auth,tls,enabled\nops,http://h:1,env:QDX_REMOTE_OPS,insecure-skip-verify,false\nca,https://h,vault,ca:/etc/qdx.pem,true\nnone,https://h,missing,system,true\n"
+}
