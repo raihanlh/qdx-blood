@@ -1,0 +1,1450 @@
+/// The configuration of the remote API server: what a host binds, how it is reached, which
+/// connections it exposes and under which keys.
+///
+/// A headless host reads `qdx-server.yaml`, a plain file a DevOps team can keep in a
+/// repository. No secret is ever in it: a connection URI comes from the environment variable
+/// its `uri_env` names, and a key from `key_sha256`, from `key_env`, or from `key` once that
+/// is expanded from the environment. The file is read by the small YAML codec at the end of
+/// this file, the strict subset `qdx.core` reads `remotes.yaml` with: block mappings, block
+/// sequences and one-line flow lists of scalars. Anything else, an anchor, an alias, a tag, a
+/// block scalar or a flow mapping, is refused rather than guessed at, and so is a key this
+/// server does not read, since a misspelt `allow_insecure_http` must never pass for a setting
+/// that was made.
+///
+/// `check_server_yaml` is what `--check` runs: it reads and judges a file exactly as a start
+/// would, answers with what it resolved to, and never opens a database.
+namespace qdx.remote
+
+/// The version of `qdx-server.yaml` this server reads.
+pub const SERVER_YAML_VERSION: u64 = 1
+
+/// Rows a request returns unless a key or the request says otherwise.
+pub const DEFAULT_SERVER_MAX_ROWS: u64 = 10_000
+
+/// Milliseconds a statement may run unless a key or the request says otherwise.
+pub const DEFAULT_SERVER_TIMEOUT_MS: u64 = 30_000
+
+/// Largest server YAML that is read, in bytes.
+priv const MAX_YAML_BYTES: u64 = 1_048_576
+
+/// Deepest nesting that is read in a YAML document.
+priv const MAX_YAML_DEPTH: u64 = 8
+
+/// Most values that are read from one YAML document.
+priv const MAX_YAML_LEAVES: u64 = 20_000
+
+/// How a host protects the connections its clients make.
+pub enum TlsConfig {
+    Disabled
+    /// A self-signed certificate under the config directory, covering the loopback names,
+    /// the address bound when that is a specific one, and `extra_sans`.
+    AutoSelfSigned { extra_sans: Vec<str> }
+    /// A certificate and key an operator provides.
+    CustomFiles { cert_path: str, key_path: str }
+}
+
+/// Everything a running remote API server is told, apart from the profiles it exposes.
+pub struct RemoteServerConfig {
+    pub bind: std.sys.SocketAddr
+    pub tls: TlsConfig = .Disabled
+    /// The explicit opt-in to serve a non-loopback address over plaintext HTTP.
+    pub allow_insecure_http: bool = false
+    /// Opt-in only: by default a busy port is an error, so clients never send their key to
+    /// whichever process holds that port.
+    pub allow_port_fallback: bool = false
+    /// The connections a server exposes at all. Empty, `*` or `all` exposes every local profile.
+    pub exposed_connections: Vec<str> = []
+    pub default_max_rows: u64 = DEFAULT_SERVER_MAX_ROWS
+    pub default_timeout_ms: u64 = DEFAULT_SERVER_TIMEOUT_MS
+    /// The keys the configuration names.
+    pub static_api_keys: Vec<qdx.core.ApiKeyRecord> = []
+    /// The store of `api_keys.json` whose keys are re-read as the file changes, when local
+    /// API keys are accepted.
+    pub dynamic_key_store: Option<qdx.core.ApiKeyStore> = .None
+    /// Where the certificate and the dynamic key manifest live, when the server needs one.
+    pub config_dir: Option<str> = .None
+}
+
+/// Every guard at its default: loopback, plaintext, no keys.
+pub fn RemoteServerConfig.default() -> RemoteServerConfig {
+    RemoteServerConfig { bind: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, qdx.core.DEFAULT_REMOTE_API_PORT) }
+}
+
+/// True for the addresses only this machine reaches: `127.0.0.0/8`, `::1`, and their
+/// IPv4-mapped spellings.
+pub fn is_loopback(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => (std.sys.Ipv4Addr.bits(v4) >> 24) == 0x7f,
+        .V6(v6) => v6.hi == 0 && (v6.lo == 1 || ((v6.lo >> 32) == 0xffff && ((v6.lo & 0xffffffff) >> 24) == 0x7f)),
+    }
+}
+
+/// True when a server exposing `exposed` lists `name`: an empty list, `*` or `all` exposes
+/// every connection.
+pub fn allows_connection(exposed: Vec<str>, name: str) -> bool {
+    if exposed.is_empty() {
+        return true
+    }
+    for entry in exposed {
+        if entry == "*" || std.text.eq_ignore_ascii_case(entry.clone(), "all") || entry == name {
+            return true
+        }
+    }
+    false
+}
+
+/// The `server:` section of `qdx-server.yaml`.
+pub struct ServerSection {
+    pub bind: str = ""
+    pub tls: ServerTlsYaml = ServerTlsYaml {}
+    pub allow_insecure_http: bool = false
+    pub allow_port_fallback: bool = false
+    pub include_local_profiles: bool = false
+    pub include_local_api_keys: bool = false
+    pub exposed_connections: Vec<str> = []
+    pub default_max_rows: u64 = DEFAULT_SERVER_MAX_ROWS
+    pub default_timeout_ms: u64 = DEFAULT_SERVER_TIMEOUT_MS
+}
+
+/// The `server.tls:` section of `qdx-server.yaml`.
+pub struct ServerTlsYaml {
+    pub enabled: bool = false
+    pub cert_path: Option<str> = .None
+    pub key_path: Option<str> = .None
+    pub sans: Vec<str> = []
+}
+
+/// One connection of `qdx-server.yaml`: everything but where its URI comes from is the
+/// profile as it is saved. No credential is ever in the file.
+pub struct InlineConnectionYaml {
+    pub driver: qdx.core.DriverKind
+    pub uri: Option<str> = .None
+    pub uri_env: Option<str> = .None
+    pub env: qdx.core.EnvironmentTag = .Local
+    pub readonly: Option<bool> = .None
+    pub show_all_databases: bool = false
+    pub tls_mode: Option<qdx.core.TlsMode> = .None
+}
+
+/// One key of `qdx-server.yaml`: exactly one of `key_sha256`, `key_env` or `key`.
+pub struct DeclarativeApiKeyYaml {
+    pub id: str
+    pub label: Option<str> = .None
+    pub key_sha256: Option<str> = .None
+    pub key_env: Option<str> = .None
+    pub key: Option<str> = .None
+    pub connections: Vec<str> = []
+    pub allow_write: bool = false
+    pub max_rows: Option<u64> = .None
+    pub timeout_ms: Option<u64> = .None
+    pub expires_at: Option<str> = .None
+    pub enabled: bool = true
+}
+
+/// The whole of `qdx-server.yaml`.
+pub struct ServerYamlConfig {
+    pub version: u64 = SERVER_YAML_VERSION
+    pub server: ServerSection = ServerSection {}
+    pub connections: Vec<(str, InlineConnectionYaml)> = []
+    pub api_keys: Vec<DeclarativeApiKeyYaml> = []
+}
+
+/// A document with nothing in it.
+pub fn ServerYamlConfig.default() -> ServerYamlConfig {
+    ServerYamlConfig {}
+}
+
+/// The name of the variable a placeholder names: the text before `:-`, trimmed.
+fn placeholder_name(expr: str) -> str {
+    let split = try { std.text.split_once(expr, ":-")? }
+    match move split {
+        .Err(_) => expr.trim(),
+        .Ok(pair) => pair.before.trim(),
+    }
+}
+
+/// The default a placeholder carries after `:-`, when it has one.
+fn placeholder_default(expr: str) -> Option<str> {
+    let split = try { std.text.split_once(expr, ":-")? }
+    match move split {
+        .Err(_) => .None,
+        .Ok(pair) => .Some(pair.after),
+    }
+}
+
+/// Expands the `$${VAR}` and `$${VAR:-default}` placeholders of `input`.
+///
+/// A placeholder that is not closed, or names no variable, is refused rather than left as
+/// written: a bind address or a key that silently kept its placeholder would be read as
+/// something else. An unset or empty variable takes its default, and is refused when it has
+/// none.
+pub fn expand_env_vars(input: str) -> str needs { std.sys.Env } fails { qdx.core.QdxError } {
+    let out = ""
+    let rest = input.clone()
+    let more = true
+    while more {
+        let found = try { rest.find("$${")? }
+        if found is .Err(_) {
+            more = false
+        } else if found is .Ok(start) {
+            out.push(rest[..start].clone())
+            let after = rest[start + 2..].clone()
+            let closed = try { after.find("}")? }
+            let end = match move closed {
+                .Err(_) => fail .Config("unterminated environment placeholder in a server setting"),
+                .Ok(end) => end,
+            }
+            let expr = after[..end].clone()
+            let name = placeholder_name(expr.clone())
+            if name.is_empty() {
+                fail .Config("empty environment placeholder in a server setting")
+            }
+            let fallback = placeholder_default(expr.clone())
+            let value = std.sys.Env.var(name.clone())
+            match move value {
+                .Some(text) => {
+                    if !text.trim().is_empty() {
+                        out.push(text)
+                    } else {
+                        out.push(required_default(move fallback, name.clone())?)
+                    }
+                },
+                .None => out.push(required_default(move fallback, name.clone())?),
+            }
+            rest = after[end + 1..].clone()
+        }
+    }
+    out.push(rest)
+    out
+}
+
+/// The default of a placeholder whose variable is unset or empty, and a refusal when it
+/// has none.
+fn required_default(move fallback: Option<str>, name: str) -> str fails { qdx.core.QdxError } {
+    match move fallback {
+        .Some(value) => value,
+        .None => fail .Config("environment variable '$name' is not set"),
+    }
+}
+
+/// The whole of `qdx-server.yaml`, read from its text and trusting none of it.
+pub fn parse_server_yaml(raw: str) -> ServerYamlConfig fails { qdx.core.QdxError } {
+    let root = yaml_parse(raw)?
+    parse_server_document(move root)?
+}
+
+/// The whole of `qdx-server.yaml`, read from the file at `path`.
+pub fn load_server_yaml(path: str) -> ServerYamlConfig needs { std.sys.Fs } fails { qdx.core.QdxError } {
+    let raw = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => fail .Config("failed reading server YAML '$path'"),
+        std.Malformed { .. } => fail .Config("the server YAML at '$path' is not UTF-8 text"),
+    }
+    parse_server_yaml(raw)?
+}
+
+/// The settings of a server file once read and judged, with nothing opened.
+pub struct ConfigCheck {
+    pub bind: str
+    /// `disabled`, `self-signed` or `custom files`.
+    pub tls: str
+    pub allow_insecure_http: bool
+    pub exposed_connections: u64
+    pub static_api_keys: u64
+    pub dynamic_api_keys: bool
+    /// What is not wrong but should be a deliberate choice.
+    pub warnings: Vec<str>
+}
+
+/// A runtime built from `qdx-server.yaml`: the isolated store of its connections and the
+/// server settings they are exposed under.
+pub struct PreparedServerRuntime {
+    pub store: qdx.core.ProfileStore
+    pub server_config: RemoteServerConfig
+    pub exposed_count: u64
+    pub static_key_count: u64
+}
+
+/// Reads and judges a server document exactly as a start would, and says what it came to.
+/// This is what `--check` runs: nothing is bound, and no database is opened.
+pub fn check_server_yaml(cfg: ServerYamlConfig, local_config_dir: Option<str>) -> ConfigCheck needs { qdx.core.SecretStore, qdx.crypto.Openssl, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { qdx.core.QdxError } {
+    let runtime = build_runtime_from_yaml(cfg, local_config_dir)?
+    let config = runtime.server_config
+    let warnings: Vec<str> = []
+    if config.static_api_keys.is_empty() && config.dynamic_key_store is .None {
+        warnings.push("no API keys are configured: every request but the health check is refused")
+    }
+    if config.allow_insecure_http && !is_loopback(std.sys.SocketAddr.ip(config.bind)) {
+        warnings.push("API keys travel in plaintext: allow_insecure_http is on for a bind that is not loopback")
+    }
+    if config.allow_port_fallback {
+        warnings.push("port fallback is on: a client configured for the first port may send its key to whichever process holds it")
+    }
+    let tls = match config.tls {
+        .Disabled => "disabled",
+        .AutoSelfSigned { .. } => "self-signed",
+        .CustomFiles { .. } => "custom files",
+    }
+    ConfigCheck {
+        bind: std.sys.SocketAddr.text(config.bind),
+        tls: tls.clone(),
+        allow_insecure_http: config.allow_insecure_http,
+        exposed_connections: runtime.exposed_count,
+        static_api_keys: runtime.static_key_count,
+        dynamic_api_keys: config.dynamic_key_store is .Some(_),
+        warnings: warnings,
+    }
+}
+
+/// Validates a server document and turns it into the settings a server runs with, opening
+/// no database and reading no credential: the keys are hashed and the names judged.
+///
+/// With `include_local_api_keys` on, the keys of `api_keys.json` in the local config
+/// directory (or `QDX_CONFIG_DIR`) are accepted beside the static ones. A self-signed
+/// certificate needs that directory too, to be kept in.
+pub fn resolve_server_config(cfg: ServerYamlConfig, local_config_dir: Option<str>) -> RemoteServerConfig needs { qdx.crypto.Openssl, std.sys.Env, std.sys.Clock } fails { qdx.core.QdxError } {
+    let bind_raw = expand_env_vars(cfg.server.bind.clone())?
+    let bind = try { std.sys.SocketAddr.parse(bind_raw.trim())? } catch { std.Malformed { .. } => fail .Config("invalid server.bind '$bind_raw'") }
+    let tls_sans: Vec<str> = []
+    for san in cfg.server.tls.sans.clone() {
+        let expanded = expand_env_vars(san)?
+        if !expanded.trim().is_empty() {
+            tls_sans.push(expanded.trim())
+        }
+    }
+    let tls = resolve_tls_config(cfg.server.tls.clone(), tls_sans)?
+    if tls is .AutoSelfSigned { .. } {
+        // Judged here as a start would: a name no client could match is refused, and so is a
+        // wildcard bind the certificate could cover with the loopback names only.
+        let _ = check_bind_sans(bind, cfg.server.tls.sans.clone())?
+    }
+    let plain = tls is .Disabled
+    if plain && !is_loopback(std.sys.SocketAddr.ip(bind)) && !cfg.server.allow_insecure_http {
+        fail .Config("non-loopback bind requires TLS (server.tls.enabled: true) or explicit server.allow_insecure_http: true")
+    }
+    let exposed_connections = normalize_exposed(cfg.server.exposed_connections.clone())?
+    let static_api_keys: Vec<qdx.core.ApiKeyRecord> = []
+    let seen: Vec<str> = []
+    for key_cfg in cfg.api_keys {
+        qdx.core.validate_profile_name(key_cfg.id.clone())?
+        if seen.contains(key_cfg.id.clone()) {
+            fail .Config("api_keys defines '${key_cfg.id}' twice")
+        }
+        seen.push(key_cfg.id.clone())
+        static_api_keys.push(resolve_static_key(key_cfg)?)
+    }
+    let needs_dir = cfg.server.include_local_api_keys || tls is .AutoSelfSigned { .. }
+    let config_dir: Option<str> = if needs_dir {
+        if local_config_dir is .Some(dir) {
+            local_config_dir.clone()
+        } else {
+            .Some(qdx.core.default_config_dir()?)
+        }
+    } else {
+        .None
+    }
+    let dynamic_key_store: Option<qdx.core.ApiKeyStore> = if cfg.server.include_local_api_keys {
+        match config_dir.clone() {
+            .None => fail .Config("include_local_api_keys needs a config directory"),
+            .Some(dir) => .Some(qdx.core.ApiKeyStore.with_dir(dir)),
+        }
+    } else {
+        .None
+    }
+    RemoteServerConfig {
+        bind: bind,
+        tls: tls,
+        allow_insecure_http: cfg.server.allow_insecure_http,
+        allow_port_fallback: cfg.server.allow_port_fallback,
+        exposed_connections: exposed_connections,
+        default_max_rows: std.num.max(cfg.server.default_max_rows, 1),
+        default_timeout_ms: std.num.max(cfg.server.default_timeout_ms, 100),
+        static_api_keys: static_api_keys,
+        dynamic_key_store: dynamic_key_store,
+        config_dir: config_dir,
+    }
+}
+
+/// The TLS a server file asks for. A certificate path without a key, or the other way round,
+/// is refused, and so is a path or a name left beside a disabled `server.tls`.
+fn resolve_tls_config(tls: ServerTlsYaml, sans: Vec<str>) -> TlsConfig needs { std.sys.Env } fails { qdx.core.QdxError } {
+    let has_cert = tls.cert_path is .Some(_)
+    let has_key = tls.key_path is .Some(_)
+    if !tls.enabled {
+        if has_cert || has_key {
+            fail .Config("server.tls.cert_path or server.tls.key_path is set but server.tls.enabled is false")
+        }
+        if !sans.is_empty() {
+            fail .Config("server.tls.sans is set but server.tls.enabled is false")
+        }
+        return .Disabled
+    }
+    if !has_cert && !has_key {
+        return .AutoSelfSigned { extra_sans: sans.clone() }
+    }
+    if !has_cert || !has_key {
+        fail .Config("server.tls must specify both cert_path and key_path, or neither")
+    }
+    let cert = tls.cert_path.clone().unwrap_or("")
+    let key = tls.key_path.clone().unwrap_or("")
+    .CustomFiles { cert_path: expand_env_vars(cert)?, key_path: expand_env_vars(key)? }
+}
+
+/// The exposed connections of a server file: trimmed, without the blank ones. Anything but
+/// `*` and `all` has to be a valid profile name.
+fn normalize_exposed(raw: Vec<str>) -> Vec<str> fails { qdx.core.QdxError } {
+    let out: Vec<str> = []
+    for entry in raw {
+        let trimmed = entry.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed != "*" && !std.text.eq_ignore_ascii_case(trimmed.clone(), "all") {
+            qdx.core.validate_profile_name(trimmed.clone())?
+        }
+        out.push(trimmed)
+    }
+    out
+}
+
+/// The record of a key a server file names. Exactly one of `key_sha256`, `key_env` or `key`
+/// has to be there; the key itself is never kept, only its digest and its preview.
+fn resolve_static_key(key_cfg: DeclarativeApiKeyYaml) -> qdx.core.ApiKeyRecord needs { qdx.crypto.Openssl, std.sys.Env, std.sys.Clock } fails { qdx.core.QdxError } {
+    let conns: Vec<str> = []
+    for entry in key_cfg.connections.clone() {
+        let trimmed = entry.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed == "*" || std.text.eq_ignore_ascii_case(trimmed.clone(), "all") {
+            conns.clear()
+            conns.push("*")
+            break
+        }
+        qdx.core.validate_profile_name(trimmed.clone())?
+        if !conns.contains(trimmed.clone()) {
+            conns.push(trimmed)
+        }
+    }
+    if conns.is_empty() {
+        conns.push("*")
+    }
+    let sources: u64 = (if key_cfg.key_sha256 is .Some(_) { 1 } else { 0 }) + (if key_cfg.key_env is .Some(_) { 1 } else { 0 }) + (if key_cfg.key is .Some(_) { 1 } else { 0 })
+    if sources != 1 {
+        fail .Config("api_keys entry '${key_cfg.id}' must specify exactly one of key_sha256, key_env, or key")
+    }
+    let resolved = resolve_key_source(key_cfg.id.clone(), key_cfg.key_sha256.clone(), key_cfg.key_env.clone(), key_cfg.key.clone())?
+    qdx.core.ApiKeyRecord {
+        id: key_cfg.id.clone(),
+        label: key_cfg.label.clone().unwrap_or(key_cfg.id.clone()),
+        key_prefix: resolved.0,
+        key_sha256: resolved.1,
+        connections: conns,
+        allow_write: key_cfg.allow_write,
+        max_rows: opt_at_least(key_cfg.max_rows.clone(), 1),
+        timeout_ms: opt_at_least(key_cfg.timeout_ms.clone(), 100),
+        enabled: key_cfg.enabled,
+        created_at: qdx.core.now_rfc3339(),
+        expires_at: key_cfg.expires_at.clone(),
+        last_used_at: .None,
+    }
+}
+
+/// The preview and the digest of the key an entry names, from whichever of its three
+/// sources it comes.
+fn resolve_key_source(id: str, sha: Option<str>, env_name: Option<str>, raw_key: Option<str>) -> (str, str) needs { qdx.crypto.Openssl, std.sys.Env } fails { qdx.core.QdxError } {
+    if sha is .Some(text) {
+        let expanded = std.text.ascii_lower_str(expand_env_vars(text)?.trim())
+        if expanded.len() != 64 || !is_hex(expanded.clone()) {
+            fail .Config("api_keys entry '$id' has an invalid key_sha256 (expected 64 hex characters)")
+        }
+        return ("sha256:${expanded[..8]}", expanded)
+    }
+    if env_name is .Some(name) {
+        let wanted = name.trim()
+        let found = std.sys.Env.var(wanted.clone())
+        let raw = match move found {
+            .None => fail .Config("environment variable '$wanted' for API key '$id' is not set"),
+            .Some(value) => value,
+        }
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            fail .Config("environment variable '$wanted' for API key '$id' is empty")
+        }
+        return (qdx.core.api_key_preview_prefix(trimmed), qdx.core.hash_api_key(trimmed))
+    }
+    if raw_key is .Some(text) {
+        let expanded = expand_env_vars(text)?
+        let trimmed = expanded.trim()
+        if trimmed.is_empty() {
+            fail .Config("api_keys entry '$id' key must not be empty")
+        }
+        return (qdx.core.api_key_preview_prefix(trimmed), qdx.core.hash_api_key(trimmed))
+    }
+    fail .Config("api_keys entry '$id' must specify exactly one of key_sha256, key_env, or key")
+}
+
+/// True when `text` is made of ASCII hex digits only.
+fn is_hex(text: str) -> bool {
+    for i in 0..text.len() {
+        if !std.text.is_ascii_hexdigit(text.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates and builds an isolated server runtime from a server document.
+///
+/// With `include_local_profiles` and `include_local_api_keys` both false, this never touches
+/// disk profiles or the OS keychain: every connection comes from the document, and every
+/// credential from the environment. A connection that is not valid, a name that is not a
+/// slug, or a key without exactly one source refuses the whole document, so a server never
+/// starts on half a configuration.
+pub fn build_runtime_from_yaml(cfg: ServerYamlConfig, local_config_dir: Option<str>) -> PreparedServerRuntime needs { qdx.core.SecretStore, qdx.crypto.Openssl, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { qdx.core.QdxError } {
+    let server_config = resolve_server_config(cfg.clone(), local_config_dir.clone())?
+    let static_key_count = server_config.static_api_keys.len()
+    let mem = qdx.core.ProfileStore.in_memory()
+    if cfg.server.include_local_profiles {
+        let dir = match local_config_dir.clone() {
+            .Some(dir) => dir,
+            .None => qdx.core.default_config_dir()?,
+        }
+        let local = qdx.core.ProfileStore.with_path(std.path.join(dir, "connections.toml"))
+        for prof in local.list_profiles()? {
+            if prof.is_remote() {
+                continue
+            }
+            let uri = local.resolve_secret(prof.name.clone())?
+            mem.add_profile(qdx.core.AddProfileRequest { name: prof.name.clone(), driver: prof.driver, uri: uri, env: prof.env, readonly: .Some(prof.readonly), show_all_databases: prof.show_all_databases, tls_mode: .Some(prof.tls_mode), replace: true })?
+        }
+    }
+    for i in 0..cfg.connections.len() {
+        let name = cfg.connections[i].0.clone()
+        let conn = cfg.connections[i].1.clone()
+        qdx.core.validate_profile_name(name.clone())?
+        let raw_uri = connection_uri(name.clone(), conn.uri.clone(), conn.uri_env.clone())?
+        mem.add_profile(qdx.core.AddProfileRequest { name: name.clone(), driver: conn.driver, uri: raw_uri, env: conn.env, readonly: conn.readonly.clone(), show_all_databases: conn.show_all_databases, tls_mode: conn.tls_mode.clone(), replace: true })?
+    }
+    let exposed_count = count_exposed(mem.list_profiles()?, server_config.exposed_connections.clone())
+    PreparedServerRuntime {
+        store: mem,
+        server_config: server_config,
+        exposed_count: exposed_count,
+        static_key_count: static_key_count,
+    }
+}
+
+/// How many of `profiles` a server exposes: every local one the allow-list names.
+fn count_exposed(profiles: Vec<qdx.core.ConnectionProfile>, exposed: Vec<str>) -> u64 {
+    let count: u64 = 0
+    for profile in profiles {
+        if !profile.is_remote() && allows_connection(exposed.clone(), profile.name.clone()) {
+            count += 1
+        }
+    }
+    count
+}
+
+/// The URI of a connection of a server document: expanded from `uri`, or read from the
+/// environment variable `uri_env` names. Exactly one of the two has to be there.
+fn connection_uri(name: str, uri: Option<str>, uri_env: Option<str>) -> qdx.crypto.SecretString needs { std.sys.Env } fails { qdx.core.QdxError } {
+    let has_uri = uri is .Some(_)
+    let has_env = uri_env is .Some(_)
+    if has_uri && has_env {
+        fail .Config("connection '$name' cannot specify both uri and uri_env")
+    }
+    if !has_uri && !has_env {
+        fail .Config("connection '$name' must specify either uri or uri_env")
+    }
+    if uri is .Some(text) {
+        let expanded = expand_env_vars(text.clone())?
+        if expanded.trim().is_empty() {
+            fail .Config("connection '$name' has an empty uri")
+        }
+        return qdx.crypto.SecretString.new(expanded)
+    }
+    if uri_env is .Some(env_name) {
+        let wanted = env_name.trim()
+        let found = std.sys.Env.var(wanted.clone())
+        let value = match move found {
+            .None => fail .Config("environment variable '$wanted' for connection '$name' is not set"),
+            .Some(value) => value,
+        }
+        if value.trim().is_empty() {
+            fail .Config("environment variable '$wanted' for connection '$name' is empty")
+        }
+        return qdx.crypto.SecretString.new(value.trim())
+    }
+    fail .Config("connection '$name' must specify either uri or uri_env")
+}
+
+/// A clean, commented starter `qdx-server.yaml` for a DevOps deployment, with no secret in
+/// it: every credential comes from the environment.
+pub fn starter_server_yaml() -> str {
+    let port: u64 = qdx.core.DEFAULT_REMOTE_API_PORT.to_u64()
+    r#"version: 1
+
+server:
+  # Bind address (use 0.0.0.0:28431 with TLS or behind a TLS reverse proxy)
+  bind: "127.0.0.1:28431"
+  tls:
+    enabled: false
+    # cert_path: /etc/qdx/tls/cert.pem
+    # key_path: /etc/qdx/tls/key.pem
+    # sans: ["qdx.internal", "10.0.1.25"]
+  allow_insecure_http: false
+  allow_port_fallback: false
+  # Set true to also expose profiles saved in the local qdx config
+  include_local_profiles: false
+  # Set true to also accept keys created via `qdx api-keys create`
+  include_local_api_keys: false
+  # Empty exposes all configured connections; or list specific names
+  exposed_connections: []
+  default_max_rows: 10000
+  default_timeout_ms: 30000
+
+connections: {}
+  # prod-pg:
+  #   driver: postgres
+  #   uri_env: QDX_PROD_PG_URI
+  #   env: prod
+  #   readonly: true
+  #   show_all_databases: true
+  # staging-mongo:
+  #   driver: mongo
+  #   uri_env: QDX_STAGING_MONGO_URI
+  #   env: staging
+  #   readonly: false
+
+api_keys: []
+  # - id: analytics-ro
+  #   label: "Analytics Read-Only"
+  #   # Generate the hash with: printf '%s' "$KEY" | qdx api-keys hash
+  #   key_sha256: "<64-char-sha256-hex>"
+  #   connections: ["prod-pg"]
+  #   allow_write: false
+  #   max_rows: 5000
+  # - id: ops-rw
+  #   label: "Ops Engineer"
+  #   key_env: QDX_OPS_API_KEY
+  #   connections: ["*"]
+  #   allow_write: true
+"#.replace("28431", "$port")
+}
+
+/// One value of the server YAML, as a tree.
+priv enum YamlValue {
+    Str(str)
+    Int(i64)
+    Bool(bool)
+    Null
+    Seq(Vec<YamlValue>)
+    Map(Vec<(str, YamlValue)>)
+}
+
+priv struct YamlParser {
+    priv lines: Vec<str>
+    priv at: u64
+    priv leaves: u64
+}
+
+/// A scalar read from one line: its text, and where the line continues after it.
+priv struct YamlScalar {
+    priv text: str
+    priv end: u64
+}
+
+/// One item of a flow sequence: its value, and where the line continues after it.
+priv struct YamlItem {
+    priv value: YamlValue
+    priv end: u64
+}
+
+priv fn yaml_error(p: YamlParser, detail: str) -> qdx.core.QdxError {
+    .Config("line ${p.at + 1} of the server YAML: $detail")
+}
+
+priv fn yaml_count_leaf(mut p: YamlParser) fails { qdx.core.QdxError } {
+    p.leaves += 1
+    if p.leaves > MAX_YAML_LEAVES {
+        fail .Config("the server YAML holds more than $MAX_YAML_LEAVES values")
+    }
+}
+
+/// Reads the server YAML this package writes: block mappings and block sequences of plain,
+/// single-quoted or double-quoted scalars, with comments, a one-line flow list of scalars,
+/// and an empty `{}` where a mapping would be. A key defined twice, a tab in the
+/// indentation, an anchor, an alias, a tag, a block scalar, a flow mapping, a scalar over
+/// several lines, a second document and anything deeper or larger than its bound is refused,
+/// so a value is never silently read as another one.
+priv fn yaml_parse(text: str) -> YamlValue fails { qdx.core.QdxError } {
+    if text.len() > MAX_YAML_BYTES {
+        fail .Config("the server YAML is larger than $MAX_YAML_BYTES bytes")
+    }
+    let lines: Vec<str> = []
+    for line in text.lines() {
+        lines.push(line.trim_end())
+    }
+    let p = YamlParser { lines: lines, at: 0, leaves: 0 }
+    yaml_skip_blank(mut p)
+    // One document, which may open with an explicit marker.
+    if p.at < p.lines.len() && p.lines[p.at] == "---" {
+        p.at += 1
+        yaml_skip_blank(mut p)
+    }
+    if p.at >= p.lines.len() {
+        return .Null
+    }
+    let indent = yaml_indent(p, p.lines[p.at].clone())?
+    let root = yaml_node(mut p, indent, 0)?
+    yaml_skip_blank(mut p)
+    if p.at < p.lines.len() && p.lines[p.at] == "..." {
+        p.at += 1
+        yaml_skip_blank(mut p)
+    }
+    if p.at < p.lines.len() {
+        fail yaml_error(p, "only one document is allowed")
+    }
+    root
+}
+
+/// Past every line that is blank or holds nothing but a comment.
+priv fn yaml_skip_blank(mut p: YamlParser) {
+    while p.at < p.lines.len() && (p.lines[p.at].trim().is_empty() || p.lines[p.at].trim().starts_with("#")) {
+        p.at += 1
+    }
+}
+
+/// How many spaces `line` starts with; a tab in the indentation is refused.
+priv fn yaml_indent(p: YamlParser, line: str) -> u64 fails { qdx.core.QdxError } {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == ' ' {
+        n += 1
+    }
+    if n < line.len() && line.byte(n) == '\t' {
+        fail yaml_error(p, "indentation must be made of spaces, never tabs")
+    }
+    n
+}
+
+/// True when `line` is the start of a block sequence item.
+priv fn yaml_is_item(line: str) -> bool {
+    line == "-" || line.starts_with("- ")
+}
+
+/// The block whose keys or items sit at `indent`, starting on the current line.
+priv fn yaml_node(mut p: YamlParser, indent: u64, depth: u64) -> YamlValue fails { qdx.core.QdxError } {
+    if depth > MAX_YAML_DEPTH {
+        fail yaml_error(p, "the document is nested more than $MAX_YAML_DEPTH levels deep")
+    }
+    let line = p.lines[p.at].clone()
+    if yaml_is_item(line[indent..].clone()) {
+        return yaml_sequence(mut p, indent, depth)?
+    }
+    yaml_mapping(mut p, indent, depth)?
+}
+
+/// Reads the sequence whose items sit at `indent`. An item is a scalar or a flow list on the
+/// dash line, or a block on the lines below it; a mapping may start on the dash line, and
+/// its other keys then line up under its first.
+priv fn yaml_sequence(mut p: YamlParser, indent: u64, depth: u64) -> YamlValue fails { qdx.core.QdxError } {
+    let items: Vec<YamlValue> = []
+    loop {
+        yaml_skip_blank(mut p)
+        if p.at >= p.lines.len() {
+            break
+        }
+        let line = p.lines[p.at].clone()
+        let at = yaml_indent(p, line.clone())?
+        if at < indent {
+            break
+        }
+        if at > indent {
+            fail yaml_error(p, "unexpected indentation")
+        }
+        if !yaml_is_item(line[at..].clone()) {
+            break
+        }
+        // What follows the dash itself, wherever on the line it sits.
+        let after_dash = if line[at..] == "-" { "" } else { line[at + 1..].clone() }
+        let pad: u64 = 0
+        while pad < after_dash.len() && after_dash.byte(pad) == ' ' {
+            pad += 1
+        }
+        if pad >= after_dash.len() {
+            // Nothing is behind the dash: the item is the block on the lines below it.
+            p.at += 1
+            yaml_count_leaf(mut p)?
+            items.push(yaml_child(mut p, indent, depth)?)
+        } else {
+            // The item starts on the dash line, at the column its text begins at: past the
+            // dash and the spaces behind it. The line is rewritten to start there, so the item
+            // is read like any other node and what follows it has to line up under it.
+            let item_indent = at + 1 + pad
+            let rest = after_dash[pad..].clone()
+            p.lines[p.at] = "${spaces(item_indent)}$rest"
+            let item_line = p.lines[p.at].clone()
+            yaml_count_leaf(mut p)?
+            if yaml_key_end(item_line.clone(), item_indent) is .Some(_) {
+                items.push(yaml_mapping(mut p, item_indent, depth + 1)?)
+            } else {
+                let value = yaml_value(mut p, item_line.clone(), item_indent)?
+                p.at += 1
+                items.push(value)
+            }
+        }
+    }
+    .Seq(items)
+}
+
+/// `n` spaces.
+priv fn spaces(n: u64) -> str {
+    let out = ""
+    for _ in 0..n {
+        out.push(" ")
+    }
+    out
+}
+
+/// Reads the mapping whose keys sit at `indent`, refusing a key defined twice.
+priv fn yaml_mapping(mut p: YamlParser, indent: u64, depth: u64) -> YamlValue fails { qdx.core.QdxError } {
+    let entries: Vec<(str, YamlValue)> = []
+    loop {
+        yaml_skip_blank(mut p)
+        if p.at >= p.lines.len() {
+            break
+        }
+        let line = p.lines[p.at].clone()
+        let at = yaml_indent(p, line.clone())?
+        // Less indented is the mapping above; more indented is a value without a key.
+        if at < indent {
+            break
+        }
+        if at > indent {
+            fail yaml_error(p, "unexpected indentation")
+        }
+        if yaml_is_item(line[at..].clone()) {
+            fail yaml_error(p, "a sequence item is not allowed where a key is expected")
+        }
+        if line == "---" || line == "..." {
+            fail yaml_error(p, "only one document is allowed")
+        }
+        if depth >= MAX_YAML_DEPTH {
+            fail yaml_error(p, "the document is nested more than $MAX_YAML_DEPTH levels deep")
+        }
+        let split = yaml_split_key(p, line.clone(), indent)?
+        let key = split.0.clone()
+        for pair in entries {
+            if pair.0 == key {
+                fail yaml_error(p, "'$key' is defined twice")
+            }
+        }
+        yaml_count_leaf(mut p)?
+        // The value starts at the first character after the `:` and the spaces behind it.
+        let vs = yaml_skip_spaces(line.clone(), split.1)
+        if vs >= line.len() || line.byte(vs) == '#' {
+            // Nothing on this line: a block follows, or the key holds nothing.
+            p.at += 1
+            entries.push((key, yaml_child(mut p, indent, depth)?))
+        } else {
+            // Read while the parser still names this line, so a refusal names it too.
+            let value = yaml_value(mut p, line.clone(), vs)?
+            p.at += 1
+            entries.push((key, value))
+        }
+    }
+    .Map(entries)
+}
+
+/// The block under a key whose line ended with `:`: a mapping or a sequence at a deeper
+/// indent, or nothing.
+priv fn yaml_child(mut p: YamlParser, parent_indent: u64, depth: u64) -> YamlValue fails { qdx.core.QdxError } {
+    yaml_skip_blank(mut p)
+    if p.at >= p.lines.len() {
+        return .Null
+    }
+    let child_indent = yaml_indent(p, p.lines[p.at].clone())?
+    if child_indent > parent_indent {
+        return yaml_node(mut p, child_indent, depth + 1)?
+    }
+    .Null
+}
+
+/// Splits the line `line`, whose key starts at `from`, into its key and where its value
+/// starts: right after the `:` that follows the key.
+priv fn yaml_split_key(p: YamlParser, line: str, from: u64) -> (str, u64) fails { qdx.core.QdxError } {
+    let first = line.byte(from)
+    let end = yaml_key_end(line.clone(), from)
+    if first == '\'' || first == '"' {
+        let found = yaml_scan_quoted(line.clone(), from)
+        let quoted = match move found {
+            .None => fail yaml_error(p, "a quoted key is not closed"),
+            .Some(scalar) => scalar,
+        }
+        if end is .Some(colon) {
+            return (quoted.text, colon + 1)
+        }
+        fail yaml_error(p, "expected ':' after a quoted key")
+    }
+    match move end {
+        .None => fail yaml_error(p, "expected 'key: value'"),
+        .Some(colon) => {
+            let key = line[from..colon].trim_end()
+            if key.is_empty() {
+                fail yaml_error(p, "a key must not be empty")
+            }
+            (key, colon + 1)
+        },
+    }
+}
+
+/// Where the `:` that ends the key starting at `from` of `line` is, when the line is a
+/// `key: value` line: a quoted key has to be closed first, and a plain key ends at a `:` that
+/// is followed by a space or by the end of the line. `.None` when the line names no key.
+priv fn yaml_key_end(line: str, from: u64) -> Option<u64> {
+    if from >= line.len() {
+        return .None
+    }
+    let first = line.byte(from)
+    if first == '\'' || first == '"' {
+        let found = yaml_scan_quoted(line.clone(), from)
+        if found is .Some(scalar) {
+            if scalar.end < line.len() && line.byte(scalar.end) == ':' {
+                return .Some(scalar.end)
+            }
+        }
+        return .None
+    }
+    let i = from
+    loop {
+        if i >= line.len() {
+            return .None
+        }
+        let at_end = i + 1 == line.len()
+        if line.byte(i) == ':' && (at_end || line.byte(i + 1) == ' ' || line.byte(i + 1) == '\t') {
+            return .Some(i)
+        }
+        i += 1
+    }
+}
+
+/// The first character of `line` at or after `from` that is not a space.
+priv fn yaml_skip_spaces(line: str, from: u64) -> u64 {
+    let at = from
+    while at < line.len() && line.byte(at) == ' ' {
+        at += 1
+    }
+    at
+}
+
+/// Where a trailing comment starts on `line` at or after `from`: at a `#` that follows
+/// whitespace, since anywhere else a `#` is part of the value.
+priv fn yaml_comment_start(line: str, from: u64) -> u64 {
+    let i = from
+    while i < line.len() {
+        if line.byte(i) == '#' && i > 0 && (line.byte(i - 1) == ' ' || line.byte(i - 1) == '\t') {
+            return i
+        }
+        i += 1
+    }
+    line.len()
+}
+
+/// The scalar or flow list that starts at `at` of `line`, which has nothing else behind it
+/// but spaces and a comment.
+priv fn yaml_value(mut p: YamlParser, line: str, at: u64) -> YamlValue fails { qdx.core.QdxError } {
+    let b = line.byte(at)
+    if b == '[' {
+        return yaml_flow_seq(mut p, line, at)?
+    }
+    if b == '\'' || b == '"' {
+        let quoted = yaml_quoted(p, line.clone(), at)?
+        let rest = line[quoted.end..].trim_start()
+        if !rest.is_empty() && !rest.starts_with("#") {
+            fail yaml_error(p, "unexpected text after the value")
+        }
+        yaml_count_leaf(mut p)?
+        return .Str(quoted.text)
+    }
+    let text = line[at..yaml_comment_start(line.clone(), at)].trim_end()
+    // An empty mapping, `{}`, holds nothing.
+    if text == "{}" || text == "{ }" {
+        return .Null
+    }
+    let alone = at + 1 == line.len() || line.byte(at + 1) == ' '
+    let indicator = b == '[' || b == ']' || b == '{' || b == '}' || b == ',' || b == '&' || b == '*' || b == '!' || b == '|' || b == '>' || b == '%' || b == '@' || b == '`'
+    if indicator || ((b == '-' || b == '?' || b == ':') && alone) {
+        fail yaml_error(p, "flow mappings, anchors, aliases, tags and block scalars are not supported here")
+    }
+    if text.contains("\t") {
+        fail yaml_error(p, "a tab is only allowed inside a quoted value")
+    }
+    if text.contains(": ") {
+        fail yaml_error(p, "a plain value cannot contain ': '; quote it")
+    }
+    yaml_count_leaf(mut p)?
+    yaml_resolve(text)
+}
+
+/// The one-line flow list that starts at the `at` of `line` that holds its `[`. Every item is
+/// a quoted or plain scalar; the list is closed on the same line.
+priv fn yaml_flow_seq(mut p: YamlParser, line: str, at: u64) -> YamlValue fails { qdx.core.QdxError } {
+    let items: Vec<YamlValue> = []
+    let i: u64 = at + 1
+    let closed = false
+    while i < line.len() && !closed {
+        i = yaml_skip_spaces(line.clone(), i)
+        if i < line.len() && line.byte(i) == ']' {
+            closed = true
+        } else if i < line.len() {
+            let item = yaml_flow_item(mut p, line.clone(), i)?
+            i = item.end
+            items.push(item.value)
+            i = yaml_skip_spaces(line.clone(), i)
+            if i < line.len() && line.byte(i) == ',' {
+                i += 1
+            }
+        }
+    }
+    if !closed {
+        fail yaml_error(p, "a flow list is not closed on its line")
+    }
+    let after = line[i + 1..].trim_start()
+    if !after.is_empty() && !after.starts_with("#") {
+        fail yaml_error(p, "unexpected text after the value")
+    }
+    .Seq(items)
+}
+
+/// One item of a flow list, starting at `at` of `line`.
+priv fn yaml_flow_item(mut p: YamlParser, line: str, at: u64) -> YamlItem fails { qdx.core.QdxError } {
+    yaml_count_leaf(mut p)?
+    let b = line.byte(at)
+    if b == '\'' || b == '"' {
+        let quoted = yaml_quoted(p, line.clone(), at)?
+        let end = yaml_skip_spaces(line.clone(), quoted.end)
+        return YamlItem { value: .Str(quoted.text), end: end }
+    }
+    let i = at
+    while i < line.len() && line.byte(i) != ',' && line.byte(i) != ']' {
+        i += 1
+    }
+    if i >= line.len() {
+        fail yaml_error(p, "a flow list is not closed on its line")
+    }
+    let text = line[at..i].trim_end()
+    if text.is_empty() {
+        fail yaml_error(p, "an item of a flow list must not be empty")
+    }
+    if text.contains("[") || text.contains("]") || text.contains("{") || text.contains("}") || text.contains("\"") || text.contains("'") || text.contains("\t") {
+        fail yaml_error(p, "a plain item of a flow list cannot hold brackets, braces, quotes or a tab")
+    }
+    if text.contains(": ") {
+        fail yaml_error(p, "a plain value cannot contain ': '; quote it")
+    }
+    YamlItem { value: yaml_resolve(text), end: i }
+}
+
+/// The quoted scalar that starts at `at` of `line`, which has to be closed on the same line.
+priv fn yaml_quoted(p: YamlParser, line: str, at: u64) -> YamlScalar fails { qdx.core.QdxError } {
+    let found = yaml_scan_quoted(line, at)
+    match move found {
+        .None => fail yaml_error(p, "a quoted value is not closed, or holds an escape YAML does not define"),
+        .Some(scalar) => scalar,
+    }
+}
+
+/// The quoted scalar that starts at `at` of `line`, or `.None` when it is not closed on the
+/// line or holds an escape YAML does not define.
+priv fn yaml_scan_quoted(line: str, at: u64) -> Option<YamlScalar> {
+    if at >= line.len() {
+        return .None
+    }
+    if line.byte(at) == '\'' {
+        return yaml_scan_single_quoted(line, at)
+    }
+    yaml_scan_double_quoted(line, at)
+}
+
+/// A `'...'` scalar, in which a single quote is written twice.
+priv fn yaml_scan_single_quoted(line: str, at: u64) -> Option<YamlScalar> {
+    let out = ""
+    let i = at + 1
+    loop {
+        if i >= line.len() {
+            return .None
+        }
+        if line.byte(i) == '\'' {
+            if i + 1 < line.len() && line.byte(i + 1) == '\'' {
+                out.push("'")
+                i += 2
+                continue
+            }
+            return .Some(YamlScalar { text: out, end: i + 1 })
+        }
+        out.push(line[i..i + char_step_at(line.clone(), i)])
+        i += char_step_at(line.clone(), i)
+    }
+}
+
+/// A `"..."` scalar with the escapes YAML defines for it (`\xXX`, `\uXXXX`, `\n`, ...).
+priv fn yaml_scan_double_quoted(line: str, at: u64) -> Option<YamlScalar> {
+    let out: Vec<u8> = []
+    let i = at + 1
+    loop {
+        if i >= line.len() {
+            return .None
+        }
+        let b = line.byte(i)
+        if b == '"' {
+            let text: Option<str> = try { Option.Some(std.text.from_utf8(out)?) } catch { std.Malformed { .. } => Option.None }
+            match move text {
+                .None => return .None,
+                .Some(text) => return .Some(YamlScalar { text: text, end: i + 1 }),
+            }
+        }
+        if b == '\\' {
+            i += 1
+            if i >= line.len() {
+                return .None
+            }
+            let stepped = yaml_escape(line.clone(), i, out)
+            match move stepped {
+                .None => return .None,
+                .Some(pair) => {
+                    out = pair.0
+                    i = pair.1
+                },
+            }
+            continue
+        }
+        out.push(b)
+        i += 1
+    }
+}
+
+/// Reads the escape whose character is at `i` of `line` into `out`, and returns where the
+/// line continues. `.None` for an escape YAML does not define.
+priv fn yaml_escape(line: str, i: u64, move out: Vec<u8>) -> Option<(Vec<u8>, u64)> {
+    let buf = out
+    let e = line.byte(i)
+    let simple: Option<u8> = if e == 'n' { .Some(0x0a) } else if e == 't' { .Some(0x09) } else if e == 'r' { .Some(0x0d) } else if e == '0' { .Some(0x00) } else if e == 'a' { .Some(0x07) } else if e == 'b' { .Some(0x08) } else if e == 'e' { .Some(0x1b) } else if e == 'f' { .Some(0x0c) } else if e == 'v' { .Some(0x0b) } else if e == ' ' { .Some(0x20) } else { .None }
+    if simple is .Some(byte) {
+        buf.push(byte)
+        return .Some((buf, i + 1))
+    }
+    if e == '"' || e == '/' || e == '\\' {
+        buf.push(e)
+        return .Some((buf, i + 1))
+    }
+    if e == '_' || e == 'N' || e == 'L' || e == 'P' {
+        // The escapes YAML has for the characters YAML treats as line breaks or spaces.
+        let scalar: u32 = if e == '_' { 0xa0 } else if e == 'N' { 0x85 } else if e == 'L' { 0x2028 } else { 0x2029 }
+        let _ = std.Vec.push_scalar(mut buf, scalar)
+        return .Some((buf, i + 1))
+    }
+    let width: u64 = if e == 'x' { 2 } else if e == 'u' { 4 } else if e == 'U' { 8 } else { 0 }
+    if width == 0 {
+        return .None
+    }
+    if i + width >= line.len() {
+        return .None
+    }
+    let digits = line[i + 1..i + 1 + width].clone()
+    let value: u32 = 0
+    for k in 0..width {
+        let digit = std.enc.hex_nibble(digits.byte(k))
+        if digit is .None {
+            return .None
+        }
+        if digit is .Some(d) {
+            value = value * 16 + d.to_u32()
+        }
+    }
+    if value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) {
+        return .None
+    }
+    // `\xXX` is the code point U+00XX, as `\uXXXX` is its own.
+    let _ = std.Vec.push_scalar(mut buf, value)
+    .Some((buf, i + 1 + width))
+}
+
+/// How many bytes the character at `at` of `text` takes.
+priv fn char_step_at(text: str, at: u64) -> u64 {
+    if at >= text.len() || text.byte(at) < 0x80 {
+        return 1
+    }
+    std.text.decode_char(text, at).len
+}
+
+/// What an unquoted scalar means: `null` and its spellings, the booleans of YAML, a whole
+/// decimal number, or a string.
+priv fn yaml_resolve(text: str) -> YamlValue {
+    if text == "~" || text == "null" || text == "Null" || text == "NULL" {
+        return .Null
+    }
+    if text == "true" || text == "True" || text == "TRUE" {
+        return .Bool(true)
+    }
+    if text == "false" || text == "False" || text == "FALSE" {
+        return .Bool(false)
+    }
+    let int: Option<i64> = try { std.num.parse_i64(text.replace("_", ""))? }
+    match move int {
+        .Some(n) => .Int(n),
+        .None => .Str(text.clone()),
+    }
+}
+
+/// The entries of the mapping `v`, or nothing when `v` is empty; a refusal when it is
+/// anything else.
+priv fn yaml_entries(move v: YamlValue, what: str) -> Vec<(str, YamlValue)> fails { qdx.core.QdxError } {
+    match move v {
+        .Map(entries) => entries,
+        .Null => [],
+        _ => fail .Config("'$what' must be a mapping"),
+    }
+}
+
+/// The value filed under `key` of a mapping.
+priv fn yaml_get(entries: Vec<(str, YamlValue)>, key: str) -> Option<YamlValue> {
+    for pair in entries {
+        if pair.0 == key {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// The entries under `key` of a mapping; nothing when the key is absent or holds nothing.
+priv fn yaml_child_entries(entries: Vec<(str, YamlValue)>, key: str, what: str) -> Vec<(str, YamlValue)> fails { qdx.core.QdxError } {
+    let child = yaml_get(entries, key.clone()).unwrap_or(.Null)
+    yaml_entries(move child, what)?
+}
+
+/// Refuses a key this server does not read, so a misspelt setting never passes for one.
+priv fn yaml_refuse_unknown(entries: Vec<(str, YamlValue)>, allowed: [str], what: str) fails { qdx.core.QdxError } {
+    for pair in entries {
+        let known = str_list_contains(allowed, pair.0.clone())
+        if !known {
+            fail .Config("'$what.${pair.0}' is not a setting this server reads; remove it or fix its name")
+        }
+    }
+}
+
+fn str_list_contains(list: [str], wanted: str) -> bool {
+    for item in list {
+        if item == wanted {
+            return true
+        }
+    }
+    false
+}
+
+priv fn yaml_str(entries: Vec<(str, YamlValue)>, key: str, default: str) -> str fails { qdx.core.QdxError } {
+    let found = yaml_get(entries, key.clone())
+    match move found {
+        .None => default,
+        .Some(.Str(text)) => text,
+        .Some(_) => fail .Config("'$key' must be a string"),
+    }
+}
+
+priv fn yaml_opt_str(entries: Vec<(str, YamlValue)>, key: str) -> Option<str> fails { qdx.core.QdxError } {
+    let found = yaml_get(entries, key.clone())
+    match move found {
+        .None => .None,
+        .Some(.Null) => .None,
+        .Some(.Str(text)) => .Some(text),
+        .Some(_) => fail .Config("'$key' must be a string"),
+    }
+}
+
+priv fn yaml_bool(entries: Vec<(str, YamlValue)>, key: str, default: bool) -> bool fails { qdx.core.QdxError } {
+    let found = yaml_get(entries, key.clone())
+    match move found {
+        .None => default,
+        .Some(.Bool(on)) => on,
+        .Some(_) => fail .Config("'$key' must be true or false"),
+    }
+}
+
+priv fn yaml_opt_bool(entries: Vec<(str, YamlValue)>, key: str) -> Option<bool> fails { qdx.core.QdxError } {
+    let found = yaml_get(entries, key.clone())
+    match move found {
+        .None => .None,
+        .Some(.Null) => .None,
+        .Some(.Bool(on)) => .Some(on),
+        .Some(_) => fail .Config("'$key' must be true or false"),
+    }
+}
+
+/// The whole number of 0 or more at `key`, or `default` when it is not there.
+priv fn yaml_count(entries: Vec<(str, YamlValue)>, key: str, default: u64) -> u64 fails { qdx.core.QdxError } {
+    let found = yaml_get(entries, key.clone())
+    match move found {
+        .None => default,
+        .Some(.Int(n)) => if n < 0 { fail .Config("'$key' must not be negative") } else { n.to_u64() },
+        .Some(_) => fail .Config("'$key' must be an integer"),
+    }
+}
+
+/// The list of strings at `key`; nothing when it is not there or is empty.
+priv fn yaml_str_list(entries: Vec<(str, YamlValue)>, key: str) -> Vec<str> fails { qdx.core.QdxError } {
+    let found = yaml_get(entries, key.clone())
+    let value = match move found {
+        .None => return [],
+        .Some(value) => value,
+    }
+    match move value {
+        .Null => [],
+        .Seq(items) => {
+            let out: Vec<str> = []
+            for i in 0..items.len() {
+                match items[i] {
+                    .Str(text) => out.push(text.clone()),
+                    _ => fail .Config("every item of '$key' must be a string"),
+                }
+            }
+            out
+        },
+        _ => fail .Config("'$key' must be a list"),
+    }
+}
+
+/// The server document `root` holds.
+priv fn parse_server_document(move root: YamlValue) -> ServerYamlConfig fails { qdx.core.QdxError } {
+    let top = yaml_entries(move root, "the document")?
+    yaml_refuse_unknown(top.clone(), ["version", "server", "connections", "api_keys"], "the document")?
+    let version = yaml_count(top.clone(), "version", SERVER_YAML_VERSION)?
+    if version != SERVER_YAML_VERSION {
+        fail .Config("unsupported server YAML version $version (expected $SERVER_YAML_VERSION)")
+    }
+    let server = yaml_child_entries(top.clone(), "server", "server")?
+    let api_keys = yaml_get(top.clone(), "api_keys")
+    ServerYamlConfig {
+        version: version,
+        server: parse_server_section(server)?,
+        connections: parse_connections(yaml_child_entries(top.clone(), "connections", "connections")?)?,
+        api_keys: parse_api_keys(move api_keys)?,
+    }
+}
+
+priv fn parse_server_section(entries: Vec<(str, YamlValue)>) -> ServerSection fails { qdx.core.QdxError } {
+    yaml_refuse_unknown(entries.clone(), ["bind", "tls", "allow_insecure_http", "allow_port_fallback", "include_local_profiles", "include_local_api_keys", "exposed_connections", "default_max_rows", "default_timeout_ms"], "server")?
+    let tls_entries = yaml_child_entries(entries.clone(), "tls", "server.tls")?
+    yaml_refuse_unknown(tls_entries.clone(), ["enabled", "cert_path", "key_path", "sans"], "server.tls")?
+    let bind = yaml_str(entries.clone(), "bind", default_bind())?
+    ServerSection {
+        bind: bind,
+        tls: ServerTlsYaml {
+            enabled: yaml_bool(tls_entries.clone(), "enabled", false)?,
+            cert_path: yaml_opt_str(tls_entries.clone(), "cert_path")?,
+            key_path: yaml_opt_str(tls_entries.clone(), "key_path")?,
+            sans: yaml_str_list(tls_entries.clone(), "sans")?,
+        },
+        allow_insecure_http: yaml_bool(entries.clone(), "allow_insecure_http", false)?,
+        allow_port_fallback: yaml_bool(entries.clone(), "allow_port_fallback", false)?,
+        include_local_profiles: yaml_bool(entries.clone(), "include_local_profiles", false)?,
+        include_local_api_keys: yaml_bool(entries.clone(), "include_local_api_keys", false)?,
+        exposed_connections: yaml_str_list(entries.clone(), "exposed_connections")?,
+        default_max_rows: yaml_count(entries.clone(), "default_max_rows", DEFAULT_SERVER_MAX_ROWS)?,
+        default_timeout_ms: yaml_count(entries.clone(), "default_timeout_ms", DEFAULT_SERVER_TIMEOUT_MS)?,
+    }
+}
+
+/// The address a server binds unless its file says otherwise.
+fn default_bind() -> str {
+    let port: u64 = qdx.core.DEFAULT_REMOTE_API_PORT.to_u64()
+    "127.0.0.1:$port"
+}
+
+priv fn parse_connections(entries: Vec<(str, YamlValue)>) -> Vec<(str, InlineConnectionYaml)> fails { qdx.core.QdxError } {
+    let out: Vec<(str, InlineConnectionYaml)> = []
+    for i in 0..entries.len() {
+        let name = entries[i].0.clone()
+        let fields = yaml_entries(entries[i].1.clone(), "connections.$name")?
+        yaml_refuse_unknown(fields.clone(), ["driver", "uri", "uri_env", "env", "readonly", "show_all_databases", "tls_mode"], "connections.$name")?
+        let driver_text = yaml_str(fields.clone(), "driver", "")?
+        if driver_text.is_empty() {
+            fail .Config("'connections.$name.driver' is missing")
+        }
+        let env = qdx.core.EnvironmentTag.parse(yaml_str(fields.clone(), "env", "local")?)?
+        let tls_label = yaml_opt_str(fields.clone(), "tls_mode")?
+        let tls_mode: Option<qdx.core.TlsMode> = if tls_label is .Some(label) { .Some(qdx.core.TlsMode.parse(label.clone())?) } else { .None }
+        out.push((name.clone(), InlineConnectionYaml {
+            driver: parse_driver_label(driver_text.clone())?,
+            uri: yaml_opt_str(fields.clone(), "uri")?,
+            uri_env: yaml_opt_str(fields.clone(), "uri_env")?,
+            env: env,
+            readonly: yaml_opt_bool(fields.clone(), "readonly")?,
+            show_all_databases: yaml_bool(fields.clone(), "show_all_databases", false)?,
+            tls_mode: tls_mode,
+        }))
+    }
+    out
+}
+
+priv fn parse_api_keys(move found: Option<YamlValue>) -> Vec<DeclarativeApiKeyYaml> fails { qdx.core.QdxError } {
+    let value = match move found {
+        .None => return [],
+        .Some(value) => value,
+    }
+    let items = match move value {
+        .Null => return [],
+        .Seq(items) => items,
+        _ => fail .Config("'api_keys' must be a list of keys"),
+    }
+    let out: Vec<DeclarativeApiKeyYaml> = []
+    for i in 0..items.len() {
+        let fields = yaml_entries(items[i].clone(), "an entry of 'api_keys'")?
+        yaml_refuse_unknown(fields.clone(), ["id", "label", "key_sha256", "key_env", "key", "connections", "allow_write", "max_rows", "timeout_ms", "expires_at", "enabled"], "an api_keys entry")?
+        let id_text = yaml_str(fields.clone(), "id", "")?
+        if id_text.is_empty() {
+            fail .Config("an api_keys entry needs an 'id'")
+        }
+        let label = yaml_opt_str(fields.clone(), "label")?
+        let label_text: Option<str> = if label is .Some(text) {
+            if text.trim().is_empty() {
+                .None
+            } else {
+                .Some(text.trim())
+            }
+        } else {
+            .None
+        }
+        out.push(DeclarativeApiKeyYaml {
+            id: id_text,
+            label: label_text,
+            key_sha256: yaml_opt_str(fields.clone(), "key_sha256")?,
+            key_env: yaml_opt_str(fields.clone(), "key_env")?,
+            key: yaml_opt_str(fields.clone(), "key")?,
+            connections: yaml_str_list(fields.clone(), "connections")?,
+            allow_write: yaml_bool(fields.clone(), "allow_write", false)?,
+            max_rows: opt_at_least(yaml_opt_count(fields.clone(), "max_rows")?, 1),
+            timeout_ms: opt_at_least(yaml_opt_count(fields.clone(), "timeout_ms")?, 100),
+            expires_at: yaml_opt_str(fields.clone(), "expires_at")?,
+            enabled: yaml_bool(fields.clone(), "enabled", true)?,
+        })
+    }
+    out
+}
+
+/// The whole number of 0 or more at `key`, when it is there.
+fn yaml_opt_count(entries: Vec<(str, YamlValue)>, key: str) -> Option<u64> fails { qdx.core.QdxError } {
+    let found = yaml_get(entries, key.clone())
+    match move found {
+        .None => .None,
+        .Some(.Null) => .None,
+        .Some(.Int(n)) => if n < 0 { fail .Config("'$key' must not be negative") } else { .Some(n.to_u64()) },
+        .Some(_) => fail .Config("'$key' must be an integer"),
+    }
+}
+
+/// A limit never lower than `least`; `.None` stays `.None`.
+fn opt_at_least(move limit: Option<u64>, least: u64) -> Option<u64> {
+    match move limit {
+        .None => .None,
+        .Some(n) => .Some(std.num.max(n, least)),
+    }
+}

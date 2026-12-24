@@ -1,0 +1,1515 @@
+/// Tests for the remote API: its wire format, its configuration, its certificate, the order of
+/// its checks, and the client that reaches it.
+///
+/// The stub driver is a layer over a plain struct, the way a driver package's layer is over
+/// the connection its `connect` opened. A request is answered the way a root answers it: what
+/// needs no driver at once, and a job that waits for one under the stub. The providers are
+/// wired as a program root does.
+namespace qdx.remote
+
+/// A raw API key the tests authenticate with.
+priv const GOOD: str = "qdx_ak_good_secret"
+
+priv struct StubConn {
+    version: str
+    kind: qdx.core.DriverKind
+}
+
+priv fn id_column() -> qdx.core.ColumnMeta {
+    qdx.core.ColumnMeta { name: "id", data_type: "int8", nullable: false, is_primary_key: true }
+}
+
+priv fn text_column(name: str) -> qdx.core.ColumnMeta {
+    qdx.core.ColumnMeta { name: name.clone(), data_type: "text", nullable: true, is_primary_key: false }
+}
+
+/// Cells of every kind `qdx.core` has, in the order `KITCHEN_TYPES` names, so the wire format
+/// is asked to carry each one.
+priv fn kitchen_cells(i: u64) -> Vec<qdx.core.DataValue> {
+    let bytes: Vec<u8> = [0x00, 0xff, 0x10]
+    let nested = std.json.object()
+    nested.push("k", .Bool { value: true })
+    let cells: Vec<qdx.core.DataValue> = [.Int(i.to_i64()), .Null, .Bool(true), .Float(1.5), .Decimal("12.345"), .String("text"), .Bytes(bytes), .Timestamp("2020-01-01T00:00:00Z"), .Uuid("6ec0bd7f-11c0-43da-975e-2a8ad9ebae0b"), .ObjectId("507f1f77bcf86cd799439011"), .Json(nested.finish())]
+    cells
+}
+
+priv const KITCHEN_TYPES: [str; 11] = ["int", "null", "bool", "float", "decimal", "string", "bytes", "timestamp", "uuid", "objectId", "json"]
+
+priv fn empty_tabular() -> qdx.core.TabularResult {
+    qdx.core.TabularResult {}
+}
+
+/// A driver that answers from its connection and reaches no server.
+layer qdx.core.DatabaseDriver.RemoteStub(conn: StubConn): qdx.core.DatabaseDriver {
+    fn kind() -> qdx.core.DriverKind {
+        conn.kind
+    }
+
+    fn capabilities() -> qdx.core.DriverCapabilities {
+        qdx.core.DriverCapabilities.all()
+    }
+
+    fn health_check() -> qdx.core.ConnectionHealth fails { qdx.core.QdxError } {
+        qdx.core.ConnectionHealth { driver_version: conn.version.clone(), latency_ms: 1 }
+    }
+
+    fn list_databases() -> Vec<str> fails { qdx.core.QdxError } {
+        ["public"]
+    }
+
+    fn introspect_schema() -> qdx.core.SchemaTree fails { qdx.core.QdxError } {
+        qdx.core.SchemaTree {
+            namespaces: [
+                qdx.core.NamespaceNode {
+                    name: "public",
+                    kind: .Schema,
+                    containers: [qdx.core.ContainerNode { name: "users", kind: .Table, estimated_rows: .Some(42) }],
+                },
+            ],
+        }
+    }
+
+    fn describe_object(r#namespace: str, name: str) -> qdx.core.ObjectSchema fails { qdx.core.QdxError } {
+        qdx.core.ObjectSchema {
+            r#namespace: r#namespace.clone(),
+            name: name.clone(),
+            kind: .Table,
+            fields: [qdx.core.FieldInfo { name: "id", data_type: "bigint", nullable: false }],
+            primary_key: ["id"],
+            estimated_rows: .Some(42),
+        }
+    }
+
+    fn object_stats(r#namespace: str, name: str) -> qdx.core.ObjectStats fails { qdx.core.QdxError } {
+        qdx.core.ObjectStats { r#namespace: r#namespace.clone(), name: name.clone(), estimated_rows: .Some(42), total_size_bytes: .Some(12288) }
+    }
+
+    fn count_rows(_namespace: str, _name: str, _filter: Option<str>, _policy: qdx.core.ExecutionPolicy) -> u64 fails { qdx.core.QdxError } {
+        42
+    }
+
+    fn suggest_joins(_namespace: Option<str>, _object: Option<str>) -> Vec<qdx.core.JoinSuggestion> fails { qdx.core.QdxError } {
+        []
+    }
+
+    fn execute_query(query: str, policy: qdx.core.ExecutionPolicy) -> Vec<qdx.core.QueryResult> fails { qdx.core.QdxError } {
+        if query.trim().starts_with("{") {
+            let _ = qdx.core.parse_and_validate_mongo_command(query, policy)?
+        } else {
+            let _ = qdx.core.validate_sql_statements(query, policy)?
+        }
+        let rows: Vec<Vec<qdx.core.DataValue>> = []
+        let count = std.num.min(policy.max_rows, 1500)
+        for i in 0..count {
+            rows.push(kitchen_cells(i))
+        }
+        [
+            qdx.core.QueryResult {
+                elapsed_ms: 2,
+                warnings: ["a notice"],
+                result: .Tabular(qdx.core.TabularResult { columns: [id_column(), text_column("query")], rows: rows, total_rows: .Some(1500), truncated: count < 1500 }),
+            },
+        ]
+    }
+
+    fn browse_object(request: qdx.core.BrowseRequest, policy: qdx.core.ExecutionPolicy) -> qdx.core.QueryResult fails { qdx.core.QdxError } {
+        let rows: Vec<Vec<qdx.core.DataValue>> = []
+        let count = std.num.min(request.limit, policy.max_rows)
+        for i in 0..count {
+            let row: Vec<qdx.core.DataValue> = [.Int(i.to_i64()), .String(request.r#namespace.clone()), .String(request.container.clone())]
+            rows.push(row)
+        }
+        qdx.core.QueryResult { elapsed_ms: 1, result: .Tabular(qdx.core.TabularResult { columns: [id_column(), text_column("namespace"), text_column("container")], rows: rows }) }
+    }
+
+    fn explain_query(query: str, analyze: bool, policy: qdx.core.ExecutionPolicy) -> qdx.core.ExplainPlan fails { qdx.core.QdxError } {
+        let _ = qdx.core.validate_sql_statements("SELECT 1", policy)?
+        qdx.core.ExplainPlan {
+            root: qdx.core.ExplainNode {
+                operation: "analyze=$analyze",
+                relation: .Some(query.clone()),
+                total_cost: .Some(10.0),
+                children: [qdx.core.ExplainNode { operation: "Seq Scan", relation: .Some("users") }],
+            },
+            total_cost: .Some(10.0),
+            raw_json: .Null,
+        }
+    }
+
+    fn apply_staged_edits(_edits: [qdx.core.StagedEdit], _policy: qdx.core.ExecutionPolicy) -> qdx.core.MutationResult fails { qdx.core.QdxError } {
+        fail .PolicyBlocked("the stub applies nothing")
+    }
+}
+
+/// The profiles the tests use: a writable PostgreSQL one, one that may browse every database,
+/// a MongoDB one bound to `shop`, and a production one, each with a secret in its URI.
+priv fn add_profiles(mut store: qdx.core.ProfileStore) needs { qdx.core.SecretStore, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { qdx.core.QdxError } {
+    store.add_profile(qdx.core.AddProfileRequest { name: "app-pg", driver: .Postgres, uri: qdx.crypto.SecretString.new("postgres://dev:secret_token_99@localhost:5432/app"), env: .Local, readonly: .Some(false) })?
+    store.add_profile(qdx.core.AddProfileRequest { name: "wide-pg", driver: .Postgres, uri: qdx.crypto.SecretString.new("postgres://dev:secret_token_99@localhost:5432/app"), env: .Local, readonly: .Some(false), show_all_databases: true })?
+    let _ = store.add_profile(qdx.core.AddProfileRequest { name: "shop-mongo", driver: .Mongo, uri: qdx.crypto.SecretString.new("mongodb://dev:mongo_pw@localhost:27017/shop"), env: .Local })?
+    let _ = store.add_profile(qdx.core.AddProfileRequest { name: "prod-pg", driver: .Postgres, uri: qdx.crypto.SecretString.new("postgres://ro:prod_pw@prod.internal:5432/app"), env: .Prod })?
+}
+
+/// An in-memory store holding the profiles the tests use.
+priv fn profiled_store() -> qdx.core.ProfileStore needs { qdx.core.SecretStore, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { qdx.core.QdxError } {
+    let store = qdx.core.ProfileStore.in_memory()
+    add_profiles(mut store)?
+    store
+}
+
+/// A key whose digest is that of `raw`.
+priv fn test_key(id: str, connections: Vec<str>, raw: str, allow_write: bool) -> qdx.core.ApiKeyRecord needs { qdx.crypto.Openssl, std.sys.Clock } fails { qdx.core.QdxError } {
+    qdx.core.ApiKeyRecord {
+        id: id.clone(),
+        label: id.clone(),
+        key_prefix: qdx.core.api_key_preview_prefix(raw.clone()),
+        key_sha256: qdx.core.hash_api_key(raw.clone()),
+        connections: connections.clone(),
+        allow_write: allow_write,
+        enabled: true,
+        created_at: qdx.core.now_rfc3339(),
+    }
+}
+
+/// A server configuration on an ephemeral loopback port with `keys` and an allow-list of `exposed`.
+priv fn server_config(keys: Vec<qdx.core.ApiKeyRecord>, exposed: Vec<str>) -> RemoteServerConfig {
+    let config = RemoteServerConfig.default()
+    config.bind = std.sys.SocketAddr.localhost(0)
+    config.static_api_keys = keys.clone()
+    config.exposed_connections = exposed.clone()
+    config
+}
+
+/// A `POST` of `body` with the bearer `key`. A `target` that is not already a path is taken
+/// relative to the per-connection endpoints: `app-pg/health`.
+priv fn post(target: str, body: str, key: str) -> HttpRequest fails { HttpResponse } {
+    let path = if target.starts_with("/") { target.clone() } else { "$CONNECTION_ACTION_PREFIX$target" }
+    let head = "POST $path HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer $key\r\nContent-Length: ${body.len()}\r\n"
+    parse_http_request(head, std.bytes.of_str(body))?
+}
+
+priv fn get(target: str, key: Option<str>) -> HttpRequest fails { HttpResponse } {
+    let head = "GET $target HTTP/1.1\r\nHost: h\r\n"
+    if key is .Some(text) {
+        head.push("Authorization: Bearer $text\r\n")
+    }
+    head.push("Content-Length: 0\r\n")
+    parse_http_request(head, std.bytes.of_str(""))?
+}
+
+priv fn peer(text: str) -> Option<std.sys.IpAddr> {
+    let parsed = try std.sys.IpAddr.parse(text)
+    match move parsed {
+        .Ok(ip) => .Some(ip),
+        .Err(_) => .None,
+    }
+}
+
+priv fn explain_body(query: str, analyze: bool, policy: PolicyJson) -> str {
+    std.json.encode(ExplainQueryRequest { query: query.clone(), analyze: analyze, policy: policy.clone(), database: .None })
+}
+
+priv fn query_body(query: str, policy: PolicyJson) -> str {
+    std.json.encode(ExecuteQueryRequest { query: query.clone(), policy: policy.clone(), database: .None })
+}
+
+priv fn browse_body(ns: str, container: str, limit: u64, database: Option<str>, policy: PolicyJson) -> str {
+    std.json.encode(BrowseApiRequest { request: BrowseRequestJson { r#namespace: ns.clone(), container: container.clone(), limit: limit }, policy: policy.clone(), database: database.clone() })
+}
+
+priv fn target_body(database: Option<str>) -> str {
+    std.json.encode(DatabaseTargetRequest { database: database.clone() })
+}
+
+/// The response an HTTP request came to; an empty one when it waited for a driver.
+priv fn answered(move outcome: HttpOutcome) -> HttpResponse {
+    match move outcome {
+        .Response(response) => response,
+        .NeedsDriver(_) => HttpResponse.error(0, "waited for a driver"),
+    }
+}
+
+/// A job that waits for nothing, for an arm a test must never reach.
+priv fn no_job() -> PendingRequest {
+    PendingRequest { connection: "none", database: .None, policy: qdx.core.ExecutionPolicy { readonly: true, max_rows: 1, timeout_ms: 1 }, job: RequestJob.Health }
+}
+
+/// The job a request came to; fails the test when it was answered instead.
+priv fn waiting(move outcome: HttpOutcome) -> PendingRequest needs { std.test.Asserts } {
+    let refused = match outcome {
+        .NeedsDriver(_) => "",
+        .Response(response) => "HTTP ${response.status}: ${std.text.from_utf8_lossy(response.body.clone())}",
+    }
+    std.test.assert_msg(outcome is .NeedsDriver(_), "the request was answered without a driver: $refused")
+    match move outcome {
+        .NeedsDriver(pending) => pending,
+        .Response(_) => no_job(),
+    }
+}
+
+/// The browse a waiting job asks for; fails the test when the job is no browse.
+priv fn browsed(p: PendingRequest) -> qdx.core.BrowseRequest needs { std.test.Asserts } {
+    let found = PendingRequest.browse(p)
+    std.test.assert_msg(found is .Some(_), "the job is no browse")
+    match move found {
+        .Some(request) => request,
+        .None => qdx.core.BrowseRequest { r#namespace: "", container: "", limit: 0 },
+    }
+}
+
+priv fn body_text(move response: HttpResponse) -> str fails { std.Malformed } {
+    std.text.from_utf8(response.body)?
+}
+
+priv fn code_of(move response: HttpResponse) -> Option<str> {
+    let text: Option<str> = try { Option.Some(std.text.from_utf8(response.body)?) } catch { std.Malformed { .. } => Option.None }
+    let parsed: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(text.unwrap_or(""))?) } catch { std.json.Bad { .. } => Option.None }
+    match move parsed {
+        .None => .None,
+        .Some(value) => {
+            if value.get_view("code") is .Some(.Str { value: code }) {
+                return .Some(code.clone())
+            }
+            .None
+        },
+    }
+}
+
+priv fn remote_host(url: str, insecure_skip_verify: bool) -> qdx.core.RemoteHostConfig {
+    qdx.core.RemoteHostConfig { name: "test-host", url: url.clone(), insecure_skip_verify: insecure_skip_verify, enabled: true, created_at: "1970-01-01T00:00:00Z", updated_at: "1970-01-01T00:00:00Z" }
+}
+
+priv fn repeat_text(text: str, times: u64) -> str {
+    let out = ""
+    for _ in 0..times {
+        out.push(text)
+    }
+    out
+}
+
+/// The permission bits of the file at `path`.
+priv fn file_mode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    st.mode.to_u32() & 0o777
+}
+
+/// What a server document was refused with as it was read; fails the test when it was accepted.
+priv fn refusal(yaml: str) -> str needs { std.sys.Env, std.sys.Stdio } fails { qdx.core.QdxError } {
+    let parsed = try { parse_server_yaml(yaml)? }
+    match move parsed {
+        .Ok(_) => {
+            std.sys.Stdio.eprintln("ACCEPTED a document that should have been refused: <$yaml>")
+            fail .Other("the document was accepted")
+        },
+        .Err(e) => qdx.core.QdxError.display(e),
+    }
+}
+
+/// What `--check` refused a server document with; fails the test when it passed.
+priv fn check_refusal(yaml: str) -> str needs { qdx.core.SecretStore, qdx.crypto.Openssl, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { qdx.core.QdxError } {
+    let cfg = parse_server_yaml(yaml)?
+    let checked = try { check_server_yaml(cfg, .None)? }
+    match move checked {
+        .Ok(_) => {
+            std.sys.Stdio.eprintln("PASSED --check a document that should have been refused: <$yaml>")
+            fail .Other("the document passed --check")
+        },
+        .Err(e) => qdx.core.QdxError.display(e),
+    }
+}
+
+/// True when two JSON values encode to the same text.
+priv fn same_json(a: std.json.Value, b: std.json.Value) -> bool {
+    std.json.Value.encode(a) == std.json.Value.encode(b)
+}
+
+/// Sends `request` to `addr` and reads the whole answer until the peer closes.
+priv fn http_round_trip(addr: std.sys.SocketAddr, request: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let opened = try { Option.Some(std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?) } catch { std.sys.IoError { .. } => .None }
+    let fd = match move opened {
+        .None => return .None,
+        .Some(fd) => fd,
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    if !send_all(fd, std.bytes.Bytes.from_vec(std.bytes.of_str(request)), 5_000) {
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let open = true
+    while open {
+        let got: Option<u64> = if wait_ready(fd.borrow().raw_fd(), false, 10_000) {
+            try { Option.Some(std.sys.Net.recv(fd, mut buf)?) } catch { std.sys.IoError { .. } => Option.None }
+        } else {
+            Option.None
+        }
+        if got is .None {
+            open = false
+        }
+        if got is .Some(0) {
+            open = false
+        }
+    }
+    let text = try { std.text.from_utf8(std.bytes.Bytes.into_vec(move buf))? }
+    match move text {
+        .Err(_) => .None,
+        .Ok(text) => .Some(text),
+    }
+}
+
+/// Serves `count` connections the way a root does: what needs no driver is answered, and a
+/// job that waits for one is finished under the stub. A connection that comes to nothing
+/// (a refused TLS handshake, a peer that closed) is not counted and does not end the loop:
+/// only serving `count`, or twenty seconds without one to serve, does.
+priv fn serve_connections(move daemon: RemoteApiDaemon, mut server: RemoteApiServer, count: u64) -> u64 needs { qdx.core.SecretStore, qdx.core.DatabaseDriver, qdx.crypto.Openssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.sys.Fs, qdx.tls.OpensslTls } {
+    let served: u64 = 0
+    let deadline_ns = std.sys.Clock.now() + 20_000_000_000
+    while served < count {
+        if std.sys.Clock.now() >= deadline_ns {
+            break
+        }
+        let arrived = RemoteApiDaemon.next(mut daemon, 5_000)
+        let .Some(exchange) = arrived else { continue }
+        let outcome = RemoteApiServer.handle(mut server, exchange.request, .Some(exchange.peer))
+        match move outcome {
+            .Response(response) => RemoteExchange.respond(move exchange, move response),
+            .NeedsDriver(pending) => RemoteExchange.finish(move exchange, move pending),
+        }
+        served += 1
+    }
+    RemoteApiDaemon.close(move daemon)
+    served
+}
+
+/// Five requests over TCP, as a client sends them.
+priv fn tcp_client(addr: std.sys.SocketAddr, key: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out: Vec<str> = []
+    out.push(http_round_trip(addr, "GET /healthz HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n") ?? "")
+    out.push(http_round_trip(addr, "GET /api/v1/connections HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n") ?? "")
+    out.push(http_round_trip(addr, "GET /api/v1/connections HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer $key\r\nConnection: close\r\n\r\n") ?? "")
+    out.push(http_round_trip(addr, "POST /api/v1/connections/app-pg/health HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer $key\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}") ?? "")
+    out.push(http_round_trip(addr, "GET /api/v1/connections HTTP/1.1\r\nHost: h\r\nX-QDX-API-Key: wrong\r\nConnection: close\r\n\r\n") ?? "")
+    out
+}
+
+/// The client side of the TLS test: what it managed, as text.
+priv fn tls_client_steps(port: u16, cert_path: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let out: Vec<str> = []
+    let key = qdx.crypto.SecretString.new(GOOD)
+    // A client that trusts no certificate the host presents is refused by the handshake, and says so.
+    let strict = try { discover(remote_host("https://127.0.0.1:$port", false), key.clone())? }
+    match move strict {
+        .Err(e) => out.push("strict refused: ${qdx.core.QdxError.display(e)}"),
+        .Ok(_) => out.push("strict accepted"),
+    }
+    // One that trusts the host's certificate is served: discovery first.
+    let trusted = remote_host("https://127.0.0.1:$port", false)
+    trusted.ca_cert_path = .Some(cert_path.clone())
+    let connector = HttpRemoteConnector.new(trusted)?
+    let (found, latency) = HttpRemoteConnector.discover_connections(connector.clone(), key.clone())?
+    out.push("discovered ${found.len()} in $latency ms")
+    for info in found.clone() {
+        out.push("connection ${info.name} ${qdx.core.DriverKind.label(info.driver)} ${qdx.core.EnvironmentTag.label(info.env)} readonly=${info.readonly} capabilities=${qdx.core.DriverCapabilities.label(info.capabilities)}")
+    }
+    let wide = found[0].clone()
+    for info in found.clone() {
+        if info.name == "wide-pg" {
+            wide = info.clone()
+        }
+    }
+    // Then the driver proxy, on the connection that may name another database than its own.
+    let driver = HttpRemoteConnector.connect(connector.clone(), key.clone(), wide, .Some(" app "))
+    provide { qdx.core.DatabaseDriver.HttpRemote(driver) } {
+        out.push("kind ${qdx.core.DriverKind.label(qdx.core.DatabaseDriver.kind())} capabilities=${qdx.core.DriverCapabilities.count(qdx.core.DatabaseDriver.capabilities())}")
+        let health = qdx.core.DatabaseDriver.health_check()?
+        out.push("health ${health.driver_version}")
+        let tree = qdx.core.DatabaseDriver.introspect_schema()?
+        out.push("schema ${tree.namespaces[0].containers[0].name} rows=${tree.namespaces[0].containers[0].estimated_rows.unwrap_or(0)}")
+        let results = qdx.core.DatabaseDriver.execute_query("SELECT 1", qdx.core.ExecutionPolicy { readonly: true, max_rows: 7, timeout_ms: 1_000 })?
+        let table = qdx.core.QueryResult.as_tabular(results[0].clone()).unwrap_or(empty_tabular())
+        out.push("query rows=${table.rows.len()} truncated=${table.truncated} types=${qdx.core.DataValue.type_label(table.rows[6][6].clone())},${qdx.core.DataValue.type_label(table.rows[6][9].clone())} eq=${qdx.core.DataValue.eq(table.rows[6][10].clone(), kitchen_cells(6)[10].clone())}")
+        // The padded names are normalized by the host before its driver, the stub here, sees them.
+        let browsed = qdx.core.DatabaseDriver.browse_object(qdx.core.BrowseRequest { r#namespace: " shop ", container: " orders ", limit: 3 }, qdx.core.ExecutionPolicy { readonly: true, max_rows: 2, timeout_ms: 1_000 })?
+        let browsed_table = qdx.core.QueryResult.as_tabular(browsed).unwrap_or(empty_tabular())
+        out.push("browse rows=${browsed_table.rows.len()} ns=${qdx.core.DataValue.to_display_string(browsed_table.rows[0][1].clone())} container=${qdx.core.DataValue.to_display_string(browsed_table.rows[0][2].clone())}")
+        // Eleven statements are over the readonly bound: the host refuses the batch with the
+        // policy's own words rather than running any of it.
+        let refused = try {
+            let _ = qdx.core.DatabaseDriver.execute_query("SELECT 1; SELECT 2; SELECT 3; SELECT 4; SELECT 5; SELECT 6; SELECT 7; SELECT 8; SELECT 9; SELECT 10; SELECT 11", qdx.core.ExecutionPolicy { readonly: true, max_rows: 10, timeout_ms: 1_000 })?
+            "ran"
+        } catch { e => "refused: ${qdx.core.QdxError.display(e)}" }
+        out.push(refused)
+        let plan = qdx.core.DatabaseDriver.explain_query("SELECT 1", false, qdx.core.ExecutionPolicy { readonly: true, max_rows: 10, timeout_ms: 1_000 })?
+        out.push("plan ${plan.root.operation} children=${plan.root.children.len()}")
+    }
+    // The opt-out of verification admits the host with no CA at all.
+    let lax = try { discover(remote_host("https://127.0.0.1:$port", true), key.clone())? }
+    match move lax {
+        .Err(e) => out.push("lax refused: ${qdx.core.QdxError.display(e)}"),
+        .Ok(found) => out.push("lax discovered ${found.0.len()}"),
+    }
+    out
+}
+
+/// `tls_client_steps` as a task that cannot fail: a failure is one more line of text.
+priv fn tls_client_run(port: u16, cert_path: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, qdx.tls.OpensslTls } {
+    let steps = try { tls_client_steps(port, cert_path)? } catch {
+        e => {
+            let failed: Vec<str> = ["CLIENT-FAILED: ${qdx.core.QdxError.display(e)}"]
+            failed
+        },
+    }
+    steps
+}
+
+/// A cell as the wire carries it, from its JSON text, for a test that feeds it a bad one.
+priv fn decode_cell_text(text: str) -> qdx.core.DataValue fails { qdx.core.QdxError } {
+    let parsed = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail qdx.core.QdxError.Serialization("not JSON") }
+    decode_cell(parsed)?
+}
+
+test "a peer that kept failing is throttled before its key is verified, the right key included" {
+    let conn = StubConn { version: "stub 1.0", kind: .Postgres }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.core.SecretStore.Memory(mem), qdx.core.DatabaseDriver.RemoteStub(conn) } {
+        let server = RemoteApiServer.new(profiled_store()?, server_config([test_key("all", ["*"], GOOD, true)?], []))?
+        let here = peer("203.0.113.7")
+        let there = peer("203.0.113.8")
+        // Nine bad keys stop one short of the throttle, and the right one is served after them.
+        for i in 1..MAX_AUTH_FAILURES {
+            assert answered(RemoteApiServer.handle(mut server, post("app-pg/health", "{}", "wrong")?, here)).status == 401
+        }
+        assert RemoteApiServer.handle(mut server, post("app-pg/health", "{}", GOOD)?, here) is .NeedsDriver(_)
+        // That success cleared the count; ten failures then lock the address out.
+        for i in 0..MAX_AUTH_FAILURES {
+            let refused = answered(RemoteApiServer.handle(mut server, post("app-pg/health", "{}", "wrong")?, here))
+            assert refused.status == 401 && code_of(refused) == .Some("unauthorized")
+        }
+        // The next request from it is refused with 429 whatever key it presents: the right one
+        // too, since the throttle runs before the key is so much as hashed.
+        let locked = answered(RemoteApiServer.handle(mut server, post("app-pg/health", "{}", GOOD)?, here))
+        assert locked.status == 429 && code_of(locked.clone()) == .Some("rate_limited") && locked.retry_after_secs == .Some(60)
+        // Another address is served the same key...
+        assert RemoteApiServer.handle(mut server, post("app-pg/health", "{}", GOOD)?, there) is .NeedsDriver(_)
+        // ...and the liveness check needs no key at all, lockout or not.
+        assert answered(RemoteApiServer.handle(mut server, get(HEALTHZ_PATH, .None)?, here)).status == 200
+        assert answered(RemoteApiServer.handle(mut server, get(HEALTH_PATH, .None)?, here)).status == 200
+        // A request with no key is refused, and counts for nothing.
+        let bare = answered(RemoteApiServer.handle(mut server, get(CONNECTIONS_PATH, .None)?, there))
+        assert bare.status == 401 && code_of(bare) == .Some("unauthorized")
+        let listed = answered(RemoteApiServer.handle(mut server, get(CONNECTIONS_PATH, .Some(GOOD))?, there))
+        assert listed.status == 200 && body_text(listed)?.contains("\"name\":\"app-pg\"")
+        // A key may travel in the X-QDX-API-Key header instead of the bearer.
+        let headered = parse_http_request("POST /api/v1/connections/app-pg/health HTTP/1.1\r\nHost: h\r\nX-QDX-API-Key: $GOOD\r\nContent-Length: 2", std.bytes.of_str("{}"))?
+        let pending = waiting(RemoteApiServer.handle(mut server, headered, there))
+        assert PendingRequest.connection(pending.clone()) == "app-pg"
+        assert PendingRequest.http_response(move pending).status == 200
+    }
+}
+
+test "the failure tracker slides, is bounded, and recovers" {
+    provide { std.sys.Host } {
+        let tracker = AuthFailureTracker.new()?
+        let start: u64 = 1_000_000_000_000
+        for i in 1..MAX_AUTH_FAILURES {
+            assert !AuthFailureTracker.record_failure(mut tracker, "203.0.113.7", start)
+        }
+        assert !AuthFailureTracker.is_throttled(tracker, "203.0.113.7", start)
+        assert AuthFailureTracker.record_failure(mut tracker, "203.0.113.7", start)
+        assert AuthFailureTracker.is_throttled(tracker, "203.0.113.7", start)
+        assert !AuthFailureTracker.is_throttled(tracker, "203.0.113.8", start)
+        // The window slides: a failure halfway through keeps the address locked until the last one leaves.
+        let sliding = AuthFailureTracker.new()?
+        for i in 0..MAX_AUTH_FAILURES - 1 {
+            AuthFailureTracker.record_failure(mut sliding, "198.51.100.1", start)
+        }
+        assert AuthFailureTracker.record_failure(mut sliding, "198.51.100.1", start + AUTH_FAILURE_WINDOW_NS / 2)
+        assert AuthFailureTracker.is_throttled(sliding, "198.51.100.1", start + AUTH_FAILURE_WINDOW_NS - 1)
+        assert !AuthFailureTracker.is_throttled(sliding, "198.51.100.1", start + AUTH_FAILURE_WINDOW_NS / 2 + AUTH_FAILURE_WINDOW_NS)
+        // A clock that went backwards fails closed.
+        assert AuthFailureTracker.is_throttled(tracker, "203.0.113.7", start - 1)
+        // A successful authentication resets the counter.
+        AuthFailureTracker.clear(mut tracker, "203.0.113.7")
+        assert !AuthFailureTracker.is_throttled(tracker, "203.0.113.7", start)
+        // The table never grows past its cap: an address it has no room for is not tracked...
+        let big = AuthFailureTracker.new()?
+        for i in 0..MAX_TRACKED_AUTH_PEERS {
+            AuthFailureTracker.record_failure(mut big, "10.$i", start)
+        }
+        assert !AuthFailureTracker.record_failure(mut big, "127.0.0.1", start)
+        assert AuthFailureTracker.len(big) == MAX_TRACKED_AUTH_PEERS
+        // ...and expired windows are pruned, so it recovers.
+        assert !AuthFailureTracker.record_failure(mut big, "127.0.0.1", start + AUTH_FAILURE_WINDOW_NS)
+        assert AuthFailureTracker.len(big) == 1
+    }
+}
+
+test "connections are capped per IPv4 address and per IPv6 /64 prefix before a byte is read, and expire idle or at their lifetime" {
+    provide { std.sys.Host } {
+        // A bucket is the exact IPv4 address, or the /64 prefix of an IPv6 one; an IPv4-mapped
+        // IPv6 address is its IPv4 address.
+        assert peer_bucket(std.sys.IpAddr.parse("203.0.113.7")?) == "203.0.113.7"
+        assert peer_bucket(std.sys.IpAddr.parse("203.0.113.8")?) == "203.0.113.8"
+        assert peer_bucket(std.sys.IpAddr.parse("2001:db8:1:2:3:4:5:6")?) == "2001:db8:1:2::"
+        assert peer_bucket(std.sys.IpAddr.parse("2001:db8:1:2::dead:beef")?) == "2001:db8:1:2::"
+        assert peer_bucket(std.sys.IpAddr.parse("2001:db8:1:3::1")?) == "2001:db8:1:3::"
+        assert peer_bucket(std.sys.IpAddr.parse("::ffff:203.0.113.7")?) == "203.0.113.7"
+        assert peer_bucket(std.sys.IpAddr.parse("::1")?) == "::"
+        assert is_loopback(std.sys.IpAddr.parse("127.0.0.1")?) && is_loopback(std.sys.IpAddr.parse("127.9.9.9")?) && is_loopback(std.sys.IpAddr.parse("::1")?) && is_loopback(std.sys.IpAddr.parse("::ffff:127.0.0.1")?)
+        assert !is_loopback(std.sys.IpAddr.parse("203.0.113.7")?) && !is_loopback(std.sys.IpAddr.parse("0.0.0.0")?) && !is_loopback(std.sys.IpAddr.parse("::")?) && !is_loopback(std.sys.IpAddr.parse("192.0.2.7")?)
+        let limits = ConnectionLimits { max_active: 4, max_per_peer: 2, idle_timeout_ms: 1_000, max_lifetime_ms: 5_000 }
+        let gate = ConnectionGate.new(limits)?
+        let a = peer_bucket(std.sys.IpAddr.parse("203.0.113.7")?)
+        let b = peer_bucket(std.sys.IpAddr.parse("2001:db8:1:2:3:4:5:6")?)
+        let same_prefix = peer_bucket(std.sys.IpAddr.parse("2001:db8:1:2::ffff:203.0.113.9")?)
+        let t0: u64 = 10_000_000_000
+        // Two connections of one address fill its share; a third is refused.
+        let first = ConnectionGate.admit(mut gate, a.clone(), t0)
+        let second = ConnectionGate.admit(mut gate, a.clone(), t0)
+        assert first is .Ok(_) && second is .Ok(_) && ConnectionGate.active(gate) == 2 && ConnectionGate.peer_active(gate, a.clone()) == 2
+        assert ConnectionGate.admit(mut gate, a.clone(), t0) is .Err(.TooManyPerPeer)
+        // An address of the same /64 shares that share, so a host cannot take several by using
+        // several addresses of its own range.
+        let third = ConnectionGate.admit(mut gate, b.clone(), t0)
+        let fourth = ConnectionGate.admit(mut gate, same_prefix.clone(), t0)
+        assert third is .Ok(_) && fourth is .Ok(_) && ConnectionGate.active(gate) == 4 && ConnectionGate.peer_active(gate, b.clone()) == 2
+        // With every global slot taken, an address with room of its own is refused all the same.
+        assert ConnectionGate.admit(mut gate, "198.51.100.1".clone(), t0) is .Err(.TooManyActive)
+        // Giving one back frees a global slot, which the full /64 still has no claim on...
+        ConnectionGate.release(mut gate, second.unwrap_or(ConnectionPermit { id: 0 }))
+        assert ConnectionGate.active(gate) == 3 && ConnectionGate.peer_active(gate, a.clone()) == 1
+        assert ConnectionGate.admit(mut gate, same_prefix.clone(), t0) is .Err(.TooManyPerPeer)
+        // ...while an address with room of its own takes it.
+        let fifth = ConnectionGate.admit(mut gate, "198.51.100.1".clone(), t0)
+        assert fifth is .Ok(_) && ConnectionGate.active(gate) == 4 && ConnectionGate.peer_active(gate, "198.51.100.1".clone()) == 1
+        assert ConnectionGate.admit(mut gate, "198.51.100.2".clone(), t0) is .Err(.TooManyActive)
+        // An address whose first connection left may open its second.
+        ConnectionGate.release(mut gate, fourth.unwrap_or(ConnectionPermit { id: 0 }))
+        assert ConnectionGate.active(gate) == 3 && ConnectionGate.peer_active(gate, b.clone()) == 1
+        let sixth = ConnectionGate.admit(mut gate, same_prefix.clone(), t0)
+        assert sixth is .Ok(_) && ConnectionGate.active(gate) == 4 && ConnectionGate.peer_active(gate, b.clone()) == 2
+        // The idle timeout closes a silent connection, and activity puts it off...
+        let kept = first.unwrap_or(ConnectionPermit { id: 0 })
+        let idle_ns = limits.idle_timeout_ms * 1_000_000
+        assert ConnectionGate.expiry(gate, kept, t0 + idle_ns - 1) is .None
+        assert ConnectionGate.expiry(gate, kept, t0 + idle_ns) == .Some(.Idle)
+        ConnectionGate.note_activity(mut gate, kept, t0 + idle_ns)
+        assert ConnectionGate.expiry(gate, kept, t0 + idle_ns) is .None
+        assert ConnectionGate.expiry(gate, kept, t0 + 2 * idle_ns - 1) is .None
+        assert ConnectionGate.expiry(gate, kept, t0 + 2 * idle_ns) == .Some(.Idle)
+        // ...but nothing puts off the maximum lifetime, however busy the connection keeps itself.
+        let lifetime_ns = limits.max_lifetime_ms * 1_000_000
+        ConnectionGate.note_activity(mut gate, kept, t0 + lifetime_ns)
+        assert ConnectionGate.expiry(gate, kept, t0 + lifetime_ns) == .Some(.MaxLifetime)
+        assert ConnectionGate.expiry(gate, kept, t0 + lifetime_ns + 1) == .Some(.MaxLifetime)
+        // Releasing twice, or a permit never given, changes nothing.
+        ConnectionGate.release(mut gate, kept)
+        let before = ConnectionGate.active(gate)
+        ConnectionGate.release(mut gate, kept)
+        ConnectionGate.release(mut gate, ConnectionPermit { id: 9_999 })
+        assert ConnectionGate.active(gate) == before
+        assert ConnectionLimits.server().max_active == MAX_ACTIVE_CONNECTIONS && ConnectionLimits.server().max_per_peer == MAX_CONNECTIONS_PER_PEER
+    }
+}
+
+test "the dynamic key cache stops serving its keys once the manifest stays unreadable past the bound" {
+    let conn = StubConn { version: "stub 1.0", kind: .Postgres }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.core.SecretStore.Memory(mem), qdx.core.DatabaseDriver.RemoteStub(conn) } {
+        let dir = std.test.TempDir.with_prefix("qdx-remote-keys")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store = qdx.core.ApiKeyStore.with_dir(std.test.TempDir.path(dir))
+        let created = qdx.core.ApiKeyStore.create(store, qdx.core.CreateApiKeyRequest { id: .Some("ci"), label: "CI", connections: ["*"] })?
+        let raw_key = qdx.crypto.SecretString.expose(created.raw_key).to_owned()
+        let path = qdx.core.ApiKeyStore.path(store).to_owned()
+        let manifest = std.sys.Fs.read_text(path.clone())?
+        let now = qdx.core.now_rfc3339()
+        let t0: u64 = 100_000_000_000
+        // A cache with no store serves nobody for good.
+        let bare = DynamicKeyCache.new(.None)
+        assert DynamicKeyCache.authenticate(mut bare, raw_key.clone(), now.clone(), t0) is .None && !DynamicKeyCache.is_loaded(bare)
+        // The manifest path holds a directory: stat succeeds (so a cache sees a file to read)
+        // while reading it fails, as it would with an exhausted descriptor table.
+        let unreadable = {
+            std.sys.Fs.remove_tree(path.clone())?
+            std.sys.Fs.create_dir(path.clone())?
+        }
+        // Nothing was ever loaded: a manifest that cannot be read grants nothing...
+        let fresh = DynamicKeyCache.new(.Some(store.clone()))
+        assert DynamicKeyCache.authenticate(mut fresh, raw_key.clone(), now.clone(), t0) is .None && !DynamicKeyCache.is_loaded(fresh)
+        // ...and the next request reads again instead of remembering the failure.
+        std.sys.Fs.remove_tree(path.clone())?
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(manifest.clone()))?
+        let reloaded = DynamicKeyCache.authenticate(mut fresh, raw_key.clone(), now.clone(), t0 + 1)
+        match move reloaded {
+            .None => assert false,
+            .Some(key) => assert key.id == "ci",
+        }
+        assert DynamicKeyCache.is_loaded(fresh) && DynamicKeyCache.loaded_at_ns(fresh) == .Some(t0 + 1)
+        // A cache over the readable manifest loads it on its first request, and the key answers.
+        let cache = DynamicKeyCache.new(.Some(store.clone()))
+        let loaded = DynamicKeyCache.authenticate(mut cache, raw_key.clone(), now.clone(), t0)
+        match move loaded {
+            .None => assert false,
+            .Some(key) => assert key.id == "ci",
+        }
+        assert DynamicKeyCache.is_loaded(cache) && DynamicKeyCache.loaded_at_ns(cache) == .Some(t0)
+        // The manifest becomes unreadable.
+        std.sys.Fs.remove_tree(path.clone())?
+        std.sys.Fs.create_dir(path.clone())?
+        // A read that fails keeps the keys loaded before it: a transient failure must not
+        // refuse every key until the file changes.
+        let just_within = t0 + MAX_STALE_KEY_CACHE_AGE_NS - 1
+        assert DynamicKeyCache.authenticate(mut cache, raw_key.clone(), now.clone(), just_within) is .Some(_)
+        assert DynamicKeyCache.loaded_at_ns(cache) == .Some(t0)
+        // Past the bound the copy is dropped, and the key with it.
+        let past = t0 + MAX_STALE_KEY_CACHE_AGE_NS
+        assert DynamicKeyCache.authenticate(mut cache, raw_key.clone(), now.clone(), past) is .None
+        assert !DynamicKeyCache.is_loaded(cache)
+        // Nothing is loaded anymore, so every request reads again and keeps failing closed.
+        assert DynamicKeyCache.authenticate(mut cache, raw_key.clone(), now.clone(), past + 1_000_000_000) is .None
+        assert manifest_is_stale(t0, past) && manifest_is_stale(t0, past + 1) && !manifest_is_stale(t0, past - 1) && !manifest_is_stale(past, t0)
+        // A corrupt manifest is never served either, and is not cached as "no keys".
+        std.sys.Fs.remove_tree(path.clone())?
+        std.sys.Fs.write(path.clone(), std.bytes.of_str("{{{ not a manifest"))?
+        let corrupt = DynamicKeyCache.new(.Some(store.clone()))
+        assert DynamicKeyCache.authenticate(mut corrupt, raw_key.clone(), now.clone(), t0) is .None && !DynamicKeyCache.is_loaded(corrupt)
+        // A readable manifest is loaded again on the very next request...
+        std.sys.Fs.remove_tree(path.clone())?
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(manifest.clone()))?
+        assert DynamicKeyCache.authenticate(mut cache, raw_key.clone(), now.clone(), past + 2_000_000_000) is .Some(_)
+        // ...and a revocation is honored at once: the file is replaced, so the cached copy is
+        // never served.
+        qdx.core.ApiKeyStore.revoke(store, "ci")?
+        assert DynamicKeyCache.authenticate(mut cache, raw_key.clone(), now.clone(), past + 3_000_000_000) is .None
+        // A revoked key hidden behind an unreadable manifest outlives its revocation only until
+        // the bound.
+        let again = qdx.core.ApiKeyStore.create(store.clone(), qdx.core.CreateApiKeyRequest { id: .Some("ci"), label: "CI", connections: ["*"] })?
+        let again_key = qdx.crypto.SecretString.expose(again.raw_key).to_owned()
+        let revived = DynamicKeyCache.new(.Some(store.clone()))
+        assert DynamicKeyCache.authenticate(mut revived, again_key.clone(), now.clone(), t0) is .Some(_)
+        qdx.core.ApiKeyStore.revoke(store, "ci")?
+        std.sys.Fs.remove_tree(path.clone())?
+        std.sys.Fs.create_dir(path.clone())?
+        assert DynamicKeyCache.authenticate(mut revived, again_key.clone(), now.clone(), t0 + MAX_STALE_KEY_CACHE_AGE_NS - 1) is .Some(_)
+        assert DynamicKeyCache.authenticate(mut revived, again_key.clone(), now.clone(), t0 + MAX_STALE_KEY_CACHE_AGE_NS) is .None
+        // Through the server: a dynamic key is asked for only once the static ones are ruled out.
+        let dir2 = std.test.TempDir.with_prefix("qdx-remote-dynamic")?
+        defer std.test.TempDir.close_quiet(move dir2)
+        let store2 = qdx.core.ApiKeyStore.with_dir(std.test.TempDir.path(dir2))
+        let dyn_created = qdx.core.ApiKeyStore.create(store2.clone(), qdx.core.CreateApiKeyRequest { id: .Some("dyn"), label: "Dyn", connections: ["app-pg"] })?
+        let dyn_key = qdx.crypto.SecretString.expose(dyn_created.raw_key).to_owned()
+        let config = server_config([test_key("static", ["*"], GOOD, false)?], [])
+        config.dynamic_key_store = .Some(store2.clone())
+        let server = RemoteApiServer.new(profiled_store()?, config)?
+        let from = peer("203.0.113.7")
+        assert RemoteApiServer.handle(mut server, post("app-pg/health", "{}", dyn_key.clone())?, from) is .NeedsDriver(_)
+        // Scoped to its connection: another one is the same 404 as a missing one.
+        let withheld = answered(RemoteApiServer.handle(mut server, post("shop-mongo/health", "{}", dyn_key.clone())?, from))
+        assert withheld.status == 404
+        qdx.core.ApiKeyStore.revoke(store2, "dyn")?
+        assert answered(RemoteApiServer.handle(mut server, post("app-pg/health", "{}", dyn_key)?, from)).status == 401
+    }
+}
+
+test "/explain with analyze is judged under the policy even when the key may write, and a cross-database pipeline is blocked" {
+    let conn = StubConn { version: "stub 1.0", kind: .Mongo }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.core.SecretStore.Memory(mem), qdx.core.DatabaseDriver.RemoteStub(conn) } {
+        let server = RemoteApiServer.new(profiled_store()?, server_config([test_key("ops", ["*"], GOOD, true)?], []))?
+        let from = peer("203.0.113.7")
+        let writing = PolicyJson { readonly: false, max_rows: 50, timeout_ms: 2_000 }
+        let cross_db = r#"{"aggregate": "orders", "pipeline": [{"$out": {"db": "other", "coll": "archive"}}]}"#
+        let same_db = r#"{"aggregate": "orders", "pipeline": [{"$out": "archive"}]}"#
+        // The policy this request runs under is a write policy: the profile may write and so may the key...
+        let pending = waiting(RemoteApiServer.handle(mut server, post("shop-mongo/explain", explain_body(same_db, true, writing.clone()), GOOD)?, from))
+        assert PendingRequest.analyzes(pending) && PendingRequest.policy(pending).readonly == false && PendingRequest.statement(pending) == .Some(same_db.clone())
+        // ...yet a pipeline that leaves the connection's database is refused before any driver hears of it.
+        let refused = answered(RemoteApiServer.handle(mut server, post("shop-mongo/explain", explain_body(cross_db, true, writing.clone()), GOOD)?, from))
+        assert refused.status == 403 && code_of(refused) == .Some("policy_blocked")
+        // Not only under analyze, and not only on explain: the structural rule knows no write policy.
+        for analyze in [true, false] {
+            let again = answered(RemoteApiServer.handle(mut server, post("shop-mongo/explain", explain_body(cross_db, analyze, writing.clone()), GOOD)?, from))
+            assert again.status == 403 && code_of(again) == .Some("policy_blocked")
+        }
+        let queried = answered(RemoteApiServer.handle(mut server, post("shop-mongo/query", query_body(cross_db, writing.clone()), GOOD)?, from))
+        assert queried.status == 403 && code_of(queried) == .Some("policy_blocked")
+        let looked_up = r#"{"aggregate": "orders", "pipeline": [{"$lookup": {"from": {"db": "other", "coll": "users"}, "pipeline": [], "as": "u"}}]}"#
+        let joined = answered(RemoteApiServer.handle(mut server, post("shop-mongo/query", query_body(looked_up, writing.clone()), GOOD)?, from))
+        assert joined.status == 403 && code_of(joined) == .Some("policy_blocked")
+        // A key that may not write gets the same structural refusal, and a same-database write is
+        // a readonly violation for it.
+        let reader = RemoteApiServer.new(profiled_store()?, server_config([test_key("ro", ["*"], "qdx_ak_ro", false)?], []))?
+        let ro_cross = answered(RemoteApiServer.handle(mut reader, post("shop-mongo/explain", explain_body(cross_db, true, writing.clone()), "qdx_ak_ro")?, from))
+        assert ro_cross.status == 403 && code_of(ro_cross) == .Some("policy_blocked")
+        let ro_write = answered(RemoteApiServer.handle(mut reader, post("shop-mongo/explain", explain_body(same_db, true, writing.clone()), "qdx_ak_ro")?, from))
+        assert ro_write.status == 403 && code_of(ro_write) == .Some("readonly_violation")
+        // The request's readonly flag alone cannot widen what the key allows either.
+        let ro_query = answered(RemoteApiServer.handle(mut reader, post("shop-mongo/query", query_body(same_db, writing.clone()), "qdx_ak_ro")?, from))
+        assert ro_query.status == 403 && code_of(ro_query) == .Some("readonly_violation")
+        // A statement the policy admits is handed to the driver; under the stub the plan comes
+        // back saying it was analyzed.
+        let plan = PendingRequest.http_response(pending)
+        assert plan.status == 200 && body_text(plan)?.contains("analyze=true")
+        // A body that is not the request the endpoint takes is a 400, not a job: one that is no
+        // JSON of this protocol, and one whose statement is empty.
+        let garbled = answered(RemoteApiServer.handle(mut server, post("shop-mongo/explain", "{\"analyze\": true", GOOD)?, from))
+        assert garbled.status == 400 && code_of(garbled) == .Some("invalid_request")
+        let empty_query = answered(RemoteApiServer.handle(mut server, post("shop-mongo/explain", "{\"analyze\": true}", GOOD)?, from))
+        assert empty_query.status == 400 && code_of(empty_query) == .Some("query_error")
+        let not_object = answered(RemoteApiServer.handle(mut server, post("shop-mongo/query", "[1, 2]", GOOD)?, from))
+        assert not_object.status == 400 && code_of(not_object) == .Some("invalid_request")
+        // An empty body is the empty request: no override, and a statement that is refused.
+        let no_body = answered(RemoteApiServer.handle(mut server, post("shop-mongo/explain", "", GOOD)?, from))
+        assert no_body.status == 400 && code_of(no_body) == .Some("query_error")
+        // The endpoints take their methods, and nothing outside them is routed.
+        assert answered(RemoteApiServer.handle(mut server, get(CONNECTIONS_PATH, .Some(GOOD))?, from)).status == 200
+        assert answered(RemoteApiServer.handle(mut server, post(CONNECTIONS_PATH, "{}", GOOD)?, from)).status == 405
+        assert answered(RemoteApiServer.handle(mut server, get("/api/v1/connections/app-pg/health", .Some(GOOD))?, from)).status == 405
+        for nowhere in ["/api/v1/connections/app-pg/describe", "/api/v1/connections/App-Pg/health", "/api/v1/connections/app-pg/health/extra", "/api/v1/connections/", "/api/v1/info", "/"] {
+            assert answered(RemoteApiServer.handle(mut server, get(nowhere.clone(), .Some(GOOD))?, from)).status == 404
+        }
+        assert route_of("/api/v1/connections/app-pg/query") == .Some(.Connection { name: "app-pg", action: "query" })
+        assert route_of("/api/v1/connections") == .Some(.ListConnections) && route_of(HEALTHZ_PATH) == .Some(.Health) && route_of("/elsewhere") is .None
+    }
+}
+
+test "namespaces and databases are normalized once and passed on only in that form, and the policy is narrowed to the key" {
+    let conn = StubConn { version: "stub 1.0", kind: .Postgres }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.core.SecretStore.Memory(mem), qdx.core.DatabaseDriver.RemoteStub(conn) } {
+        let store = profiled_store()?
+        let server = RemoteApiServer.new(store.clone(), server_config([test_key("all", ["*"], GOOD, true)?], []))?
+        let from = peer("203.0.113.7")
+        let open = PolicyJson { readonly: false, max_rows: 1_000_000, timeout_ms: 60_000 }
+        // A browse with padded names: what waits for the driver holds the trimmed ones and nothing else.
+        let pending = waiting(RemoteApiServer.handle(mut server, post("shop-mongo/browse", browse_body(" shop ", " orders ", 5_000, .Some(" shop "), open.clone()), GOOD)?, from))
+        let request = browsed(pending.clone())
+        assert request.r#namespace == "shop" && request.container == "orders" && request.limit == 5000 && request.offset == 0
+        assert PendingRequest.database(pending.clone()) == .Some("shop") && PendingRequest.connection(pending.clone()) == "shop-mongo"
+        // The request asked for a million rows and a minute; the server's defaults cap both.
+        let policy = PendingRequest.policy(pending)
+        assert policy.max_rows == 10_000 && policy.timeout_ms == 30_000 && !policy.readonly
+        // A browse limit is clamped to at least one row and at most the policy's rows.
+        assert browsed(waiting(RemoteApiServer.handle(mut server, post("shop-mongo/browse", browse_body("shop", "orders", 0, .None, open.clone()), GOOD)?, from))).limit == 1
+        assert browsed(waiting(RemoteApiServer.handle(mut server, post("shop-mongo/browse", browse_body("shop", "orders", 50_000, .None, open.clone()), GOOD)?, from))).limit == 10_000
+        // A key's own limits cap harder than the server's, and never below one row or 100 ms.
+        let capped = test_key("capped", ["*"], GOOD, true)?
+        capped.max_rows = .Some(5)
+        capped.timeout_ms = .Some(50)
+        let tight = RemoteApiServer.new(profiled_store()?, server_config([capped], []))?
+        let narrowed = PendingRequest.policy(waiting(RemoteApiServer.handle(mut tight, post("app-pg/query", query_body("SELECT 1", open.clone()), GOOD)?, from)))
+        assert narrowed.max_rows == 5 && narrowed.timeout_ms == 100
+        // A namespace is the database for MongoDB: another one, and a dotted one, are refused.
+        for bad in [" other ", " shop.orders ", "shop.", ".shop", " other.orders "] {
+            let refused = answered(RemoteApiServer.handle(mut server, post("shop-mongo/browse", browse_body(bad.clone(), "orders", 10, .None, open.clone()), GOOD)?, from))
+            assert refused.status == 403 && code_of(refused) == .Some("policy_blocked")
+        }
+        // A database other than the profile's own is refused on every endpoint that names one...
+        let other = answered(RemoteApiServer.handle(mut server, post("shop-mongo/health", target_body(.Some(" analytics ")), GOOD)?, from))
+        assert other.status == 403 && code_of(other) == .Some("policy_blocked")
+        let other_query = answered(RemoteApiServer.handle(mut server, post("shop-mongo/query", std.json.encode(ExecuteQueryRequest { query: "{\"find\": \"orders\"}", policy: open.clone(), database: .Some("analytics") }), GOOD)?, from))
+        assert other_query.status == 403 && code_of(other_query) == .Some("policy_blocked")
+        // With the profile's own database named, or none, the same statement is a job.
+        assert RemoteApiServer.handle(mut server, post("shop-mongo/query", query_body("{\"find\": \"orders\"}", open.clone()), GOOD)?, from) is .NeedsDriver(_)
+        // ...a blank one is the profile's own...
+        let blank = waiting(RemoteApiServer.handle(mut server, post("shop-mongo/health", target_body(.Some("  ")), GOOD)?, from))
+        assert PendingRequest.database(blank) == .None
+        // ...and `show_all_databases` is the explicit opt-in to another.
+        let wide = waiting(RemoteApiServer.handle(mut server, post("wide-pg/health", target_body(.Some(" analytics ")), GOOD)?, from))
+        assert PendingRequest.database(wide) == .Some("analytics")
+        // Directly: only the profile's database and the driver default pass, and the driver is
+        // handed the trimmed name.
+        let shop = qdx.core.ProfileStore.get_profile(mut store, "shop-mongo")?
+        assert (try { ensure_namespace_allowed(shop.clone(), "shop")? }) == .Ok("shop") && (try { ensure_namespace_allowed(shop.clone(), " shop ")? }) == .Ok("shop") && (try { ensure_namespace_allowed(shop.clone(), "")? }) == .Ok("")
+        for bad in ["other", "shop.orders", "shop.", ".shop", " other.orders "] {
+            assert (try { ensure_namespace_allowed(shop.clone(), bad.clone())? }) is .Err(_)
+        }
+        let app = qdx.core.ProfileStore.get_profile(mut store, "app-pg")?
+        // SQL namespaces are schemas inside the profile database and are never restricted.
+        assert (try { ensure_namespace_allowed(app.clone(), " public ")? }) == .Ok("public") && (try { ensure_namespace_allowed(app.clone(), "anything")? }) == .Ok("anything")
+        assert (try { ensure_database_allowed(app.clone(), .Some(" app "))? }) is .Ok(_) && (try { ensure_database_allowed(app.clone(), .Some("  "))? }) is .Ok(_)
+        assert (try { ensure_database_allowed(app.clone(), .Some("analytics"))? }) is .Err(_) && (try { ensure_database_allowed(shop.clone(), .None)? }) is .Ok(_)
+        assert normalized_database(.None) == .None && normalized_database(.Some("  ")) == .None && normalized_database(.Some(" app ")) == .Some("app")
+        // A missing connection and one this key may not use answer the same 404.
+        let scoped = RemoteApiServer.new(profiled_store()?, server_config([test_key("scoped", ["app-pg"], GOOD, true)?], []))?
+        let missing = answered(RemoteApiServer.handle(mut scoped, post("nope/health", "{}", GOOD)?, from))
+        let withheld = answered(RemoteApiServer.handle(mut scoped, post("shop-mongo/health", "{}", GOOD)?, from))
+        assert missing.status == 404 && withheld.status == 404 && code_of(missing.clone()) == .Some("profile_not_found") && code_of(withheld.clone()) == .Some("profile_not_found")
+        // Neither says whether the connection exists: both answer that it was not found.
+        assert body_text(missing)?.contains("connection 'nope' not found") && body_text(withheld)?.contains("connection 'shop-mongo' not found")
+        // A scoped key is shown only its own connection, as writable since both may write...
+        let listing = body_text(answered(RemoteApiServer.handle(mut scoped, get(CONNECTIONS_PATH, .Some(GOOD))?, from)))?
+        assert listing.contains("\"name\":\"app-pg\"") && !listing.contains("shop-mongo") && listing.contains("\"readonly\":false") && !listing.contains("secret_token_99")
+        // ...and a key that may not write sees every connection as readonly.
+        let readonly = RemoteApiServer.new(profiled_store()?, server_config([test_key("ro", ["*"], GOOD, false)?], []))?
+        let listing_ro = body_text(answered(RemoteApiServer.handle(mut readonly, get(CONNECTIONS_PATH, .Some(GOOD))?, from)))?
+        assert listing_ro.contains("\"name\":\"app-pg\"") && listing_ro.contains("\"name\":\"prod-pg\"") && !listing_ro.contains("\"readonly\":false")
+        // Hidden by the server-wide allow-list rather than by the key: still the same 404.
+        let hidden = RemoteApiServer.new(profiled_store()?, server_config([test_key("all", ["*"], GOOD, true)?], ["app-pg"]))?
+        assert answered(RemoteApiServer.handle(mut hidden, post("shop-mongo/health", "{}", GOOD)?, from)).status == 404
+        let all = body_text(answered(RemoteApiServer.handle(mut hidden, get(CONNECTIONS_PATH, .Some(GOOD))?, from)))?
+        assert all.contains("\"name\":\"app-pg\"") && all.contains("\"capabilities\":29") && all.contains("\"readonly\":false") && !all.contains("wide-pg")
+        assert allows_connection([], "any") && allows_connection(["all"], "any") && allows_connection(["a"], "a") && !allows_connection(["a"], "b")
+    }
+}
+
+test "a host on 0.0.0.0 or :: is refused a loopback-only certificate, and binds plaintext on loopback only" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let none: Vec<str> = []
+        let any_v4 = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 0)
+        let any_v6 = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, 0)
+        // An unspecified address with no extra name would get a certificate only loopback could verify.
+        for addr in [any_v4, any_v6] {
+            let refused = try { check_bind_sans(addr, none.clone())? }
+            match move refused {
+                .Err(e) => assert qdx.core.QdxError.display(e).contains("covers only the loopback names"),
+                .Ok(_) => assert false,
+            }
+            // With a name clients reach the host by, the bind is allowed and the certificate covers it.
+            let extra: Vec<str> = ["box.example.com, 10.0.0.5"]
+            let sans = check_bind_sans(addr, extra)?
+            assert sans.len() == 5 && sans.contains("localhost") && sans.contains("box.example.com") && sans.contains("10.0.0.5")
+        }
+        // A loopback bind needs no extra name, and covers its own addresses.
+        let loopback = check_bind_sans(std.sys.SocketAddr.localhost(0), none.clone())?
+        assert loopback.len() == 3 && loopback.contains("127.0.0.1") && loopback.contains("::1")
+        assert check_bind_sans(std.sys.SocketAddr.parse("192.0.2.7:28431")?, none.clone())?.len() == 4
+        // SANs are validated and normalized: comma lists, whitespace, letter case, IP addresses.
+        let mixed: [str; 3] = ["box.example.com", "10.0.0.5,FE80::1", " *.Example.COM "]
+        let parsed = parse_tls_sans(mixed)?
+        assert parsed.len() == 4 && parsed[0] == "box.example.com" && parsed[1] == "10.0.0.5" && parsed[2] == "fe80::1" && parsed[3] == "*.example.com"
+        assert parse_tls_sans(["", " ,", "a.com,A.COM"])?.len() == 1
+        // A name no client could match is refused, not silently left out.
+        let long_label = "${repeat_text("a", 64)}.com"
+        for bad in ["https://box.example.com", "box example.com", "under_score.example.com", "box..example.com", "-box.example.com", "box-.example.com", "*", "*.*.example.com", long_label.clone()] {
+            let one: [str; 1] = [bad.clone()]
+            assert (try { parse_tls_sans(one)? }) is .Err(_)
+        }
+        let too_many: Vec<str> = []
+        for i in 0..=MAX_EXTRA_TLS_SANS {
+            too_many.push("host$i.example.com")
+        }
+        assert (try { parse_tls_sans(too_many.clone())? }) is .Err(_)
+        // The certificate and its key: generated private, kept while they cover the request,
+        // replaced when they do not.
+        let dir = std.test.TempDir.with_prefix("qdx-remote-tls")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let first = ensure_self_signed_tls_files(root.clone(), .None, none.clone())?
+        assert first.sans.len() == 3
+        assert file_mode(first.key_path.clone())? == 0o600 && file_mode(first.cert_path.clone())? == 0o600
+        let before = std.sys.Fs.read_text(first.cert_path.clone())?
+        assert before.contains("BEGIN CERTIFICATE") && !std.sys.Fs.read_text(first.key_path.clone())?.contains("BEGIN CERTIFICATE")
+        // Asking again, for the same names, keeps the pair so clients keep trusting it.
+        let again = ensure_self_signed_tls_files(root.clone(), .Some(std.sys.IpAddr.parse("127.0.0.1")?), none.clone())?
+        assert std.sys.Fs.read_text(again.cert_path.clone())? == before
+        // A name the certificate lacks gets it replaced.
+        let extra: Vec<str> = ["box.example.com"]
+        let wider = ensure_self_signed_tls_files(root.clone(), .None, extra.clone())?
+        assert wider.sans.len() == 4 && wider.sans.contains("box.example.com") && wider.sans.contains("localhost")
+        let after = std.sys.Fs.read_text(wider.cert_path.clone())?
+        assert after != before && after.contains("BEGIN CERTIFICATE")
+        // It all loads back as what the host presents, and only the public certificate is exported.
+        let presented = tls_server_config(wider.clone())?
+        assert presented.cert_pem.contains("BEGIN CERTIFICATE") && presented.key_pem.contains("PRIVATE KEY")
+        let exported = export_public_cert(wider.clone(), std.path.join(root.clone(), "exported.pem"))?
+        let exported_text = std.sys.Fs.read_text(exported.clone())?
+        assert exported_text == after && !exported_text.contains("PRIVATE KEY")
+        // A host configured for a self-signed certificate that covers the loopback names only
+        // is refused the wildcard bind...
+        let refused = try { server_tls(TlsConfig.AutoSelfSigned { extra_sans: none.clone() }, root.clone(), any_v4)? }
+        match move refused {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("covers only the loopback names"),
+            .Ok(_) => assert false,
+        }
+        // ...and with a name clients reach it by, it is served for that very bind.
+        let named = server_tls(TlsConfig.AutoSelfSigned { extra_sans: extra.clone() }, root.clone(), any_v4)?
+        assert named.cert_pem.contains("BEGIN CERTIFICATE") && named.key_pem.contains("PRIVATE KEY")
+        let _ = server_tls(TlsConfig.AutoSelfSigned { extra_sans: extra.clone() }, root.clone(), std.sys.SocketAddr.localhost(0))?
+        // A custom pair is read from the files an operator named, and an empty key is refused as
+        // a config.
+        let custom = custom_tls_server_config(wider.cert_path.clone(), wider.key_path.clone())?
+        assert custom.cert_pem.contains("BEGIN CERTIFICATE") && custom.key_pem.contains("PRIVATE KEY")
+        std.sys.Fs.write(wider.key_path.clone(), std.bytes.of_str(""))?
+        let refused = try { custom_tls_server_config(wider.cert_path.clone(), wider.key_path.clone())? }
+        match move refused {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("is empty"),
+            .Ok(_) => assert false,
+        }
+        // The listener: plaintext binds loopback, and a wildcard bind is refused without TLS or
+        // the opt-in.
+        let plain = RemoteServerConfig.default()
+        plain.bind = std.sys.SocketAddr.localhost(0)
+        let daemon = RemoteApiDaemon.bind(move plain, ConnectionLimits {})?
+        assert RemoteApiDaemon.bound_port(daemon) != 0 && RemoteApiDaemon.active_connections(daemon) == 0
+        RemoteApiDaemon.close(move daemon)
+        let exposed = RemoteServerConfig.default()
+        exposed.bind = any_v4
+        let refused = try { RemoteApiDaemon.bind(move exposed, ConnectionLimits {})? }
+        match move refused {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("non-loopback"),
+            .Ok(bound) => {
+                RemoteApiDaemon.close(move bound)
+                assert false
+            },
+        }
+        // A self-signed host with no directory to keep its certificate in is refused, not served
+        // without one.
+        let homeless = RemoteServerConfig.default()
+        homeless.bind = std.sys.SocketAddr.localhost(0)
+        homeless.tls = .AutoSelfSigned { extra_sans: none.clone() }
+        let refused = try { RemoteApiDaemon.bind(move homeless, ConnectionLimits {})? }
+        match move refused {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("config directory"),
+            .Ok(bound) => {
+                RemoteApiDaemon.close(move bound)
+                assert false
+            },
+        }
+    }
+}
+
+test "the client refuses plaintext http:// without the opt-in, on loopback too, before any connection is opened" {
+    provide { std.sys.Host, qdx.tls.OpensslTls } {
+        for url in ["http://127.0.0.1:4747", "HTTP://localhost:4747", " http://[::1]:4747 "] {
+            let refused = try { HttpRemoteConnector.new(remote_host(url.clone(), false))? }
+            match move refused {
+                .Err(e) => {
+                    let text = qdx.core.QdxError.display(e)
+                    assert text.contains("refusing to send the API key") && text.contains("plaintext HTTP") && text.contains("https://") && text.contains("ca_cert_path")
+                },
+                .Ok(_) => assert false,
+            }
+        }
+        // Even with a CA certificate configured, which plaintext HTTP cannot use.
+        let configured = remote_host("http://127.0.0.1:4747", false)
+        configured.ca_cert_path = .Some("host-cert.pem")
+        assert (try { HttpRemoteConnector.new(configured)? }) is .Err(_)
+        // The explicit opt-in admits plaintext, and HTTPS needs none.
+        let lax = HttpRemoteConnector.new(remote_host("http://127.0.0.1:4747", true))?
+        let secure = HttpRemoteConnector.new(remote_host("HTTPS://Example.COM:4747/", false))?
+        assert !HttpRemoteConnector.uses_tls(lax.clone()) && HttpRemoteConnector.uses_tls(secure.clone())
+        assert HttpRemoteConnector.base_url(lax.clone()) == "http://127.0.0.1:4747" && HttpRemoteConnector.base_url(secure.clone()) == "HTTPS://Example.COM:4747"
+        // Refused before a request leaves: a listener sits where the key would go, and nothing
+        // ever arrives at it.
+        let listener = bind_listener(std.sys.SocketAddr.localhost(0), false)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let refused = try { discover(remote_host("http://127.0.0.1:$port", false), qdx.crypto.SecretString.new(GOOD))? }
+        match move refused {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("plaintext HTTP"),
+            .Ok(_) => assert false,
+        }
+        assert !wait_ready(listener.borrow().raw_fd(), false, 300)
+        // A URL with credentials, another scheme, or no host is no remote host at all.
+        for bad in ["https://user:pw@example.com", "ftp://example.com", "example.com", "https:///path"] {
+            assert (try { HttpRemoteConnector.new(remote_host(bad.clone(), true))? }) is .Err(_)
+        }
+        // A redirect is surfaced, never followed: a second origin must not receive the key.
+        let redirect = try { decode_wire(WireResponse { status: 302, body: std.bytes.of_str("") })? }
+        match move redirect {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("never followed"),
+            .Ok(_) => assert false,
+        }
+        // An error body in the protocol's shape maps back to the error it names.
+        let forbidden = try { decode_wire(WireResponse { status: 403, body: std.bytes.of_str("{\"code\": \"policy_blocked\", \"message\": \"no\"}") })? }
+        match move forbidden {
+            .Err(e) => assert e == .PolicyBlocked("no"),
+            .Ok(_) => assert false,
+        }
+        let throttled = try { decode_wire(WireResponse { status: 429, body: std.bytes.of_str("{\"code\": \"rate_limited\", \"message\": \"later\"}") })? }
+        match move throttled {
+            .Err(e) => assert e == .Auth("later"),
+            .Ok(_) => assert false,
+        }
+        // Anything else is reported with its status, and a bounded echo of the body.
+        let plain = try { decode_wire(WireResponse { status: 502, body: std.bytes.of_str("boom") })? }
+        match move plain {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("remote API returned HTTP 502") && qdx.core.QdxError.display(e).contains("boom"),
+            .Ok(_) => assert false,
+        }
+        let empty = try { decode_wire(WireResponse { status: 503, body: std.bytes.of_str("") })? }
+        match move empty {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("503 Service Unavailable"),
+            .Ok(_) => assert false,
+        }
+        let unknown = try { decode_wire(WireResponse { status: 418, body: std.bytes.of_str("{\"code\": \"teapot\", \"message\": \"short and stout\"}") })? }
+        match move unknown {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("short and stout"),
+            .Ok(_) => assert false,
+        }
+        let huge = try { decode_wire(WireResponse { status: 500, body: std.bytes.of_str(repeat_text("x", 4_000)) })? }
+        match move huge {
+            .Err(e) => assert qdx.core.QdxError.display(e).len() < 1_200,
+            .Ok(_) => assert false,
+        }
+        // A success body that is not JSON is a serialization error, never a silent null.
+        let garbled = try { decode_wire(WireResponse { status: 200, body: std.bytes.of_str("not json") })? }
+        match move garbled {
+            .Err(e) => assert e is .Serialization(_),
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "every request and every published connection round-trips through JSON" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        // Requests: what a client sends comes back as it was sent.
+        let policy = PolicyJson { readonly: false, max_rows: 500, timeout_ms: 2_000 }
+        let query = ExecuteQueryRequest { query: "SELECT 1", policy: policy.clone(), database: .Some(" app ") }
+        let query_text = std.json.encode(query.clone())
+        let query_back = std.json.decode<ExecuteQueryRequest>(query_text.clone())?
+        assert std.json.encode(query_back) == query_text && query_back.query == "SELECT 1" && query_back.database == .Some(" app ") && query_back.policy.max_rows == 500
+        let explain = ExplainQueryRequest { query: "{\"find\": \"users\"}", analyze: true, policy: policy.clone(), database: .None }
+        let explain_text = std.json.encode(explain.clone())
+        let explain_back = std.json.decode<ExplainQueryRequest>(explain_text.clone())?
+        assert std.json.encode(explain_back.clone()) == explain_text && explain_back.analyze && explain_back.database == .None
+        let browse = BrowseApiRequest { request: BrowseRequestJson { r#namespace: "public", container: "users", filter: .Some("id > 1"), limit: 10, offset: 20 }, policy: policy.clone(), database: .None }
+        let browse_text = std.json.encode(browse.clone())
+        assert browse_text.contains("\"namespace\":\"public\"") && browse_text.contains("\"container\":\"users\"") && browse_text.contains("\"limit\":10") && browse_text.contains("\"offset\":20")
+        let browse_back = std.json.decode<BrowseApiRequest>(browse_text.clone())?
+        assert std.json.encode(browse_back.clone()) == browse_text
+        let request = BrowseRequestJson.to_request(browse_back.request)
+        assert request.r#namespace == "public" && request.container == "users" && request.filter == .Some("id > 1") && request.order_by == .None && request.limit == 10 && request.offset == 20
+        // The derived types are lenient where the protocol is: an absent optional field is its default.
+        let bare = std.json.decode<DatabaseTargetRequest>("{}")?
+        assert bare.database == .None
+        let target = std.json.decode<DatabaseTargetRequest>("{\"database\": \"shop\"}")?
+        assert target.database == .Some("shop")
+        let defaulted = std.json.decode<ExplainQueryRequest>("{\"query\": \"SELECT 1\", \"policy\": {\"readonly\": true, \"max_rows\": 10, \"timeout_ms\": 100}}")?
+        assert !defaulted.analyze && defaulted.database == .None
+        // A policy crosses as it was.
+        let execution = qdx.core.ExecutionPolicy { readonly: true, max_rows: 1_000, timeout_ms: 9_999 }
+        assert PolicyJson.to_policy(PolicyJson.from(execution)) == execution
+        // A connection as the host publishes it, and as a client files it.
+        let relational = qdx.core.DriverCapabilities.all().without(.DOCUMENT)
+        let info = qdx.core.RemoteConnectionInfo {
+            name: "prod-pg",
+            driver: .Postgres,
+            env: .Prod,
+            readonly: true,
+            show_all_databases: true,
+            host: "prod.internal",
+            port: .Some(5432),
+            database: .Some("app"),
+            username: .Some("ro"),
+            tls_mode: .VerifyFull,
+            capabilities: relational,
+        }
+        let wire = ConnectionInfo.from(info.clone())
+        let wire_text = std.json.encode(wire.clone())
+        assert wire_text.contains("\"driver\":\"postgres\"") && wire_text.contains("\"tls_mode\":\"verify-full\"") && !wire_text.contains("password")
+        let wire_back = std.json.decode<ConnectionInfo>(wire_text.clone())?
+        assert std.json.encode(wire_back.clone()) == wire_text && ConnectionInfo.to_remote(wire_back)? == info
+        let listed = ListConnectionsResponse { connections: [ConnectionInfo.from(info.clone())] }
+        let listed_back = std.json.decode<ListConnectionsResponse>(std.json.encode(listed))?
+        assert listed_back.connections.len() == 1 && listed_back.connections[0].name == "prod-pg"
+        // A connection that names something unknown is refused rather than guessed at.
+        let alien = ConnectionInfo.from(info.clone())
+        alien.capabilities = 1 << 40
+        assert (try { ConnectionInfo.to_remote(alien)? }) is .Err(_)
+        assert (try { parse_driver_label("oracle")? }) is .Err(_) && parse_driver_label("PostgreSQL")? == .Postgres && parse_driver_label("mongodb")? == .Mongo && parse_driver_label("valkey")? == .Redis && parse_driver_label("sqlite3")? == .Sqlite
+        assert echoed("plain") == "plain" && echoed("") == "<name>" && echoed(repeat_text("x", 65)) == "<name>" && echoed("a\x1bb") == "<name>"
+    }
+}
+
+test "every answer a driver can give round-trips through JSON, cell by cell" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        // The health check.
+        let health = qdx.core.ConnectionHealth { driver_version: "17.2", latency_ms: 3 }
+        assert same_json(health_json(health.clone()), health_json(decode_health(health_json(health.clone()))?)) && decode_health(health_json(health))?.driver_version == "17.2"
+        // A schema tree.
+        let tree = qdx.core.SchemaTree {
+            namespaces: [
+                qdx.core.NamespaceNode { name: "public", kind: .Schema, containers: [qdx.core.ContainerNode { name: "users", kind: .Table, estimated_rows: .Some(42) }, qdx.core.ContainerNode { name: "v", kind: .View }] },
+                qdx.core.NamespaceNode { name: "shop", kind: .Database, containers: [qdx.core.ContainerNode { name: "orders", kind: .Collection, estimated_rows: .Some(7) }] },
+            ],
+        }
+        let tree_back = decode_schema_tree(schema_tree_json(tree.clone()))?
+        assert same_json(schema_tree_json(tree.clone()), schema_tree_json(tree_back.clone())) && qdx.core.SchemaTree.find_container(tree_back, "shop", "orders") is .Some(_)
+        // A result of every kind, with a cell of every kind.
+        let rows: Vec<Vec<qdx.core.DataValue>> = []
+        for i in 0..3 {
+            rows.push(kitchen_cells(i))
+        }
+        let tabular = qdx.core.QueryResult { statement_index: 1, elapsed_ms: 12, warnings: ["notice"], result: .Tabular(qdx.core.TabularResult { columns: [id_column(), text_column("c")], rows: rows, total_rows: .Some(99), truncated: true }) }
+        let one_document = std.json.object()
+        one_document.push("a", std.json.Value.from_u64(1))
+        let documents = qdx.core.QueryResult { result: .Documents(qdx.core.DocumentResult { documents: [one_document.finish()], inferred_columns: [text_column("a")], total_docs: .Some(2), truncated: false }) }
+        let mutation = qdx.core.QueryResult { result: .Mutation(qdx.core.MutationResult { affected_rows: 3, summary: "UPDATE 3" }) }
+        let results: Vec<qdx.core.QueryResult> = [tabular, documents, mutation]
+        let results_text = std.json.Value.encode(query_results_json(results.clone()))
+        let results_back = decode_query_results(std.json.Value.parse(results_text.clone())?)?
+        assert results_back.len() == 3 && std.json.Value.encode(query_results_json(results_back.clone())) == results_text
+        let first = results_back[0].clone()
+        assert first.statement_index == 1 && first.elapsed_ms == 12 && first.warnings.len() == 1
+        let table = qdx.core.QueryResult.as_tabular(first.clone()).unwrap_or(empty_tabular())
+        assert table.rows.len() == 3 && table.truncated && table.total_rows == .Some(99) && table.columns.len() == 2
+        let cells = table.rows[2].clone()
+        assert cells.len() == KITCHEN_TYPES.len()
+        for i in 0..cells.len() {
+            assert qdx.core.DataValue.type_label(cells[i].clone()) == KITCHEN_TYPES[i]
+            assert qdx.core.DataValue.eq(cells[i].clone(), kitchen_cells(2)[i].clone())
+        }
+        assert qdx.core.QueryResult.row_count_and_truncated(results_back[1].clone()) == .Some((1, false)) && qdx.core.QueryResult.row_count_and_truncated(results_back[2].clone()) is .None
+        // A single result, as browse answers.
+        let one_back = decode_query_result(query_result_json(results_back[2].clone()))?
+        assert same_json(query_result_json(one_back.clone()), query_result_json(results_back[2].clone()))
+        // A plan, with its children.
+        let plan_flag = std.json.object()
+        plan_flag.push("Plan", .Bool { value: true })
+        let plan = qdx.core.ExplainPlan {
+            root: qdx.core.ExplainNode {
+                operation: "Hash Join",
+                startup_cost: .Some(1.25),
+                total_cost: .Some(10.5),
+                estimated_rows: .Some(42),
+                detail: .Some("Hash Cond: (a.id = b.id)"),
+                children: [qdx.core.ExplainNode { operation: "Seq Scan", relation: .Some("users") }, qdx.core.ExplainNode { operation: "Index Scan", relation: .Some("orders"), actual_rows: .Some(3) }],
+            },
+            total_cost: .Some(10.5),
+            execution_time_ms: .Some(0.42),
+            raw_json: plan_flag.finish(),
+        }
+        let plan_back = decode_explain_plan(explain_plan_json(plan.clone()))?
+        assert same_json(explain_plan_json(plan.clone()), explain_plan_json(plan_back.clone())) && plan_back.root.children.len() == 2 && plan_back.root.children[1].relation == .Some("orders")
+    }
+}
+
+test "a response not shaped as the protocol says is refused, and a refusal crosses as its code" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        // A response that is not shaped as the protocol says is refused, never read as something else.
+        assert (try { decode_health(std.json.Value.parse("{\"latency_ms\": 3}") ?? .Null)? }) is .Err(_)
+        assert (try { decode_query_result(std.json.Value.parse("{\"result\": {\"kind\": \"tabular\"}}") ?? .Null)? }) is .Err(_)
+        assert (try { decode_cell_text("{\"t\": \"bytes\", \"v\": \"zz\"}")? }) is .Err(_)
+        assert (try { decode_cell_text("{\"t\": \"int\", \"v\": \"1\"}")? }) is .Err(_)
+        assert (try { decode_explain_plan(std.json.Value.parse("{}") ?? .Null)? }) is .Err(_)
+        // A refusal crosses as the code a client branches on, and comes back as the error it names.
+        // A refusal crosses as the code a client branches on, and comes back as the error it names.
+        let kept: Vec<qdx.core.QdxError> = [.Auth("a"), .NotFound("n"), .ReadOnlyViolation("r"), .PolicyBlocked("p"), .Query("q"), .Keychain("k"), .Serialization("s"), .InvalidInput("ii"), .Cancelled]
+        let statuses: [u16; 9] = [401, 404, 403, 403, 400, 500, 500, 400, 500]
+        for i in 0..kept.len() {
+            let answer = ApiErrorResponse.from_qdx_error(kept[i].clone())
+            assert answer.0 == statuses[i]
+            assert ApiErrorResponse.to_qdx_error(answer.1.clone(), answer.0) == kept[i].clone()
+        }
+        // The others are named on the wire by the family they belong to, and come back as it.
+        let connection = ApiErrorResponse.from_qdx_error(.Connection("c"))
+        assert connection.0 == 502 && connection.1.code == "connection_error" && ApiErrorResponse.to_qdx_error(connection.1.clone(), 502) == .Remote("c")
+        let io = ApiErrorResponse.from_qdx_error(.Io("i"))
+        assert io.0 == 500 && io.1.code == "io_error" && ApiErrorResponse.to_qdx_error(io.1.clone(), 500) == .Remote("i")
+        let config = ApiErrorResponse.from_qdx_error(.Config("cf"))
+        assert config.0 == 400 && config.1.code == "invalid_request" && ApiErrorResponse.to_qdx_error(config.1.clone(), 400) == .InvalidInput("cf")
+        let other = ApiErrorResponse.from_qdx_error(.Other("o"))
+        assert other.0 == 400 && ApiErrorResponse.to_qdx_error(other.1.clone(), 400) == .InvalidInput("o")
+        let timeout = ApiErrorResponse.from_qdx_error(.Timeout(7))
+        assert timeout.0 == 504 && timeout.1.code == "timeout" && timeout.1.message == "query timed out after 7 ms"
+        assert ApiErrorResponse.to_qdx_error(ApiErrorResponse { code: "rate_limited", message: "wait" }, 429) == .Auth("wait")
+        assert ApiErrorResponse.to_qdx_error(ApiErrorResponse { code: "forbidden", message: "no" }, 403) == .PolicyBlocked("no")
+        // An unknown code is mapped by its status, so a newer host still refuses in the right family.
+        assert ApiErrorResponse.to_qdx_error(ApiErrorResponse { code: "from_the_future", message: "?" }, 404) == .NotFound("?")
+        assert ApiErrorResponse.to_qdx_error(ApiErrorResponse { code: "from_the_future", message: "?" }, 401) == .Auth("?")
+        assert ApiErrorResponse.to_qdx_error(ApiErrorResponse { code: "from_the_future", message: "?" }, 400) == .Query("?")
+        assert ApiErrorResponse.to_qdx_error(ApiErrorResponse { code: "", message: "" }, 502) == .Remote("")
+    }
+}
+
+test "requests and answers render as the HTTP layer sends them" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        // The health check and a refusal render as the HTTP layer sends them.
+        let healthz = HttpResponse.json(200, std.json.encode(HealthzResponse {}))
+        let rendered = std.text.from_utf8_slice(HttpResponse.render(healthz).view_of())?
+        assert rendered.starts_with("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n") && rendered.contains("\"status\":\"ok\"") && rendered.contains("Connection: close\r\n")
+        let refused = HttpResponse.method_not_allowed("POST")
+        assert refused.status == 405 && refused.allow == .Some("POST") && HttpResponse.render(refused).view_of().len() > 0
+        assert HttpResponse.status_text(429) == "Too Many Requests" && HttpResponse.status_text(504) == "Gateway Timeout" && HttpResponse.status_text(418) == "Internal Server Error"
+        // The request head is read by its method, its path without the query, and lower-case
+        // header names.
+        let parsed = parse_http_request("POST /api/v1/connections/shop-mongo/browse?x=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer abc\r\nContent-Length: 2", std.bytes.of_str("{}"))?
+        assert parsed.method == "POST" && parsed.path == "/api/v1/connections/shop-mongo/browse" && parsed.body.len() == 2
+        assert HttpRequest.api_key(parsed.clone()) == .Some("abc") && HttpRequest.header(parsed.clone(), "host") == .Some("localhost")
+        let headered = parse_http_request("POST / HTTP/1.1\r\nX-QDX-API-Key: abc\r\nContent-Length: 0", std.bytes.of_str(""))?
+        assert HttpRequest.api_key(headered) == .Some("abc")
+        assert bearer_from_header(.Some("Bearer")) == .None && bearer_from_header(.Some("Bearer a b")) == .None && bearer_from_header(.Some("Basic abc")) == .None && bearer_from_header(.None) == .None
+        for bad in ["", "GET\r\n", "GET / HTTP/2.0\r\n", "GET http://h/ HTTP/1.1\r\n", "GET / HTTP/1.1\r\n folded: x\r\n"] {
+            assert (try { parse_http_request(bad.clone(), std.bytes.of_str(""))? }) is .Err(_)
+        }
+    }
+}
+
+test "the starter server document checks clean, and warns that it names no key" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.core.SecretStore.Memory(mem) } {
+        // The starter template parses, checks clean, and warns that it refuses everybody until a
+        // key is named.
+        let starter = parse_server_yaml(starter_server_yaml())?
+        let checked = check_server_yaml(starter, .None)?
+        assert checked.bind == "127.0.0.1:28431" && checked.tls == "disabled" && !checked.allow_insecure_http && checked.exposed_connections == 0 && checked.static_api_keys == 0 && !checked.dynamic_api_keys
+        assert checked.warnings.len() == 1 && checked.warnings[0].contains("no API keys")
+        let empty = check_server_yaml(parse_server_yaml("")?, .None)?
+        assert empty.bind == "127.0.0.1:28431" && empty.static_api_keys == 0
+    }
+}
+
+test "a deployment server document is read strictly, and judged as a start would by --check" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.core.SecretStore.Memory(mem) } {
+        // A deployment document: block sequences with mappings starting on the dash line, flow
+        // lists, quotes, comments.
+        let document = r#"# qdx-server.yaml
+version: 1
+server:
+  bind: "0.0.0.0:28431"
+  tls:
+    enabled: true
+    sans: ["qdx.internal", '10.0.1.25']  # names clients reach this host by
+  allow_port_fallback: false
+  exposed_connections: [prod-pg, 'shop-mongo']
+  default_max_rows: 500
+  default_timeout_ms: 2000
+connections:
+  prod-pg:
+    driver: postgres
+    uri: "postgres://dev:pw@localhost:5432/app"
+    env: prod
+    readonly: true
+  shop-mongo:
+    driver: mongo
+    uri: mongodb://dev:pw@localhost:27017/shop
+    env: local
+    readonly: false
+    show_all_databases: false
+api_keys:
+  - id: analytics-ro
+    label: 'Analytics Read-Only'
+    key_sha256: "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"
+    connections: ["prod-pg"]
+    allow_write: false
+    max_rows: 500
+  - id: ops-rw
+    key: "${QDX_REMOTE_TEST_UNSET:-ops-secret-value}"
+    connections:
+      - prod-pg
+      - "*"
+    allow_write: true
+    timeout_ms: 100
+"#
+        let cfg = parse_server_yaml(document.clone())?
+        assert cfg.version == 1 && cfg.connections.len() == 2 && cfg.api_keys.len() == 2
+        assert cfg.server.bind == "0.0.0.0:28431" && cfg.server.tls.enabled && cfg.server.tls.sans.len() == 2 && cfg.server.tls.sans[0] == "qdx.internal"
+        assert cfg.server.exposed_connections == ["prod-pg", "shop-mongo"] && cfg.server.default_max_rows == 500 && !cfg.server.include_local_profiles
+        assert cfg.connections[0].0 == "prod-pg" && cfg.connections[0].1.driver == .Postgres && cfg.connections[0].1.env == .Prod && cfg.connections[0].1.readonly == .Some(true)
+        assert cfg.connections[1].0 == "shop-mongo" && cfg.connections[1].1.driver == .Mongo && cfg.connections[1].1.readonly == .Some(false) && cfg.connections[1].1.uri_env == .None
+        let ops = cfg.api_keys[1].clone()
+        assert ops.id == "ops-rw" && ops.connections == ["prod-pg", "*"] && ops.allow_write && ops.timeout_ms == .Some(100) && ops.max_rows == .None && ops.enabled && ops.key_env == .None
+        // Placeholders come from the environment, with their default when the variable is unset.
+        assert expand_env_vars("$${QDX_REMOTE_TEST_UNSET:-fallback}")? == "fallback" && expand_env_vars("plain")? == "plain" && expand_env_vars("")? == ""
+        // The runtime: every connection in an isolated store, the keys hashed and scoped, and a
+        // TLS host that needs its config directory.
+        let runtime = build_runtime_from_yaml(cfg.clone(), .Some("/tmp/qdx-remote-config"))?
+        let config = runtime.server_config
+        assert runtime.exposed_count == 2 && runtime.static_key_count == 2
+        assert std.sys.SocketAddr.text(config.bind) == "0.0.0.0:28431" && config.default_max_rows == 500 && config.default_timeout_ms == 2_000
+        assert config.tls is .AutoSelfSigned { .. } && config.config_dir == .Some("/tmp/qdx-remote-config") && config.dynamic_key_store is .None
+        assert config.exposed_connections == ["prod-pg", "shop-mongo"]
+        let analytics = config.static_api_keys[0].clone()
+        assert analytics.id == "analytics-ro" && analytics.label == "Analytics Read-Only" && analytics.key_prefix == "sha256:01234567" && analytics.key_sha256 == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        assert !analytics.allow_write && analytics.connections == ["prod-pg"] && analytics.max_rows == .Some(500) && analytics.last_used_at == .None
+        let ops_key = config.static_api_keys[1].clone()
+        assert ops_key.key_sha256 == qdx.core.hash_api_key("ops-secret-value") && ops_key.key_prefix == qdx.core.api_key_preview_prefix("ops-secret-value") && ops_key.allow_write
+        // The store the runtime built holds both connections, with their credentials behind the
+        // secret store.
+        let profiles = runtime.store.list_profiles()?
+        assert profiles.len() == 2 && profiles[0].name == "prod-pg" && profiles[0].readonly && profiles[0].env == .Prod && profiles[1].database == .Some("shop")
+        // What --check says about it.
+        let checked = check_server_yaml(cfg.clone(), .Some("/tmp/qdx-remote-config"))?
+        assert checked.bind == "0.0.0.0:28431" && checked.tls == "self-signed" && checked.exposed_connections == 2 && checked.static_api_keys == 2 && !checked.dynamic_api_keys && checked.warnings.len() == 0
+        // Local API keys are accepted when asked for, which is what --check reports.
+        let with_local = document.replace("  allow_port_fallback: false", "  allow_port_fallback: false\n  include_local_api_keys: true")
+        let checked_local = check_server_yaml(parse_server_yaml(with_local)?, .None)?
+        assert checked_local.dynamic_api_keys && checked_local.static_api_keys == 2
+        // The choices that deserve a second look are warnings, not errors.
+        let risky = document.replace("  tls:\n    enabled: true\n    sans: [\"qdx.internal\", '10.0.1.25']  # names clients reach this host by\n", "  tls:\n    enabled: false\n").replace("  allow_port_fallback: false", "  allow_port_fallback: true\n  allow_insecure_http: true")
+        let checked_risky = check_server_yaml(parse_server_yaml(risky)?, .None)?
+        assert checked_risky.tls == "disabled" && checked_risky.allow_insecure_http && checked_risky.warnings.len() == 2 && checked_risky.warnings[0].contains("plaintext") && checked_risky.warnings[1].contains("port fallback")
+    }
+}
+
+test "a server document is refused for any setting this server does not read, and for a bind or TLS it cannot serve" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.core.SecretStore.Memory(mem) } {
+        // Nothing is read that this server does not know: a misspelt setting never passes for the real one.
+        assert refusal("version: 1\nserver:\n  allow_insecure_httpx: true")?.contains("'server.allow_insecure_httpx' is not a setting")
+        assert refusal("version: 1\nserver:\n  tls:\n    enabeld: true")?.contains("'server.tls.enabeld' is not a setting")
+        assert refusal("version: 1\nservr:\n  bind: x")?.contains("'the document.servr' is not a setting")
+        assert refusal("version: 1\nconnections:\n  a:\n    driver: postgres\n    driverr: postgres")?.contains("'connections.a.driverr' is not a setting")
+        assert refusal("version: 1\napi_keys:\n  - id: a\n    key: k\n    writes: true")?.contains("'an api_keys entry.writes' is not a setting")
+        // Versions, addresses and TLS settings.
+        assert refusal("version: 2")?.contains("unsupported server YAML version 2")
+        assert refusal("version: one")?.contains("must be an integer")
+        assert check_refusal("version: 1\nserver:\n  bind: 0.0.0.0:28431")?.contains("non-loopback bind requires TLS")
+        assert check_refusal("version: 1\nserver:\n  bind: localhost")?.contains("invalid server.bind")
+        assert check_refusal("version: 1\nserver:\n  bind: \"$${QDX_REMOTE_TEST_UNSET}\"")?.contains("is not set")
+        assert check_refusal("version: 1\nserver:\n  bind: \"$${QDX_REMOTE_TEST_UNSET\"")?.contains("unterminated")
+        assert check_refusal("version: 1\nserver:\n  bind: \"$${}\"")?.contains("empty environment placeholder")
+        assert check_refusal("version: 1\nserver:\n  tls:\n    enabled: true\n    cert_path: /a.pem")?.contains("both cert_path and key_path")
+        assert check_refusal("version: 1\nserver:\n  tls:\n    key_path: /a.key")?.contains("enabled is false")
+        assert check_refusal("version: 1\nserver:\n  tls:\n    sans: [a.com]")?.contains("server.tls.sans is set but")
+        assert check_refusal("version: 1\nserver:\n  tls:\n    enabled: true\n    sans: [https://a.com]")?.contains("server.tls.sans entry")
+        assert refusal("version: 1\nserver:\n  default_max_rows: -1")?.contains("must not be negative")
+        let _ = parse_server_yaml("version: 1\nserver:\n  bind: 0.0.0.0:28431\n  allow_insecure_http: true")?
+        let _ = parse_server_yaml("version: 1\nserver:\n  bind: \"[::1]:28431\"")?
+    }
+}
+
+test "a server document with a bad connection or key passes nothing: --check refuses it" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.core.SecretStore.Memory(mem) } {
+        // Connections and keys are judged as a start would.
+        assert refusal("version: 1\nconnections:\n  a:\n    uri: x")?.contains("driver' is missing")
+        assert refusal("version: 1\nconnections:\n  a:\n    driver: oracle")?.contains("unknown driver")
+        assert refusal("version: 1\nconnections:\n  a:\n    driver: postgres\n    env: nowhere")?.contains("unknown environment")
+        assert refusal("version: 1\napi_keys:\n  - key: k")?.contains("needs an 'id'")
+        assert check_refusal("version: 1\nserver:\n  exposed_connections: [Bad Name]")?.contains("invalid profile name")
+        // A tab is fine inside a quoted value; the address it names is still judged.
+        assert check_refusal("version: 1\nserver:\n  bind: \"x\ty\"")?.contains("invalid server.bind")
+        assert check_refusal("version: 1\nconnections:\n  Bad Name:\n    driver: postgres\n    uri: x")?.contains("invalid profile name")
+        assert check_refusal("version: 1\nconnections:\n  a:\n    driver: postgres\n    uri: x\n    uri_env: Y")?.contains("cannot specify both uri and uri_env")
+        assert check_refusal("version: 1\nconnections:\n  a:\n    driver: postgres")?.contains("must specify either uri or uri_env")
+        assert check_refusal("version: 1\nconnections:\n  a:\n    driver: postgres\n    uri_env: QDX_REMOTE_TEST_UNSET")?.contains("is not set")
+        assert check_refusal("version: 1\nconnections:\n  a:\n    driver: postgres\n    uri: not a uri")?.contains("invalid connection URI")
+        assert check_refusal("version: 1\napi_keys:\n  - id: a")?.contains("exactly one of key_sha256, key_env, or key")
+        assert check_refusal("version: 1\napi_keys:\n  - id: a\n    key: k\n    key_sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")?.contains("exactly one of")
+        assert check_refusal("version: 1\napi_keys:\n  - id: a\n    key_sha256: abc")?.contains("invalid key_sha256")
+        assert check_refusal("version: 1\napi_keys:\n  - id: a\n    key_env: QDX_REMOTE_TEST_UNSET")?.contains("is not set")
+        assert check_refusal("version: 1\napi_keys:\n  - id: a\n    key: \"$${QDX_REMOTE_TEST_UNSET}\"")?.contains("is not set")
+        assert check_refusal("version: 1\napi_keys:\n  - id: a\n    key: k\n  - id: a\n    key: k2")?.contains("api_keys defines 'a' twice")
+        assert check_refusal("version: 1\napi_keys:\n  - id: Bad Id\n    key: k")?.contains("invalid profile name")
+        assert check_refusal("version: 1\napi_keys:\n  - id: a\n    key: k\n    connections: [Bad Name]")?.contains("invalid profile name")
+    }
+}
+
+test "the server YAML codec refuses what it cannot read surely" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.core.SecretStore.Memory(mem) } {
+        // The syntax this server refuses rather than guesses at.
+        assert refusal("- a\n- b")?.contains("'the document' must be a mapping")
+        assert refusal("version: 1\nversion: 1")?.contains("'version' is defined twice")
+        assert refusal("version: 1\nserver: &a {}")?.contains("anchors")
+        assert refusal("version: 1\nserver: *a")?.contains("aliases")
+        assert refusal("version: 1\nserver: !!str x")?.contains("tags")
+        assert refusal("version: 1\nserver: |\n  x")?.contains("block scalars")
+        assert refusal("version: 1\nserver: {bind: x}")?.contains("flow mappings")
+        assert refusal("version: 1\nserver:\n\tbind: x")?.contains("never tabs")
+        assert refusal("version: 1\nserver:\n  bind: x\ty")?.contains("a tab is only allowed inside a quoted value")
+        assert refusal("version: 1\n---\nversion: 1")?.contains("only one document")
+        assert refusal("version: 1\nserver:\n  bind: x\n    tls: y")?.contains("unexpected indentation")
+        assert refusal("version: 1\n- a")?.contains("a sequence item is not allowed where a key is expected")
+        assert refusal("version: 1\nserver:\n  - a")?.contains("'server' must be a mapping")
+        assert refusal("version: 1\nserver:\n  bind: x\n  bind: y")?.contains("'bind' is defined twice")
+        assert refusal("version: 1\nserver: x: y")?.contains("a plain value cannot contain ': '; quote it")
+        assert refusal("version: 1\nserver:\n  exposed_connections: [a, [b]]")?.contains("cannot hold brackets")
+        assert refusal("version: 1\nserver:\n  exposed_connections: [a, b")?.contains("not closed")
+        assert refusal("version: 1\nserver:\n  exposed_connections: [a, ] x")?.contains("unexpected text")
+        assert refusal("version: 1\nserver:\n  exposed_connections: 7")?.contains("must be a list")
+        assert refusal("version: 1\nserver:\n  exposed_connections: [7]")?.contains("must be a string")
+        assert refusal("version: 1\nserver:\n  exposed_connections: [a b, c: d]")?.contains("a plain value cannot contain ': '")
+        let _ = parse_server_yaml("version: 1\nserver:\n  exposed_connections: [a, ]")?
+        assert refusal("version: 1\nserver:\n  bind: \"x")?.contains("not closed")
+        assert refusal("version: 1\nserver:\n  bind: 'x")?.contains("not closed")
+        assert refusal("version: 1\nserver:\n  bind: \"x\\q\"")?.contains("not closed")
+        assert refusal("version: 1\napi_keys: x")?.contains("must be a list of keys")
+        assert refusal("version: 1\napi_keys:\n  - x")?.contains("must be a mapping")
+        assert refusal("version: 1\nserver:\n  tls:\n    enabled: yes")?.contains("must be true or false")
+        assert refusal("version: 1\nserver:\n  bind: \"x\" y")?.contains("unexpected text after the value")
+        assert refusal("version: 1\nserver:\n  \"bind x")?.contains("not closed")
+    }
+}
+
+test "the daemon serves over TCP: the health check with no key, the listing, and a job finished under a driver" {
+    let conn = StubConn { version: "stub 1.0", kind: .Postgres }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.core.SecretStore.Memory(mem), qdx.core.DatabaseDriver.RemoteStub(conn), std.os.Libc, std.tasks.PoolTasks, qdx.tls.OpensslTls } {
+        let server = RemoteApiServer.new(profiled_store()?, server_config([test_key("all", ["*"], GOOD, true)?], []))?
+        let config = RemoteServerConfig.default()
+        config.bind = std.sys.SocketAddr.localhost(0)
+        let daemon = RemoteApiDaemon.bind(move config, ConnectionLimits {})?
+        let addr = std.sys.SocketAddr.localhost(RemoteApiDaemon.bound_port(daemon))
+        assert std.sys.SocketAddr.port(addr) != 0
+        // Five connections are served on the test thread while a client makes them on another.
+        scope {
+            let client = fork { tcp_client(addr, GOOD) }
+            let served = serve_connections(move daemon, mut server, 5)
+            let answers = std.tasks.Task.join_ok(move client)
+            assert served == 5 && answers.len() == 5
+            assert answers[0].starts_with("HTTP/1.1 200 OK\r\n") && answers[0].contains("\"status\":\"ok\"") && answers[0].contains("Content-Length: ")
+            assert answers[1].starts_with("HTTP/1.1 401 Unauthorized\r\n") && answers[1].contains("\"code\":\"unauthorized\"")
+            assert answers[2].starts_with("HTTP/1.1 200 OK\r\n") && answers[2].contains("\"name\":\"app-pg\"") && answers[2].contains("\"name\":\"shop-mongo\"") && !answers[2].contains("secret_token_99")
+            assert answers[3].starts_with("HTTP/1.1 200 OK\r\n") && answers[3].contains("stub 1.0")
+            assert answers[4].starts_with("HTTP/1.1 401 Unauthorized\r\n")
+        }
+        // A daemon asked for nothing is closed by its first idle wait, holding no connection.
+        let idle = RemoteServerConfig.default()
+        idle.bind = std.sys.SocketAddr.localhost(0)
+        let quiet = RemoteApiDaemon.bind(move idle, ConnectionLimits {})?
+        let arrived = RemoteApiDaemon.next(mut quiet, 50)
+        match move arrived {
+            .Some(exchange) => {
+                RemoteExchange.close(move exchange)
+                assert false
+            },
+            .None => (),
+        }
+        assert RemoteApiDaemon.active_connections(quiet) == 0
+        RemoteApiDaemon.close(move quiet)
+    }
+}
+
+test "the client and the host speak over TLS with the host's self-signed certificate, and only with it" {
+    let conn = StubConn { version: "stub 1.0", kind: .Postgres }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.core.SecretStore.Memory(mem), qdx.core.DatabaseDriver.RemoteStub(conn), std.os.Libc, std.tasks.PoolTasks, qdx.tls.OpensslTls } {
+        let dir = std.test.TempDir.with_prefix("qdx-remote-daemon-tls")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let server = RemoteApiServer.new(profiled_store()?, server_config([test_key("all", ["*"], GOOD, true)?], []))?
+        let config = RemoteServerConfig.default()
+        config.bind = std.sys.SocketAddr.localhost(0)
+        config.tls = .AutoSelfSigned { extra_sans: [] }
+        config.config_dir = .Some(root.clone())
+        // The certificate is generated for the daemon, covering the loopback names.
+        let daemon = RemoteApiDaemon.bind(move config, ConnectionLimits {})?
+        let port = RemoteApiDaemon.bound_port(daemon)
+        let cert_path = std.path.join(std.path.join(root, TLS_DIR_NAME), TLS_CERT_FILE)
+        let cert_text = try { std.sys.Fs.read_text(cert_path.clone())? } catch { _ => "" }
+        let key_mode = try { file_mode(std.path.join(std.path.join(root.clone(), TLS_DIR_NAME), TLS_KEY_FILE))? } catch { _ => 0 }
+        assert cert_text.contains("BEGIN CERTIFICATE") && key_mode == 0o600
+        scope {
+            let client = fork { tls_client_run(port, cert_path.clone()) }
+            let served = serve_connections(move daemon, mut server, 8)
+            let lines = std.tasks.Task.join_ok(move client)
+            let all = std.text.join(lines.clone(), "\n")
+            // Eight connections were answered; the one whose handshake failed is not among them.
+            assert served == 8
+            assert lines.len() == 14 && lines[0].starts_with("strict refused: ") && lines[0].contains("TLS handshake")
+            assert lines[1].starts_with("discovered 4 in ") && lines[13].starts_with("lax discovered 4")
+            assert all.contains("connection app-pg postgres local readonly=false capabilities=SQL | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT")
+            assert all.contains("connection shop-mongo mongo local readonly=false capabilities=DOCUMENT | EXPLAIN")
+            assert all.contains("kind postgres capabilities=4") && all.contains("health stub 1.0") && all.contains("schema users rows=42")
+            assert all.contains("query rows=7 truncated=true types=bytes,objectId eq=true") && all.contains("browse rows=2 ns=shop container=orders")
+            assert lines[11].starts_with("refused: ") && lines[11].contains("at most 10 statements")
+            assert all.contains("plan analyze=false children=1") && !all.contains("CLIENT-FAILED")
+        }
+    }
+}

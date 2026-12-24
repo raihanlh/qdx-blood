@@ -1,0 +1,36 @@
+/// `qdx.remote`: the remote API of `qdx`, the server a host runs and the client that
+/// reaches it.
+///
+/// A host exposes connections over HTTP or HTTPS under scoped API keys: a key names the
+/// connections it may use and whether it may write. The server here authenticates a request
+/// before anything else is looked at: an address that kept failing is throttled before its
+/// key is verified, the connections are capped per address before any byte is read, and the
+/// keys read from the dynamic manifest are dropped once that manifest stays unreadable for
+/// longer than a bound, so a revoked key cannot outlive its revocation behind a broken file.
+/// Every namespace a request names is normalized here and the driver is handed only the
+/// normalized value, and an `explain` with `analyze` is judged under the policy whatever its
+/// `readonly` flag says, since `analyze` runs what it plans.
+///
+/// The client never sends its bearer key over plaintext `http://`, not even to loopback,
+/// unless the host opted in with `insecure_skip_verify`, and never follows a redirect.
+///
+/// Blood has no trait objects, so a driver is a service the root binary provides. A request
+/// that needs one is answered in two steps: this package does everything that needs no driver
+/// and comes back with the job that waits, and the root lends the connection
+/// (`provide { DatabaseDriver.Pg(conn) }`) before the answer is completed.
+///
+/// `qdx.core` reaches `qdx.crypto` through its C shim, this package calls `qdx.crypto` itself
+/// for the constant-time key check and the self-signed certificate, and `qdx.tls` links
+/// libssl, so every edge is opted in with `allow_ffi: true`. The capabilities are declared
+/// here because the roots of the package, its tests, name them; a program root does the same,
+/// as in `provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, DatabaseDriver.Pg(driver) }`.
+/// This package compiles no C of its own.
+Package {
+    name: "qdx.remote"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "qdx.core", source: .Path { path: "../qdx_core" }, allow_ffi: true }
+        Dep { name: "qdx.crypto", source: .Path { path: "../../deps/crypto" }, allow_ffi: true }
+        Dep { name: "qdx.tls", source: .Path { path: "../../deps/tls" }, allow_ffi: true }
+    ]
+}

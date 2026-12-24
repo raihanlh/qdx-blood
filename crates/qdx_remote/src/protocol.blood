@@ -1,0 +1,940 @@
+/// The wire format of the remote API of `qdx`: what a client sends to each endpoint and what
+/// the host answers, as JSON.
+///
+/// The requests are flat records, so they derive their JSON. The answers that carry what a
+/// driver hands back (a schema tree, result sets, a plan) are encoded and decoded here field
+/// by field, since the model of `qdx.core` holds cells and documents JSON has no direct syntax
+/// for: a cell travels with a tag naming its kind, so a decimal, a byte string or a timestamp
+/// survives the round trip as what it was.
+///
+/// A refusal travels as `{"code": ..., "message": ...}` beside the HTTP status that says the
+/// same thing. `ApiErrorResponse.from_qdx_error` is the direction the host answers in and
+/// `ApiErrorResponse.to_qdx_error` the one a client reads.
+namespace qdx.remote
+
+/// The liveness endpoint, with no key, for a container healthcheck.
+pub const HEALTHZ_PATH: str = "/healthz"
+
+/// The liveness endpoint under the name a person types.
+pub const HEALTH_PATH: str = "/health"
+
+/// The listing of the connections a key may use.
+pub const CONNECTIONS_PATH: str = "/api/v1/connections"
+
+/// Where every per-connection endpoint starts: `/api/v1/connections/<name>/<action>`.
+pub const CONNECTION_ACTION_PREFIX: str = "/api/v1/connections/"
+
+/// The header a key may travel in instead of `Authorization: Bearer`.
+pub const API_KEY_HEADER: str = "x-qdx-api-key"
+
+/// The version the host reports.
+pub const SERVER_VERSION: str = "0.1.0"
+
+/// The most a refusal repeats of a name taken from untrusted text.
+priv const MAX_ECHOED_NAME_BYTES: u64 = 64
+
+/// A name from untrusted text as a refusal may repeat it: at most `MAX_ECHOED_NAME_BYTES`
+/// bytes of printable ASCII, and `<name>` for anything else. A longer name, or one holding a
+/// control character or a byte outside ASCII, could carry terminal control sequences.
+pub fn echoed(text: str) -> str {
+    if text.is_empty() || text.len() > MAX_ECHOED_NAME_BYTES {
+        return "<name>"
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 0x20 || b > 0x7e {
+            return "<name>"
+        }
+    }
+    text.clone()
+}
+
+/// The driver a profile file and a URI scheme spell `value`, in the names a host publishes.
+pub fn parse_driver_label(value: str) -> qdx.core.DriverKind fails { qdx.core.QdxError } {
+    let lower = std.text.ascii_lower_str(value.trim())
+    if lower == "postgres" || lower == "postgresql" || lower == "pg" {
+        return .Postgres
+    }
+    if lower == "mongo" || lower == "mongodb" {
+        return .Mongo
+    }
+    if lower == "redis" || lower == "valkey" || lower == "dragonfly" {
+        return .Redis
+    }
+    if lower == "sqlite" || lower == "sqlite3" {
+        return .Sqlite
+    }
+    fail .InvalidInput("unknown driver '${echoed(value)}'")
+}
+
+/// What `GET /healthz` answers: the host is up, and the version it runs.
+@derive(std.Json)
+pub struct HealthzResponse {
+    pub status: str = "ok"
+    pub version: str = SERVER_VERSION
+}
+
+/// One connection as the host lists it: the wire form of `qdx.core.RemoteConnectionInfo`,
+/// which holds no credential and no URI.
+@derive(std.Json)
+pub struct ConnectionInfo {
+    pub name: str = ""
+    pub driver: str = ""
+    pub env: str = "local"
+    /// True when every request through this key may only read.
+    pub readonly: bool = true
+    pub show_all_databases: bool = false
+    pub host: str = ""
+    pub port: Option<u64> = .None
+    pub database: Option<str> = .None
+    pub username: Option<str> = .None
+    pub tls_mode: str = "require"
+    /// The bits of `qdx.core.DriverCapabilities`.
+    pub capabilities: u64 = 0
+}
+
+/// `info` as the host publishes it.
+pub fn ConnectionInfo.from(info: qdx.core.RemoteConnectionInfo) -> ConnectionInfo {
+    let port: Option<u64> = if info.port is .Some(p) { .Some(p.to_u64()) } else { .None }
+    ConnectionInfo {
+        name: info.name.clone(),
+        driver: qdx.core.DriverKind.label(info.driver),
+        env: qdx.core.EnvironmentTag.label(info.env),
+        readonly: info.readonly,
+        show_all_databases: info.show_all_databases,
+        host: info.host.clone(),
+        port: port,
+        database: info.database.clone(),
+        username: info.username.clone(),
+        tls_mode: qdx.core.TlsMode.label(info.tls_mode),
+        capabilities: qdx.core.DriverCapabilities.bits(info.capabilities),
+    }
+}
+
+/// The connection `c` names, as a client files it. An unknown driver, environment, TLS mode
+/// or capability bit is refused rather than guessed at.
+pub fn ConnectionInfo.to_remote(c: ConnectionInfo) -> qdx.core.RemoteConnectionInfo fails { qdx.core.QdxError } {
+    if c.port is .Some(p) {
+        if p > 65535 {
+            fail .Serialization("connection '${echoed(c.name)}' reports a port out of range ($p)")
+        }
+    }
+    let port: Option<u16> = if c.port is .Some(p) { .Some(p.to_u16()) } else { .None }
+    let set = qdx.core.DriverCapabilities.from_bits(c.capabilities)
+    match move set {
+        .None => fail .Serialization("connection '${echoed(c.name)}' reports capabilities its client does not know (${c.capabilities})"),
+        .Some(set) => qdx.core.RemoteConnectionInfo {
+            name: c.name.clone(),
+            driver: parse_driver_label(c.driver.clone())?,
+            env: qdx.core.EnvironmentTag.parse(c.env.clone())?,
+            readonly: c.readonly,
+            show_all_databases: c.show_all_databases,
+            host: c.host.clone(),
+            port: port,
+            database: c.database.clone(),
+            username: c.username.clone(),
+            tls_mode: qdx.core.TlsMode.parse(c.tls_mode.clone())?,
+            capabilities: set,
+        },
+    }
+}
+
+/// What `GET /api/v1/connections` answers.
+@derive(std.Json)
+pub struct ListConnectionsResponse {
+    pub connections: Vec<ConnectionInfo> = []
+}
+
+/// The body of an endpoint that only names the database, when it does not use the profile's own.
+@derive(std.Json)
+pub struct DatabaseTargetRequest {
+    pub database: Option<str> = .None
+}
+
+/// The guardrails a request asks to run under, as they travel.
+@derive(std.Json)
+pub struct PolicyJson {
+    pub readonly: bool = true
+    pub max_rows: u64 = qdx.core.DEFAULT_MAX_ROWS
+    pub timeout_ms: u64 = qdx.core.DEFAULT_TIMEOUT_MS
+}
+
+/// `p` as it travels.
+pub fn PolicyJson.from(p: qdx.core.ExecutionPolicy) -> PolicyJson {
+    PolicyJson { readonly: p.readonly, max_rows: p.max_rows, timeout_ms: p.timeout_ms }
+}
+
+/// The policy `j` asks for, before the host narrows it to what the key and the profile allow.
+pub fn PolicyJson.to_policy(j: PolicyJson) -> qdx.core.ExecutionPolicy {
+    qdx.core.ExecutionPolicy { readonly: j.readonly, max_rows: j.max_rows, timeout_ms: j.timeout_ms }
+}
+
+/// What `browse_object` is asked for, as it travels: `qdx.core.BrowseRequest` on the wire.
+@derive(std.Json)
+pub struct BrowseRequestJson {
+    pub r#namespace: str = ""
+    pub container: str = ""
+    pub filter: Option<str> = .None
+    pub order_by: Option<str> = .None
+    pub limit: u64 = 0
+    pub offset: u64 = 0
+}
+
+/// `r` as it travels.
+pub fn BrowseRequestJson.from(r: qdx.core.BrowseRequest) -> BrowseRequestJson {
+    BrowseRequestJson {
+        r#namespace: r.r#namespace.clone(),
+        container: r.container.clone(),
+        filter: r.filter.clone(),
+        order_by: r.order_by.clone(),
+        limit: r.limit,
+        offset: r.offset,
+    }
+}
+
+/// `j` as a driver is asked for it.
+pub fn BrowseRequestJson.to_request(j: BrowseRequestJson) -> qdx.core.BrowseRequest {
+    qdx.core.BrowseRequest {
+        r#namespace: j.r#namespace.clone(),
+        container: j.container.clone(),
+        filter: j.filter.clone(),
+        order_by: j.order_by.clone(),
+        limit: j.limit,
+        offset: j.offset,
+    }
+}
+
+/// The body of `POST .../query`.
+@derive(std.Json)
+pub struct ExecuteQueryRequest {
+    pub query: str = ""
+    pub policy: PolicyJson = PolicyJson {}
+    pub database: Option<str> = .None
+}
+
+/// The body of `POST .../browse`.
+@derive(std.Json)
+pub struct BrowseApiRequest {
+    pub request: BrowseRequestJson = BrowseRequestJson {}
+    pub policy: PolicyJson = PolicyJson {}
+    pub database: Option<str> = .None
+}
+
+/// The body of `POST .../explain`.
+@derive(std.Json)
+pub struct ExplainQueryRequest {
+    pub query: str = ""
+    /// Run the statement for its plan. The text is judged under the policy whatever that
+    /// policy's `readonly` flag says, since `analyze` runs what it plans.
+    pub analyze: bool = false
+    pub policy: PolicyJson = PolicyJson {}
+    pub database: Option<str> = .None
+}
+
+/// A refusal: the code a client branches on, and the message a person reads.
+@derive(std.Json)
+pub struct ApiErrorResponse {
+    pub code: str = ""
+    pub message: str = ""
+}
+
+/// The status and body a refusal is answered with.
+pub fn ApiErrorResponse.from_qdx_error(e: qdx.core.QdxError) -> (u16, ApiErrorResponse) {
+    match e {
+        .Auth(m) => (401, ApiErrorResponse { code: "unauthorized".clone(), message: m.clone() }),
+        .NotFound(m) => (404, ApiErrorResponse { code: "profile_not_found".clone(), message: m.clone() }),
+        .ReadOnlyViolation(m) => (403, ApiErrorResponse { code: "readonly_violation".clone(), message: m.clone() }),
+        .PolicyBlocked(m) => (403, ApiErrorResponse { code: "policy_blocked".clone(), message: m.clone() }),
+        .Query(m) => (400, ApiErrorResponse { code: "query_error".clone(), message: m.clone() }),
+        .Timeout(ms) => (504, ApiErrorResponse { code: "timeout".clone(), message: "query timed out after $ms ms" }),
+        .Connection(m) => (502, ApiErrorResponse { code: "connection_error".clone(), message: m.clone() }),
+        .Remote(m) => (502, ApiErrorResponse { code: "connection_error".clone(), message: m.clone() }),
+        .Keychain(m) => (500, ApiErrorResponse { code: "keychain_error".clone(), message: m.clone() }),
+        .Serialization(m) => (500, ApiErrorResponse { code: "serialization_error".clone(), message: m.clone() }),
+        .Io(m) => (500, ApiErrorResponse { code: "io_error".clone(), message: m.clone() }),
+        .Config(m) => (400, ApiErrorResponse { code: "invalid_request".clone(), message: m.clone() }),
+        .InvalidInput(m) => (400, ApiErrorResponse { code: "invalid_request".clone(), message: m.clone() }),
+        .Other(m) => (400, ApiErrorResponse { code: "invalid_request".clone(), message: m.clone() }),
+        .Cancelled => (500, ApiErrorResponse { code: "cancelled".clone(), message: "the operation was cancelled".clone() }),
+    }
+}
+
+/// The refusal a client reads, back in the one error type of `qdx`.
+///
+/// A code the client does not know is mapped by its status alone, so a newer host still
+/// refuses in the right family rather than being read as a success.
+pub fn ApiErrorResponse.to_qdx_error(body: ApiErrorResponse, status: u16) -> qdx.core.QdxError {
+    let message = body.message.clone()
+    let code = body.code.clone()
+    if code == "unauthorized" || code == "rate_limited" {
+        return .Auth(message)
+    }
+    if code == "profile_not_found" {
+        return .NotFound(message)
+    }
+    if code == "readonly_violation" {
+        return .ReadOnlyViolation(message)
+    }
+    if code == "policy_blocked" || code == "forbidden" {
+        return .PolicyBlocked(message)
+    }
+    if code == "invalid_request" {
+        return .InvalidInput(message)
+    }
+    if code == "query_error" {
+        return .Query(message)
+    }
+    if code == "keychain_error" {
+        return .Keychain(message)
+    }
+    if code == "serialization_error" {
+        return .Serialization(message)
+    }
+    if code == "cancelled" {
+        return .Cancelled
+    }
+    if code == "timeout" || code == "connection_error" || code == "io_error" || code == "too_many_requests" {
+        return .Remote(message)
+    }
+    if status == 401 {
+        return .Auth(message)
+    }
+    if status == 403 {
+        return .PolicyBlocked(message)
+    }
+    if status == 404 {
+        return .NotFound(message)
+    }
+    if status == 400 {
+        return .Query(message)
+    }
+    .Remote(message)
+}
+
+fn jstr(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+fn jbool(value: bool) -> std.json.Value {
+    .Bool { value: value }
+}
+
+fn jopt_str(move text: Option<str>) -> std.json.Value {
+    match move text {
+        .None => .Null,
+        .Some(value) => .Str { value: value },
+    }
+}
+
+fn jopt_u64(move n: Option<u64>) -> std.json.Value {
+    match move n {
+        .None => .Null,
+        .Some(value) => std.json.Value.from_u64(value),
+    }
+}
+
+fn jopt_f64(move n: Option<f64>) -> std.json.Value {
+    match move n {
+        .None => .Null,
+        .Some(value) => std.json.Value.from_f64(value),
+    }
+}
+
+/// `values` as a JSON array.
+fn json_array(move values: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for value in move values {
+        out.push(value)
+    }
+    .List { items: out }
+}
+
+/// The items of the JSON array `v`; nothing when `v` is no array.
+fn json_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(item) {
+            out.push(item.to_owned())
+        }
+    }
+    out
+}
+
+/// The result of testing a connection, as JSON.
+pub fn health_json(h: qdx.core.ConnectionHealth) -> std.json.Value {
+    let out = std.json.object()
+    out.push("driver_version", jstr(h.driver_version.clone()))
+    out.push("latency_ms", std.json.Value.from_u64(h.latency_ms))
+    out.finish()
+}
+
+fn container_kind_json(k: qdx.core.ContainerKind) -> std.json.Value {
+    jstr(qdx.core.ContainerKind.label(k))
+}
+
+fn container_json(c: qdx.core.ContainerNode) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", jstr(c.name.clone()))
+    out.push("kind", container_kind_json(c.kind))
+    out.push("estimated_rows", jopt_u64(c.estimated_rows))
+    out.finish()
+}
+
+fn namespace_json(ns: qdx.core.NamespaceNode) -> std.json.Value {
+    let containers: Vec<std.json.Value> = []
+    for container in ns.containers {
+        containers.push(container_json(container))
+    }
+    let out = std.json.object()
+    out.push("name", jstr(ns.name.clone()))
+    if ns.kind == .Schema {
+        out.push("kind", jstr("schema"))
+    } else {
+        out.push("kind", jstr("database"))
+    }
+    out.push("containers", json_array(move containers))
+    out.finish()
+}
+
+/// The schema of a connection, as JSON.
+pub fn schema_tree_json(t: qdx.core.SchemaTree) -> std.json.Value {
+    let namespaces: Vec<std.json.Value> = []
+    for ns in t.namespaces {
+        namespaces.push(namespace_json(ns))
+    }
+    let out = std.json.object()
+    out.push("namespaces", json_array(move namespaces))
+    out.finish()
+}
+
+fn column_meta_json(c: qdx.core.ColumnMeta) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", jstr(c.name.clone()))
+    out.push("data_type", jstr(c.data_type.clone()))
+    out.push("nullable", jbool(c.nullable))
+    out.push("is_primary_key", jbool(c.is_primary_key))
+    out.finish()
+}
+
+/// One cell with a tag naming its kind, so nothing is lost on the way.
+fn cell_json(v: qdx.core.DataValue) -> std.json.Value {
+    let out = std.json.object()
+    match v {
+        .Null => out.push("t", jstr("null")),
+        .Bool(b) => {
+            out.push("t", jstr("bool"))
+            out.push("v", jbool(b))
+        },
+        .Int(i) => {
+            out.push("t", jstr("int"))
+            out.push("v", std.json.Value.from_i64(i))
+        },
+        .Float(f) => {
+            out.push("t", jstr("float"))
+            out.push("v", std.json.Value.from_f64(f))
+        },
+        .Decimal(s) => {
+            out.push("t", jstr("decimal"))
+            out.push("v", jstr(s.clone()))
+        },
+        .String(s) => {
+            out.push("t", jstr("string"))
+            out.push("v", jstr(s.clone()))
+        },
+        .Bytes(bytes) => {
+            out.push("t", jstr("bytes"))
+            out.push("v", jstr("0x${std.enc.hex_str(bytes)}"))
+        },
+        .Timestamp(s) => {
+            out.push("t", jstr("timestamp"))
+            out.push("v", jstr(s.clone()))
+        },
+        .Uuid(s) => {
+            out.push("t", jstr("uuid"))
+            out.push("v", jstr(s.clone()))
+        },
+        .ObjectId(s) => {
+            out.push("t", jstr("objectId"))
+            out.push("v", jstr(s.clone()))
+        },
+        .Json(value) => {
+            out.push("t", jstr("json"))
+            out.push("v", value.clone())
+        },
+    }
+    out.finish()
+}
+
+fn tabular_json(t: qdx.core.TabularResult) -> std.json.Value {
+    let columns: Vec<std.json.Value> = []
+    for column in t.columns {
+        columns.push(column_meta_json(column))
+    }
+    let rows: Vec<std.json.Value> = []
+    for row in t.rows {
+        let cells: Vec<std.json.Value> = []
+        for cell in row {
+            cells.push(cell_json(cell))
+        }
+        rows.push(json_array(move cells))
+    }
+    let out = std.json.object()
+    out.push("kind", jstr("tabular"))
+    out.push("columns", json_array(move columns))
+    out.push("rows", json_array(move rows))
+    out.push("total_rows", jopt_u64(t.total_rows))
+    out.push("truncated", jbool(t.truncated))
+    out.finish()
+}
+
+fn documents_json(d: qdx.core.DocumentResult) -> std.json.Value {
+    let documents: Vec<std.json.Value> = []
+    for document in d.documents {
+        documents.push(document.clone())
+    }
+    let columns: Vec<std.json.Value> = []
+    for column in d.inferred_columns {
+        columns.push(column_meta_json(column))
+    }
+    let out = std.json.object()
+    out.push("kind", jstr("documents"))
+    out.push("documents", json_array(move documents))
+    out.push("inferred_columns", json_array(move columns))
+    out.push("total_docs", jopt_u64(d.total_docs))
+    out.push("truncated", jbool(d.truncated))
+    out.finish()
+}
+
+fn mutation_json(m: qdx.core.MutationResult) -> std.json.Value {
+    let out = std.json.object()
+    out.push("kind", jstr("mutation"))
+    out.push("affected_rows", std.json.Value.from_u64(m.affected_rows))
+    out.push("summary", jstr(m.summary.clone()))
+    out.finish()
+}
+
+/// What one statement returned, as JSON.
+pub fn query_result_json(r: qdx.core.QueryResult) -> std.json.Value {
+    let warnings: Vec<std.json.Value> = []
+    for warning in r.warnings {
+        warnings.push(jstr(warning))
+    }
+    let out = std.json.object()
+    out.push("statement_index", std.json.Value.from_u64(r.statement_index))
+    out.push("elapsed_ms", std.json.Value.from_u64(r.elapsed_ms))
+    match r.result {
+        .Tabular(t) => out.push("result", tabular_json(t)),
+        .Documents(d) => out.push("result", documents_json(d)),
+        .Mutation(m) => out.push("result", mutation_json(m)),
+    }
+    out.push("warnings", json_array(move warnings))
+    out.finish()
+}
+
+/// What a query returned, one entry per statement, as JSON.
+pub fn query_results_json(results: Vec<qdx.core.QueryResult>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for result in results {
+        items.push(query_result_json(result))
+    }
+    json_array(move items)
+}
+
+fn explain_node_json(n: qdx.core.ExplainNode) -> std.json.Value {
+    let children: Vec<std.json.Value> = []
+    for child in n.children {
+        children.push(explain_node_json(child))
+    }
+    let out = std.json.object()
+    out.push("operation", jstr(n.operation.clone()))
+    out.push("relation", jopt_str(n.relation.clone()))
+    out.push("startup_cost", jopt_f64(n.startup_cost))
+    out.push("total_cost", jopt_f64(n.total_cost))
+    out.push("estimated_rows", jopt_u64(n.estimated_rows))
+    out.push("actual_time_ms", jopt_f64(n.actual_time_ms))
+    out.push("actual_rows", jopt_u64(n.actual_rows))
+    out.push("detail", jopt_str(n.detail.clone()))
+    out.push("children", json_array(move children))
+    out.finish()
+}
+
+/// The execution plan of a statement, as JSON.
+pub fn explain_plan_json(p: qdx.core.ExplainPlan) -> std.json.Value {
+    let out = std.json.object()
+    out.push("root", explain_node_json(p.root))
+    out.push("total_cost", jopt_f64(p.total_cost))
+    out.push("execution_time_ms", jopt_f64(p.execution_time_ms))
+    out.push("raw_json", p.raw_json.clone())
+    out.finish()
+}
+
+/// The refusal of a response that is not shaped as the protocol says.
+fn bad(shape: str) -> qdx.core.QdxError {
+    .Serialization("invalid remote response: $shape")
+}
+
+/// The value at `key` of the object `v`, when it is there.
+fn opt_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found = v.get_view(key)
+    match move found {
+        .None => .None,
+        .Some(view) => .Some(view.to_owned()),
+    }
+}
+
+fn want_str(v: std.json.Value, key: str, what: str) -> str fails { qdx.core.QdxError } {
+    let found = opt_field(v, key.clone())
+    match move found {
+        .None => fail bad("$what has no '$key'"),
+        .Some(.Str { value }) => value,
+        .Some(_) => fail bad("'$key' of $what must be a string"),
+    }
+}
+
+fn opt_str(v: std.json.Value, key: str) -> Option<str> fails { qdx.core.QdxError } {
+    let found = opt_field(v, key.clone())
+    match move found {
+        .None => .None,
+        .Some(.Null) => .None,
+        .Some(.Str { value }) => .Some(value),
+        .Some(_) => fail bad("'$key' must be a string or null"),
+    }
+}
+
+fn want_u64(v: std.json.Value, key: str, what: str) -> u64 fails { qdx.core.QdxError } {
+    let found = opt_field(v, key.clone())
+    let inner = match move found {
+        .None => fail bad("$what has no '$key'"),
+        .Some(value) => value,
+    }
+    let number = inner.as_u64()
+    match move number {
+        .None => fail bad("'$key' of $what must be a whole number of 0 or more"),
+        .Some(n) => n,
+    }
+}
+
+fn opt_u64(v: std.json.Value, key: str) -> Option<u64> fails { qdx.core.QdxError } {
+    let found = opt_field(v, key.clone())
+    let inner = match move found {
+        .None => return .None,
+        .Some(value) => value,
+    }
+    if inner is .Null {
+        return .None
+    }
+    let number = inner.as_u64()
+    match move number {
+        .None => fail bad("'$key' must be a whole number of 0 or more or null"),
+        .Some(n) => .Some(n),
+    }
+}
+
+fn opt_f64(v: std.json.Value, key: str) -> Option<f64> fails { qdx.core.QdxError } {
+    let found = opt_field(v, key.clone())
+    let inner = match move found {
+        .None => return .None,
+        .Some(value) => value,
+    }
+    if inner is .Null {
+        return .None
+    }
+    let number = inner.as_f64()
+    match move number {
+        .None => fail bad("'$key' must be a number or null"),
+        .Some(n) => .Some(n),
+    }
+}
+
+fn bool_or(v: std.json.Value, key: str, fallback: bool) -> bool fails { qdx.core.QdxError } {
+    let found = opt_field(v, key.clone())
+    let inner = match move found {
+        .None => return fallback,
+        .Some(value) => value,
+    }
+    if inner is .Null {
+        return fallback
+    }
+    let flag = inner.as_bool()
+    match move flag {
+        .None => fail bad("'$key' must be true or false"),
+        .Some(b) => b,
+    }
+}
+
+fn want_array(v: std.json.Value, key: str, what: str) -> Vec<std.json.Value> fails { qdx.core.QdxError } {
+    let found = opt_field(v, key.clone())
+    let inner = match move found {
+        .None => fail bad("$what has no '$key'"),
+        .Some(value) => value,
+    }
+    if !inner.is_array() {
+        fail bad("'$key' of $what must be an array")
+    }
+    json_items(inner)
+}
+
+/// `v` when it is an object, else a refusal naming `what`.
+fn want_object(v: std.json.Value, what: str) -> std.json.Value fails { qdx.core.QdxError } {
+    if !v.is_object() {
+        fail bad("$what must be a JSON object")
+    }
+    v.clone()
+}
+
+/// The result of testing a connection, read back from JSON.
+pub fn decode_health(v: std.json.Value) -> qdx.core.ConnectionHealth fails { qdx.core.QdxError } {
+    let object = want_object(v, "a health answer")?
+    qdx.core.ConnectionHealth {
+        driver_version: want_str(object.clone(), "driver_version", "a health answer")?,
+        latency_ms: want_u64(object.clone(), "latency_ms", "a health answer")?,
+    }
+}
+
+fn decode_container_kind(label: str) -> qdx.core.ContainerKind fails { qdx.core.QdxError } {
+    if label == "table" {
+        return .Table
+    }
+    if label == "view" {
+        return .View
+    }
+    if label == "matview" {
+        return .MaterializedView
+    }
+    if label == "collection" {
+        return .Collection
+    }
+    if label == "prefix" {
+        return .KeyPrefix
+    }
+    fail bad("'${echoed(label)}' is not a kind of container")
+}
+
+/// The schema of a connection, read back from JSON.
+pub fn decode_schema_tree(v: std.json.Value) -> qdx.core.SchemaTree fails { qdx.core.QdxError } {
+    let object = want_object(v, "a schema answer")?
+    let namespaces: Vec<qdx.core.NamespaceNode> = []
+    for entry in want_array(object.clone(), "namespaces", "a schema answer")? {
+        let node = want_object(entry, "a namespace")?
+        let containers: Vec<qdx.core.ContainerNode> = []
+        for item in want_array(node.clone(), "containers", "a namespace")? {
+            let container = want_object(item, "a container")?
+            containers.push(qdx.core.ContainerNode {
+                name: want_str(container.clone(), "name", "a container")?,
+                kind: decode_container_kind(want_str(container.clone(), "kind", "a container")?)?,
+                estimated_rows: opt_u64(container.clone(), "estimated_rows")?,
+            })
+        }
+        let kind_label = want_str(node.clone(), "kind", "a namespace")?
+        namespaces.push(qdx.core.NamespaceNode {
+            name: want_str(node.clone(), "name", "a namespace")?,
+            kind: if kind_label == "database" { .Database } else { .Schema },
+            containers: containers,
+        })
+    }
+    qdx.core.SchemaTree { namespaces: namespaces }
+}
+
+fn decode_column_meta(v: std.json.Value) -> qdx.core.ColumnMeta fails { qdx.core.QdxError } {
+    let object = want_object(v, "a column")?
+    qdx.core.ColumnMeta {
+        name: want_str(object.clone(), "name", "a column")?,
+        data_type: want_str(object.clone(), "data_type", "a column")?,
+        nullable: bool_or(object.clone(), "nullable", true)?,
+        is_primary_key: bool_or(object.clone(), "is_primary_key", false)?,
+    }
+}
+
+fn decode_hex_bytes(text: str) -> Vec<u8> fails { qdx.core.QdxError } {
+    if text.starts_with("0x") {
+        let decoded = try { std.enc.hex_decode_vec(text[2..].clone())? } catch { std.Malformed { .. } => fail bad("a bytes cell is not hexadecimal") }
+        return decoded
+    }
+    fail bad("a bytes cell does not start with 0x")
+}
+
+/// One tagged cell, read back as the value it was.
+fn decode_cell(v: std.json.Value) -> qdx.core.DataValue fails { qdx.core.QdxError } {
+    let object = want_object(v, "a cell")?
+    let kind = want_str(object.clone(), "t", "a cell")?
+    if kind == "null" {
+        return .Null
+    }
+    let found = opt_field(object.clone(), "v")
+    let inner = match move found {
+        .None => fail bad("a '$kind' cell has no value"),
+        .Some(value) => value,
+    }
+    if kind == "json" {
+        return .Json(inner)
+    }
+    if kind == "bool" {
+        let flag = inner.as_bool()
+        return match move flag {
+            .None => fail bad("a bool cell holds no boolean"),
+            .Some(b) => .Bool(b),
+        }
+    }
+    if kind == "int" {
+        let number = inner.as_i64()
+        return match move number {
+            .None => fail bad("an int cell holds no whole number"),
+            .Some(i) => .Int(i),
+        }
+    }
+    if kind == "float" {
+        let number = inner.as_f64()
+        return match move number {
+            .None => fail bad("a float cell holds no number"),
+            .Some(f) => .Float(f),
+        }
+    }
+    let text = inner.as_str()
+    let value = match move text {
+        .None => fail bad("a '$kind' cell holds no text"),
+        .Some(text) => text,
+    }
+    if kind == "decimal" {
+        return .Decimal(value)
+    }
+    if kind == "string" {
+        return .String(value)
+    }
+    if kind == "timestamp" {
+        return .Timestamp(value)
+    }
+    if kind == "uuid" {
+        return .Uuid(value)
+    }
+    if kind == "objectId" {
+        return .ObjectId(value)
+    }
+    if kind == "bytes" {
+        return .Bytes(decode_hex_bytes(value)?)
+    }
+    fail bad("'${echoed(kind)}' is not a kind of cell")
+}
+
+fn decode_tabular(v: std.json.Value) -> qdx.core.TabularResult fails { qdx.core.QdxError } {
+    let object = want_object(v, "a tabular result")?
+    let columns: Vec<qdx.core.ColumnMeta> = []
+    for column in want_array(object.clone(), "columns", "a tabular result")? {
+        columns.push(decode_column_meta(column)?)
+    }
+    let rows: Vec<Vec<qdx.core.DataValue>> = []
+    for row in want_array(object.clone(), "rows", "a tabular result")? {
+        if !row.is_array() {
+            fail bad("a row of a tabular result must be an array of cells")
+        }
+        let cells: Vec<qdx.core.DataValue> = []
+        for cell in json_items(row) {
+            cells.push(decode_cell(cell)?)
+        }
+        rows.push(cells)
+    }
+    qdx.core.TabularResult {
+        columns: columns,
+        rows: rows,
+        total_rows: opt_u64(object.clone(), "total_rows")?,
+        truncated: bool_or(object.clone(), "truncated", false)?,
+    }
+}
+
+fn decode_documents(v: std.json.Value) -> qdx.core.DocumentResult fails { qdx.core.QdxError } {
+    let object = want_object(v, "a document result")?
+    let columns: Vec<qdx.core.ColumnMeta> = []
+    for column in want_array(object.clone(), "inferred_columns", "a document result")? {
+        columns.push(decode_column_meta(column)?)
+    }
+    qdx.core.DocumentResult {
+        documents: want_array(object.clone(), "documents", "a document result")?,
+        inferred_columns: columns,
+        total_docs: opt_u64(object.clone(), "total_docs")?,
+        truncated: bool_or(object.clone(), "truncated", false)?,
+    }
+}
+
+fn decode_mutation(v: std.json.Value) -> qdx.core.MutationResult fails { qdx.core.QdxError } {
+    let object = want_object(v, "a mutation result")?
+    qdx.core.MutationResult {
+        affected_rows: want_u64(object.clone(), "affected_rows", "a mutation result")?,
+        summary: want_str(object.clone(), "summary", "a mutation result")?,
+    }
+}
+
+/// What one statement returned, read back from JSON.
+pub fn decode_query_result(v: std.json.Value) -> qdx.core.QueryResult fails { qdx.core.QdxError } {
+    let object = want_object(v, "a query result")?
+    let result = want_object(opt_field(object.clone(), "result").unwrap_or(.Null), "the result of a query result")?
+    let kind = want_str(result.clone(), "kind", "a result")?
+    let warnings: Vec<str> = []
+    for warning in want_array(object.clone(), "warnings", "a query result")? {
+        let text = warning.as_str()
+        match move text {
+            .None => fail bad("a warning must be a string"),
+            .Some(text) => warnings.push(text),
+        }
+    }
+    let decoded = if kind == "tabular" {
+        qdx.core.QueryResultKind.Tabular(decode_tabular(result.clone())?)
+    } else if kind == "documents" {
+        qdx.core.QueryResultKind.Documents(decode_documents(result.clone())?)
+    } else if kind == "mutation" {
+        qdx.core.QueryResultKind.Mutation(decode_mutation(result.clone())?)
+    } else {
+        fail bad("'${echoed(kind)}' is not a kind of result")
+    }
+    qdx.core.QueryResult {
+        statement_index: want_u64(object.clone(), "statement_index", "a query result")?,
+        elapsed_ms: want_u64(object.clone(), "elapsed_ms", "a query result")?,
+        result: decoded,
+        warnings: warnings,
+    }
+}
+
+/// What a query returned, read back from JSON: one result per statement.
+pub fn decode_query_results(v: std.json.Value) -> Vec<qdx.core.QueryResult> fails { qdx.core.QdxError } {
+    if !v.is_array() {
+        fail bad("a query answer must be an array of results")
+    }
+    let results: Vec<qdx.core.QueryResult> = []
+    for item in json_items(v) {
+        results.push(decode_query_result(item)?)
+    }
+    results
+}
+
+fn decode_explain_node(v: std.json.Value) -> qdx.core.ExplainNode fails { qdx.core.QdxError } {
+    let object = want_object(v, "a plan node")?
+    let children: Vec<qdx.core.ExplainNode> = []
+    for child in want_array(object.clone(), "children", "a plan node")? {
+        children.push(decode_explain_node(child)?)
+    }
+    qdx.core.ExplainNode {
+        operation: want_str(object.clone(), "operation", "a plan node")?,
+        relation: opt_str(object.clone(), "relation")?,
+        startup_cost: opt_f64(object.clone(), "startup_cost")?,
+        total_cost: opt_f64(object.clone(), "total_cost")?,
+        estimated_rows: opt_u64(object.clone(), "estimated_rows")?,
+        actual_time_ms: opt_f64(object.clone(), "actual_time_ms")?,
+        actual_rows: opt_u64(object.clone(), "actual_rows")?,
+        detail: opt_str(object.clone(), "detail")?,
+        children: children,
+    }
+}
+
+/// The execution plan of a statement, read back from JSON.
+pub fn decode_explain_plan(v: std.json.Value) -> qdx.core.ExplainPlan fails { qdx.core.QdxError } {
+    let object = want_object(v, "a plan")?
+    let root = opt_field(object.clone(), "root")
+    let root_node = match move root {
+        .None => fail bad("a plan has no root node"),
+        .Some(node) => decode_explain_node(node)?,
+    }
+    qdx.core.ExplainPlan {
+        root: root_node,
+        total_cost: opt_f64(object.clone(), "total_cost")?,
+        execution_time_ms: opt_f64(object.clone(), "execution_time_ms")?,
+        raw_json: opt_field(object.clone(), "raw_json").unwrap_or(.Null),
+    }
+}

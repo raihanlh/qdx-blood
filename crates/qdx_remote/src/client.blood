@@ -1,0 +1,720 @@
+/// The client that reaches a remote `qdx` host: the HTTP and HTTPS transport, the discovery
+/// of what a host exposes, and the driver proxy that forwards a federated connection's reads
+/// to it.
+///
+/// Every request carries the bearer key of the host, so none is ever sent over plaintext
+/// `http://` unless the host opted in with `insecure_skip_verify`, not even to loopback. The
+/// check is the one `qdx.core` makes for every remote operation (`validate_remote_transport`),
+/// and it runs before a socket is even opened. A redirect is never followed: a remote host
+/// must not be able to point this client, and its bearer token, at an origin of its choosing.
+///
+/// What comes back is bounded before it is buffered (a success body at `MAX_RESPONSE_BYTES`,
+/// an error body at `MAX_ERROR_BODY_BYTES`), so a hostile host cannot exhaust the memory of
+/// the desktop, CLI or MCP process with one huge answer.
+namespace qdx.remote
+
+/// Largest successful response body the client buffers before parsing it.
+pub const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024
+
+/// Largest error body the client buffers. A body beyond either cap is refused instead of being
+/// read to its end.
+pub const MAX_ERROR_BODY_BYTES: u64 = 1024 * 1024
+
+/// Milliseconds one request may take, the connection and the TLS handshake included.
+pub const CLIENT_TIMEOUT_MS: u64 = 60_000
+
+/// Most an error body is repeated in a refusal.
+priv const MAX_ECHOED_ERROR_BYTES: u64 = 512
+
+/// A response as read off the wire: its status and its whole body.
+pub struct WireResponse {
+    pub status: u16
+    pub body: Vec<u8>
+}
+
+/// The HTTP client that reaches one remote `qdx` host over HTTPS, or over plaintext HTTP only
+/// when `insecure_skip_verify` explicitly allows it, with Bearer API key authentication.
+///
+/// It holds no key: the key travels with each call. It never follows a redirect.
+pub struct HttpRemoteConnector {
+    priv base_url: str
+    priv host: str
+    priv host_header: str
+    priv port: u16
+    priv path_prefix: str
+    priv tls: Option<qdx.tls.TlsClientConfig>
+    priv timeout_ms: u64
+}
+
+/// The client for `remote`.
+///
+/// Refuses, before anything is sent, a host addressed over plaintext `http://` that has not
+/// opted in with `insecure_skip_verify`, since every request would carry its key in the clear.
+/// A CA certificate is read here, when the host names one.
+pub fn HttpRemoteConnector.new(remote: qdx.core.RemoteHostConfig) -> HttpRemoteConnector needs { std.sys.Fs } fails { qdx.core.QdxError } {
+    qdx.core.validate_remote_transport(remote.clone())?
+    build_connector(remote)?
+}
+
+/// The same client for a probe that carries no key, which may therefore use plaintext.
+pub fn HttpRemoteConnector.for_probe(remote: qdx.core.RemoteHostConfig) -> HttpRemoteConnector needs { std.sys.Fs } fails { qdx.core.QdxError } {
+    build_connector(remote)?
+}
+
+fn build_connector(remote: qdx.core.RemoteHostConfig) -> HttpRemoteConnector needs { std.sys.Fs } fails { qdx.core.QdxError } {
+    let base = qdx.core.normalize_remote_url(remote.url.clone())?
+    let parsed = try { std.url.parse(base.clone())? } catch { std.Malformed { at } => fail .InvalidInput("invalid remote URL: malformed at byte $at") }
+    let scheme = std.text.ascii_lower_str(parsed.scheme.clone())
+    // A host name reaches DNS and TLS in lower case; the base URL stays as it was written.
+    let host = std.text.ascii_lower_str(strip_brackets(parsed.host.clone()))
+    if host.is_empty() {
+        fail .InvalidInput("invalid remote URL: remote URL is missing a host")
+    }
+    let port: u64 = if parsed.port is .Some(p) { p.to_u64() } else if scheme == "https" { 443 } else { 80 }
+    let tls: Option<qdx.tls.TlsClientConfig> = if scheme == "https" { .Some(client_tls(remote.clone(), host.clone())?) } else { .None }
+    let host_header = if parsed.host.starts_with("[") { "[${parsed.host}]:$port" } else { "$host:$port" }
+    HttpRemoteConnector {
+        base_url: base,
+        host: host,
+        host_header: host_header,
+        port: port.to_u16(),
+        path_prefix: trim_trailing_slashes(parsed.path.clone()),
+        tls: tls,
+        timeout_ms: CLIENT_TIMEOUT_MS,
+    }
+}
+
+/// How the client protects a connection and checks the peer: the certificate is verified
+/// against the system roots plus the host's CA, unless the host opted out entirely.
+fn client_tls(remote: qdx.core.RemoteHostConfig, server_name: str) -> qdx.tls.TlsClientConfig needs { std.sys.Fs } fails { qdx.core.QdxError } {
+    if remote.insecure_skip_verify {
+        return qdx.tls.TlsClientConfig { server_name: server_name.clone(), verify_peer: false, verify_hostname: false, ca_pem: .None }
+    }
+    let ca_pem: Option<str> = if remote.ca_cert_path is .Some(path) {
+        let wanted = path.trim()
+        if wanted.is_empty() {
+            .None
+        } else {
+            let text = try { std.sys.Fs.read_text(wanted.clone())? } catch {
+                std.sys.IoError { .. } => fail .Config("failed reading CA certificate '$wanted'"),
+                std.Malformed { .. } => fail .Config("the CA certificate at '$wanted' is not UTF-8 text"),
+            }
+            if !text.contains("BEGIN CERTIFICATE") {
+                fail .Config("invalid PEM certificate '$wanted': no CERTIFICATE block in it")
+            }
+            .Some(text)
+        }
+    } else {
+        .None
+    }
+    qdx.tls.TlsClientConfig { server_name: server_name.clone(), verify_peer: true, verify_hostname: true, ca_pem: ca_pem }
+}
+
+/// The base URL every request of `c` is sent to.
+pub fn HttpRemoteConnector.base_url(c: HttpRemoteConnector) -> view str from { c } {
+    c.base_url
+}
+
+/// True when `c` encrypts its connections with TLS.
+pub fn HttpRemoteConnector.uses_tls(c: HttpRemoteConnector) -> bool {
+    c.tls is .Some(_)
+}
+
+/// `c` with a timeout of `timeout_ms` per request; never below 100 ms.
+pub fn HttpRemoteConnector.with_timeout(move c: HttpRemoteConnector, timeout_ms: u64) -> HttpRemoteConnector {
+    c.timeout_ms = std.num.max(timeout_ms, 100)
+    c
+}
+
+/// The host `host` without the brackets an IPv6 address is written with in a URL.
+fn strip_brackets(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") {
+        return host[1..host.len() - 1].clone()
+    }
+    host.clone()
+}
+
+/// `path` without its trailing slashes, so a target can be appended to it.
+fn trim_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    path[..end].clone()
+}
+
+/// The address `c` connects to: the host's own when it is an IP literal, else the first
+/// address its name resolves to.
+fn HttpRemoteConnector.address(c: HttpRemoteConnector) -> std.sys.SocketAddr needs { std.sys.Dns } fails { qdx.core.QdxError } {
+    let literal = try { std.sys.IpAddr.parse(c.host.clone())? }
+    if literal is .Ok(ip) {
+        return std.sys.SocketAddr.from_ip(ip, c.port)
+    }
+    let resolved = try { std.sys.Dns.resolve(c.host.clone())? } catch { _ => fail .Connection("could not resolve remote host '${c.host}'") }
+    if resolved.is_empty() {
+        fail .Connection("remote host '${c.host}' resolves to no address")
+    }
+    let first = try { std.sys.SocketAddr.parse_ip(resolved[0].clone(), c.port)? } catch { std.Malformed { .. } => fail .Connection("remote host '${c.host}' resolves to an address that cannot be read") }
+    first
+}
+
+/// One end of the connection to the host: the socket, and the TLS session it was upgraded to.
+priv struct ClientConn {
+    fd: Option<std.os.Fd>
+    tls: Option<qdx.tls.TlsConn>
+}
+
+/// Sends one request to the host of `c` and reads the whole answer.
+///
+/// `api_key` travels as `Authorization: Bearer`, and is left out only when it is empty, as for
+/// a probe. The head holding the key is zeroed once it is on the wire.
+pub fn HttpRemoteConnector.call(c: HttpRemoteConnector, method: str, target: str, api_key: qdx.crypto.SecretString, body: Option<str>) -> WireResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let addr = HttpRemoteConnector.address(c.clone())?
+    let timeout = std.os.Timespec { sec: (c.timeout_ms / 1000).to_i64(), nsec: ((c.timeout_ms % 1000) * 1_000_000).to_i64() }
+    let opened = try { std.sys.Net.connect(addr, .Some(timeout))? } catch { _ => fail .Connection("could not connect to remote host '${c.host}'") }
+    let conn = ClientConn { fd: .Some(opened), tls: .None }
+    defer ClientConn.close(move conn)
+    if c.tls is .Some(tls_config) {
+        let raw = if conn.fd is .Some(fd) { fd.borrow().raw_fd() } else { 0 }
+        let handshake = try qdx.tls.tls_connect_fd(raw, tls_config.clone(), c.timeout_ms)
+        match move handshake {
+            .Ok(tls) => park_client_tls(mut conn, move tls),
+            .Err(_) => fail .Connection("the TLS handshake with remote host '${c.host}' failed: its certificate did not verify, or it speaks no TLS this client accepts"),
+        }
+    }
+    let head = "$method $target HTTP/1.1\r\nHost: ${c.host_header}\r\nAccept: application/json\r\nConnection: close\r\n"
+    let key = qdx.crypto.SecretString.expose(api_key)
+    if !key.is_empty() {
+        head.push("Authorization: Bearer $key\r\n")
+    }
+    let has_body = body is .Some(text) && !text.is_empty()
+    if has_body {
+        head.push("Content-Type: application/json\r\n")
+    }
+    if body is .Some(text) {
+        head.push("Content-Length: ${text.len()}\r\n")
+    }
+    head.push("\r\n")
+    let bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(head.clone()))
+    std.text.zeroize(mut head)
+    if body is .Some(text) {
+        bytes.push_str(text)
+    }
+    if !ClientConn.send_all(mut conn, bytes, c.timeout_ms) {
+        fail .Connection("sending the request to remote host '${c.host}' failed")
+    }
+    ClientConn.read_response(mut conn, c.timeout_ms)?
+}
+
+/// Puts `conn` back into `c`, as the only way a TLS session returns to it.
+fn park_client_tls(mut c: ClientConn, move conn: qdx.tls.TlsConn) needs { qdx.tls.OpensslTls } {
+    release_client_tls(move std.mem.replace(mut c.tls, .Some(move conn)))
+}
+
+/// Ends a TLS session the client is letting go of, if it holds one.
+fn release_client_tls(move held: Option<qdx.tls.TlsConn>) needs { qdx.tls.OpensslTls } {
+    match move held {
+        .None => (),
+        .Some(conn) => {
+            qdx.tls.tls_shutdown(mut conn)
+            qdx.tls.tls_close(move conn)
+        },
+    }
+}
+
+/// One read off the connection into `into`: how many bytes arrived, `0` at the peer's end, or
+/// `.None` when nothing arrived within `wait_ms` or the connection failed.
+fn ClientConn.read_some(mut c: ClientConn, mut into: std.bytes.Bytes, wait_ms: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    if c.tls is .Some(_) {
+        let held = std.mem.take(mut c.tls)
+        match move held {
+            .None => .None,
+            .Some(conn) => {
+                let chunk: [u8; 16384] = [0; 16384]
+                let got = try { qdx.tls.tls_read(mut conn, mut chunk, wait_ms)? }
+                park_client_tls(mut c, move conn)
+                match move got {
+                    .Err(_) => .None,
+                    .Ok(count) => {
+                        into.push_bytes(chunk[0..count])
+                        .Some(count)
+                    },
+                }
+            },
+        }
+    } else if c.fd is .Some(socket) {
+        if !wait_ready(socket.borrow().raw_fd(), false, wait_ms) {
+            return .None
+        }
+        let got = try { std.sys.Net.recv(socket, mut into)? }
+        match move got {
+            .Err(_) => .None,
+            .Ok(count) => .Some(count),
+        }
+    } else {
+        .None
+    }
+}
+
+/// Writes every byte of `tx` to the host.
+fn ClientConn.send_all(mut c: ClientConn, tx: std.bytes.Bytes, wait_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    if c.tls is .Some(_) {
+        let held = std.mem.take(mut c.tls)
+        let sent = match move held {
+            .None => false,
+            .Some(conn) => {
+                let written = try { qdx.tls.tls_write_all(mut conn, tx.view_of(), wait_ms)? }
+                park_client_tls(mut c, move conn)
+                written is .Ok(_)
+            },
+        }
+        return sent
+    }
+    if c.fd is .Some(socket) {
+        return send_all(socket, tx, wait_ms)
+    }
+    false
+}
+
+/// Closes the connection to the host.
+fn ClientConn.close(move c: ClientConn) needs { std.sys.Net, qdx.tls.OpensslTls } {
+    let ClientConn { fd, tls } = move c
+    release_client_tls(move tls)
+    match move fd {
+        .Some(socket) => std.sys.Net.close_quiet(move socket),
+        .None => (),
+    }
+}
+
+/// Reads the whole response: its head, then its body by `Content-Length`, by chunks, or to
+/// the peer's close. The body is bounded before it is buffered: a success body at
+/// `MAX_RESPONSE_BYTES`, any other at `MAX_ERROR_BODY_BYTES`.
+fn ClientConn.read_response(mut c: ClientConn, wait_ms: u64) -> WireResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let searched: u64 = 0
+    let head_at: u64 = loop {
+        let at = find_sequence(buf, searched, [0x0d, 0x0a, 0x0d, 0x0a])
+        if at is .Some(end_at) {
+            break end_at
+        }
+        if buf.len() > MAX_HTTP_HEAD_BYTES {
+            fail .Remote("the response head of the remote host is too large")
+        }
+        let before = buf.len()
+        let got = ClientConn.read_some(mut c, mut buf, wait_ms)
+        if got is .None {
+            fail .Remote("the remote host sent no whole response in time")
+        }
+        if got is .Some(0) {
+            fail .Remote("the remote host closed before a whole response arrived")
+        }
+        searched = if before >= 3 { before - 3 } else { 0 }
+    }
+    let head_text = try { std.text.from_utf8_slice(buf.view_of()[0..head_at])? } catch { std.Malformed { .. } => fail .Remote("the response head of the remote host is not UTF-8") }
+    let (status, headers) = parse_status_head(head_text)?
+    let buffered = buf.view_of()[head_at + 4..].to_vec()
+    let limit = if status >= 200 && status < 300 { MAX_RESPONSE_BYTES } else { MAX_ERROR_BODY_BYTES }
+    let transfer = header_value(headers.clone(), "transfer-encoding")
+    let chunked = transfer is .Some(encoding) && std.text.ascii_lower_str(encoding.clone()).contains("chunked")
+    let body = if chunked {
+        read_chunked(mut c, move buffered, limit, wait_ms)?
+    } else if content_length_count(headers.clone()) is .Some(count) {
+        if count > limit {
+            fail .Remote("remote API response body exceeds the $limit-byte limit")
+        }
+        read_exact(mut c, move buffered, count, limit, wait_ms)?
+    } else {
+        read_to_close(mut c, move buffered, limit, wait_ms)?
+    }
+    WireResponse { status: status, body: body }
+}
+
+/// The status and headers of a response head: its first line `HTTP/1.x <code> <reason>`, then
+/// `Name: value` lines.
+fn parse_status_head(head: str) -> (u16, Vec<(str, str)>) fails { qdx.core.QdxError } {
+    let lines = head.lines()
+    if lines.is_empty() {
+        fail .Remote("the remote host sent no status line")
+    }
+    let words: Vec<str> = []
+    for word in lines[0].split(" ") {
+        if !word.is_empty() {
+            words.push(word.clone())
+        }
+    }
+    if words.len() < 2 || !words[0].starts_with("HTTP/") {
+        fail .Remote("the remote host sent a malformed status line")
+    }
+    let parsed: Option<u64> = try { std.num.parse_u64(words[1].clone())? }
+    let code = match move parsed {
+        .None => fail .Remote("the remote host sent a status line without a status code"),
+        .Some(code) => code,
+    }
+    if code > 65535 {
+        fail .Remote("the remote host sent a status code out of range")
+    }
+    let headers: Vec<(str, str)> = []
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.trim().is_empty() {
+            continue
+        }
+        let split = try { std.text.split_once(line, ":")? }
+        let pair = match move split {
+            .Err(_) => fail .Remote("the remote host sent a malformed header line"),
+            .Ok(pair) => pair,
+        }
+        headers.push((std.text.ascii_lower_str(pair.before.trim()), pair.after.trim()))
+    }
+    (code.to_u16(), headers)
+}
+
+/// The `Content-Length` of a response head, when it is stated and well formed.
+fn content_length_count(headers: Vec<(str, str)>) -> Option<u64> {
+    let named = header_value(headers, "content-length")
+    if named is .Some(raw) {
+        let parsed: Option<u64> = try { std.num.parse_u64(raw.trim())? }
+        return parsed
+    }
+    .None
+}
+
+/// Reads until the body is `count` bytes long.
+fn read_exact(mut c: ClientConn, move buffered: Vec<u8>, count: u64, limit: u64, wait_ms: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let body = std.bytes.Bytes.from_vec(move buffered)
+    if body.len() > limit {
+        fail .Remote("remote API response body exceeds the $limit-byte limit")
+    }
+    while body.len() < count {
+        let got = ClientConn.read_some(mut c, mut body, wait_ms)
+        if got is .None {
+            fail .Remote("the remote host did not finish its response in time")
+        }
+        if got is .Some(0) {
+            fail .Remote("the remote host closed before the whole response arrived")
+        }
+    }
+    // What a host sends past the length it stated is not this response's.
+    body.truncate(count)
+    std.bytes.Bytes.into_vec(move body)
+}
+
+/// Reads until the peer closes the connection.
+fn read_to_close(mut c: ClientConn, move buffered: Vec<u8>, limit: u64, wait_ms: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let body = std.bytes.Bytes.from_vec(move buffered)
+    let open = true
+    while open {
+        if body.len() > limit {
+            fail .Remote("remote API response body exceeds the $limit-byte limit")
+        }
+        let got = ClientConn.read_some(mut c, mut body, wait_ms)
+        if got is .None {
+            open = false
+        }
+        if got is .Some(0) {
+            open = false
+        }
+    }
+    std.bytes.Bytes.into_vec(move body)
+}
+
+/// Reads until `raw` holds a line ending at or after `from`, and says where that line ends.
+fn await_line(mut c: ClientConn, mut raw: std.bytes.Bytes, from: u64, wait_ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let at: u64 = loop {
+        let found = find_bytes(raw, from, [0x0d, 0x0a])
+        if found is .Some(at) {
+            break at
+        }
+        if raw.len() - from > MAX_HTTP_HEAD_BYTES {
+            fail .Remote("a chunked response of the remote host has a line that is too long")
+        }
+        let got = ClientConn.read_some(mut c, mut raw, wait_ms)
+        if got is .None {
+            fail .Remote("the remote host did not finish its response in time")
+        }
+        if got is .Some(0) {
+            fail .Remote("the remote host closed before the whole response arrived")
+        }
+    }
+    at
+}
+
+/// Reads until `raw` holds at least `until` bytes.
+fn await_bytes(mut c: ClientConn, mut raw: std.bytes.Bytes, until: u64, wait_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    while raw.len() < until {
+        let got = ClientConn.read_some(mut c, mut raw, wait_ms)
+        if got is .None {
+            fail .Remote("the remote host did not finish its response in time")
+        }
+        if got is .Some(0) {
+            fail .Remote("the remote host closed before the whole response arrived")
+        }
+    }
+}
+
+/// Where `seq` first occurs in `buf` at or after `from`, or `.None`.
+fn find_bytes(buf: std.bytes.Bytes, from: u64, seq: [u8]) -> Option<u64> {
+    let bytes = buf.view_of()
+    if bytes.len() < seq.len() {
+        return .None
+    }
+    let last = bytes.len() - seq.len()
+    let start = std.num.min(from, last)
+    let i = start
+    while i <= last {
+        let matches_all = matches_at(bytes, i, seq)
+        if matches_all {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// True when `seq` lies in `bytes` starting at `at`.
+fn matches_at(bytes: [u8], at: u64, seq: [u8]) -> bool {
+    for k in 0..seq.len() {
+        if bytes[at + k] != seq[k] {
+            return false
+        }
+    }
+    true
+}
+
+/// The size a chunk line names, in the hexadecimal HTTP writes it in.
+fn chunk_size(text: str) -> Option<u64> {
+    let size = text.split(";")[0].trim()
+    if size.is_empty() || size.len() > 16 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..size.len() {
+        let digit = std.enc.hex_nibble(size.byte(i))
+        if digit is .None {
+            return .None
+        }
+        if digit is .Some(d) {
+            value = value * 16 + d.to_u64()
+        }
+    }
+    .Some(value)
+}
+
+/// Decodes a chunked body: a hexadecimal size line, that many bytes and a blank line, per
+/// chunk, until a zero size. A chunk line is bounded like a head, and the decoded body at
+/// `limit`.
+fn read_chunked(mut c: ClientConn, move buffered: Vec<u8>, limit: u64, wait_ms: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let raw = std.bytes.Bytes.from_vec(move buffered)
+    let body = std.bytes.Bytes.with_capacity(4096)
+    let pos: u64 = 0
+    let done = false
+    while !done {
+        let line_end = await_line(mut c, mut raw, pos, wait_ms)?
+        let line = try { std.text.from_utf8_slice(raw.view_of()[pos..line_end])? } catch { std.Malformed { .. } => fail .Remote("a chunk line of the remote host is not hexadecimal") }
+        let size = chunk_size(line)
+        if size is .None {
+            fail .Remote("a chunk line of the remote host is not hexadecimal")
+        }
+        if size is .Some(0) {
+            done = true
+        }
+        if size is .Some(count) && count > 0 {
+            let data_start = line_end + 2
+            await_bytes(mut c, mut raw, data_start + count + 2, wait_ms)?
+            body.push_bytes(raw.view_of()[data_start..data_start + count])
+            if body.len() > limit {
+                fail .Remote("remote API response body exceeds the $limit-byte limit")
+            }
+            pos = data_start + count + 2
+        }
+    }
+    std.bytes.Bytes.into_vec(move body)
+}
+
+/// Reads `wire` as the answer to a request: on success its JSON; on a refusal, the error a
+/// client branches on.
+///
+/// A redirect is a refusal that names it: the request is never repeated against the target,
+/// since the bearer key would go with it. An error body in the protocol's shape is mapped back
+/// to the error it names; anything else is reported with its status and a bounded echo.
+fn decode_wire(move wire: WireResponse) -> std.json.Value fails { qdx.core.QdxError } {
+    if wire.status >= 200 && wire.status < 300 {
+        let text = std.text.from_utf8_lossy(wire.body)
+        let parsed = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail .Serialization("invalid remote JSON response: the answer is not JSON") }
+        return parsed
+    }
+    let echoed = std.text.from_utf8_lossy(wire.body[..std.num.min(wire.body.len(), MAX_ECHOED_ERROR_BYTES)])
+    if wire.status >= 300 && wire.status < 400 {
+        fail .Remote("the remote host answered HTTP ${wire.status} ${HttpResponse.status_text(wire.status)}: a redirect is never followed, since the API key would be sent to another origin")
+    }
+    // Only a JSON object that names a code is read as the protocol's own refusal: the derived
+    // decoder fills absent fields with defaults, so anything else must not pass for one.
+    let shaped: Option<ApiErrorResponse> = if echoed.trim().starts_with("{") {
+        let decoded: Option<ApiErrorResponse> = try { Option.Some(std.json.decode<ApiErrorResponse>(echoed.clone())?) } catch { std.json.Bad { .. } => Option.None }
+        match move decoded {
+            .None => .None,
+            .Some(body) => if body.code.is_empty() { .None } else { .Some(body) },
+        }
+    } else {
+        .None
+    }
+    match move shaped {
+        .Some(body) => fail ApiErrorResponse.to_qdx_error(body, wire.status),
+        .None => {
+            if echoed.trim().is_empty() {
+                fail .Remote("remote API returned HTTP ${wire.status} ${HttpResponse.status_text(wire.status)}")
+            }
+            fail .Remote("remote API returned HTTP ${wire.status}: $echoed")
+        },
+    }
+}
+
+/// `GET target` on the host of `c`, as JSON.
+fn HttpRemoteConnector.get(c: HttpRemoteConnector, target: str, api_key: qdx.crypto.SecretString) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let full = "${c.path_prefix}$target"
+    let wire = HttpRemoteConnector.call(c, "GET", full, api_key, .None)?
+    decode_wire(move wire)?
+}
+
+/// `POST target` on the host of `c` with the JSON of `body`, as JSON.
+fn HttpRemoteConnector.post<T: std.Json>(c: HttpRemoteConnector, target: str, api_key: qdx.crypto.SecretString, body: T) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let full = "${c.path_prefix}$target"
+    let wire = HttpRemoteConnector.call(c, "POST", full, api_key, .Some(std.json.encode(body)))?
+    decode_wire(move wire)?
+}
+
+/// The connections the host of `c` exposes to `api_key`, and how long one round trip took, in
+/// milliseconds.
+pub fn HttpRemoteConnector.discover_connections(c: HttpRemoteConnector, api_key: qdx.crypto.SecretString) -> (Vec<qdx.core.RemoteConnectionInfo>, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let started = std.sys.Clock.now()
+    let value = HttpRemoteConnector.get(c, CONNECTIONS_PATH, api_key)?
+    let listed = try { std.json.decode<ListConnectionsResponse>(std.json.Value.encode(value))? } catch { std.json.Bad { .. } => fail .Serialization("invalid remote response: the connection listing is not shaped as the protocol says") }
+    let out: Vec<qdx.core.RemoteConnectionInfo> = []
+    for info in listed.connections {
+        out.push(ConnectionInfo.to_remote(info)?)
+    }
+    (out, (std.sys.Clock.now() - started) / 1_000_000)
+}
+
+/// The connections the host `remote` exposes to `api_key`, and how long one round trip took,
+/// in milliseconds: the client is built for the host and asked in one step.
+///
+/// A host addressed over plaintext `http://` without the opt-in is refused here, before a
+/// socket is opened, since every request would carry the key in the clear.
+pub fn discover(remote: qdx.core.RemoteHostConfig, api_key: qdx.crypto.SecretString) -> (Vec<qdx.core.RemoteConnectionInfo>, u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    HttpRemoteConnector.discover_connections(HttpRemoteConnector.new(remote)?, api_key)?
+}
+
+/// Probes the liveness endpoint of the host at `url`, for a container healthcheck that has
+/// no `curl`. No key is sent, so plaintext is allowed; the host's certificate is still
+/// verified unless it opted out.
+pub fn probe_healthz(url: str, ca_cert_path: Option<str>, insecure_skip_verify: bool, timeout_ms: u64) -> HealthzResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let remote = qdx.core.RemoteHostConfig { name: "healthcheck", url: url.clone(), api_key_env: .None, secret_key: .None, ca_cert_path: ca_cert_path.clone(), insecure_skip_verify: insecure_skip_verify, enabled: true, created_at: "", updated_at: "" }
+    let connector = HttpRemoteConnector.with_timeout(HttpRemoteConnector.for_probe(remote)?, timeout_ms)
+    let wire = try { HttpRemoteConnector.call(connector, "GET", "/healthz", qdx.crypto.SecretString.new(""), .None)? } catch { e => fail .Connection("healthcheck request failed: ${qdx.core.QdxError.display(e)}") }
+    let value = decode_wire(move wire)?
+    let health = try { std.json.decode<HealthzResponse>(std.json.Value.encode(value))? } catch { std.json.Bad { .. } => fail .Serialization("invalid remote response: the health answer is not shaped as the protocol says") }
+    health
+}
+
+/// A federated connection: every operation is forwarded to one connection of one remote host.
+pub struct HttpRemoteDriver {
+    pub connector: HttpRemoteConnector
+    /// The bearer key of the host. Secret: never logged.
+    pub api_key: qdx.crypto.SecretString
+    pub connection_name: str
+    /// The database the host opens, when it is not the connection's own.
+    pub database: Option<str>
+    pub kind: qdx.core.DriverKind
+    pub capabilities: qdx.core.DriverCapabilities
+}
+
+/// The proxy for the connection `info` names on the host of `c`.
+pub fn HttpRemoteConnector.connect(move c: HttpRemoteConnector, move api_key: qdx.crypto.SecretString, info: qdx.core.RemoteConnectionInfo, database: Option<str>) -> HttpRemoteDriver {
+    HttpRemoteConnector.connect_for(move c, move api_key, info.name.clone(), info.driver, info.capabilities, database)
+}
+
+/// The proxy for `connection_name` on the host of `c`.
+pub fn HttpRemoteConnector.connect_for(move c: HttpRemoteConnector, move api_key: qdx.crypto.SecretString, connection_name: str, kind: qdx.core.DriverKind, capabilities: qdx.core.DriverCapabilities, database: Option<str>) -> HttpRemoteDriver {
+    HttpRemoteDriver { connector: c, api_key: api_key, connection_name: connection_name.clone(), database: database.clone(), kind: kind, capabilities: capabilities }
+}
+
+/// `POST <connection>/<action>` on the host, with the JSON of `body`, as JSON.
+fn HttpRemoteDriver.post<T: std.Json>(driver: HttpRemoteDriver, action: str, body: T) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let target = "$CONNECTION_ACTION_PREFIX${driver.connection_name}/$action"
+    let wire = HttpRemoteConnector.call(driver.connector, "POST", target, driver.api_key.clone(), .Some(std.json.encode(body)))?
+    decode_wire(move wire)?
+}
+
+fn unavailable(what: str) -> qdx.core.QdxError {
+    .InvalidInput("$what is not available over the remote API")
+}
+
+/// `qdx.core.RemoteConnector` over an `HttpRemoteConnector`.
+pub layer qdx.core.RemoteConnector.HttpRemote(connector: HttpRemoteConnector): qdx.core.RemoteConnector needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } {
+    fn discover_connections(_remote: qdx.core.RemoteHostConfig, api_key: qdx.crypto.SecretString) -> (Vec<qdx.core.RemoteConnectionInfo>, u64) fails { qdx.core.QdxError } {
+        HttpRemoteConnector.discover_connections(connector, api_key)?
+    }
+}
+
+/// `qdx.core.DatabaseDriver` over an `HttpRemoteDriver`: every operation the remote API has
+/// is forwarded with the key of its host; the ones it has not answer that they are unavailable,
+/// so nothing is silently run against another connection or ignored.
+pub layer qdx.core.DatabaseDriver.HttpRemote(driver: HttpRemoteDriver): qdx.core.DatabaseDriver needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } {
+    fn kind() -> qdx.core.DriverKind {
+        driver.kind
+    }
+
+    fn capabilities() -> qdx.core.DriverCapabilities {
+        driver.capabilities
+    }
+
+    fn health_check() -> qdx.core.ConnectionHealth fails { qdx.core.QdxError } {
+        let value = HttpRemoteDriver.post(driver, "health", DatabaseTargetRequest { database: driver.database.clone() })?
+        decode_health(value)?
+    }
+
+    fn list_databases() -> Vec<str> fails { qdx.core.QdxError } {
+        fail unavailable("listing databases")
+    }
+
+    fn introspect_schema() -> qdx.core.SchemaTree fails { qdx.core.QdxError } {
+        let value = HttpRemoteDriver.post(driver, "schema", DatabaseTargetRequest { database: driver.database.clone() })?
+        decode_schema_tree(value)?
+    }
+
+    fn describe_object(r#namespace: str, name: str) -> qdx.core.ObjectSchema fails { qdx.core.QdxError } {
+        fail unavailable("describing an object")
+    }
+
+    fn object_stats(r#namespace: str, name: str) -> qdx.core.ObjectStats fails { qdx.core.QdxError } {
+        fail unavailable("object statistics")
+    }
+
+    fn count_rows(r#namespace: str, name: str, filter: Option<str>, policy: qdx.core.ExecutionPolicy) -> u64 fails { qdx.core.QdxError } {
+        fail unavailable("counting rows")
+    }
+
+    fn suggest_joins(r#namespace: Option<str>, object: Option<str>) -> Vec<qdx.core.JoinSuggestion> fails { qdx.core.QdxError } {
+        fail unavailable("suggesting joins")
+    }
+
+    fn execute_query(query: str, policy: qdx.core.ExecutionPolicy) -> Vec<qdx.core.QueryResult> fails { qdx.core.QdxError } {
+        let value = HttpRemoteDriver.post(driver, "query", ExecuteQueryRequest { query: query.clone(), policy: PolicyJson.from(policy), database: driver.database.clone() })?
+        decode_query_results(value)?
+    }
+
+    fn browse_object(request: qdx.core.BrowseRequest, policy: qdx.core.ExecutionPolicy) -> qdx.core.QueryResult fails { qdx.core.QdxError } {
+        let value = HttpRemoteDriver.post(driver, "browse", BrowseApiRequest { request: BrowseRequestJson.from(request), policy: PolicyJson.from(policy), database: driver.database.clone() })?
+        decode_query_result(value)?
+    }
+
+    fn explain_query(query: str, analyze: bool, policy: qdx.core.ExecutionPolicy) -> qdx.core.ExplainPlan fails { qdx.core.QdxError } {
+        let value = HttpRemoteDriver.post(driver, "explain", ExplainQueryRequest { query: query.clone(), analyze: analyze, policy: PolicyJson.from(policy), database: driver.database.clone() })?
+        decode_explain_plan(value)?
+    }
+
+    fn apply_staged_edits(edits: [qdx.core.StagedEdit], policy: qdx.core.ExecutionPolicy) -> qdx.core.MutationResult fails { qdx.core.QdxError } {
+        fail unavailable("applying staged edits")
+    }
+}

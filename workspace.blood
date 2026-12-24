@@ -10,5 +10,6 @@ Workspace {
         "crates/qdx_pg",
         "crates/qdx_cli",
         "crates/qdx_mcp",
+        "crates/qdx_remote",
     ]
 }

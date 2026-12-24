@@ -1,0 +1,1739 @@
+/// The remote API server of `qdx`: the HTTP and HTTPS listener a host runs, the scoped API
+/// keys it authenticates, and the dispatcher that answers one request.
+///
+/// Nothing here reaches a database. A request is answered in two steps: `RemoteApiServer.handle`
+/// authenticates it, judges every name it carries and comes back with the reply, or with the
+/// job that waits for the live driver of one connection; the root lends that driver
+/// (`provide { DatabaseDriver.Pg(conn) }`) and `PendingRequest.http_response` completes the
+/// answer.
+///
+/// The order of the checks is the security of this server, and each has its test:
+///
+/// - A connection is admitted by `ConnectionGate` before a byte is read, under a cap for all
+///   connections and one for its address (an IPv4 address, or an IPv6 `/64` prefix, so one
+///   host cannot take several shares by using several addresses of its range). It is closed
+///   once it stays silent for the idle timeout, and at its hard maximum lifetime however busy
+///   it keeps itself.
+/// - An address that kept failing authentication is throttled *before* its key is looked at,
+///   so a peer that keeps guessing cannot walk in on a right guess, and the key it presents is
+///   never even hashed.
+/// - The keys read from the dynamic manifest answer only while that manifest stays readable:
+///   once it has been unreadable or corrupt for `MAX_STALE_KEY_CACHE_AGE_NS`, the loaded copy
+///   is dropped and no dynamic key is served until a read succeeds, so a revoked key cannot
+///   outlive its revocation behind a broken file.
+/// - A missing connection and one this key may not use are the same 404, a `database` other
+///   than the profile's own is a 403, and every namespace is normalized here and handed on only
+///   in that form. An `explain` with `analyze` runs what it plans, so its text is judged under
+///   the policy whatever that policy's `readonly` flag says.
+namespace qdx.remote
+
+/// Failed API-key authentications one client address may accumulate before it is throttled.
+pub const MAX_AUTH_FAILURES: u64 = 10
+
+/// The window, in nanoseconds, those failures are counted over.
+pub const AUTH_FAILURE_WINDOW_NS: u64 = 60_000_000_000
+
+/// Most client addresses the failure tracker remembers.
+pub const MAX_TRACKED_AUTH_PEERS: u64 = 4_096
+
+/// Maximum age of the keys loaded from the dynamic key manifest while the file cannot be read
+/// or parsed to refresh them, in nanoseconds. Past it the loaded keys are dropped and every
+/// dynamic key is refused until a read succeeds, so a manifest that stays unreadable or corrupt
+/// cannot keep revoked or downgraded keys alive.
+pub const MAX_STALE_KEY_CACHE_AGE_NS: u64 = 30_000_000_000
+
+/// Connections served at the same time, whichever their address. One more is closed as soon as
+/// it is accepted instead of being served.
+pub const MAX_ACTIVE_CONNECTIONS: u64 = 256
+
+/// Connections served at the same time for one client address, or IPv6 `/64` prefix, so a
+/// single peer cannot take every slot.
+pub const MAX_CONNECTIONS_PER_PEER: u64 = 8
+
+/// Milliseconds a served connection may stay silent before it is closed.
+pub const IDLE_CONNECTION_TIMEOUT_MS: u64 = 15_000
+
+/// Milliseconds a served connection may live, however active it is. The idle timeout alone
+/// would let a peer keep its slots forever by sending a byte now and then.
+pub const MAX_CONNECTION_LIFETIME_MS: u64 = 120_000
+
+/// Largest request head, headers included, that is read.
+pub const MAX_HTTP_HEAD_BYTES: u64 = 16 * 1024
+
+/// Largest request body that is read.
+pub const MAX_HTTP_BODY_BYTES: u64 = 1024 * 1024
+
+/// Ports tried past the preferred one when port fallback is on.
+pub const MAX_PORT_FALLBACK: u64 = 20
+
+/// Database a MongoDB profile connects to when neither the profile nor its URI names one.
+pub const MONGO_DEFAULT_DATABASE: str = "test"
+
+/// Database a Redis profile connects to when neither names one.
+pub const REDIS_DEFAULT_DATABASE: str = "0"
+
+/// The one schema a SQLite file has.
+pub const SQLITE_SCHEMA: str = "main"
+
+/// The bucket a client address is counted under for the connection caps: its exact IPv4
+/// address, or the `/64` prefix for IPv6, so one host cannot take several shares by using
+/// several `/128` addresses of its own range. An IPv4-mapped IPv6 address is its IPv4 address.
+pub fn peer_bucket(ip: std.sys.IpAddr) -> str {
+    match ip {
+        .V4(_) => std.sys.IpAddr.text(ip),
+        .V6(v6) => {
+            if v6.hi == 0 && (v6.lo >> 32) == 0xffff {
+                return std.sys.Ipv4Addr.text(std.sys.Ipv4Addr.from_bits((v6.lo & 0xffffffff).to_u32()))
+            }
+            std.sys.Ipv6Addr.text(std.sys.Ipv6Addr { hi: v6.hi, lo: 0 })
+        },
+    }
+}
+
+/// One HTTP request as the server reads it.
+pub struct HttpRequest {
+    pub method: str
+    /// The path, without its query.
+    pub path: str
+    /// Header names in lower case with their values, in the order they arrived.
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+/// The value of the header `name`, given in lower case.
+pub fn HttpRequest.header(r: HttpRequest, name: str) -> Option<str> {
+    for pair in r.headers {
+        if pair.0 == name {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// The `Authorization` header of `r`.
+pub fn HttpRequest.authorization(r: HttpRequest) -> Option<str> {
+    HttpRequest.header(r, "authorization")
+}
+
+/// The API key `r` presents: `Authorization: Bearer <key>`, or the `X-QDX-API-Key` header.
+/// Anything else presents none.
+pub fn HttpRequest.api_key(r: HttpRequest) -> Option<str> {
+    let bearer = bearer_from_header(HttpRequest.header(r.clone(), "authorization"))
+    if bearer is .Some(_) {
+        return bearer
+    }
+    let header = HttpRequest.header(r.clone(), API_KEY_HEADER)
+    if header is .Some(text) {
+        let trimmed = text.trim()
+        if !trimmed.is_empty() && is_token_text(trimmed.clone()) {
+            return .Some(trimmed.clone())
+        }
+    }
+    .None
+}
+
+/// True when `token` is not empty and holds no whitespace or control character.
+fn is_token_text(token: str) -> bool {
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b <= 0x20 || b >= 0x7f {
+            return false
+        }
+    }
+    true
+}
+
+/// The token an `Authorization` header carries, when it is exactly `Bearer <token>`: the
+/// scheme in any letter case, and a token that is not empty and holds no whitespace or control
+/// character. Anything else carries none.
+pub fn bearer_from_header(authorization: Option<str>) -> Option<str> {
+    if authorization is .Some(header) {
+        let split = try { std.text.split_once(header.trim(), " ")? }
+        if split is .Ok(pair) {
+            if std.text.eq_ignore_ascii_case(pair.before, "Bearer") {
+                let token = pair.after.trim()
+                if !token.is_empty() && is_token_text(token.clone()) {
+                    return .Some(token.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// What the server answers.
+pub struct HttpResponse {
+    pub status: u16
+    pub content_type: str
+    pub body: Vec<u8>
+    /// `Retry-After` in seconds, for a throttle.
+    pub retry_after_secs: Option<u64> = .None
+    /// The `Allow` header, for a method the endpoint does not take.
+    pub allow: Option<str> = .None
+}
+
+/// A JSON response with the given status and text.
+pub fn HttpResponse.json(status: u16, move text: str) -> HttpResponse {
+    HttpResponse { status: status, content_type: "application/json", body: std.bytes.of_str(text) }
+}
+
+/// A JSON error response: `{"code": ..., "message": ...}`.
+pub fn HttpResponse.error(status: u16, move message: str) -> HttpResponse {
+    let body = ApiErrorResponse { code: "invalid_request", message: message }
+    HttpResponse.json(status, std.json.encode(body))
+}
+
+/// The refusal of a request, as the status and body its error says.
+pub fn HttpResponse.api_error(e: qdx.core.QdxError) -> HttpResponse {
+    let answer = ApiErrorResponse.from_qdx_error(e)
+    HttpResponse.json(answer.0, std.json.encode(answer.1))
+}
+
+/// The refusal of a throttled address: its key was not even looked at.
+pub fn HttpResponse.throttled() -> HttpResponse {
+    let secs = AUTH_FAILURE_WINDOW_NS / 1_000_000_000
+    let body = ApiErrorResponse { code: "rate_limited", message: "too many failed authentication attempts from this address; retry in $secs s" }
+    HttpResponse { status: 429, content_type: "application/json", body: std.bytes.of_str(std.json.encode(body)), retry_after_secs: .Some(secs), allow: .None }
+}
+
+/// The refusal of a method the endpoint does not take.
+pub fn HttpResponse.method_not_allowed(move methods: str) -> HttpResponse {
+    HttpResponse { allow: .Some(methods), ..HttpResponse.error(405, "method not allowed") }
+}
+
+/// The reason phrase of an HTTP status code.
+pub fn HttpResponse.status_text(status: u16) -> str {
+    if status == 200 {
+        return "OK"
+    }
+    if status == 400 {
+        return "Bad Request"
+    }
+    if status == 401 {
+        return "Unauthorized"
+    }
+    if status == 403 {
+        return "Forbidden"
+    }
+    if status == 404 {
+        return "Not Found"
+    }
+    if status == 405 {
+        return "Method Not Allowed"
+    }
+    if status == 408 {
+        return "Request Timeout"
+    }
+    if status == 411 {
+        return "Length Required"
+    }
+    if status == 413 {
+        return "Content Too Large"
+    }
+    if status == 429 {
+        return "Too Many Requests"
+    }
+    if status == 431 {
+        return "Request Header Fields Too Large"
+    }
+    if status == 415 {
+        return "Unsupported Media Type"
+    }
+    if status == 422 {
+        return "Unprocessable Content"
+    }
+    if status == 500 {
+        return "Internal Server Error"
+    }
+    if status == 501 {
+        return "Not Implemented"
+    }
+    if status == 502 {
+        return "Bad Gateway"
+    }
+    if status == 503 {
+        return "Service Unavailable"
+    }
+    if status == 504 {
+        return "Gateway Timeout"
+    }
+    if status == 505 {
+        return "HTTP Version Not Supported"
+    }
+    "Internal Server Error"
+}
+
+/// `r` as the bytes of an HTTP/1.1 response, closed after it is sent.
+pub fn HttpResponse.render(move r: HttpResponse) -> Vec<u8> {
+    let out = "HTTP/1.1 ${r.status} ${HttpResponse.status_text(r.status)}\r\n"
+    out.push("Content-Type: ${r.content_type}\r\n")
+    out.push("Content-Length: ${r.body.len()}\r\n")
+    out.push("Connection: close\r\n")
+    if r.allow is .Some(methods) {
+        out.push("Allow: $methods\r\n")
+    }
+    if r.retry_after_secs is .Some(secs) {
+        out.push("Retry-After: $secs\r\n")
+    }
+    out.push("\r\n")
+    let bytes = std.bytes.of_str(out)
+    bytes.append_move(r.body)
+    bytes
+}
+
+/// Parses a request from its head (the text up to the blank line, which is not included) and
+/// its body. The request line must be `METHOD TARGET HTTP/1.1` or `HTTP/1.0` with an
+/// origin-form target; a header that is not `Name: value` is refused.
+pub fn parse_http_request(head: str, move body: Vec<u8>) -> HttpRequest fails { HttpResponse } {
+    let parsed = try { parse_head(head)? }
+    let (method, path, headers) = match move parsed {
+        .Err(response) => fail response,
+        .Ok(parts) => parts,
+    }
+    HttpRequest { method: method, path: path, headers: headers, body: body }
+}
+
+fn parse_head(head: str) -> (str, str, Vec<(str, str)>) fails { HttpResponse } {
+    let lines = head.lines()
+    if lines.is_empty() {
+        fail HttpResponse.error(400, "the request has no request line")
+    }
+    let words: Vec<str> = []
+    for word in lines[0].split(" ") {
+        if !word.is_empty() {
+            words.push(word.clone())
+        }
+    }
+    if words.len() != 3 {
+        fail HttpResponse.error(400, "malformed request line")
+    }
+    let method = words[0].clone()
+    if !(std.text.is_ascii(method.clone()) && is_token_text(method.clone())) {
+        fail HttpResponse.error(400, "malformed method")
+    }
+    if words[2] != "HTTP/1.1" && words[2] != "HTTP/1.0" {
+        fail HttpResponse.error(505, "only HTTP/1.1 and HTTP/1.0 are supported")
+    }
+    let target = words[1].clone()
+    if !target.starts_with("/") {
+        fail HttpResponse.error(400, "only origin-form request targets are supported")
+    }
+    let found = try { target.find("?")? }
+    let path = if found is .Ok(at) { target[..at].clone() } else { target }
+    let headers: Vec<(str, str)> = []
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.trim().is_empty() {
+            continue
+        }
+        if line.starts_with(" ") || line.starts_with("\t") {
+            fail HttpResponse.error(400, "an obsolete header continuation is not supported")
+        }
+        let split = try { std.text.split_once(line, ":")? }
+        let pair = match move split {
+            .Err(_) => fail HttpResponse.error(400, "malformed header line"),
+            .Ok(pair) => pair,
+        }
+        let name = pair.before.trim()
+        if name.is_empty() || !is_token_text(name.clone()) {
+            fail HttpResponse.error(400, "malformed header name")
+        }
+        headers.push((std.text.ascii_lower_str(name), pair.after.trim()))
+    }
+    (method, path, headers)
+}
+
+/// The body length a request head asks for, when it asks for one.
+fn content_length(headers: Vec<(str, str)>) -> Option<u64> fails { HttpResponse } {
+    let named = header_value(headers, "content-length")
+    if named is .Some(raw) {
+        let text = raw.trim()
+        if text.is_empty() || !std.text.is_ascii(text.clone()) {
+            fail HttpResponse.error(400, "malformed Content-Length")
+        }
+        for i in 0..text.len() {
+            if !std.text.is_ascii_digit(text.byte(i)) {
+                fail HttpResponse.error(400, "malformed Content-Length")
+            }
+        }
+        let parsed: Option<u64> = try std.num.parse_u64(text)
+        if parsed is .None {
+            fail HttpResponse.error(400, "malformed Content-Length")
+        }
+        return parsed
+    }
+    .None
+}
+
+fn header_value(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in headers {
+        if pair.0 == name {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// Why the gate let no connection through.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    TooManyActive
+    TooManyPerPeer
+}
+
+/// Why a served connection is past its time.
+@derive(Copy, Eq, Show)
+pub enum Expiry {
+    Idle
+    MaxLifetime
+}
+
+/// The slots one served connection holds, for as long as it lives.
+@derive(Copy, Eq)
+pub struct ConnectionPermit {
+    pub id: u64
+}
+
+/// The caps of the connections a server serves at the same time, and for how long.
+pub struct ConnectionLimits {
+    /// Connections served at the same time, whichever their address.
+    pub max_active: u64 = MAX_ACTIVE_CONNECTIONS
+    /// Connections served at the same time for one client address, or IPv6 `/64` prefix.
+    pub max_per_peer: u64 = MAX_CONNECTIONS_PER_PEER
+    /// Silence, in milliseconds, that closes a connection.
+    pub idle_timeout_ms: u64 = IDLE_CONNECTION_TIMEOUT_MS
+    /// Age, in milliseconds, that closes a connection however active it is.
+    pub max_lifetime_ms: u64 = MAX_CONNECTION_LIFETIME_MS
+}
+
+/// The limits of the remote API server.
+pub fn ConnectionLimits.server() -> ConnectionLimits {
+    ConnectionLimits {}
+}
+
+priv struct LiveConnection {
+    id: u64
+    bucket: str
+    admitted_ns: u64
+    active_ns: u64
+}
+
+/// The pre-authentication connection caps of a listener.
+///
+/// Every connection a listener serves holds one slot of the global budget and one of its
+/// address's from the moment it is accepted, before any byte is read or any key is seen, until
+/// it closes. A connection that arrives while either is exhausted is closed instead of served,
+/// so no peer can hold every slot: neither one that never sends a request, since a silent
+/// connection is past its idle timeout, nor one that keeps a connection busy with a trickle of
+/// traffic, since every connection has a hard maximum lifetime.
+///
+/// The keys come from the network, so the per-address table is a `std.SecureMap`: no address
+/// can steer a lookup. It holds one entry per address with a live connection and no more, so
+/// it can never grow past `max_active`.
+pub struct ConnectionGate {
+    priv limits: ConnectionLimits
+    priv active: u64
+    priv per_peer: std.SecureMap<str, u64>
+    priv live: Vec<LiveConnection>
+    priv next_id: u64
+}
+
+/// An empty gate.
+pub fn ConnectionGate.new(limits: ConnectionLimits) -> ConnectionGate needs { std.sys.Random } fails { qdx.core.QdxError } {
+    let map = try { std.SecureMap.new<str, u64>()? } catch { e => fail .Other("could not create the connection gate: ${std.text.show(e)}") }
+    ConnectionGate { limits: limits.clone(), active: 0, per_peer: map, live: [], next_id: 1 }
+}
+
+/// Takes one of `bucket`'s slots at `now_ns`, or says which budget was exhausted. The slot is
+/// held until `ConnectionGate.release` gives it back.
+pub fn ConnectionGate.admit(mut g: ConnectionGate, bucket: str, now_ns: u64) -> std.Result<ConnectionPermit, Refusal> {
+    if g.active >= g.limits.max_active {
+        return .Err(.TooManyActive)
+    }
+    let held = peer_held(g, bucket.clone())
+    if held >= g.limits.max_per_peer {
+        return .Err(.TooManyPerPeer)
+    }
+    let id = g.next_id
+    g.next_id += 1
+    g.active += 1
+    g.per_peer.insert(bucket.clone(), held + 1)
+    g.live.push(LiveConnection { id: id, bucket: bucket.clone(), admitted_ns: now_ns, active_ns: now_ns })
+    .Ok(ConnectionPermit { id: id })
+}
+
+/// Gives back the slots of `permit`, which is what closes the connection's share of both.
+pub fn ConnectionGate.release(mut g: ConnectionGate, permit: ConnectionPermit) {
+    let at = live_index(g, permit.id)
+    if at is .None {
+        return
+    }
+    let index = at.unwrap_or(0)
+    let bucket = g.live[index].bucket.clone()
+    let _ = g.live.try_remove(index)
+    g.active -= 1
+    let held = peer_held(g, bucket.clone())
+    if held <= 1 {
+        let _ = g.per_peer.remove(bucket)
+    } else {
+        g.per_peer.insert(bucket, held - 1)
+    }
+}
+
+/// Restarts the idle deadline of `permit`: a byte was read from or written to its connection.
+pub fn ConnectionGate.note_activity(mut g: ConnectionGate, permit: ConnectionPermit, now_ns: u64) {
+    let at = live_index(g, permit.id)
+    if at is .Some(index) {
+        g.live[index].active_ns = now_ns
+    }
+}
+
+/// Why the connection of `permit` is past its time at `now_ns`, when it is: silent for the
+/// idle timeout, or at its maximum lifetime. The lifetime is asked first, so a peer that keeps
+/// its connection busy is closed at the hard bound all the same.
+pub fn ConnectionGate.expiry(g: ConnectionGate, permit: ConnectionPermit, now_ns: u64) -> Option<Expiry> {
+    for conn in g.live {
+        if conn.id == permit.id {
+            let lifetime_ns = g.limits.max_lifetime_ms * 1_000_000
+            let idle_ns = g.limits.idle_timeout_ms * 1_000_000
+            if now_ns >= conn.admitted_ns && now_ns - conn.admitted_ns >= lifetime_ns {
+                return .Some(.MaxLifetime)
+            }
+            if now_ns >= conn.active_ns && now_ns - conn.active_ns >= idle_ns {
+                return .Some(.Idle)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// How many connections are served at the same time.
+pub fn ConnectionGate.active(g: ConnectionGate) -> u64 {
+    g.active
+}
+
+/// How many connections of `bucket` are served at the same time.
+pub fn ConnectionGate.peer_active(g: ConnectionGate, bucket: str) -> u64 {
+    peer_held(g, bucket)
+}
+
+fn peer_held(g: ConnectionGate, bucket: str) -> u64 {
+    let current = g.per_peer.get_view_str(bucket)
+    if current is .Some(n) {
+        return n.to_owned()
+    }
+    0
+}
+
+fn live_index(g: ConnectionGate, id: u64) -> Option<u64> {
+    for i in 0..g.live.len() {
+        if g.live[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Failed API-key authentications per client address, in a sliding window, and never more
+/// than `MAX_TRACKED_AUTH_PEERS` addresses remembered.
+pub struct AuthFailureTracker {
+    priv failures: std.SecureMap<str, Vec<u64>>
+}
+
+/// An empty tracker.
+pub fn AuthFailureTracker.new() -> AuthFailureTracker needs { std.sys.Random } fails { qdx.core.QdxError } {
+    let map = try { std.SecureMap.new<str, Vec<u64>>()? } catch { e => fail .Other("could not create the authentication failure tracker: ${std.text.show(e)}") }
+    AuthFailureTracker { failures: map }
+}
+
+/// True while `peer` has at least `MAX_AUTH_FAILURES` failures inside the window, as of
+/// `now_ns`.
+pub fn AuthFailureTracker.is_throttled(t: AuthFailureTracker, peer: str, now_ns: u64) -> bool {
+    let window = t.failures.get_view_str(peer)
+    if window is .Some(stamps) {
+        return active_failures(stamps, now_ns) >= MAX_AUTH_FAILURES
+    }
+    false
+}
+
+/// Records a failed authentication of `peer` at `now_ns`, and says whether `peer` is throttled
+/// from now on. A table that is full forgets its closed windows before it grows, and an
+/// address it still has no room for is not tracked rather than displacing a live one.
+pub fn AuthFailureTracker.record_failure(mut t: AuthFailureTracker, peer: str, now_ns: u64) -> bool {
+    expire_closed(mut t, now_ns)
+    let current = t.failures.get_cloned_str(peer.clone())
+    let kept = match move current {
+        .Some(stamps) => prune(move stamps, now_ns),
+        .None => {
+            if t.failures.len() >= MAX_TRACKED_AUTH_PEERS {
+                return false
+            }
+            []
+        },
+    }
+    let open = kept.len()
+    kept.push(now_ns)
+    t.failures.insert(peer.clone(), kept)
+    open + 1 >= MAX_AUTH_FAILURES
+}
+
+/// Forgets the failures of `peer`, as a request with the right key does.
+pub fn AuthFailureTracker.clear(mut t: AuthFailureTracker, peer: str) {
+    let _ = t.failures.remove(peer)
+}
+
+/// How many addresses are remembered.
+pub fn AuthFailureTracker.len(t: AuthFailureTracker) -> u64 {
+    t.failures.len()
+}
+
+/// True when a failure at `at` still counts at `now_ns`. A clock that went backwards counts
+/// it: failing closed is the side to fail on.
+fn window_is_open(at: u64, now_ns: u64) -> bool {
+    now_ns < at || now_ns - at < AUTH_FAILURE_WINDOW_NS
+}
+
+fn active_failures(stamps: Vec<u64>, now_ns: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..stamps.len() {
+        if window_is_open(stamps[i], now_ns) {
+            count += 1
+        }
+    }
+    count
+}
+
+/// The failures of `stamps` that are still inside the window.
+fn prune(move stamps: Vec<u64>, now_ns: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for at in move stamps {
+        if window_is_open(at, now_ns) {
+            out.push(at)
+        }
+    }
+    out
+}
+
+fn expire_closed(mut t: AuthFailureTracker, now_ns: u64) {
+    let doomed: Vec<str> = []
+    for key in t.failures.keys_view() {
+        let window = t.failures.get_view_str(key.clone())
+        let open = if window is .Some(stamps) { active_failures(stamps, now_ns) > 0 } else { false }
+        if !open {
+            doomed.push(key.clone())
+        }
+    }
+    for key in move doomed {
+        let _ = t.failures.remove(key)
+    }
+}
+
+/// Identity of the on-disk key manifest, used to decide whether the cached copy is stale.
+/// The manifest is always replaced by a fresh file, so every write changes its inode, its
+/// mtime and, for a `revoke`, its size.
+@derive(Eq)
+priv struct ManifestFingerprint {
+    modified_ns: i64
+    len: u64
+    inode: u64
+}
+
+/// The keys of a manifest that was read and parsed successfully.
+priv struct LoadedManifest {
+    /// Identity of the file they were read from, as `stat` reported it.
+    fingerprint: Option<ManifestFingerprint>
+    /// When they were read and parsed. A copy that cannot be refreshed for
+    /// `MAX_STALE_KEY_CACHE_AGE_NS` after that is dropped.
+    loaded_at_ns: u64
+    keys: Vec<qdx.core.ApiKeyRecord>
+}
+
+/// In-memory view of the dynamic API key manifest (`api_keys.json`).
+///
+/// The file is only re-read and parsed when its fingerprint changes or when the loaded copy is
+/// `MAX_STALE_KEY_CACHE_AGE_NS` old, so a request costs one `stat` instead of a synchronous
+/// read and parse, while a `revoke` (which always replaces the file) is honored on the very
+/// next request instead of being served from a stale copy.
+///
+/// A manifest that cannot be read or parsed is never cached. The keys loaded before are kept
+/// under their own fingerprint for at most `MAX_STALE_KEY_CACHE_AGE_NS`, so the next request
+/// reads the file again; past that they are dropped and no dynamic key is served until a read
+/// succeeds. A cache that never loaded a manifest fails closed the same way.
+pub struct DynamicKeyCache {
+    /// The manifest read from; `.None` when this server accepts no local API keys, in which
+    /// case nothing was ever loaded and nothing ever is.
+    priv store: Option<qdx.core.ApiKeyStore>
+    priv loaded: Option<LoadedManifest>
+}
+
+/// A cache over `store` that has read nothing yet, and so serves nobody. A server that
+/// accepts no local API keys has one over `.None`, which serves nobody for good.
+pub fn DynamicKeyCache.new(store: Option<qdx.core.ApiKeyStore>) -> DynamicKeyCache {
+    DynamicKeyCache { store: store.clone(), loaded: .None }
+}
+
+/// True while a manifest is loaded and may answer.
+pub fn DynamicKeyCache.is_loaded(c: DynamicKeyCache) -> bool {
+    c.loaded is .Some(_)
+}
+
+/// When the loaded manifest was read, as the caller's monotonic clock counts it.
+pub fn DynamicKeyCache.loaded_at_ns(c: DynamicKeyCache) -> Option<u64> {
+    if c.loaded is .Some(loaded) {
+        return .Some(loaded.loaded_at_ns)
+    }
+    .None
+}
+
+/// Whether the manifest loaded at `loaded_at_ns` is too old to be served at `now_ns` without a
+/// successful re-read.
+pub fn manifest_is_stale(loaded_at_ns: u64, now_ns: u64) -> bool {
+    now_ns >= loaded_at_ns && now_ns - loaded_at_ns >= MAX_STALE_KEY_CACHE_AGE_NS
+}
+
+/// Verifies a raw key against the current manifest, reloading it when the file changed or when
+/// the loaded copy is `MAX_STALE_KEY_CACHE_AGE_NS` old.
+///
+/// `key_now` (RFC 3339) decides whether a key is active; `now_ns` measures how long the loaded
+/// copy went without a successful refresh.
+///
+/// Fails closed while no manifest was ever loaded, and once the last one loaded could not be
+/// refreshed for `MAX_STALE_KEY_CACHE_AGE_NS` because it cannot be read or parsed. A shorter
+/// failure keeps the last known good keys, and their fingerprint, so the next request reads
+/// again instead of caching an empty list that would refuse every key until the file changes;
+/// one that lasts drops them, so a revoked or downgraded key cannot stay alive behind it.
+pub fn DynamicKeyCache.authenticate(mut c: DynamicKeyCache, raw_key: str, key_now: str, now_ns: u64) -> Option<qdx.core.ApiKeyRecord> needs { std.sys.Fs, qdx.crypto.Openssl } {
+    let store = c.store.clone()
+    match move store {
+        .None => .None,
+        .Some(store) => DynamicKeyCache.authenticate_from(mut c, store, raw_key, key_now, now_ns),
+    }
+}
+
+/// `DynamicKeyCache.authenticate` over the store a server reads its dynamic keys from.
+fn DynamicKeyCache.authenticate_from(mut c: DynamicKeyCache, store: qdx.core.ApiKeyStore, raw_key: str, key_now: str, now_ns: u64) -> Option<qdx.core.ApiKeyRecord> needs { std.sys.Fs, qdx.crypto.Openssl } {
+    let fingerprint = manifest_fingerprint(qdx.core.ApiKeyStore.path(store.clone()))
+    let needs_reload = match c.loaded {
+        .None => true,
+        .Some(loaded) => loaded.fingerprint != fingerprint || manifest_is_stale(loaded.loaded_at_ns, now_ns),
+    }
+    if needs_reload {
+        let reloaded: std.Result<Vec<qdx.core.ApiKeyRecord>, qdx.core.QdxError> = try { .Ok(qdx.core.ApiKeyStore.list(store)?) } catch { e => .Err(e) }
+        match move reloaded {
+            .Ok(keys) => c.loaded = .Some(LoadedManifest { fingerprint: fingerprint, loaded_at_ns: now_ns, keys: keys }),
+            .Err(_) => {
+                // Neither the keys nor the fingerprint change, so the next request retries,
+                // until the loaded copy is past the bound: then it is dropped, and nothing is
+                // served from a copy that old.
+                let expired = if c.loaded is .Some(loaded) { manifest_is_stale(loaded.loaded_at_ns, now_ns) } else { false }
+                if expired {
+                    c.loaded = .None
+                }
+            },
+        }
+    }
+    let loaded = c.loaded.clone()
+    match move loaded {
+        .None => .None,
+        .Some(loaded) => find_active_key(loaded.keys, raw_key, key_now),
+    }
+}
+
+fn manifest_fingerprint(path: str) -> Option<ManifestFingerprint> needs { std.sys.Fs } {
+    let stated: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => Option.None }
+    match move stated {
+        .None => .None,
+        .Some(st) => .Some(ManifestFingerprint { modified_ns: st.modified.ns, len: st.len, inode: st.inode }),
+    }
+}
+
+/// The active key `raw_key` is, compared through its digest in constant time, or `.None`.
+fn find_active_key(keys: Vec<qdx.core.ApiKeyRecord>, raw_key: str, key_now: str) -> Option<qdx.core.ApiKeyRecord> needs { qdx.crypto.Openssl } {
+    for r in keys {
+        if qdx.core.ApiKeyRecord.is_active_at(r.clone(), key_now.clone()) && qdx.core.ApiKeyRecord.matches_raw_key(r.clone(), raw_key.clone()) {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+/// One remote API server over a store of profiles: its settings, its throttle and its keys.
+/// A program keeps one and answers each request with `RemoteApiServer.handle`.
+pub struct RemoteApiServer {
+    pub store: qdx.core.ProfileStore
+    pub config: RemoteServerConfig
+    pub auth: AuthFailureTracker
+    /// The dynamic keys: a cache over the local key store the configuration names, or one
+    /// over nothing, which serves nobody.
+    pub dynamic_keys: DynamicKeyCache
+}
+
+/// A server over `store` and `config`, with an empty throttle and a dynamic key cache that
+/// has read nothing yet.
+pub fn RemoteApiServer.new(move store: qdx.core.ProfileStore, move config: RemoteServerConfig) -> RemoteApiServer needs { std.sys.Random } fails { qdx.core.QdxError } {
+    let keys = config.dynamic_key_store.clone()
+    RemoteApiServer { store: store, config: config, auth: AuthFailureTracker.new()?, dynamic_keys: DynamicKeyCache.new(keys) }
+}
+
+/// What a request came to: its response, or a job that waits for its driver.
+pub enum HttpOutcome {
+    Response(HttpResponse)
+    /// The request's job waits for the live driver of `PendingRequest.connection`; the root
+    /// lends it and answers with `RemoteExchange.finish`.
+    NeedsDriver(PendingRequest)
+}
+
+/// What a request's path names.
+@derive(Eq)
+pub enum Route {
+    /// The liveness check, with no key.
+    Health
+    /// The connections a key may use.
+    ListConnections
+    /// The action `action` on the connection `name`.
+    Connection { name: str, action: str }
+}
+
+/// The actions a per-connection endpoint takes.
+pub const ACTIONS: [str; 5] = ["health", "schema", "query", "browse", "explain"]
+
+/// The route a request path names, or `.None` when it names none. A connection name that is not
+/// a slug is no route, so no path can carry anything but a profile name to the handlers.
+pub fn route_of(path: str) -> Option<Route> {
+    if path == HEALTHZ_PATH || path == HEALTH_PATH {
+        return .Some(.Health)
+    }
+    if path == CONNECTIONS_PATH {
+        return .Some(.ListConnections)
+    }
+    if !path.starts_with(CONNECTION_ACTION_PREFIX) {
+        return .None
+    }
+    let rest = path[CONNECTION_ACTION_PREFIX.len()..].clone()
+    let split = try { std.text.split_once(rest, "/")? }
+    let pair = match move split {
+        .Err(_) => return .None,
+        .Ok(pair) => pair,
+    }
+    let name = pair.before.clone()
+    let action = pair.after.clone()
+    if name.is_empty() || action.is_empty() || action.contains("/") {
+        return .None
+    }
+    let named = try { qdx.core.validate_profile_name(name.clone())? }
+    if named is .Err(_) {
+        return .None
+    }
+    let known = str_list_contains(ACTIONS, action.clone())
+    if !known {
+        return .None
+    }
+    .Some(.Connection { name: name, action: action })
+}
+
+/// What a request that waits for a driver does with it.
+pub enum RequestJob {
+    Health
+    Schema
+    Query(str)
+    Browse(qdx.core.BrowseRequest)
+    /// The statement, and whether to run it for its plan.
+    Explain(str, bool)
+}
+
+/// A job that has checked everything it can without a driver and now waits for the live
+/// connection of one profile. The root lends that driver and completes the answer.
+///
+/// Every name in it is the normalized one a check looked at: `database` is trimmed, or absent
+/// for the profile's own, and the namespace of a browse is the one the boundary check passed.
+pub struct PendingRequest {
+    priv connection: str
+    priv database: Option<str>
+    priv policy: qdx.core.ExecutionPolicy
+    priv job: RequestJob
+}
+
+/// The profile whose driver the job waits for.
+pub fn PendingRequest.connection(p: PendingRequest) -> view str from { p } {
+    p.connection
+}
+
+/// The database the driver is lent for: the profile's own when `.None`.
+pub fn PendingRequest.database(p: PendingRequest) -> Option<str> {
+    p.database.clone()
+}
+
+/// The policy the job runs under: the request's, narrowed to what the key and the profile allow.
+pub fn PendingRequest.policy(p: PendingRequest) -> qdx.core.ExecutionPolicy {
+    p.policy
+}
+
+/// The browse the job asks for, when it is one: with the namespace the boundary check passed.
+pub fn PendingRequest.browse(p: PendingRequest) -> Option<qdx.core.BrowseRequest> {
+    match p.job {
+        .Browse(request) => .Some(request.clone()),
+        _ => .None,
+    }
+}
+
+/// Whether the job explains by running the statement.
+pub fn PendingRequest.analyzes(p: PendingRequest) -> bool {
+    match p.job {
+        .Explain(_, analyze) => analyze,
+        _ => false,
+    }
+}
+
+/// The statement the job runs or plans, when it has one.
+pub fn PendingRequest.statement(p: PendingRequest) -> Option<str> {
+    match p.job {
+        .Query(query) => .Some(query.clone()),
+        .Explain(query, _) => .Some(query.clone()),
+        _ => .None,
+    }
+}
+
+/// The response to the request that asked for `pending`, once its driver is provided.
+pub fn PendingRequest.http_response(move pending: PendingRequest) -> HttpResponse needs { qdx.core.DatabaseDriver } {
+    let policy = pending.policy
+    let outcome: std.Result<std.json.Value, qdx.core.QdxError> = try { .Ok(run_job(move pending.job, policy)?) } catch { e => .Err(e) }
+    match move outcome {
+        .Err(e) => HttpResponse.api_error(e),
+        .Ok(value) => HttpResponse.json(200, std.json.Value.encode(value)),
+    }
+}
+
+/// What the waiting job does with the driver it was given.
+fn run_job(move job: RequestJob, policy: qdx.core.ExecutionPolicy) -> std.json.Value needs { qdx.core.DatabaseDriver } fails { qdx.core.QdxError } {
+    match job {
+        .Health => health_json(qdx.core.DatabaseDriver.health_check()?),
+        .Schema => schema_tree_json(qdx.core.DatabaseDriver.introspect_schema()?),
+        .Query(query) => query_results_json(qdx.core.DatabaseDriver.execute_query(query, policy)?),
+        .Browse(request) => query_result_json(qdx.core.DatabaseDriver.browse_object(request, policy)?),
+        .Explain(query, analyze) => explain_plan_json(qdx.core.DatabaseDriver.explain_query(query, analyze, policy)?),
+    }
+}
+
+/// The body a request of `action` decodes to.
+priv enum Decoded {
+    Target(DatabaseTargetRequest)
+    Query(ExecuteQueryRequest)
+    Browse(BrowseApiRequest)
+    Explain(ExplainQueryRequest)
+}
+
+/// Answers one HTTP request.
+///
+/// `/healthz` and `/health` answer with no key. Everything else is a key-protected endpoint:
+/// a request with no key, or with one that is not active on this host, is refused with 401,
+/// and an address that kept failing is refused with 429 before its key is looked at. A
+/// permitted request is judged as far as no driver is needed for (the connection exists and is
+/// available to this key, the database and the namespace are inside the profile, the limits
+/// are intersected, the text is a statement the policy admits) and then waits.
+pub fn RemoteApiServer.handle(mut server: RemoteApiServer, request: HttpRequest, peer: Option<std.sys.IpAddr>) -> HttpOutcome needs { qdx.core.SecretStore, qdx.crypto.Openssl, std.sys.Fs, std.sys.Clock } {
+    let route = route_of(request.path.clone())
+    let routed = match move route {
+        .None => return .Response(HttpResponse.error(404, "not found")),
+        .Some(routed) => routed,
+    }
+    if routed is .Health {
+        return .Response(HttpResponse.json(200, std.json.encode(HealthzResponse {})))
+    }
+    let peer_text = match peer {
+        .None => "",
+        .Some(ip) => std.sys.IpAddr.text(ip),
+    }
+    let raw_key = HttpRequest.api_key(request.clone())
+    if raw_key is .None {
+        return .Response(HttpResponse.api_error(.Auth("missing API key (send Authorization: Bearer <key> or X-QDX-API-Key)")))
+    }
+    // A throttled address is refused before its key is verified at all. Verifying it first
+    // would only relabel the wrong guesses of a peer that keeps failing, leaving it free to
+    // keep guessing at full speed and to walk in on a right one. The price is that a client
+    // sharing an address (loopback, NAT) with such a peer is held off until the window slides.
+    if peer is .Some(_) && server.auth.is_throttled(peer_text.clone(), std.sys.Clock.now()) {
+        return .Response(HttpResponse.throttled())
+    }
+    let now_ns = std.sys.Clock.now()
+    let found = authenticate(mut server, raw_key.unwrap_or(""), qdx.core.now_rfc3339(), now_ns)
+    let key = match move found {
+        .Some(key) => key,
+        .None => {
+            // Only failed authentications are counted, and only for the address that failed.
+            if peer is .Some(_) {
+                let _ = server.auth.record_failure(peer_text, now_ns)
+            }
+            return .Response(HttpResponse.api_error(.Auth("invalid, disabled, or expired API key")))
+        },
+    }
+    if peer is .Some(_) {
+        server.auth.clear(peer_text)
+    }
+    serve(mut server, routed, request, key)
+}
+
+/// The active key `raw_key` is on this host: one of the static keys first, then one of the
+/// dynamic manifest. `.None` when it is no key of this host, or when the dynamic manifest has
+/// been unreadable for longer than its bound.
+fn authenticate(mut server: RemoteApiServer, raw_key: str, key_now: str, now_ns: u64) -> Option<qdx.core.ApiKeyRecord> needs { qdx.crypto.Openssl, std.sys.Fs } {
+    let from_static = find_active_key(server.config.static_api_keys.clone(), raw_key.clone(), key_now.clone())
+    if from_static is .Some(_) {
+        return from_static
+    }
+    server.dynamic_keys.authenticate(raw_key, key_now, now_ns)
+}
+
+fn serve(mut server: RemoteApiServer, route: Route, request: HttpRequest, key: qdx.core.ApiKeyRecord) -> HttpOutcome needs { qdx.core.SecretStore, std.sys.Fs } {
+    if route is .ListConnections {
+        if request.method != "GET" {
+            return .Response(HttpResponse.method_not_allowed("GET"))
+        }
+        let listed: std.Result<Vec<ConnectionInfo>, qdx.core.QdxError> = try { .Ok(list_exposed_connections(mut server, key)?) } catch { e => .Err(e) }
+        return match move listed {
+            .Err(e) => .Response(HttpResponse.api_error(e)),
+            .Ok(connections) => .Response(HttpResponse.json(200, std.json.encode(ListConnectionsResponse { connections: connections }))),
+        }
+    }
+    if request.method != "POST" {
+        return .Response(HttpResponse.method_not_allowed("POST"))
+    }
+    let body: Option<str> = try { Option.Some(std.text.from_utf8(request.body.clone())?) } catch { std.Malformed { .. } => Option.None }
+    let text = match move body {
+        .None => return .Response(HttpResponse.error(400, "the request body is not UTF-8")),
+        .Some(text) => text,
+    }
+    let prepared: std.Result<PendingRequest, HttpResponse> = match route {
+        .Connection { name: name, action: action } => prepare(mut server, name.clone(), action.clone(), text, key),
+        _ => .Err(HttpResponse.error(404, "not found")),
+    }
+    match move prepared {
+        .Err(response) => .Response(response),
+        .Ok(pending) => .NeedsDriver(pending),
+    }
+}
+
+/// The connections `key` may use, as the host publishes them: no credential and no URI, and
+/// readonly unless both the profile and the key allow a write.
+fn list_exposed_connections(mut server: RemoteApiServer, key: qdx.core.ApiKeyRecord) -> Vec<ConnectionInfo> needs { qdx.core.SecretStore, std.sys.Fs } fails { qdx.core.QdxError } {
+    let out: Vec<ConnectionInfo> = []
+    for profile in server.store.list_profiles()? {
+        let available = !profile.is_remote() && allows_connection(server.config.exposed_connections.clone(), profile.name.clone()) && qdx.core.ApiKeyRecord.allows_connection(key.clone(), profile.name.clone())
+        if available {
+            out.push(ConnectionInfo.from(qdx.core.RemoteConnectionInfo {
+                capabilities: default_capabilities_for_driver(profile.driver),
+                name: profile.name.clone(),
+                driver: profile.driver,
+                env: profile.env,
+                readonly: profile.readonly || !key.allow_write,
+                show_all_databases: profile.show_all_databases,
+                host: profile.host.clone(),
+                port: profile.port,
+                database: profile.database.clone(),
+                username: profile.username.clone(),
+                tls_mode: profile.tls_mode,
+            }))
+        }
+    }
+    out
+}
+
+/// What the driver of each kind reports live; the listing promises the same before any
+/// connection is opened.
+pub fn default_capabilities_for_driver(driver: qdx.core.DriverKind) -> qdx.core.DriverCapabilities {
+    match driver {
+        // Relational either way: a server, or a single file.
+        .Postgres | .Sqlite => qdx.core.DriverCapabilities.all().without(.DOCUMENT),
+        .Mongo => qdx.core.DriverCapabilities.of(.DOCUMENT).with(.EXPLAIN),
+        // A keyspace: no plans to explain, no transactions, no schema.
+        .Redis => qdx.core.DriverCapabilities.all().without(.SQL).without(.DOCUMENT).without(.EXPLAIN).without(.TRANSACTIONS).without(.SCHEMA_STRICT),
+    }
+}
+
+/// The body of `action` as the type it carries; a body that is not one is a 400.
+fn decode_action(action: str, body: str) -> Decoded fails { qdx.core.QdxError } {
+    let text = if body.trim().is_empty() { "{}" } else { body }
+    if action == "health" || action == "schema" {
+        return .Target(decode_json<DatabaseTargetRequest>(text, "a database target request")?)
+    }
+    if action == "query" {
+        return .Query(decode_json<ExecuteQueryRequest>(text, "a query request")?)
+    }
+    if action == "browse" {
+        return .Browse(decode_json<BrowseApiRequest>(text, "a browse request")?)
+    }
+    .Explain(decode_json<ExplainQueryRequest>(text, "an explain request")?)
+}
+
+fn decode_json<T: std.Json>(text: str, what: str) -> T fails { qdx.core.QdxError } {
+    // The derived decoder fills absent fields with defaults, which are the safest ones (no
+    // database override, no analyze, an empty statement that is refused); a body that is not
+    // a JSON object at all is still not a request of this protocol.
+    if !text.trim().starts_with("{") {
+        fail .InvalidInput("the request body is not $what: it must be a JSON object")
+    }
+    try { std.json.decode<T>(text)? } catch { std.json.Bad { .. } => fail .InvalidInput("the request body is not $what") }
+}
+
+/// Everything a per-connection request is checked for before a driver is asked for. A refusal
+/// is already the response to send, in the status its error says.
+fn prepare(mut server: RemoteApiServer, name: str, action: str, body: str, key: qdx.core.ApiKeyRecord) -> std.Result<PendingRequest, HttpResponse> needs { qdx.core.SecretStore, std.sys.Fs } {
+    let prepared: std.Result<PendingRequest, qdx.core.QdxError> = try { .Ok(prepare_inner(mut server, name, action, body, key)?) } catch { e => .Err(e) }
+    match move prepared {
+        .Err(e) => .Err(HttpResponse.api_error(e)),
+        .Ok(pending) => .Ok(pending),
+    }
+}
+
+/// Judges a per-connection request and comes back with the job that waits for its driver.
+///
+/// The connection has to exist, be local, be exposed by the server and be allowed to the key,
+/// and a missing one answers exactly like a withheld one. The `database` of the request is
+/// normalized and checked against the profile, and only the normalized value is handed on; so
+/// is the namespace of a browse. The policy is the request's narrowed to what the profile and
+/// the key allow, and the text of a query, and of an explain whether or not it runs the
+/// statement, is judged under that policy before any driver hears of it.
+fn prepare_inner(mut server: RemoteApiServer, name: str, action: str, body: str, key: qdx.core.ApiKeyRecord) -> PendingRequest needs { qdx.core.SecretStore, std.sys.Fs } fails { qdx.core.QdxError } {
+    let decoded = decode_action(action.clone(), body)?
+    match move decoded {
+        .Target(target) => {
+            let database = normalized_database(target.database.clone())
+            let profile = resolve_authorized_profile(mut server, key.clone(), name.clone(), database.clone())?
+            let policy = intersect_policy(profile, key.clone(), server.config.clone(), PolicyJson.to_policy(PolicyJson {}))
+            let job = if action == "health" { RequestJob.Health } else { RequestJob.Schema }
+            PendingRequest { connection: name.clone(), database: database, policy: policy, job: job }
+        },
+        .Query(query) => {
+            let database = normalized_database(query.database.clone())
+            let profile = resolve_authorized_profile(mut server, key.clone(), name.clone(), database.clone())?
+            let policy = intersect_policy(profile.clone(), key.clone(), server.config.clone(), PolicyJson.to_policy(query.policy.clone()))
+            let text = query.query.trim()
+            ensure_query_readable(profile.driver, text.clone(), policy)?
+            PendingRequest { connection: name.clone(), database: database, policy: policy, job: .Query(text) }
+        },
+        .Browse(browse) => {
+            let database = normalized_database(browse.database.clone())
+            let profile = resolve_authorized_profile(mut server, key.clone(), name.clone(), database.clone())?
+            let policy = intersect_policy(profile.clone(), key.clone(), server.config.clone(), PolicyJson.to_policy(browse.policy.clone()))
+            let container = browse.request.container.trim()
+            if container.is_empty() {
+                fail .InvalidInput("'request.container' must not be empty")
+            }
+            // The driver browses exactly the namespace the boundary check looked at.
+            let ns = ensure_namespace_allowed(profile.clone(), browse.request.r#namespace.clone())?
+            let request = qdx.core.BrowseRequest {
+                r#namespace: ns,
+                container: container,
+                filter: browse.request.filter.clone(),
+                order_by: browse.request.order_by.clone(),
+                limit: std.num.clamp(browse.request.limit, 1, policy.max_rows),
+                offset: browse.request.offset,
+            }
+            PendingRequest { connection: name.clone(), database: database, policy: policy, job: .Browse(request) }
+        },
+        .Explain(explain) => {
+            let database = normalized_database(explain.database.clone())
+            let profile = resolve_authorized_profile(mut server, key.clone(), name.clone(), database.clone())?
+            let policy = intersect_policy(profile.clone(), key.clone(), server.config.clone(), PolicyJson.to_policy(explain.policy.clone()))
+            let text = explain.query.trim()
+            // `analyze = true` actually executes the statement, so the text is judged under
+            // the policy whatever that policy's `readonly` flag says: the structural rules
+            // that refuse a cross-database `$out` or `$merge` run under a write policy too.
+            ensure_query_readable(profile.driver, text.clone(), policy)?
+            PendingRequest { connection: name.clone(), database: database, policy: policy, job: .Explain(text, explain.analyze) }
+        },
+    }
+}
+
+/// The database a request targets, as the boundary check sees it: without surrounding
+/// whitespace, and `.None` when blank (the profile's own).
+///
+/// Drivers are given only this value, never the raw one: a padded name must not pass the check
+/// as one database and then be opened as another.
+pub fn normalized_database(database: Option<str>) -> Option<str> {
+    let found = database.clone()
+    match move found {
+        .None => .None,
+        .Some(text) => {
+            let trimmed = text.trim()
+            if trimmed.is_empty() {
+                .None
+            } else {
+                .Some(trimmed)
+            }
+        },
+    }
+}
+
+/// Rejects a requested database that differs from the profile's own unless the profile
+/// explicitly allows browsing other databases on the same server.
+///
+/// A file-based driver (SQLite) has no other databases to browse: every path is a database of
+/// its own, so for it an override is accepted only when it is the profile's own file, whatever
+/// `show_all_databases` says.
+pub fn ensure_database_allowed(profile: qdx.core.ConnectionProfile, database: Option<str>) fails { qdx.core.QdxError } {
+    let requested = normalized_database(database)
+    if requested is .Some(name) {
+        let own = profile.database.clone().unwrap_or("")
+        if own == name {
+            return
+        }
+        if profile.show_all_databases && profile.driver != .Sqlite {
+            return
+        }
+        fail .PolicyBlocked("connection '${profile.name}' does not allow selecting database '${echoed(name)}'")
+    }
+}
+
+/// Checks the `namespace` of a request and returns the one the driver must be given.
+///
+/// For MongoDB and Redis profiles `namespace` is the database (a name, or an index), confined
+/// to the profile's database exactly like an explicit `database` override. The driver opens the
+/// whole string as the database (it never splits at a dot), so a dotted namespace
+/// (`<db>.<collection>`, `0.users`) names a different database and is refused unless
+/// `show_all_databases` is set; a profile whose URI names no database is confined to the
+/// driver default (`test` for MongoDB, `0` for Redis). A SQLite file has the one schema `main`.
+/// SQL schemas are inside the profile database and are never restricted.
+///
+/// The driver is handed the namespace without its surrounding whitespace, which is exactly the
+/// name checked here: a padded one (`" shop "`) must not pass as the profile database and then
+/// be opened as another one. The checked name and the used name are thus one and the same.
+pub fn ensure_namespace_allowed(profile: qdx.core.ConnectionProfile, r#namespace: str) -> str fails { qdx.core.QdxError } {
+    let ns = r#namespace.trim()
+    match profile.driver {
+        .Postgres => ns,
+        .Sqlite => {
+            if profile.show_all_databases || ns == SQLITE_SCHEMA {
+                ns
+            } else {
+                fail .PolicyBlocked("namespace '${echoed(ns)}' is outside the schema '$SQLITE_SCHEMA' of connection '${profile.name}'")
+            }
+        },
+        .Mongo => confined_namespace(profile.clone(), ns, MONGO_DEFAULT_DATABASE)?,
+        .Redis => confined_namespace(profile.clone(), ns, REDIS_DEFAULT_DATABASE)?,
+    }
+}
+
+/// `ns` when it is the profile's database (or the driver's default), or nothing; a dotted one
+/// always names another database.
+fn confined_namespace(profile: qdx.core.ConnectionProfile, ns: str, default_database: str) -> str fails { qdx.core.QdxError } {
+    if !profile.show_all_databases {
+        let own = profile.database.clone().unwrap_or(default_database.clone())
+        let is_own = ns.is_empty() || ns == own
+        if ns.contains(".") || !is_own {
+            fail .PolicyBlocked("namespace '${echoed(ns)}' is outside the database '${echoed(own)}' allowed for connection '${profile.name}'")
+        }
+    }
+    ns.clone()
+}
+
+/// The policy a request runs under: readonly whenever the profile may only read, the key may
+/// not write, or the request asked for readonly; and never more rows or time than the key or
+/// the server allows.
+pub fn intersect_policy(profile: qdx.core.ConnectionProfile, key: qdx.core.ApiKeyRecord, config: RemoteServerConfig, requested: qdx.core.ExecutionPolicy) -> qdx.core.ExecutionPolicy {
+    let rows_cap = std.num.max(key.max_rows.clone().unwrap_or(config.default_max_rows), 1)
+    let timeout_cap = std.num.max(key.timeout_ms.clone().unwrap_or(config.default_timeout_ms), 100)
+    qdx.core.ExecutionPolicy {
+        readonly: profile.readonly || !key.allow_write || requested.readonly,
+        max_rows: std.num.clamp(std.num.max(requested.max_rows, 1), 1, rows_cap),
+        timeout_ms: std.num.clamp(std.num.max(requested.timeout_ms, 100), 100, timeout_cap),
+    }
+}
+
+/// The profile behind `connection_name`, for `key`, once the database boundary is checked.
+///
+/// A missing connection and one this key may not use are deliberately indistinguishable: both
+/// answer the same 404, so connection names cannot be enumerated (404 versus 403).
+pub fn resolve_authorized_profile(mut server: RemoteApiServer, key: qdx.core.ApiKeyRecord, connection_name: str, database: Option<str>) -> qdx.core.ConnectionProfile needs { qdx.core.SecretStore, std.sys.Fs } fails { qdx.core.QdxError } {
+    let found: std.Result<qdx.core.ConnectionProfile, qdx.core.QdxError> = try { .Ok(server.store.get_profile(connection_name.clone())?) } catch { e => .Err(e) }
+    let profile = match move found {
+        .Err(_) => fail not_found(connection_name.clone()),
+        .Ok(profile) => profile,
+    }
+    let available = !profile.is_remote() && allows_connection(server.config.exposed_connections.clone(), connection_name.clone()) && qdx.core.ApiKeyRecord.allows_connection(key, connection_name.clone())
+    if !available {
+        fail not_found(connection_name.clone())
+    }
+    ensure_database_allowed(profile.clone(), database)?
+    profile
+}
+
+fn not_found(name: str) -> qdx.core.QdxError {
+    .NotFound("connection '${echoed(name)}' not found")
+}
+
+/// Judges `text` under `policy` before any driver hears of it. Under a readonly policy that
+/// refuses a statement that writes before it reaches a connection; under a write policy it
+/// still bounds the text and applies the structural rules, which refuse a MongoDB stage that
+/// leaves the connection's database whatever the policy says. Only PostgreSQL and MongoDB have
+/// rules: for any other driver no text can be verified, so none is run.
+pub fn ensure_query_readable(driver: qdx.core.DriverKind, text: str, policy: qdx.core.ExecutionPolicy) fails { qdx.core.QdxError } {
+    match driver {
+        .Postgres => {
+            let _ = qdx.core.validate_sql_statements(text, policy)?
+        },
+        .Mongo => {
+            let _ = qdx.core.parse_and_validate_mongo_command(text, policy)?
+        },
+        .Redis | .Sqlite => fail .PolicyBlocked("queries are not available for ${qdx.core.DriverKind.display_name(driver)} connections: the policy has no rules for its commands, so no text can be verified"),
+    }
+}
+
+/// What reading a request off a connection came to.
+pub enum ReadOutcome {
+    Request
+    /// The request could not be read. The response says why; the connection is closed after it.
+    Refused(HttpResponse)
+    /// The peer closed before a whole request arrived.
+    Closed
+}
+
+/// One accepted connection whose request has been read, waiting for its response.
+pub struct RemoteExchange {
+    priv fd: Option<std.os.Fd>
+    priv tls: Option<qdx.tls.TlsConn>
+    /// The address the request came from.
+    pub peer: std.sys.IpAddr
+    pub request: HttpRequest
+}
+
+/// The address of the peer of the socket `raw`, or loopback when it cannot be read.
+pub fn peer_address(raw: i32) -> std.sys.SocketAddr needs { std.os.Libc } {
+    let addr: std.os.SockAddrIn = std.os.SockAddrIn { len: 16, family: 0, port: 0, addr: 0, zero: [0; 120] }
+    let len = std.os.SockLen { len: 128 }
+    let named = try { std.os.Libc.getpeername(raw, mut addr, mut len)? }
+    if named is .Err(_) {
+        return std.sys.SocketAddr.localhost(0)
+    }
+    let decoded = try { std.os.sockaddr_decode(addr, len.len)? }
+    match move decoded {
+        .Err(_) => std.sys.SocketAddr.localhost(0),
+        .Ok(peer) => peer,
+    }
+}
+
+/// Reads one request off the connection of `e`, which it then holds in `request`.
+///
+/// The head may be at most `MAX_HTTP_HEAD_BYTES` and the body `MAX_HTTP_BODY_BYTES`; a body
+/// whose length is not stated is refused for the methods that carry one, and a chunked body is
+/// not read. Each byte gets `idle_timeout_ms` to arrive and the whole request has until
+/// `deadline_ns`; past either the request is refused rather than waited for.
+fn RemoteExchange.read(mut e: RemoteExchange, idle_timeout_ms: u64, deadline_ns: u64) -> ReadOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let head_end: u64 = 0
+    let body_len: u64 = 0
+    let searched: u64 = 0
+    let outcome: ReadOutcome = loop {
+        if head_end == 0 {
+            let at = find_sequence(buf, searched, [0x0d, 0x0a, 0x0d, 0x0a])
+            if at is .Some(end_at) {
+                let head = try { std.text.from_utf8_slice(buf.view_of()[0..end_at])? }
+                let head_text = match move head {
+                    .Err(_) => break .Refused(HttpResponse.error(400, "the request head is not UTF-8")),
+                    .Ok(text) => text,
+                }
+                let parsed = try { parse_head(head_text)? }
+                let (method, path, headers) = match move parsed {
+                    .Err(response) => break .Refused(response),
+                    .Ok(parts) => parts,
+                }
+                if header_value(headers.clone(), "transfer-encoding") is .Some(_) {
+                    break .Refused(HttpResponse.error(501, "chunked request bodies are not supported"))
+                }
+                let length = try { content_length(headers.clone())? }
+                if length is .Err(response) {
+                    break .Refused(response.clone())
+                }
+                let stated: Option<u64> = if length is .Ok(count) { count } else { .None }
+                if stated is .Some(count) {
+                    if count > MAX_HTTP_BODY_BYTES {
+                        break .Refused(HttpResponse.error(413, "the request body is too large"))
+                    }
+                    body_len = count
+                } else if method == "POST" || method == "PUT" || method == "PATCH" {
+                    break .Refused(HttpResponse.error(411, "Content-Length is required"))
+                }
+                head_end = end_at + 4
+                e.request = HttpRequest { method: method, path: path, headers: headers, body: [] }
+            } else if buf.len() > MAX_HTTP_HEAD_BYTES {
+                break .Refused(HttpResponse.error(431, "the request head is too large"))
+            }
+        }
+        let wanted = head_end + body_len
+        if head_end > 0 && buf.len() >= wanted {
+            e.request.body = buf.view_of()[head_end..wanted].to_vec()
+            break .Request
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            break .Refused(HttpResponse.error(408, "the request did not arrive in time"))
+        }
+        // The next scan for the end of the head starts three bytes before what is already held,
+        // so a separator split over two reads is still found, and nothing before it is rescanned.
+        let before = buf.len()
+        let got = RemoteExchange.read_some(mut e, mut buf, idle_timeout_ms)
+        if got is .None {
+            break .Refused(HttpResponse.error(408, "the request did not arrive in time"))
+        }
+        if got is .Some(0) {
+            break .Closed
+        }
+        searched = if before >= 3 { before - 3 } else { 0 }
+    }
+    outcome
+}
+
+/// One read off the connection of `e` into `into`: how many bytes arrived, `0` at the peer's
+/// end, or `.None` when nothing arrived within `wait_ms` or the connection failed. A TLS
+/// session is taken out for the read and put back.
+fn RemoteExchange.read_some(mut e: RemoteExchange, mut into: std.bytes.Bytes, wait_ms: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    if e.tls is .Some(_) {
+        let held = std.mem.take(mut e.tls)
+        match move held {
+            .None => .None,
+            .Some(conn) => {
+                let chunk: [u8; 16384] = [0; 16384]
+                let got = try { qdx.tls.tls_read(mut conn, mut chunk, wait_ms)? }
+                park_tls(mut e, move conn)
+                match move got {
+                    .Err(_) => .None,
+                    .Ok(count) => {
+                        into.push_bytes(chunk[0..count])
+                        .Some(count)
+                    },
+                }
+            },
+        }
+    } else if e.fd is .Some(socket) {
+        if !wait_ready(socket.borrow().raw_fd(), false, wait_ms) {
+            return .None
+        }
+        let got = try { std.sys.Net.recv(socket, mut into)? }
+        match move got {
+            .Err(_) => .None,
+            .Ok(count) => .Some(count),
+        }
+    } else {
+        .None
+    }
+}
+
+/// Puts `conn` back into `e`, as the only way a TLS session returns to it.
+fn park_tls(mut e: RemoteExchange, move conn: qdx.tls.TlsConn) needs { qdx.tls.OpensslTls } {
+    release_tls(move std.mem.replace(mut e.tls, .Some(move conn)))
+}
+
+/// Ends a TLS session a connection is letting go of, if it holds one: `close_notify` goes out
+/// without waiting for the peer's, then the OpenSSL session and its context are released.
+fn release_tls(move held: Option<qdx.tls.TlsConn>) needs { qdx.tls.OpensslTls } {
+    match move held {
+        .None => (),
+        .Some(conn) => {
+            qdx.tls.tls_shutdown(mut conn)
+            qdx.tls.tls_close(move conn)
+        },
+    }
+}
+
+/// Where `seq` first occurs in `buf` at or after `from`, or `.None`.
+fn find_sequence(buf: std.bytes.Bytes, from: u64, seq: [u8]) -> Option<u64> {
+    let bytes = buf.view_of()
+    if bytes.len() < seq.len() {
+        return .None
+    }
+    let last = bytes.len() - seq.len()
+    let start = std.num.min(from, last)
+    let i = start
+    while i <= last {
+        let matches = bytes[i] == seq[0] && bytes[i + 1] == seq[1] && bytes[i + 2] == seq[2] && bytes[i + 3] == seq[3]
+        if matches {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Answers the request of `e` with `response` and closes the connection.
+pub fn RemoteExchange.respond(move e: RemoteExchange, move response: HttpResponse) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    let RemoteExchange { fd, tls, .. } = move e
+    let bytes = HttpResponse.render(response)
+    match move tls {
+        .Some(conn) => {
+            let _ = write_tls(mut conn, bytes, IDLE_CONNECTION_TIMEOUT_MS)
+            qdx.tls.tls_shutdown(mut conn)
+            qdx.tls.tls_close(move conn)
+        },
+        .None => {
+            if fd is .Some(socket) {
+                let _ = send_all(socket, std.bytes.Bytes.from_vec(bytes), IDLE_CONNECTION_TIMEOUT_MS)
+            }
+        },
+    }
+    match move fd {
+        .Some(socket) => std.sys.Net.close_quiet(move socket),
+        .None => (),
+    }
+}
+
+/// Closes the connection of `e` without answering.
+pub fn RemoteExchange.close(move e: RemoteExchange) needs { std.sys.Net, qdx.tls.OpensslTls } {
+    let RemoteExchange { fd, tls, .. } = move e
+    release_tls(move tls)
+    match move fd {
+        .Some(socket) => std.sys.Net.close_quiet(move socket),
+        .None => (),
+    }
+}
+
+/// Completes a request whose job waited for a driver, and answers its connection. The caller
+/// provides the driver of `PendingRequest.connection`, as in
+/// `provide { DatabaseDriver.Pg(conn) } { RemoteExchange.finish(move exchange, move pending) }`.
+pub fn RemoteExchange.finish(move e: RemoteExchange, move pending: PendingRequest) needs { qdx.core.DatabaseDriver, std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    RemoteExchange.respond(move e, PendingRequest.http_response(move pending))
+}
+
+fn write_tls(mut conn: qdx.tls.TlsConn, data: [u8], wait_ms: u64) -> bool needs { qdx.tls.OpensslTls } {
+    let sent = try { qdx.tls.tls_write_all(mut conn, data, wait_ms)? }
+    sent is .Ok(_)
+}
+
+/// Writes every byte of `tx` to the socket `fd`, waiting at most `wait_ms` for the socket to
+/// take each piece it did not take at once.
+fn send_all(fd: std.os.Fd, tx: std.bytes.Bytes, wait_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let sent: u64 = 0
+    while sent < tx.len() {
+        let n = try { std.sys.Net.send_from(fd, tx, sent)? }
+        match move n {
+            .Ok(count) => sent += count,
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.WouldBlock || std.sys.IoError.is_interrupted(e)) {
+                    return false
+                }
+            },
+        }
+        if sent < tx.len() && !wait_ready(fd.borrow().raw_fd(), true, wait_ms) {
+            return false
+        }
+    }
+    true
+}
+
+/// Waits up to `wait_ms` for the socket `fd` to be readable, or writable with `write`. `false`
+/// at the timeout, or when the wait itself failed.
+pub fn wait_ready(fd: i32, write: bool, wait_ms: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let opened = try std.sys.Poll.open()
+    let poller = match move opened {
+        .Err(_) => return false,
+        .Ok(poller) => poller,
+    }
+    let interest = if write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let registered = try { std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, interest)? }
+    if registered is .Err(_) {
+        let _ = close_poller(mut poller)
+        return false
+    }
+    let deadline_ns = std.sys.Clock.now() + wait_ms * 1_000_000
+    let ready = false
+    while !ready {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            break
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let waited = try { std.sys.Poll.wait(mut poller, mut events, .Some(deadline_ns - now))? }
+        match move waited {
+            .Err(e) => {
+                if std.sys.IoError.is_interrupted(e) {
+                    continue
+                }
+                break
+            },
+            .Ok(_) => (),
+        }
+        for event in events {
+            if event.error || event.hangup {
+                ready = true
+            }
+            if event.writable && write {
+                ready = true
+            }
+            if event.readable && !write {
+                ready = true
+            }
+        }
+    }
+    let _ = close_poller(mut poller)
+    ready
+}
+
+fn close_poller(mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    try { std.sys.Poll.close(mut poller)?; true } catch { _ => false }
+}
+
+/// A bound remote API listener, and what it serves.
+pub struct RemoteApiDaemon {
+    priv listener: Option<std.os.Fd>
+    priv tls: Option<qdx.tls.TlsServerConfig>
+    priv gate: ConnectionGate
+    priv limits: ConnectionLimits
+    /// The slots of the connection served last, given back when the next one is asked for.
+    priv held: Option<ConnectionPermit>
+}
+
+/// Binds a listener for `config` under `limits`.
+///
+/// Without TLS only a loopback address may be bound, unless `allow_insecure_http` is the
+/// explicit opt-in: anywhere else the API keys would travel unencrypted. A self-signed
+/// certificate is generated for the bind, which refuses `0.0.0.0` or `::` when it would cover
+/// the loopback names alone.
+pub fn RemoteApiDaemon.bind(move config: RemoteServerConfig, limits: ConnectionLimits) -> RemoteApiDaemon needs { std.sys.Net, std.sys.Random, qdx.crypto.Openssl, std.sys.Fs } fails { qdx.core.QdxError } {
+    if config.tls is .Disabled && !is_loopback(std.sys.SocketAddr.ip(config.bind)) && !config.allow_insecure_http {
+        fail .Config("non-loopback remote API bind requires TLS (server.tls.enabled: true) or explicit server.allow_insecure_http: true")
+    }
+    let tls = listen_tls(config.clone())?
+    let gate = ConnectionGate.new(limits.clone())?
+    let listener = bind_listener(config.bind, config.allow_port_fallback)?
+    RemoteApiDaemon { listener: .Some(listener), tls: tls, gate: gate, limits: limits.clone(), held: .None }
+}
+
+/// The TLS the listener upgrades every connection to, when it has any.
+fn listen_tls(config: RemoteServerConfig) -> Option<qdx.tls.TlsServerConfig> needs { qdx.crypto.Openssl, std.sys.Fs } fails { qdx.core.QdxError } {
+    match config.tls.clone() {
+        .Disabled => .None,
+        .AutoSelfSigned { extra_sans } => {
+            let dir = match config.config_dir.clone() {
+                .None => fail .Config("a self-signed certificate needs a config directory to be kept in"),
+                .Some(dir) => dir,
+            }
+            .Some(server_tls(TlsConfig.AutoSelfSigned { extra_sans: extra_sans }, dir, config.bind)?)
+        },
+        .CustomFiles { cert_path, key_path } => .Some(server_tls(TlsConfig.CustomFiles { cert_path: cert_path, key_path: key_path }, "", config.bind)?),
+    }
+}
+
+/// Binds `preferred`, or walks subsequent ports (at most `MAX_PORT_FALLBACK`) only when
+/// `allow_fallback` is true. Fallback is off by default so a busy preferred port fails cleanly
+/// instead of silently moving the server away from the port configured in clients, and it
+/// never applies to port `0`, which asks the system for any free port.
+pub fn bind_listener(preferred: std.sys.SocketAddr, allow_fallback: bool) -> std.os.Fd needs { std.sys.Net } fails { qdx.core.QdxError } {
+    let port = std.sys.SocketAddr.port(preferred).to_u64()
+    let last = if allow_fallback && port != 0 { std.num.min(port + MAX_PORT_FALLBACK, 65535) } else { port }
+    let candidate = port
+    while candidate <= last {
+        let addr = std.sys.SocketAddr.with_port(preferred, candidate.to_u16())
+        let opened = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? }
+        match move opened {
+            .Ok(listener) => return listener,
+            .Err(_) => (),
+        }
+        candidate += 1
+    }
+    fail .Connection("failed to bind the remote API port starting at ${std.sys.SocketAddr.text(preferred)}")
+}
+
+/// The port the listener of `d` is bound to.
+pub fn RemoteApiDaemon.bound_port(d: RemoteApiDaemon) -> u16 needs { std.sys.Net } {
+    if d.listener is .Some(fd) {
+        let port = try { std.sys.Net.local_port(fd)? }
+        if port is .Ok(found) {
+            return found
+        }
+    }
+    0
+}
+
+/// How many connections hold slots right now.
+pub fn RemoteApiDaemon.active_connections(d: RemoteApiDaemon) -> u64 {
+    ConnectionGate.active(d.gate)
+}
+
+/// Closes the listener of `d`, releasing its port.
+pub fn RemoteApiDaemon.close(move d: RemoteApiDaemon) needs { std.sys.Net } {
+    match move d.listener {
+        .Some(listener) => std.sys.Net.close_quiet(move listener),
+        .None => (),
+    }
+}
+
+/// Waits up to `wait_ms` for the next connection, admits it under the caps, and reads one
+/// request from it.
+///
+/// `.None` when nothing arrived in time, or when the connection came to nothing: one over
+/// either cap is closed as soon as it is accepted, before a byte is read; one whose TLS
+/// handshake failed is closed; and an unreadable request is answered with its refusal and
+/// closed before this returns. A request that needs a driver is returned for the root to
+/// finish. One connection is served at a time, and its slots are given back when the next one
+/// is asked for, by which time the root has answered and closed it.
+///
+/// `.None` is never a signal to stop: any peer can produce one by closing early or failing a
+/// handshake, so a root that stopped on it would let a single client take its listener down.
+/// A root loops on its own terms, a shutdown flag or an idle deadline of its own.
+pub fn RemoteApiDaemon.next(mut d: RemoteApiDaemon, wait_ms: u64) -> Option<RemoteExchange> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, qdx.tls.OpensslTls } {
+    let held = std.mem.take(mut d.held)
+    match move held {
+        .None => (),
+        .Some(permit) => d.gate.release(permit),
+    }
+    if d.listener is .None {
+        return .None
+    }
+    let raw = if d.listener is .Some(listener) { listener.borrow().raw_fd() } else { return .None }
+    if !wait_ready(raw, false, wait_ms) {
+        return .None
+    }
+    let client: Option<std.os.Fd> = if d.listener is .Some(listener) {
+        try { Option.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    } else {
+        .None
+    }
+    let accepted = match move client {
+        .None => return .None,
+        .Some(fd) => fd,
+    }
+    let peer_raw = accepted.borrow().raw_fd()
+    let peer = peer_address(peer_raw)
+    let now_ns = std.sys.Clock.now()
+    let admitted = d.gate.admit(peer_bucket(std.sys.SocketAddr.ip(peer)), now_ns)
+    let permit = match move admitted {
+        .Err(_) => {
+            // Over either cap: closed as soon as it is accepted, before a byte is read.
+            std.sys.Net.close_quiet(move accepted)
+            return .None
+        },
+        .Ok(permit) => permit,
+    }
+    d.held = .Some(permit)
+    let exchange = RemoteExchange { fd: .Some(accepted), tls: .None, peer: std.sys.SocketAddr.ip(peer), request: HttpRequest { method: "", path: "", headers: [], body: [] } }
+    if d.tls is .Some(tls_config) {
+        // The handshake runs under the permit, so a peer stalling it holds its own slots.
+        let handshake = try qdx.tls.tls_accept_fd(peer_raw, tls_config.clone(), TLS_HANDSHAKE_TIMEOUT_MS)
+        match move handshake {
+            .Ok(conn) => park_tls(mut exchange, move conn),
+            .Err(_) => {
+                RemoteExchange.close(move exchange)
+                return .None
+            },
+        }
+    }
+    let deadline_ns = now_ns + d.limits.max_lifetime_ms * 1_000_000
+    let read = RemoteExchange.read(mut exchange, d.limits.idle_timeout_ms, deadline_ns)
+    match move read {
+        .Closed => {
+            RemoteExchange.close(move exchange)
+            return .None
+        },
+        .Refused(response) => {
+            RemoteExchange.respond(move exchange, move response)
+            return .None
+        },
+        .Request => (),
+    }
+    // However it kept itself busy, a connection is closed at its maximum lifetime.
+    let current = std.sys.Clock.now()
+    d.gate.note_activity(permit, current)
+    if d.gate.expiry(permit, current) is .Some(_) {
+        RemoteExchange.respond(move exchange, HttpResponse.error(408, "the connection is past its maximum lifetime"))
+        return .None
+    }
+    .Some(exchange)
+}
