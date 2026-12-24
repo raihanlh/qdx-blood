@@ -74,9 +74,10 @@ pub struct ConnectRequest {
 /// past it, and turns what the server sends into the shapes of `model.blood`.
 ///
 /// A layer names in its own `needs` the host services its driver uses (sockets, the clock,
-/// entropy, the filesystem) and the SHA-256 of `qdx.crypto` that PostgreSQL and MongoDB
-/// authenticate with. A root provides them beside the layer, as in
-/// `provide { std.sys.Host, qdx.crypto.Openssl, DatabaseDriver.Pg(conn) }`.
+/// entropy, the filesystem), the SHA-256 of `qdx.crypto` that PostgreSQL and MongoDB
+/// authenticate with, and, where the driver makes TLS sessions, the transport it makes them
+/// with. A root provides them beside the layer, as in
+/// `provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, DatabaseDriver.Pg(conn) }`.
 pub service DatabaseDriver {
     /// The kind of database behind the connection.
     fn kind() -> DriverKind

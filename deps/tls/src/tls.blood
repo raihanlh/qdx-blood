@@ -203,3 +203,16 @@ pub fn tls_close(move conn: TlsConn) needs { OpensslTls } {
     let TlsConn { handle } = move conn
     assert OpensslTls.close(handle) == C_OK
 }
+
+/// A connected pair of stream sockets on this machine, as `[client, server]`, for a test or a
+/// program that needs both ends of a session at once. The two are plain blocking sockets,
+/// each handed to one side as a raw descriptor, and each side closes its own. Either side may
+/// read or write in plaintext first, as a server that answers an `SSLRequest` does, before the
+/// client end goes into `tls_connect_fd` and the server end into `tls_accept_fd`.
+pub fn loopback_pair() -> [i32; 2] needs { OpensslTls } fails { Error } {
+    let fds: [i32; 2] = [-1; 2]
+    if OpensslTls.socketpair(mut fds) != C_OK {
+        fail .Io
+    }
+    fds
+}

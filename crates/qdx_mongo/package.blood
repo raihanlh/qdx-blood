@@ -5,20 +5,21 @@
 /// is even taken, the command that reaches the server is rebuilt from the validated parts with
 /// the profile's `maxTimeMS` on it, and every document is sized and cut before it is kept. The
 /// wire itself (BSON, `OP_MSG`, the connection string, the SCRAM-SHA-256 calculations) is
-/// `qdx.mongo_wire`; no TLS handshake is made here, so a profile that asks for TLS fails closed
-/// until a verified transport is linked.
+/// `qdx.mongo_wire`, and the TLS session a connection needs is `qdx.tls`, made over the
+/// connected socket before anything of a login is sent and released with the connection.
 ///
-/// `qdx.core` reaches `qdx.crypto` and `qdx.keychain` through their C shims, and
-/// `qdx.mongo_wire` is built on `qdx.crypto`, so both edges reach FFI and are opted in with
-/// `allow_ffi: true`. The capability is declared here because the `DatabaseDriver.Mongo` layer
-/// names that extern service in its `needs`: SCRAM-SHA-256 authenticates with the SHA-256 of
-/// `qdx.crypto`. A root provides the extern service beside the layer, as in
-/// `provide { std.sys.Host, qdx.crypto.Openssl, DatabaseDriver.Mongo(driver) }`.
+/// `qdx.core` reaches `qdx.crypto` and `qdx.keychain` through their C shims, `qdx.mongo_wire`
+/// is built on `qdx.crypto`, and `qdx.tls` links libssl, so every edge reaches FFI and is
+/// opted in with `allow_ffi: true`. Both capabilities are declared here because the
+/// `DatabaseDriver.Mongo` layer names those extern services in its `needs`: SCRAM-SHA-256
+/// authenticates with the SHA-256 of `qdx.crypto`. A root provides them beside the layer, as
+/// in `provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, DatabaseDriver.Mongo(driver) }`.
 Package {
     name: "qdx.mongo"
     ffi: Ffi {}
     deps: [
         Dep { name: "qdx.core", source: .Path { path: "../qdx_core" }, allow_ffi: true }
         Dep { name: "qdx.mongo_wire", source: .Path { path: "../../deps/mongo_wire" }, allow_ffi: true }
+        Dep { name: "qdx.tls", source: .Path { path: "../../deps/tls" }, allow_ffi: true }
     ]
 }

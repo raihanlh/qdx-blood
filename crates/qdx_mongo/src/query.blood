@@ -895,7 +895,7 @@ pub fn cursor_batch(reply: qdx.mongo_wire.BsonDoc, batch_key: str) -> Result<(i6
 /// while the drain still has room for `room` documents and the cursor is open, and killing the
 /// cursor when the drain stops before the server is done. Every command carries what is left
 /// of the time budget as its `maxTimeMS`.
-pub fn drain_cursor(mut c: MongoConnection, db: str, collection: str, reply: qdx.mongo_wire.BsonDoc, room: u64, move drained: DrainedDocs, d: Deadline, secret: str) -> DrainedDocs needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CallFailure } {
+pub fn drain_cursor(mut c: MongoConnection, db: str, collection: str, reply: qdx.mongo_wire.BsonDoc, room: u64, move drained: DrainedDocs, d: Deadline, secret: str) -> DrainedDocs needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { CallFailure } {
     let opened = match move cursor_batch(reply, "firstBatch") {
         .Err(e) => fail .Failed(e),
         .Ok(opened) => opened,
@@ -944,7 +944,7 @@ pub fn drain_cursor(mut c: MongoConnection, db: str, collection: str, reply: qdx
 
 /// Runs a `find` or `aggregate` body on `collection` and drains its cursor into a result that
 /// may keep `limit` documents.
-fn run_find(mut c: MongoConnection, db: str, collection: str, body: qdx.mongo_wire.BsonDoc, limit: u64, d: Deadline, started: u64, secret: str) -> qdx.core.QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CallFailure } {
+fn run_find(mut c: MongoConnection, db: str, collection: str, body: qdx.mongo_wire.BsonDoc, limit: u64, d: Deadline, started: u64, secret: str) -> qdx.core.QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { CallFailure } {
     let reply = match try run_command(mut c, db, body, d) {
         .Err(e) => fail call_failure(e, secret),
         .Ok(reply) => reply,
@@ -1017,7 +1017,7 @@ pub fn write_result(kind: WriteKind, reply: qdx.mongo_wire.BsonDoc, collection: 
 
 /// Runs a validated `plan` on `c` against `db`, within the wall-clock budget `d`, and turns
 /// what the server answers into one result.
-pub fn execute_command(mut c: MongoConnection, db: str, plan: WireCommand, d: Deadline, started: u64, secret: str) -> qdx.core.QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CallFailure } {
+pub fn execute_command(mut c: MongoConnection, db: str, plan: WireCommand, d: Deadline, started: u64, secret: str) -> qdx.core.QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { CallFailure } {
     match plan {
         .Find { collection, body, limit } => run_find(mut c, db, collection, body, limit, d, started, secret)?,
         .Aggregate { collection, body, limit } => run_find(mut c, db, collection, body, limit, d, started, secret)?,
@@ -1310,7 +1310,7 @@ pub fn staged_edit_plans(edits: [qdx.core.StagedEdit], policy: qdx.core.Executio
 
 /// Applies the staged edit commands in `plans` one by one, each under the policy's time bound,
 /// and counts the documents they modified.
-pub fn apply_edit_commands(mut c: MongoConnection, default_db: str, plans: [EditPlan], d: Deadline, secret: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CallFailure } {
+pub fn apply_edit_commands(mut c: MongoConnection, default_db: str, plans: [EditPlan], d: Deadline, secret: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { CallFailure } {
     let total: u64 = 0
     for plan in plans {
         let db = if plan.db.is_empty() { default_db } else { plan.db }

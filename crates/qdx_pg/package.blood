@@ -4,20 +4,22 @@
 /// methods that do not need a shared secret, the simple and the extended query), so that
 /// everything the policy depends on stays under this package's control: the cancel request a
 /// timed-out batch sends, the session that is thrown away afterwards, and a cell that is cut
-/// before it is copied. No socket does anything but carry bytes, and no TLS handshake is made
-/// here: a profile that asks for TLS fails closed until a verified transport is linked.
+/// before it is copied. No socket does anything but carry bytes: the session asks the server
+/// whether it takes TLS, and the TLS session itself is `qdx.tls`, made over the same socket
+/// before anything of a login is sent and released with the session.
 ///
-/// `qdx.core` reaches `qdx.crypto` and `qdx.keychain` through their C shims, and this package
-/// calls `qdx.crypto` itself for the SHA-256 SCRAM-SHA-256 authenticates with, so both edges
-/// are opted in with `allow_ffi: true`, and the capability is declared here because the
-/// `DatabaseDriver.Pg` layer names that extern service in its `needs`. A root provides the
-/// extern service beside the layer, as in
-/// `provide { std.sys.Host, qdx.crypto.Openssl, DatabaseDriver.Pg(driver) }`.
+/// `qdx.core` reaches `qdx.crypto` and `qdx.keychain` through their C shims, this package
+/// calls `qdx.crypto` itself for the SHA-256 SCRAM-SHA-256 authenticates with, and `qdx.tls`
+/// links libssl, so every edge is opted in with `allow_ffi: true`, and both capabilities are
+/// declared here because the `DatabaseDriver.Pg` layer names those extern services in its
+/// `needs`. A root provides them beside the layer, as in
+/// `provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, DatabaseDriver.Pg(driver) }`.
 Package {
     name: "qdx.pg"
     ffi: Ffi {}
     deps: [
         Dep { name: "qdx.core", source: .Path { path: "../qdx_core" }, allow_ffi: true }
         Dep { name: "qdx.crypto", source: .Path { path: "../../deps/crypto" }, allow_ffi: true }
+        Dep { name: "qdx.tls", source: .Path { path: "../../deps/tls" }, allow_ffi: true }
     ]
 }

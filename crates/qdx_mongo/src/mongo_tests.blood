@@ -5,7 +5,7 @@
 ///
 /// A connection is driven over the in-memory transport with a scripted server, so the tests
 /// reach no database; the ones that log in or open a driver wire
-/// `provide { std.sys.Host, qdx.crypto.Openssl }`, as a program root does.
+/// `provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls }`, as a program root does.
 ///
 /// JSON and other text that holds a `$` is written as a raw string, so no `$name` in it is
 /// read as an interpolation.
@@ -275,7 +275,7 @@ test "every wire command carries the policy's maxTimeMS, reads and writes alike"
 }
 
 test "the policy refuses a command before any wire frame is built, under readonly and under write" {
-    provide { std.sys.Host, qdx.crypto.Openssl } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
         let driver = MongoDriver.scripted([])
         defer MongoDriver.close(move driver)
         let reads = readonly(10)
@@ -420,7 +420,7 @@ test "namespaces are normalized before they reach a command" {
 
     // And on the wire: the database the connection puts on is the normalized one, while the
     // command itself carries the normalized collection.
-    provide { std.sys.Host, qdx.crypto.Openssl } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
         let script = joined([reply(1, cursor_reply(0, "firstBatch", bson([])))?])
         let driver = MongoDriver.scripted(script)
         defer MongoDriver.close(move driver)
@@ -471,7 +471,7 @@ test "explain validates the command whatever analyze says, and bounds the plan i
     }
 
     // A scripted server: the plan comes back as the tree the core shows.
-    provide { std.sys.Host, qdx.crypto.Openssl } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
         let plan = json(r#"{"ok": 1, "queryPlanner": {"winningPlan": {"stage": "FETCH", "inputStage": {"stage": "IXSCAN", "indexName": "status_1"}}}, "executionStats": {"executionTimeMillis": 2.0, "nReturned": 15}}"#)
         let raw = qdx.mongo_wire.bson_doc_from_json(std.json.Value.encode(plan))?
         let driver = MongoDriver.scripted(joined([reply(1, raw)?]))
@@ -610,7 +610,7 @@ test "schema sampling infers field types from BSON documents, with identifier, d
 }
 
 test "describe, stats, joins and the schema tree read the catalog through bounded commands" {
-    provide { std.sys.Host, qdx.crypto.Openssl } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
         let oid: [u8; 12] = b"\x50\x7f\x1f\x77\xbc\xf8\x6c\xd7\x99\x43\x90\x11"
         let ada = doc([("_id", .ObjectId(oid)), ("name", .String("Ada")), ("age", .Int32(30))])
         let linus = doc([("_id", .ObjectId(oid)), ("name", .String("Linus")), ("age", .Int64(31))])
@@ -831,7 +831,7 @@ priv fn repeated(text: str, count: u64) -> str {
 }
 
 test "a scripted server answers ping, a find through getMore and an aggregate, and every frame decodes" {
-    provide { std.sys.Host, qdx.crypto.Openssl } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
         let oid: [u8; 12] = b"\x50\x7f\x1f\x77\xbc\xf8\x6c\xd7\x99\x43\x90\x11"
         let decimal: [u8; 16] = b"\x46\x93\xd2\xb8\x0f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
         let ada = doc([
@@ -961,7 +961,7 @@ test "a scripted server answers ping, a find through getMore and an aggregate, a
 }
 
 test "writes report what the reply says changed, and a failed statement inside an ok reply is an error" {
-    provide { std.sys.Host, qdx.crypto.Openssl } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
         let secret = "X9mP2qL7vR4tZ8wK"
         let config = MongoConfig { host: "scripted", database: "test", password: qdx.crypto.SecretString.new(secret), tls_mode: .Disable }
         let dup = doc([("index", .Int32(0)), ("code", .Int32(11000)), ("codeName", .String("DuplicateKey")), ("errmsg", .String("E11000 duplicate key error collection: shop.users index: _id_ dup key: { _id: 1 }"))])
@@ -1086,7 +1086,7 @@ test "writes report what the reply says changed, and a failed statement inside a
 }
 
 test "a call that outlives its budget has its connection thrown away" {
-    provide { std.sys.Host, qdx.crypto.Openssl } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
         // The server answers the find with an open cursor, then stops answering the getMore.
         let stalled = joined([reply(1, cursor_reply(5, "firstBatch", bson([.Document(doc([("n", .Int32(1))]))])))?])
         let driver = MongoDriver.stalling(stalled)
@@ -1117,8 +1117,8 @@ test "a call that outlives its budget has its connection thrown away" {
     }
 }
 
-test "TLS is refused until a transport is linked, unless the profile or the string asks for plaintext" {
-    provide { std.sys.Host, qdx.crypto.Openssl } {
+test "the TLS mode of the profile is applied over whatever the string asked for, and mapped to the session it makes" {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
         // The profile's mode wins over whatever the connection string asked for.
         assert enforced_tls(.Require, .None) == .Tls { verify_server: false }
         assert enforced_tls(.Require, .Some(false)) == .Tls { verify_server: false }
@@ -1129,48 +1129,22 @@ test "TLS is refused until a transport is linked, unless the profile or the stri
         assert enforced_tls(.Prefer, .Some(true)) == .Tls { verify_server: false }
         assert tls_policy(.Disable) is .Plaintext && tls_policy(.Prefer) is .Opportunistic
         assert tls_policy(.Require) is .Mandatory && tls_policy(.VerifyFull) is .Mandatory
-        // No transport is linked: anything that needs TLS fails closed, before a socket is opened.
-        assert TLS_TRANSPORT_AVAILABLE == false
-        assert tls_transport_refusal(.Tls { verify_server: true }, .VerifyFull) is .Some(_)
-        assert tls_transport_refusal(.Tls { verify_server: false }, .Prefer) is .Some(_)
-        assert tls_transport_refusal(.Plaintext, .Disable) is .None && tls_transport_refusal(.Plaintext, .Prefer) is .None
-        match move build_tls_connector(.Require) {
-            .Ok(c) => assert c.verify_server,
-            .Err(_) => assert false,
-        }
-        match move build_tls_connector(.VerifyFull) {
-            .Ok(c) => assert c.verify_server,
-            .Err(_) => assert false,
-        }
-        match move build_tls_connector(.Prefer) {
-            .Ok(c) => assert !c.verify_server,
-            .Err(_) => assert false,
-        }
-        assert build_tls_connector(.Disable).is_err()
-        assert qdx.core.QdxError.display(tls_unavailable(.Require)) == "connection error: TLS is required by this profile, but this build has no TLS transport"
-        assert qdx.core.QdxError.display(tls_unavailable(.VerifyFull)) == "connection error: TLS is required by this profile, but this build has no TLS transport"
-        assert qdx.core.QdxError.display(tls_unavailable(.Prefer)) == "connection error: the connection string asks for TLS, but this build has no TLS transport; set tls_mode to \"disable\" to connect in plaintext"
 
-        // Opening a driver with a profile that needs TLS fails before anything is sent: no DNS
-        // lookup, no socket, no credential. A `Require` profile gets its way over a string that
-        // turned TLS off, and a `Prefer` profile is refused when its string turned TLS on.
-        let required = "TLS is required by this profile, but this build has no TLS transport"
-        let opens: Vec<(qdx.core.TlsMode, str, str)> = [
-            (qdx.core.TlsMode.Require, "mongodb://app:S3cret@db.example:27017/shop?tls=false", required.clone()),
-            (qdx.core.TlsMode.VerifyFull, "mongodb://app:S3cret@db.example", required.clone()),
-            (qdx.core.TlsMode.Prefer, "mongodb://app:S3cret@db.example/?tls=true", "the connection string asks for TLS, but this build has no TLS transport; set tls_mode to \"disable\" to connect in plaintext"),
-        ]
-        for case in opens {
-            match move try MongoDriver.open(case.0, qdx.crypto.SecretString.new(case.1), .None) {
-                .Err(e) => {
-                    let shown = qdx.core.QdxError.display(e)
-                    assert shown == "connection error: ${case.2}" && !shown.contains("S3cret")
-                }
-                .Ok(d) => {
-                    MongoDriver.close(move d)
-                    assert false
-                }
-            }
+        // Only VerifyFull checks the server: the certificate chain and the host name, against
+        // the system roots, and named for the host the connection goes to.
+        let verified = build_tls_connector(.VerifyFull, "db.example")?
+        assert verified.verify_peer && verified.verify_hostname && verified.server_name == "db.example" && verified.ca_pem is .None
+        // Require is encrypted but unverified, the way libpq's sslmode=require is, and so is
+        // the session a Prefer profile makes once its string asks for TLS.
+        let encrypted: Vec<qdx.core.TlsMode> = [.Require, .Prefer]
+        for mode in encrypted {
+            let connector = build_tls_connector(mode, "db.example")?
+            assert !connector.verify_peer && !connector.verify_hostname && connector.server_name == "db.example"
+        }
+        // Disable refuses to build a TLS connector at all: that profile uses a plain socket.
+        match move build_tls_connector(.Disable, "db.example") {
+            .Ok(_) => assert false,
+            .Err(e) => assert qdx.core.QdxError.display(e) == "connection error: TLS is disabled for this profile; no TLS connector can be built",
         }
 
         // A disabled profile goes in plaintext whatever the string asked; what the string says
@@ -1223,13 +1197,167 @@ test "TLS is refused until a transport is linked, unless the profile or the stri
         // A scripted driver is configured for a server nothing resolves, over plaintext.
         let scripted = scripted_config()
         assert scripted.tls == .Plaintext && scripted.host == "scripted" && scripted.database == "test"
-        assert tls_transport_refusal(scripted.tls, scripted.tls_mode) is .None
+    }
+}
+
+/// How long every step of a test's TLS server may take. They finish in milliseconds, so
+/// running out of this is a stall, never a slow machine.
+priv const TLS_WAIT_MS: u64 = 10_000
+
+/// Most a test's TLS server keeps of what its client sent: a `hello` is a few hundred bytes,
+/// so a runaway is cut off, not collected.
+priv const TLS_MOCK_MAX_BYTES: u64 = 65_536
+
+/// A server that takes TLS the way MongoDB does, from the very first byte: it takes the
+/// handshake with `pair`, sends `script` over the session, and then reads everything the
+/// client sends until the client ends the session or the read times out. Returns what it read
+/// that way, and nothing at all when a step failed.
+priv fn serve_tls(fd: i32, server: qdx.tls.TlsServerConfig, script: Vec<u8>) -> Vec<u8> needs { std.os.Libc, qdx.tls.OpensslTls } {
+    let plain = std.os.from_raw(fd)
+    defer std.os.close_quiet(move plain)
+    let accepted = try qdx.tls.tls_accept_fd(plain.borrow().raw_fd(), server, TLS_WAIT_MS)
+    let conn = match move accepted {
+        .Ok(conn) => conn,
+        .Err(_) => return [],
+    }
+    defer qdx.tls.tls_close(move conn)
+    let sent = try qdx.tls.tls_write_all(mut conn, script, TLS_WAIT_MS)
+    if sent is .Err(_) {
+        return []
+    }
+    // Everything the client sends from here on arrives as TLS records, read until it ends the
+    // session. Nothing is written back once it has: it closes its socket right after its own
+    // `close_notify`, and a test runs with SIGPIPE at its default, so that write would end
+    // the process.
+    let seen: Vec<u8> = []
+    let buf: [u8; 4096] = [0; 4096]
+    while seen.len() < TLS_MOCK_MAX_BYTES {
+        let got = try qdx.tls.tls_read(mut conn, mut buf, TLS_WAIT_MS)
+        let count = match move got {
+            .Ok(count) => count,
+            .Err(_) => break
+        }
+        if count == 0 {
+            break
+        }
+        seen.push_bytes(buf[0..count])
+    }
+    seen
+}
+
+/// The server's answer to the `hello` of a connection that logs in as nobody: `ok`, and the
+/// largest document it reads.
+priv fn hello_reply() -> Vec<u8> fails { qdx.mongo_wire.Error } {
+    reply(1, doc([("ok", .Double(1.0)), ("maxBsonObjectSize", .Int32(16777216))]))?
+}
+
+/// TLS made with `cfg` and a login over the client end `fd`, the way `open_session` makes a
+/// connection for a profile: whether it runs over TLS and the largest document the server says
+/// it reads, or the refusal. The connection is let go either way.
+priv fn open_tls_connection(move fd: std.os.Fd, cfg: qdx.tls.TlsClientConfig, d: Deadline) -> Result<(bool, u64), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    let c = MongoConnection.over_socket(move fd)
+    let upgraded = try MongoConnection.start_tls(mut c, cfg, d)
+    match move upgraded {
+        .Err(e) => {
+            MongoConnection.discard(move c)
+            return .Err("$e")
+        },
+        .Ok(_) => (),
+    }
+    let login = MongoLogin { username: "", password: "", auth_source: "admin", application_name: "qdx" }
+    let started = try MongoConnection.startup(mut c, login, d)
+    match move started {
+        .Err(e) => {
+            MongoConnection.discard(move c)
+            .Err("$e")
+        },
+        .Ok(_) => {
+            let outcome = (c.tls, c.max_bson_object_size)
+            MongoConnection.close(move c)
+            .Ok(outcome)
+        },
+    }
+}
+
+test "a connection that needs TLS makes it before its first command, and speaks only TLS after" {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        let pair = qdx.crypto.generate_self_signed_cert_pem(["localhost", "127.0.0.1"])?
+        let server = qdx.tls.TlsServerConfig { cert_pem: pair.cert_pem.clone(), key_pem: pair.key_pem.clone() }
+        let hello = hello_reply()?
+        // The sessions the connection may be asked for, all decided before any server is
+        // forked: nothing that can fail may stand between a fork and its join.
+        let required_cfg = build_tls_connector(.Require, "localhost")?
+        let verifying_cfg = build_tls_connector(.VerifyFull, "localhost")?
+        let pinned_cfg = qdx.tls.TlsClientConfig { server_name: "localhost", verify_peer: true, verify_hostname: true, ca_pem: .Some(pair.cert_pem.clone()) }
+        let misplaced_cfg = qdx.tls.TlsClientConfig { server_name: "elsewhere.internal", verify_peer: true, verify_hostname: true, ca_pem: .Some(pair.cert_pem.clone()) }
+        let d = Deadline.after(std.sys.Clock.now(), TLS_WAIT_MS)
+        scope {
+            // `Require`: encrypted, with the self-signed certificate taken as it is. The
+            // `hello` the server reads back arrived as TLS records, one frame and nothing
+            // before it in plaintext.
+            let required = qdx.tls.loopback_pair()?
+            let required_fd = required[0]
+            let required_server_fd = required[1]
+            let required_peer = fork { serve_tls(required_server_fd, server, hello.clone()) }
+            let opened = open_tls_connection(std.os.from_raw(required_fd), required_cfg, d)
+            let over_tls = std.tasks.Task.join_ok(move required_peer)
+            let outcome = match move opened {
+                .Ok((encrypted, largest)) => "tls=$encrypted largest=$largest",
+                .Err(message) => "ERR $message",
+            }
+            assert outcome == "tls=true largest=16777216"
+            let hellos = sent_commands(over_tls)?
+            assert hellos.len() == 1 && hellos[0].fields[0].0 == "hello"
+
+            // `VerifyFull` against the self-signed certificate nobody vouched for: the
+            // handshake is refused and `hello` is never sent, so the server holds nothing.
+            let untrusted = qdx.tls.loopback_pair()?
+            let untrusted_fd = untrusted[0]
+            let untrusted_server_fd = untrusted[1]
+            let untrusted_peer = fork { serve_tls(untrusted_server_fd, server, hello.clone()) }
+            let refused = open_tls_connection(std.os.from_raw(untrusted_fd), verifying_cfg, d)
+            let nothing = std.tasks.Task.join_ok(move untrusted_peer)
+            match move refused {
+                .Err(message) => assert message.contains("did not verify") || message.contains("the system CA store could not be loaded"),
+                .Ok(_) => assert false,
+            }
+            assert nothing.is_empty()
+            // The same server with its certificate as the trust anchor: the chain and the host
+            // name both check out, and the connection goes on over TLS.
+            let trusted = qdx.tls.loopback_pair()?
+            let trusted_fd = trusted[0]
+            let trusted_server_fd = trusted[1]
+            let trusted_peer = fork { serve_tls(trusted_server_fd, server, hello.clone()) }
+            let verified = open_tls_connection(std.os.from_raw(trusted_fd), pinned_cfg, d)
+            let verified_tls = std.tasks.Task.join_ok(move trusted_peer)
+            let trusted_outcome = match move verified {
+                .Ok((encrypted, largest)) => "tls=$encrypted largest=$largest",
+                .Err(message) => "ERR $message",
+            }
+            assert trusted_outcome == "tls=true largest=16777216"
+            assert sent_commands(verified_tls)?.len() == 1
+            // A name the certificate does not cover is refused all the same, chain or no chain.
+            let renamed = qdx.tls.loopback_pair()?
+            let renamed_fd = renamed[0]
+            let renamed_server_fd = renamed[1]
+            let renamed_peer = fork { serve_tls(renamed_server_fd, server, hello.clone()) }
+            let misplaced = MongoConnection.over_socket(std.os.from_raw(renamed_fd))
+            let mismatched = try MongoConnection.start_tls(mut misplaced, misplaced_cfg, d)
+            MongoConnection.discard(move misplaced)
+            match move mismatched {
+                .Err(.Tls(text)) => assert text == "the server's certificate chain or host name did not verify",
+                .Ok(_) => assert false,
+                .Err(_) => assert false,
+            }
+            let still_nothing = std.tasks.Task.join_ok(move renamed_peer)
+            assert still_nothing.is_empty()
+        }
     }
 }
 
 /// `login` over a connection scripted with `script`: what the server was told and the largest
 /// document it says it reads, once the login is done. The connection is let go either way.
-priv fn login_sent(move script: Vec<u8>, login: MongoLogin) -> Result<(Vec<u8>, u64), WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl } {
+priv fn login_sent(move script: Vec<u8>, login: MongoLogin) -> Result<(Vec<u8>, u64), WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
     let c = MongoConnection.scripted(move script)
     let started = try MongoConnection.startup(mut c, login, NO_DEADLINE)
     let sent = MongoConnection.sent(c)
@@ -1243,7 +1371,7 @@ priv fn login_sent(move script: Vec<u8>, login: MongoLogin) -> Result<(Vec<u8>, 
 }
 
 test "a connection logs in by SCRAM-SHA-256, and refuses a server that cannot prove the password" {
-    provide { std.sys.Host, qdx.crypto.Openssl } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
         let nonce = "rOprNGfwEbeRWgbNEkqO"
         let first = qdx.mongo_wire.scram_client_first_message("app", nonce)?
         let server_first = "r=${nonce}x,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
@@ -1325,7 +1453,7 @@ test "a connection logs in by SCRAM-SHA-256, and refuses a server that cannot pr
 }
 
 test "browse and count hold their filters to the readonly rules, and a command the server cannot take is not sent" {
-    provide { std.sys.Host, qdx.crypto.Openssl } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
         let driver = MongoDriver.scripted([])
         defer MongoDriver.close(move driver)
         let writes = writable(10)

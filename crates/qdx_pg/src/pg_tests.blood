@@ -990,30 +990,24 @@ test "the profile's TLS mode is forced over whatever sslmode the stored URI asks
 }
 
 test "the TLS mode decides what a session must prove and when plaintext is allowed" {
-    // Require and VerifyFull verify the server certificate.
-    let verified: Vec<qdx.core.TlsMode> = [.Require, .VerifyFull]
-    for mode in verified {
-        match build_tls_connector(mode) {
-            .Ok(connector) => assert connector.verify_server,
-            .Err(_) => assert false,
-        }
-    }
-    // Prefer is the only mode that skips certificate verification.
-    match build_tls_connector(.Prefer) {
-        .Ok(connector) => assert !connector.verify_server,
-        .Err(_) => assert false,
+    // Only VerifyFull checks the server: the certificate chain and the host name, against the
+    // system roots, and named for the host the connection goes to.
+    let full = build_tls_connector(.VerifyFull, "db.internal")?
+    assert full.verify_peer && full.verify_hostname && full.server_name == "db.internal" && full.ca_pem is .None
+    // Require is encrypted but unverified, the way libpq's sslmode=require is, and so is the
+    // session a Prefer profile makes once its server takes TLS.
+    let encrypted: Vec<qdx.core.TlsMode> = [.Require, .Prefer]
+    for mode in encrypted {
+        let connector = build_tls_connector(mode, "db.internal")?
+        assert !connector.verify_peer && !connector.verify_hostname && connector.server_name == "db.internal"
     }
     // Disable refuses to build a TLS connector at all.
-    match build_tls_connector(.Disable) {
+    match move build_tls_connector(.Disable, "db.internal") {
         .Ok(_) => assert false,
         .Err(e) => assert qdx.core.QdxError.display(e) == "connection error: TLS is disabled for this profile; no TLS connector can be built",
     }
     assert tls_policy(.Disable) is .Plaintext && tls_policy(.Prefer) is .Opportunistic
     assert tls_policy(.Require) is .Mandatory && tls_policy(.VerifyFull) is .Mandatory
-    // This build makes no TLS session, so a profile that needs one fails closed and says why.
-    assert !TLS_TRANSPORT_AVAILABLE
-    assert qdx.core.QdxError.display(tls_unavailable(.Require)) == "connection error: TLS is required by this profile, but this build has no TLS transport"
-    assert qdx.core.QdxError.display(tls_unavailable(.Prefer)).starts_with("connection error: the server accepts TLS, but this build has no TLS transport")
 
     assert pg_ssl_mode(.Disable) == .Disable && pg_ssl_mode(.Prefer) == .Prefer
     assert pg_ssl_mode(.Require) == .Require && pg_ssl_mode(.VerifyFull) == .Require
@@ -1409,7 +1403,7 @@ priv fn kind_of(move msg: PgBackendMsg) -> str {
 
 /// What the session's server says next, by name, or the refusal as `ERR ...`. It never leaves
 /// the test early, so a test goes on to close the session it opened.
-priv fn read_next(mut s: PgSession) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn read_next(mut s: PgSession) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
     let next = try PgSession.next_message(mut s, NO_DEADLINE)
     match move next {
         .Ok(msg) => kind_of(move msg),
@@ -1418,7 +1412,7 @@ priv fn read_next(mut s: PgSession) -> str needs { std.sys.Net, std.sys.Poll, st
 }
 
 test "a scripted session reads what its server sends in order and says when that runs out" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, qdx.tls.OpensslTls } {
         let script = joined([
             ready(),
             frame('K', joined([be32(4242), be32(3735928559)])),
@@ -1462,7 +1456,7 @@ test "a scripted session reads what its server sends in order and says when that
 }
 
 test "a session asks for TLS before anything else and reports what the server answered" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, qdx.tls.OpensslTls } {
         let plain = PgSession.scripted(sb("N"))
         match try PgSession.request_tls(mut plain, NO_DEADLINE) {
             .Ok(TlsAnswer.Refused) => ()
@@ -1487,6 +1481,236 @@ test "a session asks for TLS before anything else and reports what the server an
             other => assert false,
         }
         PgSession.discard(move refused)
+    }
+}
+
+test "the profile's policy decides what a refused SSLRequest means, before anything else is sent" {
+    provide { std.sys.Host, qdx.tls.OpensslTls } {
+        // A `Prefer` profile takes the server's `N` as permission to go on in plaintext; the
+        // SSLRequest is still the only thing that crossed.
+        let preferred = PgSession.scripted(sb("N"))
+        let (plain, plain_secured) = negotiate_tls(move preferred, .Prefer, .Opportunistic, "localhost", NO_DEADLINE)
+        assert plain_secured is .Ok(false) && !plain.tls
+        assert PgSession.sent(plain) == encode_ssl_request()
+        PgSession.discard(move plain)
+        // `Require` and `VerifyFull` accept no refusal at all, and a session refused is not
+        // asked for anything more.
+        let required = PgSession.scripted(sb("N"))
+        let (refused, refused_secured) = negotiate_tls(move required, .VerifyFull, .Mandatory, "localhost", NO_DEADLINE)
+        assert refused_secured is .Err("the server refused TLS, which this profile requires")
+        assert PgSession.sent(refused) == encode_ssl_request()
+        PgSession.discard(move refused)
+        // A disabled profile sends nothing: no SSLRequest, ever.
+        let disabled = PgSession.scripted([])
+        let (off, off_secured) = negotiate_tls(move disabled, .Disable, .Plaintext, "localhost", NO_DEADLINE)
+        assert off_secured is .Ok(false) && PgSession.sent(off).is_empty()
+        PgSession.discard(move off)
+    }
+}
+
+/// How long every step of a test's TLS server may take. They finish in milliseconds, so
+/// running out of this is a stall, never a slow machine.
+priv const TLS_WAIT_MS: u64 = 10_000
+
+/// Most a test's TLS server keeps of what its client sent: a login and a `Terminate` are a
+/// few hundred bytes, so a runaway is cut off, not collected.
+priv const TLS_MOCK_MAX_BYTES: u64 = 65_536
+
+/// Reads exactly `count` bytes of plaintext off the non-blocking `fd` before `d`. Returns
+/// nothing when the peer closed, the deadline passed or the socket failed.
+priv fn read_plain(fd: std.os.Fd, count: u64, d: Deadline) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(count)
+    while buf.len() < count {
+        let got = try std.sys.Net.recv(fd, mut buf)
+        match move got {
+            .Ok(0) => return [],
+            .Ok(_) => (),
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.WouldBlock || std.sys.IoError.is_interrupted(e)) {
+                    return []
+                }
+                // Not ready, or the poll itself failed: either way this server gives up.
+                let ready = try wait_ready(fd, false, d)
+                if !(ready is .Ok(true)) {
+                    return []
+                }
+            },
+        }
+    }
+    buf.into_vec()
+}
+
+/// A server that takes TLS the way PostgreSQL does: it reads the `SSLRequest` off the plain
+/// socket and answers `S`, takes the handshake with `pair`, sends `script` over the session,
+/// and then reads everything the client sends until the client ends the session or the read
+/// times out. Returns what it read that way, and nothing at all when a step failed.
+priv fn serve_tls(fd: i32, server: qdx.tls.TlsServerConfig, script: Vec<u8>) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, qdx.tls.OpensslTls } {
+    let plain = std.os.from_raw(fd)
+    defer std.os.close_quiet(move plain)
+    // Every wait in here is bounded, so a client that stops short leaves this server returning
+    // empty-handed rather than stuck: the test that forked it always joins it.
+    let _ = try std.sys.Net.set_nonblocking(plain, true)
+    let by = Deadline.after(std.sys.Clock.now(), TLS_WAIT_MS)
+    let request = read_plain(plain, 8, by)
+    if request != encode_ssl_request() {
+        return []
+    }
+    let answered = try std.sys.Net.send(plain, b"S")
+    if answered is .Err(_) {
+        return []
+    }
+    // From here on the server speaks TLS only: nothing more crosses the socket in plaintext.
+    let accepted = try qdx.tls.tls_accept_fd(plain.borrow().raw_fd(), server, TLS_WAIT_MS)
+    let conn = match move accepted {
+        .Ok(conn) => conn,
+        .Err(_) => return [],
+    }
+    defer qdx.tls.tls_close(move conn)
+    let sent = try qdx.tls.tls_write_all(mut conn, script, TLS_WAIT_MS)
+    if sent is .Err(_) {
+        return []
+    }
+    // Everything the client sends from here on arrives as TLS records, read until it ends the
+    // session. Nothing is written back once it has: it closes its socket right after its own
+    // `close_notify`, and a test runs with SIGPIPE at its default, so that write would end
+    // the process.
+    let seen: Vec<u8> = []
+    let buf: [u8; 4096] = [0; 4096]
+    while seen.len() < TLS_MOCK_MAX_BYTES {
+        let got = try qdx.tls.tls_read(mut conn, mut buf, TLS_WAIT_MS)
+        let count = match move got {
+            .Ok(count) => count,
+            .Err(_) => break
+        }
+        if count == 0 {
+            break
+        }
+        seen.push_bytes(buf[0..count])
+    }
+    seen
+}
+
+/// True when `seen` is a login followed by the `Terminate` that ends the session: a startup
+/// message in protocol 3.0, and the five bytes of `X` last of all.
+priv fn is_login_then_terminate(seen: Vec<u8>) -> bool {
+    let terminate = encode_terminate()
+    if seen.len() <= terminate.len() || !std.bytes.eq(seen.view_of()[4..8], hx("00030000")) {
+        return false
+    }
+    std.bytes.eq(seen.view_of()[seen.len() - terminate.len()..], terminate.view_of())
+}
+
+/// TLS negotiated and a login made over the client end `fd`, the way `open_session` makes a
+/// session for a profile of `tls_mode`: whether the session was encrypted and the backend
+/// the server named, or the refusal. The session is let go either way, which is what sends
+/// the `Terminate` the server reads back.
+priv fn open_tls_session(move fd: std.os.Fd, tls_mode: qdx.core.TlsMode, d: Deadline) -> Result<(bool, u32), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    let s = PgSession.over_socket(move fd)
+    let (s, secured) = negotiate_tls(move s, tls_mode, tls_policy(tls_mode), "localhost", d)
+    let encrypted = match move secured {
+        .Err(message) => {
+            PgSession.discard(move s)
+            return .Err(message)
+        },
+        .Ok(tls) => tls,
+    }
+    let login = PgLogin { user: "app", password: "", database: "db", application_name: "qdx" }
+    let started = try PgSession.startup(mut s, login, d)
+    match move started {
+        .Err(e) => {
+            PgSession.discard(move s)
+            .Err("$e")
+        },
+        .Ok(_) => {
+            let backend = s.backend_pid
+            PgSession.close(move s)
+            .Ok((encrypted, backend))
+        },
+    }
+}
+
+test "a session the server offers TLS to is upgraded before anything else is sent, and speaks only TLS after" {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        let pair = qdx.crypto.generate_self_signed_cert_pem(["localhost", "127.0.0.1"])?
+        let server = qdx.tls.TlsServerConfig { cert_pem: pair.cert_pem.clone(), key_pem: pair.key_pem.clone() }
+        let d = Deadline.after(std.sys.Clock.now(), TLS_WAIT_MS)
+        scope {
+            // `Require`: the SSLRequest in plaintext, the server's `S`, then a handshake that
+            // asks nothing of the self-signed certificate.
+            let fds = qdx.tls.loopback_pair()?
+            let client_fd = fds[0]
+            let server_fd = fds[1]
+            let peer = fork { serve_tls(server_fd, server, trust_login_script()) }
+            let opened = open_tls_session(std.os.from_raw(client_fd), .Require, d)
+            let over_tls = std.tasks.Task.join_ok(move peer)
+            let outcome = match move opened {
+                .Ok((encrypted, backend)) => "tls=$encrypted backend=$backend",
+                .Err(message) => "ERR $message",
+            }
+            assert outcome == "tls=true backend=4242"
+            // The login was read as TLS records, and so was the `Terminate` that ended it.
+            assert is_login_then_terminate(over_tls)
+        }
+    }
+}
+
+test "a profile that must verify the server refuses a certificate nobody vouched for, and takes one it is told to trust" {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        let pair = qdx.crypto.generate_self_signed_cert_pem(["localhost", "127.0.0.1"])?
+        let server = qdx.tls.TlsServerConfig { cert_pem: pair.cert_pem.clone(), key_pem: pair.key_pem.clone() }
+        let d = Deadline.after(std.sys.Clock.now(), TLS_WAIT_MS)
+        scope {
+            // `VerifyFull` against the self-signed certificate: the handshake is refused, the
+            // login is never sent, and the server is left holding nothing but the refusal.
+            let untrusted = qdx.tls.loopback_pair()?
+            let untrusted_fd = untrusted[0]
+            let untrusted_peer = fork { serve_tls(untrusted[1], server, trust_login_script()) }
+            let outcome = open_tls_session(std.os.from_raw(untrusted_fd), .VerifyFull, d)
+            let over_tls = std.tasks.Task.join_ok(move untrusted_peer)
+            match move outcome {
+                .Err(message) => assert message.contains("did not verify") || message.contains("the system CA store could not be loaded"),
+                .Ok(_) => assert false,
+            }
+            assert over_tls.is_empty()
+            // The same server, with its certificate as the trust anchor the connector names:
+            // the chain and the host name both check out, and the session goes on over TLS.
+            let trusted = qdx.tls.loopback_pair()?
+            let trusted_fd = trusted[0]
+            let trusted_peer = fork { serve_tls(trusted[1], server, trust_login_script()) }
+            let s = PgSession.over_socket(std.os.from_raw(trusted_fd))
+            match try PgSession.request_tls(mut s, d) {
+                .Ok(TlsAnswer.Accepted) => (),
+                other => assert false,
+            }
+            let verified = try PgSession.start_tls(mut s, qdx.tls.TlsClientConfig { server_name: "localhost", verify_peer: true, verify_hostname: true, ca_pem: .Some(pair.cert_pem.clone()) }, d)
+            match move verified {
+                .Ok(_) => (),
+                .Err(e) => assert false,
+            }
+            let login = PgLogin { user: "app", password: "", database: "db", application_name: "qdx" }
+            let started = try PgSession.startup(mut s, login, d)
+            let backend = s.backend_pid
+            PgSession.close(move s)
+            assert started is .Ok(_) && backend == 4242
+            assert is_login_then_terminate(std.tasks.Task.join_ok(move trusted_peer))
+            // A name the certificate does not cover is refused all the same, chain or no chain.
+            let renamed = qdx.tls.loopback_pair()?
+            let renamed_fd = renamed[0]
+            let renamed_peer = fork { serve_tls(renamed[1], server, trust_login_script()) }
+            let elsewhere = PgSession.over_socket(std.os.from_raw(renamed_fd))
+            match try PgSession.request_tls(mut elsewhere, d) {
+                .Ok(TlsAnswer.Accepted) => (),
+                other => assert false,
+            }
+            let mismatched = try PgSession.start_tls(mut elsewhere, qdx.tls.TlsClientConfig { server_name: "elsewhere.internal", verify_peer: true, verify_hostname: true, ca_pem: .Some(pair.cert_pem.clone()) }, d)
+            PgSession.discard(move elsewhere)
+            match move mismatched {
+                .Err(.Tls(text)) => assert text == "the server's certificate chain or host name did not verify",
+                .Ok(_) => assert false,
+                .Err(_) => assert false,
+            }
+            assert std.tasks.Task.join_ok(move renamed_peer).is_empty()
+        }
     }
 }
 
@@ -1618,8 +1842,13 @@ priv fn logged_in_tail() -> Vec<u8> {
     ])
 }
 
+/// What a server that asks for no password sends once a startup message arrives.
+priv fn trust_login_script() -> Vec<u8> {
+    joined([frame('R', be32(0)), logged_in_tail()])
+}
+
 /// `login` over a session scripted with `script`: what the server was told, once it is logged in.
-priv fn login_sent(move script: Vec<u8>, login: PgLogin) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } fails { WireError } {
+priv fn login_sent(move script: Vec<u8>, login: PgLogin) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { WireError } {
     let s = PgSession.scripted(move script)
     let started = try PgSession.startup(mut s, login, NO_DEADLINE)
     let sent = PgSession.sent(s)
@@ -1637,7 +1866,7 @@ priv fn login_sent(move script: Vec<u8>, login: PgLogin) -> str needs { std.sys.
 }
 
 test "a session logs in by SCRAM-SHA-256, and refuses a server that cannot prove the password" {
-    provide { std.sys.Host, qdx.crypto.Openssl } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
         let nonce = "rOprNGfwEbeRWgbNEkqO"
         let first = scram_client_first("app", nonce)
         let (_, server_signature) = scram_client_final("pencil", first, "r=${nonce}x,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", nonce)?
@@ -1720,7 +1949,7 @@ priv fn single_cell(result: qdx.core.QueryResult) -> qdx.core.DataValue {
 }
 
 test "a readonly batch runs in a read-only transaction, reads through a cursor and is rolled back" {
-    provide { std.sys.Host, qdx.crypto.Openssl } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
         let script = joined([
             reset_session_answer(),
             done("BEGIN"),
@@ -1771,7 +2000,7 @@ test "a readonly batch runs in a read-only transaction, reads through a cursor a
 }
 
 test "a write batch keeps its changes, and reports a statement that answers with a count" {
-    provide { std.sys.Host, qdx.crypto.Openssl } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
         let script = joined([
             reset_session_answer(),
             done("BEGIN"),
@@ -1805,7 +2034,7 @@ test "a write batch keeps its changes, and reports a statement that answers with
 }
 
 test "a statement the server refuses rolls the batch back and leaves the session usable" {
-    provide { std.sys.Host, qdx.crypto.Openssl } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
         let script = joined([
             reset_session_answer(),
             done("BEGIN"),
@@ -1836,7 +2065,7 @@ test "a statement the server refuses rolls the batch back and leaves the session
 }
 
 test "a batch the policy refuses never reaches a session" {
-    provide { std.sys.Host, qdx.crypto.Openssl } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
         let driver = PgDriver.scripted([])
         defer PgDriver.close(move driver)
         let policy = qdx.core.ExecutionPolicy { readonly: true, max_rows: 10, timeout_ms: 5_000 }
@@ -1871,7 +2100,7 @@ priv fn stalled_batch_script() -> Vec<u8> {
 }
 
 test "a call that outlives its budget has its session thrown away and its statement cancelled" {
-    provide { std.sys.Host, qdx.crypto.Openssl } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
         // A port nothing listens on: the cancel request is then one that cannot be delivered.
         let gone = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})
         match move gone {
@@ -1920,7 +2149,7 @@ priv fn read_exactly(fd: std.os.Fd, count: u64) -> Vec<u8> needs { std.sys.Net }
 }
 
 test "the cancel request reaches the server on a connection of its own, naming the backend" {
-    provide { std.sys.Host, qdx.crypto.Openssl } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
         let opened = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})
         match move opened {
             .Ok(listener) => {
@@ -1962,7 +2191,7 @@ test "the cancel request reaches the server on a connection of its own, naming t
 }
 
 test "the layer answers the catalog questions from the server's rows, each in its own bounded read-only transaction" {
-    provide { std.sys.Host, qdx.crypto.Openssl } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
         let version = catalog_call_answer(query_answer([field("server_version", OID_TEXT, FORMAT_TEXT)], [[.Some(sb("16.3"))]], "SHOW"))
         let databases = catalog_call_answer(query_answer([field("datname", OID_NAME, FORMAT_TEXT)], [[.Some(sb("app"))], [.Some(sb("analytics"))]], "SELECT 2"))
         let tree = catalog_call_answer(query_answer(
@@ -2014,7 +2243,7 @@ priv fn texts(cells: [str]) -> Vec<Option<Vec<u8>>> {
 }
 
 test "describe, count, joins, browse, explain and staged edits each run as one bounded call" {
-    provide { std.sys.Host, qdx.crypto.Openssl } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
         let binary = FORMAT_BINARY
         let text = FORMAT_TEXT
         let meta = catalog_call_answer(query_answer(

@@ -35,17 +35,13 @@ const TRUNCATED_MARK: str = "… [truncated]"
 // TLS
 // ---------------------------------------------------------------------------
 
-/// Whether this build can make a TLS session at all. It cannot: no TLS transport is linked, so
-/// a connection that needs TLS fails closed rather than go on in plaintext.
-pub const TLS_TRANSPORT_AVAILABLE: bool = false
-
 /// How the TLS mode of a profile reaches a connection, decided before any credential is sent.
 @derive(Copy, Eq, Show)
 pub enum TlsPolicy {
     /// Nothing is negotiated: the profile disabled TLS, and the login goes in plaintext.
     Plaintext
     /// The connection string decides. One that asks for no TLS goes in plaintext; one that
-    /// asks for TLS needs a transport this build lacks, and fails rather than downgrade.
+    /// asks for TLS gets it, unverified.
     Opportunistic
     /// The session needs TLS whatever the connection string says, and nothing is sent until it
     /// has it.
@@ -63,22 +59,22 @@ pub fn tls_policy(tls_mode: qdx.core.TlsMode) -> TlsPolicy {
     .Mandatory
 }
 
-/// What a TLS session must prove about the server it talks to.
-@derive(Copy, Eq, Show)
-pub struct TlsConnector {
-    /// True when the server's certificate chain and host name are verified before the session
-    /// continues; false for an encrypted but unauthenticated session.
-    pub verify_server: bool
+/// The TLS session that checks its server exactly as `verify_server` asks: nothing but
+/// encryption, or the certificate chain and the host name as well. The system roots are what
+/// a verified session trusts, so `ca_pem` is `.None`.
+pub fn tls_client_config(verify_server: bool, server_name: str) -> qdx.tls.TlsClientConfig {
+    qdx.tls.TlsClientConfig { server_name: server_name.clone(), verify_peer: verify_server, verify_hostname: verify_server, ca_pem: .None }
 }
 
-/// The connector a session of `tls_mode` would use, for when a transport is linked: `Require`
-/// and `VerifyFull` verify the server, `Prefer` is encrypted but unverified, and `Disable` is
-/// refused, since a disabled profile uses a plain socket rather than a TLS connector.
-pub fn build_tls_connector(tls_mode: qdx.core.TlsMode) -> Result<TlsConnector, qdx.core.QdxError> {
+/// The TLS session a connection of `tls_mode` makes to `server_name`, once TLS is what it
+/// gets: `VerifyFull` verifies the server, `Require` and `Prefer` are encrypted but
+/// unverified, as libpq's `sslmode=require` and `sslmode=prefer` are, and `Disable` is
+/// refused, since a disabled profile uses a plain socket rather than a TLS session.
+pub fn build_tls_connector(tls_mode: qdx.core.TlsMode, server_name: str) -> Result<qdx.tls.TlsClientConfig, qdx.core.QdxError> {
     if tls_mode == .Disable {
         return .Err(.Connection("TLS is disabled for this profile; no TLS connector can be built"))
     }
-    .Ok(TlsConnector { verify_server: tls_mode == .Require || tls_mode == .VerifyFull })
+    .Ok(tls_client_config(tls_mode == .VerifyFull, server_name))
 }
 
 /// The TLS a connection ends up with once the profile's mode has been applied to what the
@@ -113,27 +109,6 @@ pub fn enforced_tls(tls_mode: qdx.core.TlsMode, uri_tls: Option<bool>) -> TlsDec
         return .Tls { verify_server: false }
     }
     .Plaintext
-}
-
-/// The error a connection fails with when it needs TLS and this build has no transport to make
-/// it: nothing is sent, so nothing can leak, and the way out is an explicit `Disable`.
-pub fn tls_unavailable(tls_mode: qdx.core.TlsMode) -> qdx.core.QdxError {
-    if tls_mode == .Prefer {
-        return .Connection("the connection string asks for TLS, but this build has no TLS transport; set tls_mode to \"disable\" to connect in plaintext")
-    }
-    .Connection("TLS is required by this profile, but this build has no TLS transport")
-}
-
-/// The refusal of `decision` when it needs TLS this build cannot make, and `.None` when the
-/// connection may go ahead as it is.
-pub fn tls_transport_refusal(decision: TlsDecision, tls_mode: qdx.core.TlsMode) -> Option<qdx.core.QdxError> {
-    if TLS_TRANSPORT_AVAILABLE {
-        return .None
-    }
-    if decision is .Tls { .. } {
-        return .Some(tls_unavailable(tls_mode))
-    }
-    .None
 }
 
 // ---------------------------------------------------------------------------
@@ -276,6 +251,9 @@ pub enum WireError {
     TooLarge { len: u64 }
     /// A frame shorter than its own header says it must be.
     Truncated { what: str }
+    /// The TLS session could not be made, or broke once it was made: the handshake was
+    /// refused, the server did not verify, or a record was bad. The connection is unusable.
+    Tls(str)
     /// The wall-clock deadline passed while the connection waited on the server.
     TimedOut
     /// The login was refused, by the server or by this driver.
@@ -332,6 +310,8 @@ pub fn call_failure(e: WireError, secret: str) -> CallFailure {
         .Protocol(message) => .Broken(.Connection("the server broke the protocol: $message"))
         .TooLarge { len } => .Broken(.Connection("the server sent a reply of $len bytes, over the limit of ${qdx.mongo_wire.MAX_OP_MSG_BYTES}"))
         .Truncated { what } => .Broken(.Connection("the server closed the connection inside $what")),
+        // The text is the driver's own, by the TLS cause alone, so there is nothing to scrub.
+        .Tls(message) => .Broken(.Connection(message.clone())),
     }
 }
 
@@ -387,11 +367,15 @@ pub fn lossy_text(bytes: [u8]) -> str {
 /// and not yet parsed, and the identifier of the request it sends next.
 ///
 /// A connection over a socket is `linear` in spirit: call `close` on it once, or `discard`
-/// when it timed out. A scripted connection reads its server's answers from a script and
-/// writes into a buffer its test reads.
+/// when it timed out. Either releases the TLS session the socket may carry, so no OpenSSL
+/// session outlives the connection. A scripted connection reads its server's answers from a
+/// script and writes into a buffer its test reads.
 pub struct MongoConnection {
     /// The socket of a connection over TCP, in non-blocking mode.
     priv fd: Option<std.os.Fd> = .None
+    /// The TLS session over that socket, which every read and write goes through once it is
+    /// made; `.None` on a plain or a scripted connection.
+    priv tls_conn: Option<qdx.tls.TlsConn> = .None
     /// What the "server" of a scripted connection sends, read up to `read`.
     priv inbound: Vec<u8> = []
     priv read: u64 = 0
@@ -408,7 +392,7 @@ pub struct MongoConnection {
     pub next_request_id: u32 = 1
     /// The largest BSON document the server says it reads, from its handshake.
     pub max_bson_object_size: u64 = qdx.mongo_wire.MAX_BSON_DOC_BYTES
-    /// True once the connection is encrypted; no transport is linked, so always false here.
+    /// True once the connection runs over TLS: everything it sends and reads is encrypted.
     pub tls: bool = false
 }
 
@@ -522,10 +506,115 @@ fn wait_ready(fd: std.os.Fd, write: bool, d: Deadline) -> bool needs { std.sys.P
     ready
 }
 
-/// Writes every byte of `data`, waiting on the socket as long as the deadline allows.
-fn connection_write(mut c: MongoConnection, data: [u8], d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+/// Longest a TLS call waits when the connection has no deadline at all: whatever a closing
+/// connection still has to write must not hang on a peer that stopped reading.
+const TLS_NO_DEADLINE_WAIT_MS: u64 = 2_000
+
+/// The milliseconds a TLS call may wait before `d`. The record layer has to be given a
+/// finite wait, so a deadline at the end of time becomes `TLS_NO_DEADLINE_WAIT_MS`.
+fn tls_wait_ms(d: Deadline, now_ns: u64) -> u64 {
+    if d == NO_DEADLINE {
+        return TLS_NO_DEADLINE_WAIT_MS
+    }
+    Deadline.remaining_ms(d, now_ns)
+}
+
+/// What a TLS refusal says, by its cause alone: `qdx.tls.Error` carries no key, certificate
+/// or peer material, and neither does this.
+pub fn tls_failure_text(e: qdx.tls.Error) -> str {
+    match e {
+        .InvalidArg => "the server name cannot be used for TLS",
+        .Config => "the TLS trust configuration was refused",
+        .TrustStore => "the system CA store could not be loaded",
+        .VerifyFailed => "the server's certificate chain or host name did not verify",
+        .HandshakeFailed => "the TLS handshake was refused or broke down",
+        .Io => "the TLS connection broke",
+        .Timeout => "the TLS session ran out of time",
+        .Closed => "the TLS session is closed",
+    }
+}
+
+/// A failure of the record layer, as the connection reports it. A wait that ran out is the
+/// connection's own timeout, which throws it away like any other; anything else leaves it
+/// unusable.
+fn tls_wire_error(e: qdx.tls.Error) -> WireError {
+    if e == .Timeout {
+        return .TimedOut
+    }
+    .Tls(tls_failure_text(e))
+}
+
+/// Ends a TLS session a connection is letting go of: `close_notify` goes out without waiting
+/// for the peer's, then the OpenSSL session and its context are released, the one release a
+/// session has. The socket stays the caller's to close.
+pub fn release_tls(move held: Option<qdx.tls.TlsConn>) needs { qdx.tls.OpensslTls } {
+    match move held {
+        .None => (),
+        .Some(conn) => {
+            qdx.tls.tls_shutdown(mut conn)
+            qdx.tls.tls_close(move conn)
+        },
+    }
+}
+
+/// Puts `conn`, the TLS session taken out of `c` for one call, back where it was. A `TlsConn`
+/// is `linear`: it leaves a connection only by `take` and returns only through this swap, and
+/// whatever the swap turns out is released on the spot. The slot is empty by then, so that is
+/// nothing; a session parked there by mistake would be let go of rather than leaked.
+fn park_tls(mut c: MongoConnection, move conn: qdx.tls.TlsConn) needs { qdx.tls.OpensslTls } {
+    release_tls(move std.mem.replace(mut c.tls_conn, .Some(conn)))
+}
+
+/// Writes every byte of `data` through the TLS session of `c`, waiting as long as `d` allows.
+/// The session is `linear`, so each call moves it out of the connection whole and parks it
+/// back before anything can fail.
+fn tls_send(mut c: MongoConnection, data: [u8], d: Deadline) needs { std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    let held = std.mem.take(mut c.tls_conn)
+    match move held {
+        .None => (),
+        .Some(conn) => {
+            let sent = try qdx.tls.tls_write_all(mut conn, data, tls_wait_ms(d, std.sys.Clock.now()))
+            park_tls(mut c, move conn)
+            match move sent {
+                .Ok(_) => (),
+                .Err(e) => fail tls_wire_error(e),
+            }
+        },
+    }
+}
+
+/// Reads more of what the server sent through the TLS session of `c` into the buffer, waiting
+/// for data as long as `d` allows. Returns `false` once the peer sent `close_notify`. One read
+/// asks the record layer for 16 KiB at most, so a longer frame arrives in several reads, each
+/// bounded by the same deadline.
+fn tls_fill(mut c: MongoConnection, d: Deadline) -> bool needs { std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    let held = std.mem.take(mut c.tls_conn)
+    match move held {
+        .None => false,
+        .Some(conn) => {
+            let chunk: [u8; 16384] = [0; 16384]
+            let got = try qdx.tls.tls_read(mut conn, mut chunk, tls_wait_ms(d, std.sys.Clock.now()))
+            park_tls(mut c, move conn)
+            match move got {
+                .Ok(count) => {
+                    c.rx.push_bytes(chunk[0..count])
+                    count > 0
+                },
+                .Err(e) => fail tls_wire_error(e),
+            }
+        },
+    }
+}
+
+/// Writes every byte of `data`, waiting on the socket as long as the deadline allows. A TLS
+/// connection writes through the record layer, which waits on the socket itself.
+fn connection_write(mut c: MongoConnection, data: [u8], d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
     if c.fd is .None {
         c.outbound.append_move(data.to_vec())
+        return
+    }
+    if c.tls_conn is .Some(_) {
+        tls_send(mut c, data, d)?
         return
     }
     if c.fd is .Some(fd) {
@@ -549,8 +638,8 @@ fn connection_write(mut c: MongoConnection, data: [u8], d: Deadline) needs { std
 }
 
 /// Reads more of what the server sent into the buffer. Returns `false` at the end of the
-/// stream.
-fn connection_fill(mut c: MongoConnection, d: Deadline) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+/// stream. A TLS connection reads through the record layer, which waits on the socket itself.
+fn connection_fill(mut c: MongoConnection, d: Deadline) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
     if c.fd is .None {
         let left = c.inbound.len() - c.read
         if left == 0 {
@@ -563,6 +652,9 @@ fn connection_fill(mut c: MongoConnection, d: Deadline) -> bool needs { std.sys.
         c.rx.push_bytes(c.inbound.view_of()[c.read..c.read + take])
         c.read += take
         return true
+    }
+    if c.tls_conn is .Some(_) {
+        return tls_fill(mut c, d)?
     }
     if c.fd is .Some(fd) {
         loop {
@@ -598,7 +690,7 @@ fn stall_until(d: Deadline) needs { std.sys.Clock } fails { WireError } {
 /// The next `OP_MSG` frame of the server, read until it is whole. Its length is judged on the
 /// header alone before its body is waited for, so a frame is never longer than
 /// `qdx.mongo_wire.MAX_OP_MSG_BYTES`, and a read never waits on the socket past `d`.
-pub fn MongoConnection.next_frame(mut c: MongoConnection, d: Deadline) -> qdx.mongo_wire.OpMsgFrame needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+pub fn MongoConnection.next_frame(mut c: MongoConnection, d: Deadline) -> qdx.mongo_wire.OpMsgFrame needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
     MongoConnection.compact(mut c)
     while MongoConnection.buffered(c) < qdx.mongo_wire.MSG_HEADER_BYTES {
         if !connection_fill(mut c, d)? {
@@ -629,7 +721,7 @@ pub fn MongoConnection.next_frame(mut c: MongoConnection, d: Deadline) -> qdx.mo
 /// database a command runs against. A reply must name back the request it answers, and one
 /// that says more frames follow is refused: this driver never asks for them, and a frame that
 /// belongs to no request cannot be read safely.
-pub fn MongoConnection.request(mut c: MongoConnection, db: str, move body: qdx.mongo_wire.BsonDoc, d: Deadline) -> qdx.mongo_wire.BsonDoc needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+pub fn MongoConnection.request(mut c: MongoConnection, db: str, move body: qdx.mongo_wire.BsonDoc, d: Deadline) -> qdx.mongo_wire.BsonDoc needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
     body.insert(r#"$db"#, .String(db.clone()))
     let request_id = c.next_request_id
     let encoded = try qdx.mongo_wire.encode_op_msg(request_id, 0, body)
@@ -657,9 +749,37 @@ pub fn MongoConnection.request(mut c: MongoConnection, db: str, move body: qdx.m
     reply.body
 }
 
+/// Upgrades the connection to TLS with `cfg`, before anything has been sent on it.
+///
+/// MongoDB has no plaintext enquiry to make first: the handshake is the first thing the socket
+/// carries. It has until `d` to finish, the peer is checked exactly as `cfg` asks, and one that
+/// does not check out is refused rather than continued with. The socket stays in non-blocking
+/// mode and stays the connection's: from here on every read and write goes through the record
+/// layer. A handshake that fails leaves no session behind.
+pub fn MongoConnection.start_tls(mut c: MongoConnection, cfg: qdx.tls.TlsClientConfig, d: Deadline) needs { std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    if c.fd is .None {
+        fail .Protocol("a scripted connection cannot take TLS")
+    }
+    if c.tls_conn is .Some(_) {
+        fail .Protocol("the connection already runs TLS")
+    }
+    let raw = if c.fd is .Some(fd) { fd.borrow().raw_fd() } else { -1 }
+    let handshake = try qdx.tls.tls_connect_fd(raw, cfg, tls_wait_ms(d, std.sys.Clock.now()))
+    match move handshake {
+        .Ok(conn) => {
+            park_tls(mut c, move conn)
+            c.tls = true
+        },
+        .Err(.Timeout) => fail .Tls("the server did not finish the TLS handshake in time"),
+        .Err(e) => fail .Tls(tls_failure_text(e)),
+    }
+}
+
 /// Closes the connection and lets the socket go. This is what consumes a connection a caller
-/// is done with; one that timed out gets `discard` instead.
-pub fn MongoConnection.close(move c: MongoConnection) needs { std.sys.Net } {
+/// is done with; one that timed out gets `discard` instead. A TLS session is ended before its
+/// socket: `close_notify`, then the release.
+pub fn MongoConnection.close(move c: MongoConnection) needs { std.sys.Net, qdx.tls.OpensslTls } {
+    release_tls(move c.tls_conn)
     match move c.fd {
         .Some(fd) => std.sys.Net.close_quiet(move fd),
         .None => ()
@@ -667,8 +787,10 @@ pub fn MongoConnection.close(move c: MongoConnection) needs { std.sys.Net } {
 }
 
 /// Drops the connection without a word, which is what a connection that timed out gets: the
-/// reply it was waiting for is never waited for, and it is never handed to anyone again.
-pub fn MongoConnection.discard(move c: MongoConnection) needs { std.sys.Net } {
+/// reply it was waiting for is never waited for, and it is never handed to anyone again. The
+/// TLS session it ran, if any, is released all the same, so none is leaked with it.
+pub fn MongoConnection.discard(move c: MongoConnection) needs { std.sys.Net, qdx.tls.OpensslTls } {
+    release_tls(move c.tls_conn)
     match move c.fd {
         .Some(fd) => std.sys.Net.close_quiet(move fd),
         .None => ()
@@ -775,7 +897,7 @@ fn offers_scram_sha_256(reply: qdx.mongo_wire.BsonDoc) -> bool {
 /// refused by name, and this driver never answers a mechanism it does not know. The server must
 /// prove it knows the password in its last message; without that proof the login is refused,
 /// whatever it says next.
-pub fn MongoConnection.startup(mut c: MongoConnection, login: MongoLogin, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl } fails { WireError } {
+pub fn MongoConnection.startup(mut c: MongoConnection, login: MongoLogin, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { WireError } {
     let reply = MongoConnection.request(mut c, "admin", hello_command(login.application_name), d)?
     if !qdx.mongo_wire.BsonDoc.is_ok(reply) {
         fail .Server(MongoDbError.from_doc(reply))
@@ -805,7 +927,7 @@ fn sasl_continue(conversation: i64, move payload: Vec<u8>) -> qdx.mongo_wire.Bso
 /// against `login.auth_source`. The channel is not bound and no authorization identity is
 /// named; the password is taken as its UTF-8 bytes, not SASLprep'd, as MongoDB specifies for
 /// this mechanism.
-fn scram_authenticate(mut c: MongoConnection, login: MongoLogin, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl } fails { WireError } {
+fn scram_authenticate(mut c: MongoConnection, login: MongoLogin, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { WireError } {
     let nonce = match login.scram_nonce {
         .Some(fixed) => fixed.clone(),
         .None => try {
@@ -1069,20 +1191,32 @@ fn secret_of(inner: DriverInner) -> str {
     qdx.crypto.SecretString.expose(inner.config.password).to_owned()
 }
 
-/// Opens a connection to the server of `config`, unless its TLS cannot be made, and logs in.
-/// Nothing of the login is sent before the channel is what the profile asked for, and whatever
-/// the server says on the way is scrubbed of the password.
-fn open_session(config: MongoConfig) -> Result<MongoConnection, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
-    match move tls_transport_refusal(config.tls, config.tls_mode) {
-        .Some(refusal) => return .Err(refusal),
-        .None => ()
-    }
-    // One budget for reaching the server and for logging in to it.
+/// Opens a connection to the server of `config`, secures it the way its profile and its
+/// connection string agreed on, and logs in. Nothing of the login is sent before the channel is
+/// what that agreement asks for, and whatever the server says on the way is scrubbed of the
+/// password.
+fn open_session(config: MongoConfig) -> Result<MongoConnection, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    // One budget for reaching the server, for the TLS handshake and for logging in to it.
     let d = Deadline.after(std.sys.Clock.now(), config.connect_timeout_ms)
     let connected = try tcp_connect(config.host, config.port, d)
-    let c = match move connected {
-        .Ok(fd) => MongoConnection.over_socket(move fd),
+    let fd = match move connected {
+        .Ok(fd) => fd,
         .Err(e) => return .Err(.Connection(wire_message(e))),
+    }
+    let c = MongoConnection.over_socket(move fd)
+    // The TLS the profile and the string add up to is made before the first byte of the
+    // handshake command, and one that cannot be made ends the connection here: nothing is
+    // sent on it in plaintext instead.
+    let wanted: Option<qdx.tls.TlsClientConfig> = match config.tls {
+        .Plaintext => .None,
+        .Tls { verify_server } => .Some(tls_client_config(verify_server, config.host.clone())),
+    }
+    if wanted is .Some(cfg) {
+        let upgraded = try MongoConnection.start_tls(mut c, cfg, d)
+        if upgraded is .Err(e) {
+            MongoConnection.discard(move c)
+            return .Err(.Connection(wire_message(e)))
+        }
     }
     let login = MongoConfig.login(config)
     let started = try MongoConnection.startup(mut c, login, d)
@@ -1102,7 +1236,7 @@ fn open_session(config: MongoConfig) -> Result<MongoConnection, qdx.core.QdxErro
 
 /// A connection to run something on: an idle one, or a new one while the pool has room. A
 /// connection the pool has no room for is not opened, and the caller is told so.
-fn acquire_session(mut inner: DriverInner) -> Result<MongoConnection, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+fn acquire_session(mut inner: DriverInner) -> Result<MongoConnection, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
     let idle = try inner.idle.pop_linear()
     match move idle {
         .Ok(c) => {
@@ -1120,7 +1254,7 @@ fn acquire_session(mut inner: DriverInner) -> Result<MongoConnection, qdx.core.Q
 }
 
 /// Hands a healthy connection back to the pool, or closes it when the pool has no room for it.
-fn return_session(mut inner: DriverInner, move c: MongoConnection) needs { std.sys.Net } {
+fn return_session(mut inner: DriverInner, move c: MongoConnection) needs { std.sys.Net, qdx.tls.OpensslTls } {
     if inner.in_use > 0 {
         inner.in_use -= 1
     }
@@ -1134,7 +1268,7 @@ fn return_session(mut inner: DriverInner, move c: MongoConnection) needs { std.s
 /// Throws a connection away for good, so nothing of what it was in the middle of reaches the
 /// next caller. One a call timed out on is simply closed: the server still stops the command
 /// at its own `maxTimeMS`, and the reply in flight is never read as the next caller's.
-fn evict_session(mut inner: DriverInner, move c: MongoConnection) needs { std.sys.Net } {
+fn evict_session(mut inner: DriverInner, move c: MongoConnection) needs { std.sys.Net, qdx.tls.OpensslTls } {
     if inner.in_use > 0 {
         inner.in_use -= 1
     }
@@ -1145,7 +1279,7 @@ fn evict_session(mut inner: DriverInner, move c: MongoConnection) needs { std.sy
 /// Ends a call that ran on a connection. A healthy connection goes back to the pool; one the
 /// call timed out on or lost is thrown away, and the caller is told `timeout_error` for a
 /// timeout. Returns what the caller is told.
-fn finish<T>(mut inner: DriverInner, move ran: (MongoConnection, Result<T, CallFailure>), move timeout_error: qdx.core.QdxError) -> Result<T, qdx.core.QdxError> needs { std.sys.Net } {
+fn finish<T>(mut inner: DriverInner, move ran: (MongoConnection, Result<T, CallFailure>), move timeout_error: qdx.core.QdxError) -> Result<T, qdx.core.QdxError> needs { std.sys.Net, qdx.tls.OpensslTls } {
     let c = ran.0
     let outcome = ran.1
     match move outcome {
@@ -1200,7 +1334,7 @@ pub struct MongoDriver {
 /// Opens a driver for `config`: one connection is made and logged in now, to verify the
 /// credentials and the channel before the driver exists, and it is pooled as the first idle
 /// one.
-pub fn MongoDriver.connect(move config: MongoConfig) -> MongoDriver needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } fails { qdx.core.QdxError } {
+pub fn MongoDriver.connect(move config: MongoConfig) -> MongoDriver needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
     let opened = open_session(config)?
     let idle = Vec.new_linear<MongoConnection>()
     idle.push_linear(opened)
@@ -1211,7 +1345,7 @@ pub fn MongoDriver.connect(move config: MongoConfig) -> MongoDriver needs { std.
 /// Opens a driver for the profile of `tls_mode` whose connection is `secret_uri`: the
 /// configuration is read from the URI, and the connection is made as `MongoDriver.connect`
 /// makes it. `fallback_database` is the profile's own database, used when the URI names none.
-pub fn MongoDriver.open(tls_mode: qdx.core.TlsMode, secret_uri: qdx.crypto.SecretString, fallback_database: Option<str>) -> MongoDriver needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } fails { qdx.core.QdxError } {
+pub fn MongoDriver.open(tls_mode: qdx.core.TlsMode, secret_uri: qdx.crypto.SecretString, fallback_database: Option<str>) -> MongoDriver needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
     MongoDriver.connect(MongoConfig.from_uri(tls_mode, secret_uri, fallback_database)?)?
 }
 
@@ -1265,7 +1399,7 @@ pub fn MongoDriver.is_empty(d: MongoDriver) -> bool {
 /// Closes the driver: every idle connection is closed and the pool is let go. A root calls
 /// this once, when the profile is disconnected; a driver that is dropped without it leaks its
 /// sockets.
-pub fn MongoDriver.close(move d: MongoDriver) needs { std.sys.Net } {
+pub fn MongoDriver.close(move d: MongoDriver) needs { std.sys.Net, qdx.tls.OpensslTls } {
     std.sync.Shared.release_mutex_with(move d.inner) { move inner =>
         for c in move inner.idle {
             MongoConnection.close(move c)
@@ -1308,7 +1442,7 @@ pub fn mongo_capabilities() -> qdx.core.DriverCapabilities {
 }
 
 /// The reply to `body`, or the failure of the connection it ran on. `ok: 0` is a failure too.
-pub fn run_command(mut c: MongoConnection, db: str, body: qdx.mongo_wire.BsonDoc, d: Deadline) -> qdx.mongo_wire.BsonDoc needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+pub fn run_command(mut c: MongoConnection, db: str, body: qdx.mongo_wire.BsonDoc, d: Deadline) -> qdx.mongo_wire.BsonDoc needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
     let reply = MongoConnection.request(mut c, db, body.clone(), d)?
     if !qdx.mongo_wire.BsonDoc.is_ok(reply) {
         fail .Server(MongoDbError.from_doc(reply))
@@ -1319,7 +1453,7 @@ pub fn run_command(mut c: MongoConnection, db: str, body: qdx.mongo_wire.BsonDoc
 /// Runs one of the driver's own metadata commands on a pooled connection, bounded by
 /// `METADATA_TIMEOUT_MS` on the server and on the clock. The connection goes back to the
 /// pool, or is thrown away when the call timed out.
-fn metadata_call(mut inner: DriverInner, db: str, body: qdx.mongo_wire.BsonDoc) -> Result<qdx.mongo_wire.BsonDoc, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+fn metadata_call(mut inner: DriverInner, db: str, body: qdx.mongo_wire.BsonDoc) -> Result<qdx.mongo_wire.BsonDoc, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
     let d = Deadline.after(std.sys.Clock.now(), METADATA_TIMEOUT_MS)
     let secret = secret_of(inner)
     let c = acquire_session(mut inner)?
@@ -1329,7 +1463,7 @@ fn metadata_call(mut inner: DriverInner, db: str, body: qdx.mongo_wire.BsonDoc) 
 
 /// Reads the documents a metadata command's cursor holds, at most `limit` of them, on a pooled
 /// connection bounded by `METADATA_TIMEOUT_MS`.
-fn collect_metadata(mut inner: DriverInner, db: str, body: qdx.mongo_wire.BsonDoc, limit: u64) -> Result<Vec<qdx.mongo_wire.BsonDoc>, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+fn collect_metadata(mut inner: DriverInner, db: str, body: qdx.mongo_wire.BsonDoc, limit: u64) -> Result<Vec<qdx.mongo_wire.BsonDoc>, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
     let d = Deadline.after(std.sys.Clock.now(), METADATA_TIMEOUT_MS)
     let secret = secret_of(inner)
     let c = acquire_session(mut inner)?
@@ -1338,7 +1472,7 @@ fn collect_metadata(mut inner: DriverInner, db: str, body: qdx.mongo_wire.BsonDo
 }
 
 /// Runs one of the driver's own commands on a pooled connection under the `policy`'s timeout.
-fn policy_call(mut inner: DriverInner, db: str, body: qdx.mongo_wire.BsonDoc, policy: qdx.core.ExecutionPolicy) -> Result<qdx.mongo_wire.BsonDoc, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+fn policy_call(mut inner: DriverInner, db: str, body: qdx.mongo_wire.BsonDoc, policy: qdx.core.ExecutionPolicy) -> Result<qdx.mongo_wire.BsonDoc, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
     let d = Deadline.after(std.sys.Clock.now(), policy.timeout_ms)
     let secret = secret_of(inner)
     let c = acquire_session(mut inner)?
@@ -1358,7 +1492,7 @@ fn database_of_driver(d: MongoDriver, r#namespace: str) -> Result<str, qdx.core.
 
 /// How many documents `collection` holds, by a `count` under the metadata timeout; `.None`
 /// when the server would not say.
-fn metadata_count(mut inner: DriverInner, db: str, collection: str) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+fn metadata_count(mut inner: DriverInner, db: str, collection: str) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
     match move metadata_call(mut inner, db, count_command(collection.clone(), qdx.mongo_wire.BsonDoc.new(), METADATA_TIMEOUT_MS)) {
         .Ok(reply) => bson_u64(reply, "n"),
         .Err(_) => .None,
@@ -1367,10 +1501,10 @@ fn metadata_count(mut inner: DriverInner, db: str, collection: str) -> Option<u6
 
 /// `qdx.core.DatabaseDriver` over a live `MongoDriver`.
 ///
-/// A root provides it with the host services its connections need and the SHA-256 SCRAM
-/// authenticates with, as in
-/// `provide { std.sys.Host, qdx.crypto.Openssl, DatabaseDriver.Mongo(driver) }`.
-pub layer qdx.core.DatabaseDriver.Mongo(driver: MongoDriver): qdx.core.DatabaseDriver needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+/// A root provides it with the host services its connections need, the SHA-256 SCRAM
+/// authenticates with, and the TLS transport a connection is made through, as in
+/// `provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, DatabaseDriver.Mongo(driver) }`.
+pub layer qdx.core.DatabaseDriver.Mongo(driver: MongoDriver): qdx.core.DatabaseDriver needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
     fn kind() -> qdx.core.DriverKind {
         .Mongo
     }
@@ -1491,7 +1625,7 @@ pub layer qdx.core.DatabaseDriver.Mongo(driver: MongoDriver): qdx.core.DatabaseD
 
 /// Runs a validated `plan` on a pooled connection under the `policy`'s timeout: the one
 /// budget bounds the server-side `maxTimeMS` of every command and every client-side wait.
-fn run_planned(mut inner: DriverInner, db: str, plan: WireCommand, policy: qdx.core.ExecutionPolicy) -> Result<qdx.core.QueryResult, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+fn run_planned(mut inner: DriverInner, db: str, plan: WireCommand, policy: qdx.core.ExecutionPolicy) -> Result<qdx.core.QueryResult, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
     let secret = secret_of(inner)
     let started = std.sys.Clock.now()
     let d = Deadline.after(started, policy.timeout_ms)

@@ -74,7 +74,7 @@ pub fn command_collection(body: qdx.mongo_wire.BsonDoc) -> str {
 
 /// Runs a driver-built command whose reply opens a cursor, and reads the documents of that
 /// cursor as BSON, at most `limit` of them, under the byte budget.
-pub fn collect_cursor(mut c: MongoConnection, db: str, body: qdx.mongo_wire.BsonDoc, limit: u64, d: Deadline, secret: str) -> Vec<qdx.mongo_wire.BsonDoc> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CallFailure } {
+pub fn collect_cursor(mut c: MongoConnection, db: str, body: qdx.mongo_wire.BsonDoc, limit: u64, d: Deadline, secret: str) -> Vec<qdx.mongo_wire.BsonDoc> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { CallFailure } {
     let collection = command_collection(body)
     let reply = match try run_command(mut c, db, body, d) {
         .Err(e) => fail call_failure(e, secret),
@@ -314,7 +314,7 @@ fn saturating_add(a: u64, b: u64) -> u64 {
 /// The structure of `collection` in the database `namespace` names (the connection's own when
 /// blank): how many documents it holds, the fields a sample of them shares, `_id` as the
 /// primary key, and its indexes.
-pub fn describe_object_inner(mut inner: DriverInner, r#namespace: str, collection: str) -> qdx.core.ObjectSchema needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } fails { qdx.core.QdxError }{
+pub fn describe_object_inner(mut inner: DriverInner, r#namespace: str, collection: str) -> qdx.core.ObjectSchema needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError }{
     let db = database_of(inner, r#namespace)?
     let estimated = metadata_count(mut inner, db, collection)
     let sampled = collect_metadata(mut inner, db.clone(), sample_command(collection, SAMPLE_LIMIT, METADATA_TIMEOUT_MS)?, SAMPLE_LIMIT)?
@@ -349,7 +349,7 @@ pub fn describe_object_inner(mut inner: DriverInner, r#namespace: str, collectio
 /// How big the server says `collection` is, from its storage statistics; when it says nothing
 /// about storage (a view, or a server that will not tell), how many documents it holds is all
 /// there is.
-pub fn object_stats_inner(mut inner: DriverInner, r#namespace: str, collection: str) -> qdx.core.ObjectStats needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } fails { qdx.core.QdxError }{
+pub fn object_stats_inner(mut inner: DriverInner, r#namespace: str, collection: str) -> qdx.core.ObjectStats needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError }{
     let db = database_of(inner, r#namespace)?
     let stats = collect_metadata(mut inner, db.clone(), coll_stats_command(collection, METADATA_TIMEOUT_MS)?, 1)?
     if stats.get_view(0) is .Some(doc) {
@@ -454,7 +454,7 @@ pub fn lookup_suggestions(docs: [qdx.mongo_wire.BsonDoc], ns: str, from_coll: st
 
 /// The `$lookup` joins the database `namespace` names (the connection's own when blank)
 /// makes possible from `object`, or from its first collections when none is named.
-pub fn suggest_joins_inner(mut inner: DriverInner, r#namespace: Option<str>, object: Option<str>) -> Vec<qdx.core.JoinSuggestion> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } fails { qdx.core.QdxError }{
+pub fn suggest_joins_inner(mut inner: DriverInner, r#namespace: Option<str>, object: Option<str>) -> Vec<qdx.core.JoinSuggestion> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError }{
     let db = database_of(inner, r#namespace ?? "")?
     let listed = collect_metadata(mut inner, db, list_collections_command(METADATA_TIMEOUT_MS), MAX_COLLECTIONS)?
     let collections = collection_names(listed)?

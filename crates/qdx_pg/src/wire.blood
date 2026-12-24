@@ -6,8 +6,9 @@
 /// a test scripts a server through. Every read and write of a socket is bounded by a
 /// deadline, a message is never longer than `MAX_MESSAGE_BYTES`, and nothing here decides
 /// what a caller may run (that is `query.blood`) or shows a caller a cell (that is
-/// `decode.blood`). No TLS handshake is made here: the server is asked whether it takes TLS
-/// so a profile's policy can be applied, and a session that would need it fails closed.
+/// `decode.blood`). The server is asked whether it takes TLS, and once it does the session is
+/// upgraded through `qdx.tls` over the same socket: every byte after that goes through the
+/// record layer, and the session is released with the connection.
 namespace qdx.pg
 
 /// Longest backend message read, header included. A row the server sends in one message
@@ -38,6 +39,9 @@ pub enum WireError {
     Truncated { what: str }
     /// The server answered the `SSLRequest` with an error.
     TlsRefused(str)
+    /// The TLS session could not be made, or broke once it was made: the handshake was
+    /// refused, the server did not verify, or a record was bad. The connection is unusable.
+    Tls(str)
     /// The wall-clock deadline passed while the session waited on the server.
     TimedOut
     /// A session that was closed was asked for more.
@@ -634,11 +638,15 @@ pub fn wait_ready(fd: std.os.Fd, write: bool, d: Deadline) -> bool needs { std.s
 /// received and not yet parsed, and what the server said about itself.
 ///
 /// A session over a socket is `linear` in spirit: call `close` on it once, or `discard` when
-/// it timed out. A scripted session reads its server's answer from a script and writes into
-/// a buffer its test reads.
+/// it timed out. Either releases the TLS session the socket may carry, so no OpenSSL session
+/// outlives the connection. A scripted session reads its server's answer from a script and
+/// writes into a buffer its test reads.
 pub struct PgSession {
     /// The socket of a session over TCP, in non-blocking mode.
     priv fd: Option<std.os.Fd> = .None
+    /// The TLS session over that socket once the server took the upgrade, which every read
+    /// and write then goes through; `.None` on a plain or a scripted session.
+    priv tls_conn: Option<qdx.tls.TlsConn> = .None
     /// What the "server" of a scripted session sends, read up to `read`.
     priv inbound: Vec<u8> = []
     priv read: u64 = 0
@@ -660,6 +668,7 @@ pub struct PgSession {
     pub in_transaction: bool = false
     pub failed_transaction: bool = false
     pub closed: bool = false
+    /// True once the session was upgraded to TLS: everything after the `SSLRequest` is encrypted.
     pub tls: bool = false
 }
 
@@ -710,10 +719,116 @@ priv fn PgSession.buffered(s: PgSession) -> u64 {
     s.rx.len() - s.rx_pos
 }
 
-/// Writes every byte of `data`, waiting on the socket as long as the deadline allows.
-fn session_write(mut s: PgSession, data: [u8], d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+/// Longest a TLS call waits when the session has no deadline at all: the `Terminate` of a
+/// session being closed must not hang on a peer that stopped reading.
+const TLS_NO_DEADLINE_WAIT_MS: u64 = 2_000
+
+/// The milliseconds a TLS call may wait before `d`. The record layer has to be given a finite
+/// wait, so a deadline at the end of time becomes `TLS_NO_DEADLINE_WAIT_MS`.
+fn tls_wait_ms(d: Deadline, now_ns: u64) -> u64 {
+    if d == NO_DEADLINE {
+        return TLS_NO_DEADLINE_WAIT_MS
+    }
+    Deadline.remaining_ms(d, now_ns)
+}
+
+/// What a TLS refusal says, by its cause alone: `qdx.tls.Error` carries no key, certificate
+/// or peer material, and neither does this.
+pub fn tls_failure_text(e: qdx.tls.Error) -> str {
+    match e {
+        .InvalidArg => "the server name cannot be used for TLS",
+        .Config => "the TLS trust configuration was refused",
+        .TrustStore => "the system CA store could not be loaded",
+        .VerifyFailed => "the server's certificate chain or host name did not verify",
+        .HandshakeFailed => "the TLS handshake was refused or broke down",
+        .Io => "the TLS connection broke",
+        .Timeout => "the TLS session ran out of time",
+        .Closed => "the TLS session is closed",
+    }
+}
+
+/// A failure of the record layer, as the session reports it. A wait that ran out is the
+/// session's own timeout, which cancels and evicts like any other; anything else leaves the
+/// session unusable.
+fn tls_wire_error(e: qdx.tls.Error) -> WireError {
+    if e == .Timeout {
+        return .TimedOut
+    }
+    .Tls(tls_failure_text(e))
+}
+
+/// Ends a TLS session a connection is letting go of: `close_notify` goes out without waiting
+/// for the peer's, then the OpenSSL session and its context are released, the one release a
+/// session has. The socket stays the caller's to close.
+pub fn release_tls(move held: Option<qdx.tls.TlsConn>) needs { qdx.tls.OpensslTls } {
+    match move held {
+        .None => (),
+        .Some(conn) => {
+            qdx.tls.tls_shutdown(mut conn)
+            qdx.tls.tls_close(move conn)
+        },
+    }
+}
+
+/// Puts `conn`, the TLS session taken out of `s` for one call, back where it was. A `TlsConn`
+/// is `linear`: it leaves a connection only by `take` and returns only through this swap, and
+/// whatever the swap turns out is released on the spot. The slot is empty by then, so that is
+/// nothing; a session parked there by mistake would be let go of rather than leaked.
+fn park_tls(mut s: PgSession, move conn: qdx.tls.TlsConn) needs { qdx.tls.OpensslTls } {
+    release_tls(move std.mem.replace(mut s.tls_conn, .Some(conn)))
+}
+
+/// Writes every byte of `data` through the TLS session of `s`, waiting as long as `d` allows.
+///
+/// The session is `linear`, so each call moves it out of the connection whole and parks it
+/// back before anything can fail.
+fn tls_send(mut s: PgSession, data: [u8], d: Deadline) needs { std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    let held = std.mem.take(mut s.tls_conn)
+    match move held {
+        .None => (),
+        .Some(conn) => {
+            let sent = try qdx.tls.tls_write_all(mut conn, data, tls_wait_ms(d, std.sys.Clock.now()))
+            park_tls(mut s, move conn)
+            match move sent {
+                .Ok(_) => (),
+                .Err(e) => fail tls_wire_error(e),
+            }
+        },
+    }
+}
+
+/// Reads more of what the server sent through the TLS session of `s` into the buffer, waiting
+/// for data as long as `d` allows. Returns `false` once the peer sent `close_notify`. One read
+/// asks the record layer for 16 KiB at most, so a longer message arrives in several reads,
+/// each bounded by the same deadline.
+fn tls_fill(mut s: PgSession, d: Deadline) -> bool needs { std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    let held = std.mem.take(mut s.tls_conn)
+    match move held {
+        .None => false,
+        .Some(conn) => {
+            let chunk: [u8; 16384] = [0; 16384]
+            let got = try qdx.tls.tls_read(mut conn, mut chunk, tls_wait_ms(d, std.sys.Clock.now()))
+            park_tls(mut s, move conn)
+            match move got {
+                .Ok(count) => {
+                    s.rx.push_bytes(chunk[0..count])
+                    count > 0
+                },
+                .Err(e) => fail tls_wire_error(e),
+            }
+        },
+    }
+}
+
+/// Writes every byte of `data`, waiting on the socket as long as the deadline allows. A TLS
+/// session writes through the record layer, which waits on the socket itself.
+fn session_write(mut s: PgSession, data: [u8], d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
     if s.fd is .None {
         s.outbound.append_move(data.to_vec())
+        return
+    }
+    if s.tls_conn is .Some(_) {
+        tls_send(mut s, data, d)?
         return
     }
     if s.fd is .Some(fd) {
@@ -737,8 +852,8 @@ fn session_write(mut s: PgSession, data: [u8], d: Deadline) needs { std.sys.Net,
 }
 
 /// Reads more of what the server sent into the buffer. Returns `false` at the end of the
-/// stream.
-fn session_fill(mut s: PgSession, d: Deadline) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+/// stream. A TLS session reads through the record layer, which waits on the socket itself.
+fn session_fill(mut s: PgSession, d: Deadline) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
     if s.fd is .None {
         let left = s.inbound.len() - s.read
         if left == 0 {
@@ -752,6 +867,9 @@ fn session_fill(mut s: PgSession, d: Deadline) -> bool needs { std.sys.Net, std.
         s.rx.push_bytes(s.inbound.view_of()[s.read..s.read + take])
         s.read += take
         return true
+    }
+    if s.tls_conn is .Some(_) {
+        return tls_fill(mut s, d)?
     }
     if s.fd is .Some(fd) {
         loop {
@@ -801,7 +919,7 @@ fn remember(mut s: PgSession, msg: PgBackendMsg) {
 
 /// The next message of the server, read until it is whole. A message is never longer than
 /// `MAX_MESSAGE_BYTES`, and a read never waits on the socket past `d`.
-pub fn PgSession.next_message(mut s: PgSession, d: Deadline) -> PgBackendMsg needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+pub fn PgSession.next_message(mut s: PgSession, d: Deadline) -> PgBackendMsg needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
     if s.closed {
         fail .Closed
     }
@@ -839,7 +957,7 @@ pub fn PgSession.next_message(mut s: PgSession, d: Deadline) -> PgBackendMsg nee
 /// returned except notices (kept in `PgSession.notices`) and what only says something about
 /// the session. A server error is raised once the answer is drained, so the session is left
 /// ready for what comes next.
-fn drain_until_ready(mut s: PgSession, d: Deadline) -> Vec<PgBackendMsg> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+fn drain_until_ready(mut s: PgSession, d: Deadline) -> Vec<PgBackendMsg> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
     let out: Vec<PgBackendMsg> = []
     let failure: Option<PgDbError> = .None
     loop {
@@ -860,7 +978,7 @@ fn drain_until_ready(mut s: PgSession, d: Deadline) -> Vec<PgBackendMsg> needs {
 
 /// Runs `sql` through the simple query protocol and reads the whole answer: what the driver's
 /// own control SQL goes through, which answers with a handful of messages.
-pub fn PgSession.simple_query(mut s: PgSession, sql: str, d: Deadline) -> Vec<PgBackendMsg> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+pub fn PgSession.simple_query(mut s: PgSession, sql: str, d: Deadline) -> Vec<PgBackendMsg> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
     let query = encode_query(sql)
     session_write(mut s, query.view_of(), d)?
     return drain_until_ready(mut s, d)?
@@ -876,7 +994,7 @@ pub struct PgStatementInfo {
 
 /// Prepares `sql` as the unnamed statement and asks the server to describe it, so its
 /// columns and their types are known before anything is bound to it.
-pub fn PgSession.prepare(mut s: PgSession, sql: str, d: Deadline) -> PgStatementInfo needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+pub fn PgSession.prepare(mut s: PgSession, sql: str, d: Deadline) -> PgStatementInfo needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
     let ask = encode_prepare(sql)
     session_write(mut s, ask.view_of(), d)?
     let info = PgStatementInfo {}
@@ -894,7 +1012,7 @@ pub fn PgSession.prepare(mut s: PgSession, sql: str, d: Deadline) -> PgStatement
 /// Binds `params` to the unnamed prepared statement, asks for its rows in `result_formats`,
 /// executes it, and reads up to `BindComplete`. The rows and the completion are then read one
 /// at a time with `PgSession.next_event`, so a row is decoded and measured as it arrives.
-pub fn PgSession.start_execute(mut s: PgSession, params: Vec<PgParam>, result_formats: Vec<u16>, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+pub fn PgSession.start_execute(mut s: PgSession, params: Vec<PgParam>, result_formats: Vec<u16>, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
     let ask = encode_execute(params, result_formats)
     session_write(mut s, ask.view_of(), d)?
     loop {
@@ -921,7 +1039,7 @@ pub enum PgQueryEvent {
 
 /// The next row or the completion of the statement that is running, and `.None` once the
 /// server is ready for what comes next. A server error is raised after the answer is drained.
-pub fn PgSession.next_event(mut s: PgSession, d: Deadline) -> Option<PgQueryEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+pub fn PgSession.next_event(mut s: PgSession, d: Deadline) -> Option<PgQueryEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
     loop {
         let msg = PgSession.next_message(mut s, d)?
         match move msg {
@@ -955,7 +1073,7 @@ pub enum TlsAnswer {
 
 /// Asks the server whether it takes TLS, before anything else is sent. An error it answers
 /// with is a TLS refusal: no credential has crossed the connection yet.
-pub fn PgSession.request_tls(mut s: PgSession, d: Deadline) -> TlsAnswer needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+pub fn PgSession.request_tls(mut s: PgSession, d: Deadline) -> TlsAnswer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
     let request = encode_ssl_request()
     session_write(mut s, request.view_of(), d)?
     PgSession.compact(mut s)
@@ -982,13 +1100,41 @@ pub fn PgSession.request_tls(mut s: PgSession, d: Deadline) -> TlsAnswer needs {
     }
 }
 
+/// Upgrades the session to TLS with `cfg`, on a server that answered the `SSLRequest` with `S`.
+///
+/// The handshake runs over the session's own socket and has until `d` to finish; the peer is
+/// checked exactly as `cfg` asks, and one that does not check out is refused rather than
+/// continued with. The socket stays in non-blocking mode and stays the session's: from here on
+/// every read and write goes through the record layer. A handshake that fails leaves no
+/// session behind, and nothing of a login has been sent to be exposed by it.
+pub fn PgSession.start_tls(mut s: PgSession, cfg: qdx.tls.TlsClientConfig, d: Deadline) needs { std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    if s.fd is .None {
+        fail .Protocol("a scripted session cannot take TLS")
+    }
+    if s.tls_conn is .Some(_) {
+        fail .Protocol("the session already runs TLS")
+    }
+    let raw = if s.fd is .Some(fd) { fd.borrow().raw_fd() } else { -1 }
+    let handshake = try qdx.tls.tls_connect_fd(raw, cfg, tls_wait_ms(d, std.sys.Clock.now()))
+    match move handshake {
+        .Ok(conn) => {
+            park_tls(mut s, move conn)
+            s.tls = true
+        },
+        .Err(.Timeout) => fail .Tls("the server did not finish the TLS handshake in time"),
+        .Err(e) => fail .Tls(tls_failure_text(e)),
+    }
+}
+
 /// Closes the session and lets it go: `Terminate` first when it can still speak. This is
 /// what consumes a session a caller is done with; one that timed out gets `discard` instead.
-pub fn PgSession.close(move s: PgSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// A TLS session is ended before its socket: `close_notify`, then the release.
+pub fn PgSession.close(move s: PgSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
     if !s.closed {
         let terminate = encode_terminate()
         let _ = try session_write(mut s, terminate.view_of(), NO_DEADLINE)
     }
+    release_tls(move s.tls_conn)
     match move s.fd {
         .Some(fd) => std.sys.Net.close_quiet(move fd),
         .None => ()
@@ -996,8 +1142,10 @@ pub fn PgSession.close(move s: PgSession) needs { std.sys.Net, std.sys.Poll, std
 }
 
 /// Drops the connection without a word, which is what a session that timed out gets: nothing
-/// of what it was in the middle of is waited for, and it is never handed to anyone again.
-pub fn PgSession.discard(move s: PgSession) needs { std.sys.Net } {
+/// of what it was in the middle of is waited for, and it is never handed to anyone again. The
+/// TLS session it ran, if any, is released all the same, so none is leaked with it.
+pub fn PgSession.discard(move s: PgSession) needs { std.sys.Net, qdx.tls.OpensslTls } {
+    release_tls(move s.tls_conn)
     match move s.fd {
         .Some(fd) => std.sys.Net.close_quiet(move fd),
         .None => ()
@@ -1005,10 +1153,10 @@ pub fn PgSession.discard(move s: PgSession) needs { std.sys.Net } {
 }
 
 /// Opens a connection of its own and asks the server to stop what the backend `pid`, with its
-/// `secret_key`, is running. The request goes the way the session went: over a plain socket,
-/// since this build makes no TLS session, and a TLS session reports `false` here. Best effort
-/// all the same: whatever cannot be sent reports `false`, and the server still stops the
-/// statement at its `statement_timeout` either way. The server answers by closing.
+/// `secret_key`, is running. The request goes over a plain socket, so a session on TLS reports
+/// `false` here rather than have its cancel key sent in plaintext: the server still stops the
+/// statement at its `statement_timeout`, which every statement carries. Best effort all the
+/// same: whatever cannot be sent reports `false`. The server answers by closing.
 pub fn send_cancel_request(target: PgTarget, pid: u32, secret_key: u32, tls: bool, d: Deadline) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { WireError } {
     if tls {
         return false
@@ -1039,7 +1187,7 @@ pub struct PgLogin {
 /// Three authentications are spoken: none, a cleartext password, and SCRAM-SHA-256, which is
 /// what a current server asks for by default. Anything else (`MD5`, GSS, SSPI) is refused by
 /// its code: this driver holds no MD5, and never answers a method it does not know.
-pub fn PgSession.startup(mut s: PgSession, login: PgLogin, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl } fails { WireError } {
+pub fn PgSession.startup(mut s: PgSession, login: PgLogin, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { WireError } {
     let params: Vec<StartupParam> = [
         StartupParam { name: "user", value: login.user.clone() },
         StartupParam { name: "database", value: login.database.clone() },
@@ -1078,7 +1226,7 @@ pub fn PgSession.startup(mut s: PgSession, login: PgLogin, d: Deadline) needs { 
 /// `mechanisms`. The channel is not bound and no authorization identity is named, as libpq
 /// does without `SCRAM-SHA-256-PLUS`; the password is taken as its UTF-8 bytes, not
 /// SASLprep'd, so an ASCII one is exact and any other is sent as it is.
-fn scram_authenticate(mut s: PgSession, user: str, password: str, login_nonce: Option<str>, mechanisms: Vec<str>, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl } fails { WireError } {
+fn scram_authenticate(mut s: PgSession, user: str, password: str, login_nonce: Option<str>, mechanisms: Vec<str>, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { WireError } {
     if !mechanisms.contains("SCRAM-SHA-256") {
         fail .Auth("the server offers no SCRAM-SHA-256")
     }
