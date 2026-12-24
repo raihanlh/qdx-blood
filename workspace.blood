@@ -4,6 +4,7 @@ Workspace {
         "deps/keychain",
         "deps/mongo_wire",
         "deps/sql_parser",
+        "deps/tls",
         "crates/qdx_core",
         "crates/qdx_mongo",
         "crates/qdx_pg",

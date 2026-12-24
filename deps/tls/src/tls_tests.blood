@@ -1,0 +1,391 @@
+/// Tests for `tls.blood`. Every handshake is a real one: a `socketpair` from the shim joins
+/// a client on the test thread to a server on a forked task, and `qdx.crypto` mints the
+/// certificate the server presents. The providers are wired the way a program root does.
+namespace qdx.tls
+
+/// How long every handshake and exchange may take. They finish in milliseconds, so running
+/// out of this is a stall, never a slow machine.
+priv const WAIT_MS: u64 = 10_000
+
+/// A connected pair of sockets, as `[client, server]`.
+priv fn socketpair() -> [i32; 2] needs { OpensslTls } fails { Error } {
+    let fds: [i32; 2] = [-1; 2]
+    if OpensslTls.socketpair(mut fds) != C_OK {
+        fail .Io
+    }
+    fds
+}
+
+priv fn close_pair(fds: [i32; 2]) needs { std.os.Libc } {
+    let client = std.os.from_raw(fds[0])
+    let server = std.os.from_raw(fds[1])
+    std.os.close_quiet(move client)
+    std.os.close_quiet(move server)
+}
+
+priv fn server_config(pair: qdx.crypto.CertKeyPair) -> TlsServerConfig {
+    TlsServerConfig { cert_pem: pair.cert_pem.clone(), key_pem: pair.key_pem.clone() }
+}
+
+priv fn client_config(server_name: str, verify_peer: bool, verify_hostname: bool, ca_pem: Option<str>) -> TlsClientConfig {
+    TlsClientConfig { server_name: server_name.clone(), verify_peer, verify_hostname, ca_pem: ca_pem.clone() }
+}
+
+/// One round of the echo server: a message went back, the peer closed, or something failed.
+priv enum Round { Echoed, Eof, Failed }
+
+/// Reads one message from `conn` and writes it back unchanged.
+priv fn echo_round(mut conn: TlsConn) -> Round needs { OpensslTls } {
+    let buf: [u8; 512] = [0; 512]
+    let got = try tls_read(mut conn, mut buf, WAIT_MS)
+    if got is .Err(_) {
+        return .Failed
+    }
+    if got is .Ok(n) {
+        if n == 0 {
+            return .Eof
+        }
+        let sent = try tls_write_all(mut conn, buf[0..n], WAIT_MS)
+        if sent is .Err(_) {
+            return .Failed
+        }
+        return .Echoed
+    }
+    .Failed
+}
+
+/// Accepts on `fd`, echoes at most `echoes` messages back, then closes the session cleanly.
+/// Returns `false` when any step of that fails, the handshake included.
+priv fn serve(fd: i32, cfg: TlsServerConfig, echoes: u64) -> bool needs { OpensslTls } {
+    let accepted = try tls_accept_fd(fd, cfg, WAIT_MS)
+    let .Ok(conn) = accepted else { return false }
+    defer tls_close(move conn)
+    for _ in 0..echoes {
+        let round = echo_round(mut conn)
+        if round is .Echoed {
+            continue
+        }
+        if round is .Eof {
+            tls_shutdown(mut conn)
+            return true
+        }
+        return false
+    }
+    tls_shutdown(mut conn)
+    true
+}
+
+/// True when `tls_connect_fd` refuses `cfg` for `want` and no other reason. A session it
+/// establishes after all is closed before `false` is returned.
+priv fn connect_refused(fd: i32, cfg: TlsClientConfig, timeout_ms: u64, want: Error) -> bool needs { OpensslTls } {
+    let outcome = try tls_connect_fd(fd, cfg, timeout_ms)
+    match move outcome {
+        .Err(e) => e == want,
+        .Ok(conn) => {
+            tls_close(move conn)
+            false
+        }
+    }
+}
+
+/// The same for `tls_accept_fd` on `cfg`.
+priv fn accept_refused(fd: i32, cfg: TlsServerConfig, want: Error) -> bool needs { OpensslTls } {
+    let outcome = try tls_accept_fd(fd, cfg, WAIT_MS)
+    match move outcome {
+        .Err(e) => e == want,
+        .Ok(conn) => {
+            tls_close(move conn)
+            false
+        }
+    }
+}
+
+/// Reads exactly `out.len()` bytes into `out`. A clean EOF before that fails `Closed`.
+priv fn read_exact(mut conn: TlsConn, mut out: [u8], timeout_ms: u64) needs { OpensslTls } fails { Error } {
+    let filled: u64 = 0
+    while filled < out.len() {
+        let n = tls_read(mut conn, mut out[filled..], timeout_ms)?
+        if n == 0 {
+            fail .Closed
+        }
+        filled = filled + n
+    }
+}
+
+/// Writes `message` and reads it back unchanged.
+priv fn round_trip(mut client: TlsConn, message: [u8]) needs { OpensslTls } fails { Error } {
+    tls_write_all(mut client, message, WAIT_MS)?
+    let echoed = std.Vec.zeroed_u8(message.len())
+    read_exact(mut client, mut echoed.view_of_mut(), WAIT_MS)?
+    assert std.bytes.eq(echoed, message)
+}
+
+/// Opens a session on `fd`, round-trips `message`, then ends the session cleanly.
+///
+/// Each test over a socket keeps its whole client side in one such function, so that a
+/// `fork`ed server is always joined: the test body holds nothing that can fail between the
+/// `fork` and the `join_ok`.
+priv fn exchange(fd: i32, cfg: TlsClientConfig, message: [u8]) needs { OpensslTls } fails { Error } {
+    let client = tls_connect_fd(fd, cfg, WAIT_MS)?
+    defer tls_close(move client)
+    round_trip(mut client, message)?
+    tls_shutdown(mut client)
+}
+
+test "verify_peer = false succeeds without a trust anchor and round-trips data" {
+    provide { OpensslTls, qdx.crypto.Openssl, std.tasks.PoolTasks, std.os.Libc } {
+        let pair = qdx.crypto.generate_self_signed_cert_pem(["localhost", "127.0.0.1"])?
+        let fds = socketpair()?
+        let client_fd = fds[0]
+        let server_fd = fds[1]
+        let server = server_config(pair)
+        scope {
+            defer close_pair(fds)
+            let peer = fork { serve(server_fd, server, 64) }
+            let client_ok = try exchange(client_fd, client_config("localhost", false, false, .None), b"qdx over tls, peer not verified")
+            assert std.tasks.Task.join_ok(move peer)
+            assert client_ok is .Ok(_)
+        }
+    }
+}
+
+test "verify_peer = true with a matching ca_pem and server_name succeeds and round-trips data" {
+    provide { OpensslTls, qdx.crypto.Openssl, std.tasks.PoolTasks, std.os.Libc } {
+        let pair = qdx.crypto.generate_self_signed_cert_pem(["localhost", "127.0.0.1"])?
+        let fds = socketpair()?
+        let client_fd = fds[0]
+        let server_fd = fds[1]
+        let server = server_config(pair)
+        scope {
+            defer close_pair(fds)
+            let peer = fork { serve(server_fd, server, 64) }
+            let client_ok = try exchange(client_fd, client_config("localhost", true, true, .Some(pair.cert_pem.clone())), b"qdx over tls, peer verified")
+            assert std.tasks.Task.join_ok(move peer)
+            assert client_ok is .Ok(_)
+        }
+    }
+}
+
+test "verify_peer = true with an IP server_name matches the certificate's IP address" {
+    provide { OpensslTls, qdx.crypto.Openssl, std.tasks.PoolTasks, std.os.Libc } {
+        let pair = qdx.crypto.generate_self_signed_cert_pem(["localhost", "127.0.0.1"])?
+        let fds = socketpair()?
+        let client_fd = fds[0]
+        let server_fd = fds[1]
+        let server = server_config(pair)
+        scope {
+            defer close_pair(fds)
+            let peer = fork { serve(server_fd, server, 64) }
+            let client_ok = try exchange(client_fd, client_config("127.0.0.1", true, true, .Some(pair.cert_pem.clone())), b"qdx over tls to an IP literal")
+            assert std.tasks.Task.join_ok(move peer)
+            assert client_ok is .Ok(_)
+        }
+    }
+}
+
+test "verify_peer = true fails closed on a certificate for another name" {
+    provide { OpensslTls, qdx.crypto.Openssl, std.tasks.PoolTasks, std.os.Libc } {
+        let pair = qdx.crypto.generate_self_signed_cert_pem(["localhost", "127.0.0.1"])?
+        let fds = socketpair()?
+        let client_fd = fds[0]
+        let server_fd = fds[1]
+        let server = server_config(pair)
+        scope {
+            defer close_pair(fds)
+            let peer = fork { serve(server_fd, server, 64) }
+            // The certificate is trusted, and it is not for the name asked.
+            assert connect_refused(client_fd, client_config("wrong.example", true, true, .Some(pair.cert_pem.clone())), WAIT_MS, .VerifyFailed)
+            // The server side never gets a session out of it either.
+            assert !std.tasks.Task.join_ok(move peer)
+        }
+    }
+}
+
+test "verify_peer = true without ca_pem fails closed on a self-signed certificate" {
+    provide { OpensslTls, qdx.crypto.Openssl, std.tasks.PoolTasks, std.os.Libc } {
+        let pair = qdx.crypto.generate_self_signed_cert_pem(["localhost", "127.0.0.1"])?
+        let fds = socketpair()?
+        let client_fd = fds[0]
+        let server_fd = fds[1]
+        let server = server_config(pair)
+        scope {
+            defer close_pair(fds)
+            let peer = fork { serve(server_fd, server, 64) }
+            // The name is right; the system roots do not know the certificate.
+            assert connect_refused(client_fd, client_config("localhost", true, true, .None), WAIT_MS, .VerifyFailed)
+            assert !std.tasks.Task.join_ok(move peer)
+        }
+    }
+}
+
+test "verify_peer = true fails closed on a certificate nobody vouched for" {
+    provide { OpensslTls, qdx.crypto.Openssl, std.tasks.PoolTasks, std.os.Libc } {
+        let pair = qdx.crypto.generate_self_signed_cert_pem(["localhost", "127.0.0.1"])?
+        let stranger = qdx.crypto.generate_self_signed_cert_pem(["localhost", "127.0.0.1"])?
+        let fds = socketpair()?
+        let client_fd = fds[0]
+        let server_fd = fds[1]
+        let server = server_config(pair)
+        scope {
+            defer close_pair(fds)
+            let peer = fork { serve(server_fd, server, 64) }
+            // Trusted is a self-signed certificate the server does not present.
+            assert connect_refused(client_fd, client_config("localhost", true, true, .Some(stranger.cert_pem.clone())), WAIT_MS, .VerifyFailed)
+            assert !std.tasks.Task.join_ok(move peer)
+        }
+    }
+}
+
+test "verify_peer = true with verify_hostname = false accepts a trusted certificate for another name" {
+    provide { OpensslTls, qdx.crypto.Openssl, std.tasks.PoolTasks, std.os.Libc } {
+        let pair = qdx.crypto.generate_self_signed_cert_pem(["localhost", "127.0.0.1"])?
+        let fds = socketpair()?
+        let client_fd = fds[0]
+        let server_fd = fds[1]
+        let server = server_config(pair)
+        scope {
+            defer close_pair(fds)
+            let peer = fork { serve(server_fd, server, 64) }
+            // The chain is checked, the name is not: the verify-ca mode.
+            let client_ok = try exchange(client_fd, client_config("wrong.example", true, false, .Some(pair.cert_pem.clone())), b"qdx over tls, chain verified only")
+            assert std.tasks.Task.join_ok(move peer)
+            assert client_ok is .Ok(_)
+        }
+    }
+}
+
+/// Reads twice on a session nobody writes to, then proves it is still usable.
+priv fn idle_reads(fd: i32, cfg: TlsClientConfig) needs { OpensslTls } fails { Error } {
+    let client = tls_connect_fd(fd, cfg, WAIT_MS)?
+    defer tls_close(move client)
+    let buf: [u8; 16] = [0; 16]
+    // Nobody is writing, so a single attempt has nothing to return.
+    let at_once = try tls_read(mut client, mut buf, 0)
+    assert at_once is .Err(.Timeout)
+    let patient = try tls_read(mut client, mut buf, 50)
+    assert patient is .Err(.Timeout)
+    // A timeout is not an EOF: the same session still carries data.
+    round_trip(mut client, b"still open after the timeouts")?
+    tls_shutdown(mut client)
+}
+
+test "an idle read times out without ending the session" {
+    provide { OpensslTls, qdx.crypto.Openssl, std.tasks.PoolTasks, std.os.Libc } {
+        let pair = qdx.crypto.generate_self_signed_cert_pem(["localhost", "127.0.0.1"])?
+        let fds = socketpair()?
+        let client_fd = fds[0]
+        let server_fd = fds[1]
+        let server = server_config(pair)
+        scope {
+            defer close_pair(fds)
+            let peer = fork { serve(server_fd, server, 64) }
+            let client_ok = try idle_reads(client_fd, client_config("localhost", false, false, .None))
+            assert std.tasks.Task.join_ok(move peer)
+            assert client_ok is .Ok(_)
+        }
+    }
+}
+
+/// Runs the empty and post-shutdown cases on one session.
+priv fn shutdown_cases(fd: i32, cfg: TlsClientConfig) needs { OpensslTls } fails { Error } {
+    let client = tls_connect_fd(fd, cfg, WAIT_MS)?
+    defer tls_close(move client)
+    // Nothing to write is nothing done, and an empty buffer cannot be told from EOF.
+    assert tls_write(mut client, b"", WAIT_MS)? == 0
+    let none = std.Vec.zeroed_u8(0)
+    let no_buffer = try tls_read(mut client, mut none.view_of_mut(), WAIT_MS)
+    assert no_buffer is .Err(.InvalidArg)
+    tls_shutdown(mut client)
+    let wrote = try tls_write(mut client, b"after the end", WAIT_MS)
+    assert wrote is .Err(.Closed)
+    let buf: [u8; 16] = [0; 16]
+    let got = try tls_read(mut client, mut buf, WAIT_MS)
+    assert got is .Err(.Closed)
+}
+
+test "after tls_shutdown the session refuses reads and writes" {
+    provide { OpensslTls, qdx.crypto.Openssl, std.tasks.PoolTasks, std.os.Libc } {
+        let pair = qdx.crypto.generate_self_signed_cert_pem(["localhost", "127.0.0.1"])?
+        let fds = socketpair()?
+        let client_fd = fds[0]
+        let server_fd = fds[1]
+        let server = server_config(pair)
+        scope {
+            defer close_pair(fds)
+            let peer = fork { serve(server_fd, server, 64) }
+            let client_ok = try shutdown_cases(client_fd, client_config("localhost", false, false, .None))
+            // The server saw the close_notify and ended cleanly.
+            assert std.tasks.Task.join_ok(move peer)
+            assert client_ok is .Ok(_)
+        }
+    }
+}
+
+/// Reads a session the server closes right after the handshake.
+priv fn read_to_eof(fd: i32, cfg: TlsClientConfig) needs { OpensslTls } fails { Error } {
+    let client = tls_connect_fd(fd, cfg, WAIT_MS)?
+    defer tls_close(move client)
+    let buf: [u8; 16] = [0; 16]
+    let first = tls_read(mut client, mut buf, WAIT_MS)?
+    assert first == 0
+    let again = tls_read(mut client, mut buf, WAIT_MS)?
+    assert again == 0
+    let refused = try tls_write(mut client, b"too late", WAIT_MS)
+    assert refused is .Err(.Closed)
+}
+
+test "a clean EOF reads 0, again and again, and ends writes" {
+    provide { OpensslTls, qdx.crypto.Openssl, std.tasks.PoolTasks, std.os.Libc } {
+        let pair = qdx.crypto.generate_self_signed_cert_pem(["localhost", "127.0.0.1"])?
+        let fds = socketpair()?
+        let client_fd = fds[0]
+        let server_fd = fds[1]
+        let server = server_config(pair)
+        scope {
+            defer close_pair(fds)
+            // The server closes the session without waiting for anything.
+            let peer = fork { serve(server_fd, server, 0) }
+            let client_ok = try read_to_eof(client_fd, client_config("localhost", false, false, .None))
+            assert std.tasks.Task.join_ok(move peer)
+            assert client_ok is .Ok(_)
+        }
+    }
+}
+
+test "a server config with unusable PEM fails cleanly before any handshake" {
+    provide { OpensslTls, qdx.crypto.Openssl, std.os.Libc } {
+        let pair = qdx.crypto.generate_self_signed_cert_pem(["localhost"])?
+        let other = qdx.crypto.generate_self_signed_cert_pem(["localhost"])?
+        let fds = socketpair()?
+        // Nothing below reaches the socket: the context is built first, and refused whole.
+        assert accept_refused(fds[1], TlsServerConfig { cert_pem: "not a certificate", key_pem: pair.key_pem.clone() }, .Config)
+        assert accept_refused(fds[1], TlsServerConfig { cert_pem: pair.cert_pem.clone(), key_pem: "" }, .Config)
+        assert accept_refused(fds[1], TlsServerConfig { cert_pem: pair.key_pem.clone(), key_pem: pair.cert_pem.clone() }, .Config)
+        // A well-formed key that belongs to another certificate.
+        assert accept_refused(fds[1], TlsServerConfig { cert_pem: pair.cert_pem.clone(), key_pem: other.key_pem.clone() }, .Config)
+        close_pair(fds)
+    }
+}
+
+test "an unusable client config is refused before anything reaches the socket" {
+    provide { OpensslTls, qdx.crypto.Openssl, std.os.Libc } {
+        let pair = qdx.crypto.generate_self_signed_cert_pem(["localhost"])?
+        let fds = socketpair()?
+        assert connect_refused(fds[0], client_config("", true, true, .None), WAIT_MS, .InvalidArg)
+        assert connect_refused(fds[0], client_config("db internal", false, false, .None), WAIT_MS, .InvalidArg)
+        assert connect_refused(fds[0], client_config("localhost\n", false, false, .None), WAIT_MS, .InvalidArg)
+        let long = "a".trim()
+        for _ in 0..256 {
+            long.push("a")
+        }
+        assert connect_refused(fds[0], client_config(long, false, false, .None), WAIT_MS, .InvalidArg)
+        assert connect_refused(fds[0], client_config("localhost", true, true, .Some("")), WAIT_MS, .Config)
+        assert connect_refused(fds[0], client_config("localhost", true, true, .Some("-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----\n")), WAIT_MS, .Config)
+        // A private key is not a certificate, even where one is expected.
+        assert connect_refused(fds[0], client_config("localhost", true, true, .Some(pair.key_pem.clone())), WAIT_MS, .Config)
+        // An empty name is taken when nothing is to be checked against it: the handshake
+        // starts and, with nobody on the other end, runs out of its single attempt.
+        assert connect_refused(fds[0], client_config("", false, false, .None), 0, .Timeout)
+        close_pair(fds)
+    }
+}

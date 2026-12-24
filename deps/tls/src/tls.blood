@@ -1,0 +1,205 @@
+/// TLS 1.2 or newer for a socket `qdx` already owns, through `c/qdx_tls.c`.
+///
+/// Nothing here speaks the protocol in Blood: libssl runs the handshake, the record layer
+/// and the verification, and this file only hands the socket to the shim and sorts its
+/// status codes into `Error`. The shim never takes the socket over: a connection borrows its
+/// descriptor, leaves it open and gives it back in the blocking mode it found, so the caller
+/// may close the socket at any time, before or after `tls_close`.
+///
+/// `timeout_ms` bounds a whole call, not one wait: a handshake that trickles bytes for longer
+/// than that fails `Timeout` all the same. `0` makes the call a single attempt, which fails
+/// `Timeout` the moment it would block.
+namespace qdx.tls
+
+/// What a TLS operation refused. A variant names the cause only: it never carries key,
+/// certificate or peer material.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// An argument the shim will not take: a `server_name` that is empty under
+    /// `verify_hostname`, or holds a space, a control character or more than 255 bytes;
+    /// a read into an empty buffer.
+    InvalidArg
+    /// OpenSSL could not build the context: an unreadable PEM, a key that does not match
+    /// the certificate, or an encrypted key.
+    Config
+    /// The system CA store could not be loaded and no `ca_pem` stands in for it.
+    TrustStore
+    /// The peer's certificate chain, or its host name, did not verify.
+    VerifyFailed
+    /// The handshake was refused or broke down: no shared version or cipher, or an alert.
+    HandshakeFailed
+    /// The socket failed, the peer went away without a `close_notify`, or a record was bad.
+    Io
+    /// `timeout_ms` passed before the operation could finish.
+    Timeout
+    /// A read or write on a connection that is shut down, or whose peer already closed.
+    Closed
+}
+
+/// Status codes the C shim returns.
+priv const C_OK: i32 = 0
+priv const C_E_ARG: i32 = -1
+priv const C_E_CONFIG: i32 = -2
+priv const C_E_TRUST_STORE: i32 = -3
+priv const C_E_VERIFY: i32 = -4
+priv const C_E_HANDSHAKE: i32 = -5
+priv const C_E_TIMEOUT: i32 = -7
+priv const C_E_CLOSED: i32 = -8
+
+/// How a client protects a connection and checks the peer behind it.
+pub struct TlsClientConfig {
+    /// The name the peer should answer for. An IP literal (`127.0.0.1`, `::1`) is matched
+    /// against the certificate's IP addresses when `verify_hostname`; any other name is sent
+    /// as SNI, and matched against its DNS names when `verify_hostname`. At most 255 bytes
+    /// of printable text without spaces. May be empty only when `verify_hostname` is `false`.
+    pub server_name: str
+    /// Verify the peer's certificate chain against the system roots plus `ca_pem`. With
+    /// `false` the connection is encrypted but the peer is anybody's: the `require` mode of
+    /// the PostgreSQL and MongoDB drivers.
+    pub verify_peer: bool
+    /// Also require the certificate to cover `server_name`. Only meaningful with
+    /// `verify_peer`: `true` and `false` there are the `verify-full` and `verify-ca` modes.
+    pub verify_hostname: bool
+    /// PEM `CERTIFICATE`s to trust beside the system roots, such as the self-signed
+    /// certificate of a host that has no other. Unreadable text fails `Config`.
+    pub ca_pem: Option<str>
+}
+
+/// What a server presents.
+pub struct TlsServerConfig {
+    /// The PEM `CERTIFICATE`, the leaf first. Any certificate after it in the same text
+    /// is presented as its chain.
+    pub cert_pem: str
+    /// The unencrypted PEM private key of the leaf. Secret: never log it.
+    pub key_pem: str
+}
+
+/// A TLS session over a socket the caller owns.
+///
+/// `linear`: every session must reach `tls_close`, which is what frees the OpenSSL session
+/// and its context; Blood refuses a path that drops one (`linear_not_consumed`), so `defer
+/// tls_close(move conn)` right after a handshake is the idiom. The socket is not part of it.
+pub linear struct TlsConn {
+    priv handle: u64
+}
+
+/// The refusal a shim status code stands for. Anything else counts as `Io`.
+priv fn error_of(rc: i32) -> Error {
+    if rc == C_E_ARG {
+        .InvalidArg
+    } else if rc == C_E_CONFIG {
+        .Config
+    } else if rc == C_E_TRUST_STORE {
+        .TrustStore
+    } else if rc == C_E_VERIFY {
+        .VerifyFailed
+    } else if rc == C_E_HANDSHAKE {
+        .HandshakeFailed
+    } else if rc == C_E_TIMEOUT {
+        .Timeout
+    } else if rc == C_E_CLOSED {
+        .Closed
+    } else {
+        .Io
+    }
+}
+
+priv fn flag(value: bool) -> i32 {
+    if value {
+        1
+    } else {
+        0
+    }
+}
+
+/// Starts a TLS client session on the connected socket `fd`, in whatever blocking mode it is.
+///
+/// The session speaks TLS 1.2 or newer only, the handshake has `timeout_ms` to finish, and
+/// the peer is checked exactly as `cfg` asks: nothing, its chain, or its chain and name.
+/// Fails `VerifyFailed` rather than continuing on a peer that does not check out. The socket
+/// stays the caller's to close.
+pub fn tls_connect_fd(fd: i32, cfg: TlsClientConfig, timeout_ms: u64) -> TlsConn needs { OpensslTls } fails { Error } {
+    let handle = std.ffi.CSize.from_u64(0)
+    let rc = if cfg.ca_pem is .Some(ca_pem) {
+        OpensslTls.connect_fd(fd, cfg.server_name, flag(cfg.verify_peer), flag(cfg.verify_hostname), ca_pem, 1, timeout_ms, mut handle)
+    } else {
+        OpensslTls.connect_fd(fd, cfg.server_name, flag(cfg.verify_peer), flag(cfg.verify_hostname), b"", 0, timeout_ms, mut handle)
+    }
+    if rc != C_OK {
+        fail error_of(rc)
+    }
+    TlsConn { handle: handle.to_u64() }
+}
+
+/// Starts a TLS server session on the connected socket `fd`, in whatever blocking mode it is.
+///
+/// The session speaks TLS 1.2 or newer only and the handshake has `timeout_ms` to finish.
+/// `cfg` is read from memory alone, never through a file, and is refused whole with `Config`
+/// when its PEM is unreadable or its key does not match its certificate. No certificate is
+/// asked of the peer. The socket stays the caller's to close.
+pub fn tls_accept_fd(fd: i32, cfg: TlsServerConfig, timeout_ms: u64) -> TlsConn needs { OpensslTls } fails { Error } {
+    let handle = std.ffi.CSize.from_u64(0)
+    let rc = OpensslTls.accept_fd(fd, cfg.cert_pem, cfg.key_pem, timeout_ms, mut handle)
+    if rc != C_OK {
+        fail error_of(rc)
+    }
+    TlsConn { handle: handle.to_u64() }
+}
+
+/// Reads up to `out.len()` plaintext bytes into `out` and returns how many arrived.
+/// `0` is a clean EOF: the peer sent `close_notify`, and every later read says the same.
+/// Fails `Closed` after `tls_shutdown`, and `InvalidArg` into an empty buffer, whose `0`
+/// could not be told from that EOF.
+pub fn tls_read(mut conn: TlsConn, mut out: [u8], timeout_ms: u64) -> u64 needs { OpensslTls } fails { Error } {
+    let out_len = std.ffi.CSize.from_u64(0)
+    let rc = OpensslTls.read(conn.handle, mut out, timeout_ms, mut out_len)
+    if rc != C_OK {
+        fail error_of(rc)
+    }
+    out_len.to_u64()
+}
+
+/// Writes `data` in one record-layer write and returns how many of its bytes went out.
+/// OpenSSL writes a buffer whole or not at all, so that is `data.len()`, or a failure.
+/// Fails `Closed` after `tls_shutdown` or once the peer sent `close_notify`.
+pub fn tls_write(mut conn: TlsConn, data: [u8], timeout_ms: u64) -> u64 needs { OpensslTls } fails { Error } {
+    let written = std.ffi.CSize.from_u64(0)
+    let rc = OpensslTls.write(conn.handle, data, timeout_ms, mut written)
+    if rc != C_OK {
+        fail error_of(rc)
+    }
+    written.to_u64()
+}
+
+/// Writes every byte of `data`, each write waiting at most `timeout_ms`.
+/// An empty `data` is nothing to do.
+pub fn tls_write_all(mut conn: TlsConn, data: [u8], timeout_ms: u64) needs { OpensslTls } fails { Error } {
+    loop (sent: u64 = 0) {
+        if sent == data.len() {
+            break
+        }
+        let n = tls_write(mut conn, data[sent..], timeout_ms)?
+        if n == 0 {
+            fail .Io
+        }
+        continue(sent + n)
+    }
+}
+
+/// Sends `close_notify`, without waiting for the peer's, and ends the session: every later
+/// read or write fails `Closed`. Best effort, since it never waits; closing the socket right
+/// after, as `qdx` does, ends the peer's session either way.
+pub fn tls_shutdown(mut conn: TlsConn) needs { OpensslTls } {
+    // The shim refuses only a handle it never hands out, so a status here is a bug in this package.
+    assert OpensslTls.shutdown(conn.handle) == C_OK
+}
+
+/// Ends the session and frees the OpenSSL session and its context, the one release a
+/// `TlsConn` has. The socket stays open, in the blocking mode the handshake found it in.
+/// Call `tls_shutdown` first to tell the peer the session is over.
+pub fn tls_close(move conn: TlsConn) needs { OpensslTls } {
+    // Taking the handle apart is what consumes the `linear` value; the shim refuses only a
+    // handle it never hands out, and letting that pass would leak the session.
+    let TlsConn { handle } = move conn
+    assert OpensslTls.close(handle) == C_OK
+}

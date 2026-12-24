@@ -1,0 +1,29 @@
+/// Raw libssl entry points, each a thin wrapper in `c/qdx_tls.c`.
+///
+/// Trust boundary: `ffi` compiles that shim and links Homebrew's OpenSSL, which runs as
+/// trusted native code. The operations are `priv`, so other packages reach the library only
+/// through the checked wrappers in `tls.blood`, which each name this service in `needs`.
+/// Program roots and tests wire it with `provide { qdx.tls.OpensslTls } { ... }`.
+///
+/// Every operation returns `C_OK` (`0`) or one of the `C_E_*` causes, which the wrappers sort
+/// into `Error`. A connection is a `u64` handle to the session the shim keeps (`SSL*` with
+/// its context); `close` is what releases it. Slices arrive as a pointer and a length, and
+/// the flags are `1` for true and `0` for false.
+namespace qdx.tls
+
+pub shareable extern service OpensslTls {
+    /// Starts a client session on the connected socket `fd`, the handshake bounded by `timeout_ms`. A `has_ca` of `1` adds the PEM certificates in `ca_pem` to the trusted roots.
+    priv fn connect_fd(fd: i32, server_name: [u8], verify_peer: i32, verify_hostname: i32, ca_pem: [u8], has_ca: i32, timeout_ms: u64, mut handle: std.ffi.CSize) -> i32 = "qdx_tls_connect_fd"
+    /// Starts a server session on the connected socket `fd` over `cert_pem` and `key_pem`, the handshake bounded by `timeout_ms`.
+    priv fn accept_fd(fd: i32, cert_pem: [u8], key_pem: [u8], timeout_ms: u64, mut handle: std.ffi.CSize) -> i32 = "qdx_tls_accept_fd"
+    /// Reads up to `out.len()` bytes into `out` and their count into `out_len`, which is `0` for a clean EOF.
+    priv fn read(handle: u64, mut out: [u8], timeout_ms: u64, mut out_len: std.ffi.CSize) -> i32 = "qdx_tls_read"
+    /// Writes `data` and its byte count into `written`.
+    priv fn write(handle: u64, data: [u8], timeout_ms: u64, mut written: std.ffi.CSize) -> i32 = "qdx_tls_write"
+    /// Sends `close_notify`, without waiting for the peer's.
+    priv fn shutdown(handle: u64) -> i32 = "qdx_tls_shutdown"
+    /// Releases the session and its context. The socket stays open.
+    priv fn close(handle: u64) -> i32 = "qdx_tls_close"
+    /// A connected pair of stream sockets, written to the first two slots of `fds`.
+    priv fn socketpair(mut fds: [i32]) -> i32 = "qdx_tls_socketpair"
+}
