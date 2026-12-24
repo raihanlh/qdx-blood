@@ -1,0 +1,1652 @@
+/// Connection profiles: the environment and TLS vocabulary, what a connection URI is read
+/// into, how one is built and rewritten, and the store that keeps the non-secret half of
+/// every profile in `connections.toml`.
+///
+/// A profile never holds a password. The credential URI lives in the `SecretStore` under the
+/// profile's `secret_key`, and a URI is shown only through `sanitize_uri`. The drivers take
+/// the TLS decision from the URI itself, so a profile's effective `TlsMode` is always written
+/// into the URI that is stored: `sslmode=` for PostgreSQL, `tls=` for MongoDB, and the scheme
+/// and `#insecure` fragment for Redis.
+namespace qdx.core
+
+/// Current schema version of `connections.toml`.
+priv const CURRENT_MANIFEST_VERSION: u64 = 1
+
+/// Longest profile name, in bytes.
+priv const MAX_PROFILE_NAME_BYTES: u64 = 64
+
+/// In-memory database: it exists only for as long as a connection keeps it open.
+priv const SQLITE_MEMORY_PATH: str = ":memory:"
+
+/// What a `sqlite://` URI may look like, for the errors that reject one.
+priv const SQLITE_URI_HELP: str = "expected sqlite:///path/to/database, sqlite://relative/path or sqlite://:memory:"
+
+/// The environment a connection runs in.
+@derive(Copy, Eq, Show, Hash)
+pub enum EnvironmentTag {
+    Local
+    Staging
+    Prod
+}
+
+/// The lower-case name of `e`, as a profile file and the CLI spell it.
+pub fn EnvironmentTag.label(e: EnvironmentTag) -> str {
+    match e {
+        .Local => "local"
+        .Staging => "staging"
+        .Prod => "prod"
+    }
+}
+
+/// The name of `e` for a person.
+pub fn EnvironmentTag.display_name(e: EnvironmentTag) -> str {
+    match e {
+        .Local => "Local"
+        .Staging => "Staging"
+        .Prod => "Production"
+    }
+}
+
+/// The environment `value` names, in any letter case: `local`, `staging` (also `stage` or
+/// `stg`) or `prod` (also `production`).
+pub fn EnvironmentTag.parse(value: str) -> EnvironmentTag fails { QdxError } {
+    let lower = std.text.ascii_lower_str(value.trim())
+    if lower == "local" {
+        return .Local
+    }
+    if lower == "staging" || lower == "stage" || lower == "stg" {
+        return .Staging
+    }
+    if lower == "prod" || lower == "production" {
+        return .Prod
+    }
+    fail .Config("unknown environment '$value'")
+}
+
+/// TLS verification mode for database connections.
+///
+/// `default_for_env` is the fail-closed choice for a profile saved without one: a production
+/// connection verifies the server certificate and host name, every other environment at least
+/// requires encryption. `Prefer` (opportunistic TLS with a plaintext fallback) and `Disable`
+/// are explicit opt-ins only.
+@derive(Copy, Eq, Show, Hash)
+pub enum TlsMode {
+    Disable
+    Prefer
+    Require
+    /// Encrypts and additionally verifies the server certificate chain and host name.
+    VerifyFull
+}
+
+/// The lower-case name of `m`, as a profile file spells it and as libpq's `sslmode` takes it.
+pub fn TlsMode.label(m: TlsMode) -> str {
+    match m {
+        .Disable => "disable"
+        .Prefer => "prefer"
+        .Require => "require"
+        .VerifyFull => "verify-full"
+    }
+}
+
+/// The TLS mode for a profile of `env` that was saved without an explicit choice.
+pub fn TlsMode.default_for_env(env: EnvironmentTag) -> TlsMode {
+    match env {
+        .Prod => .VerifyFull
+        _ => .Require
+    }
+}
+
+/// The TLS mode `value` names, in any letter case: `disable`, `prefer`, `require` or
+/// `verify-full` (also `verify_full`).
+pub fn TlsMode.parse(value: str) -> TlsMode fails { QdxError } {
+    let lower = std.text.ascii_lower_str(value.trim())
+    if lower == "disable" {
+        return .Disable
+    }
+    if lower == "prefer" {
+        return .Prefer
+    }
+    if lower == "require" {
+        return .Require
+    }
+    if lower == "verify-full" || lower == "verify_full" {
+        return .VerifyFull
+    }
+    fail .Config("unknown TLS mode '$value'")
+}
+
+/// One entry of the driver selector: a database `qdx` connects to, or a slot reserved for one.
+@derive(Eq)
+pub struct DriverCatalogEntry {
+    pub id: str
+    pub label: str
+    pub category: str
+    pub default_port: Option<u16>
+    pub uri_scheme: str
+    pub svg_asset_path: str
+    /// The driver behind the entry, or `.None` for a reserved slot.
+    pub driver_kind: Option<DriverKind>
+}
+
+/// True when a profile can be created for this entry.
+pub fn DriverCatalogEntry.is_active(e: DriverCatalogEntry) -> bool {
+    e.driver_kind is .Some(_)
+}
+
+/// The driver selector's catalog: PostgreSQL, MongoDB, SQLite and Redis are active, and
+/// MySQL, MariaDB, ClickHouse and DuckDB are the reserved slots.
+pub fn driver_catalog() -> Vec<DriverCatalogEntry> {
+    [
+        DriverCatalogEntry {
+            id: "postgres",
+            label: "PostgreSQL",
+            category: "Relational",
+            default_port: .Some(5432),
+            uri_scheme: "postgres://",
+            svg_asset_path: "drivers/postgres.svg",
+            driver_kind: .Some(.Postgres),
+        },
+        DriverCatalogEntry {
+            id: "mongo",
+            label: "MongoDB",
+            category: "Document",
+            default_port: .Some(27017),
+            uri_scheme: "mongodb://",
+            svg_asset_path: "drivers/mongodb.svg",
+            driver_kind: .Some(.Mongo),
+        },
+        DriverCatalogEntry {
+            id: "sqlite",
+            label: "SQLite",
+            category: "Embedded",
+            default_port: .None,
+            uri_scheme: "sqlite://",
+            svg_asset_path: "drivers/sqlite.svg",
+            driver_kind: .Some(.Sqlite),
+        },
+        DriverCatalogEntry {
+            id: "mysql",
+            label: "MySQL",
+            category: "Relational",
+            default_port: .Some(3306),
+            uri_scheme: "mysql://",
+            svg_asset_path: "drivers/mysql.svg",
+            driver_kind: .None,
+        },
+        DriverCatalogEntry {
+            id: "mariadb",
+            label: "MariaDB",
+            category: "Relational",
+            default_port: .Some(3306),
+            uri_scheme: "mariadb://",
+            svg_asset_path: "drivers/mariadb.svg",
+            driver_kind: .None,
+        },
+        DriverCatalogEntry {
+            id: "redis",
+            label: "Redis",
+            category: "Key-Value",
+            default_port: .Some(6379),
+            uri_scheme: "redis://",
+            svg_asset_path: "drivers/redis.svg",
+            driver_kind: .Some(.Redis),
+        },
+        DriverCatalogEntry {
+            id: "clickhouse",
+            label: "ClickHouse",
+            category: "Analytical",
+            default_port: .Some(8123),
+            uri_scheme: "clickhouse://",
+            svg_asset_path: "drivers/clickhouse.svg",
+            driver_kind: .None,
+        },
+        DriverCatalogEntry {
+            id: "duckdb",
+            label: "DuckDB",
+            category: "Analytical",
+            default_port: .None,
+            uri_scheme: "duckdb://",
+            svg_asset_path: "drivers/duckdb.svg",
+            driver_kind: .None,
+        },
+    ]
+}
+
+/// Origin metadata attached to federated profiles auto-discovered from a remote `qdx` host.
+@derive(Eq)
+pub struct RemoteOrigin {
+    pub remote_name: str
+    pub connection_name: str
+    pub base_url: str
+}
+
+/// Non-secret connection profile metadata persisted in `connections.toml`.
+///
+/// Passwords and full credential URIs are NEVER stored here: `secret_key` only names the
+/// entry of the `SecretStore` that holds the credential.
+@derive(Eq)
+pub struct ConnectionProfile {
+    pub name: str
+    pub driver: DriverKind
+    pub env: EnvironmentTag
+    pub readonly: bool
+    pub show_all_databases: bool = false
+    pub host: str
+    pub port: Option<u16>
+    pub database: Option<str>
+    pub username: Option<str>
+    pub tls_mode: TlsMode
+    /// Where the credential lives in the `SecretStore` (`profile:<name>:<id>`).
+    pub secret_key: str
+    pub remote: Option<RemoteOrigin> = .None
+    /// When the profile was created and last changed, as RFC 3339 text.
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// True when the profile was discovered through a federated remote host.
+pub fn ConnectionProfile.is_remote(p: ConnectionProfile) -> bool {
+    p.remote is .Some(_)
+}
+
+/// Safe public summary returned to CLI JSON output and MCP clients.
+@derive(Eq)
+pub struct SanitizedProfile {
+    pub name: str
+    pub driver: DriverKind
+    pub env: EnvironmentTag
+    pub readonly: bool
+    pub show_all_databases: bool = false
+    pub host: str
+    pub port: Option<u16>
+    pub database: Option<str>
+    pub username: Option<str>
+    pub tls_mode: TlsMode
+    pub remote: Option<RemoteOrigin> = .None
+}
+
+/// `p` without the parts only the host keeps: where its credential is stored, and when it
+/// was created and changed.
+pub fn ConnectionProfile.sanitized(p: ConnectionProfile) -> SanitizedProfile {
+    SanitizedProfile {
+        name: p.name.clone(),
+        driver: p.driver,
+        env: p.env,
+        readonly: p.readonly,
+        show_all_databases: p.show_all_databases,
+        host: p.host.clone(),
+        port: p.port,
+        database: p.database.clone(),
+        username: p.username.clone(),
+        tls_mode: p.tls_mode,
+        remote: p.remote.clone(),
+    }
+}
+
+/// Non-secret metadata parsed from a raw database connection URI.
+@derive(Eq)
+pub struct ParsedUriMetadata {
+    pub host: str
+    pub port: Option<u16>
+    pub database: Option<str>
+    /// The user name as written, never with its password.
+    pub username: Option<str>
+    /// The TLS mode the URI itself asks for, when it says.
+    pub tls_mode: Option<TlsMode>
+}
+
+/// Request payload for adding a connection profile, or replacing one.
+pub struct AddProfileRequest {
+    pub name: str
+    pub driver: DriverKind
+    pub uri: qdx.crypto.SecretString
+    pub env: EnvironmentTag
+    /// When `None`, `Prod` is readonly by default and every other environment is not.
+    pub readonly: Option<bool> = .None
+    pub show_all_databases: bool = false
+    /// When `None`, the URI's own `sslmode` or `tls` parameter decides, and after that the
+    /// fail-closed default of the environment.
+    pub tls_mode: Option<TlsMode> = .None
+    pub replace: bool = false
+}
+
+/// Validates that a profile name is safe as a CLI argument, MCP parameter, and keychain key:
+/// 1 to 64 bytes of lower-case ASCII letters, digits, `-` or `_`, starting with a letter or a
+/// digit.
+pub fn validate_profile_name(name: str) fails { QdxError } {
+    if name.is_empty() || name.len() > MAX_PROFILE_NAME_BYTES {
+        fail .InvalidInput("invalid profile name '$name'")
+    }
+    let first = name.byte(0)
+    if !std.text.is_ascii_lower(first) && !std.text.is_ascii_digit(first) {
+        fail .InvalidInput("invalid profile name '$name'")
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let allowed = std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' || b == '_'
+        if !allowed {
+            fail .InvalidInput("invalid profile name '$name'")
+        }
+    }
+}
+
+/// Splits a federated connection identifier (`remote/connection`) into its two profile names,
+/// or `.None` when it is not exactly that: both halves have to be valid profile names.
+pub fn split_federated_name(name: str) -> Option<(str, str)> {
+    let split = try { std.text.split_once(name, "/")? }
+    if split is .Err(_) {
+        return .None
+    }
+    if split is .Ok(pair) {
+        if pair.after.contains("/") {
+            return .None
+        }
+        let remote_ok = try { validate_profile_name(pair.before)? }
+        let connection_ok = try { validate_profile_name(pair.after)? }
+        if remote_ok is .Ok(_) && connection_ok is .Ok(_) {
+            return .Some((pair.before.clone(), pair.after.clone()))
+        }
+    }
+    .None
+}
+
+/// The current time as RFC 3339 text, the form every timestamp of `qdx` is kept in.
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+/// The local `qdx` config directory: `$QDX_CONFIG_DIR` when it is set, else the platform's
+/// config directory with `qdx` appended.
+pub fn default_config_dir() -> str needs { std.sys.Env } fails { QdxError } {
+    if std.sys.Env.var("QDX_CONFIG_DIR") is .Some(custom) {
+        if !custom.trim().is_empty() {
+            return custom.clone()
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if std.os.target() is .MacOs {
+            return "$home/Library/Application Support/qdx"
+        }
+        if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.trim().is_empty() {
+            return "$xdg/qdx"
+        }
+        return "$home/.config/qdx"
+    }
+    fail .Config("could not determine platform config directory")
+}
+
+/// The TLS mode a saved profile ends up with: what the request asked for, then what the URI
+/// says, then the fail-closed default of `env`. A file-based driver reads a local file, so
+/// there is no transport to encrypt and no flag or environment can give it a TLS mode.
+pub fn resolve_tls_mode(driver: DriverKind, requested: Option<TlsMode>, from_uri: Option<TlsMode>, env: EnvironmentTag) -> TlsMode {
+    if driver_is_file_based(driver) {
+        return .Disable
+    }
+    if requested is .Some(mode) {
+        return mode
+    }
+    if from_uri is .Some(mode) {
+        return mode
+    }
+    TlsMode.default_for_env(env)
+}
+
+/// Parses non-secret metadata from a PostgreSQL, MongoDB, or Redis connection URI, or from
+/// the `sqlite://` form that names a database file.
+///
+/// The user name comes back as written and never with its password, and `tls_mode` is what
+/// the URI itself asks for: an `sslmode` parameter, a `tls` or `ssl` switch, or a scheme that
+/// encrypts (`rediss://`, `valkeys://`). `verify-ca` is read as the stricter `VerifyFull`,
+/// since `qdx` has no CA-only level.
+pub fn parse_connection_uri(driver: DriverKind, raw_uri: str) -> ParsedUriMetadata fails { QdxError } {
+    if driver_is_file_based(driver) {
+        return parse_sqlite_uri(raw_uri)?
+    }
+    let u = parse_uri(raw_uri)?
+    if !scheme_matches(driver, u.scheme) {
+        fail invalid_uri("expected ${driver_schemes(driver)} URI, got ${u.scheme}://")
+    }
+    if driver == .Redis {
+        validate_redis_uri(u)?
+    }
+    if u.host.is_empty() {
+        fail invalid_uri("URI is missing a host")
+    }
+    let database = if driver == .Redis { redis_database_index(u.path)? } else { first_path_segment(u.path) }
+    let user = uri_username(u)
+    let username: Option<str> = if user.is_empty() { .None } else { .Some(user) }
+    ParsedUriMetadata {
+        host: u.host.clone(),
+        port: u.port,
+        database: database,
+        username: username,
+        tls_mode: uri_tls_mode(driver, u)?,
+    }
+}
+
+/// True for the driver whose "database" is a local file rather than a server: the profile
+/// holds a path instead of host, port, credentials and TLS settings.
+priv fn driver_is_file_based(driver: DriverKind) -> bool {
+    driver == .Sqlite
+}
+
+priv fn invalid_uri(detail: str) -> QdxError {
+    .InvalidInput("invalid connection URI: $detail")
+}
+
+/// The schemes a URI of `driver` may have, for the error that refuses another one.
+priv fn driver_schemes(driver: DriverKind) -> str {
+    match driver {
+        .Postgres => "postgres:// or postgresql://"
+        .Mongo => "mongodb:// or mongodb+srv://"
+        .Redis => "redis://, rediss://, valkey:// or valkeys://"
+        .Sqlite => "sqlite://"
+    }
+}
+
+/// True when `scheme` is one a profile of `driver` connects with.
+priv fn scheme_matches(driver: DriverKind, scheme: str) -> bool {
+    match driver {
+        .Postgres => scheme == "postgres" || scheme == "postgresql"
+        .Mongo => scheme == "mongodb" || scheme == "mongodb+srv"
+        .Redis => is_redis_scheme(scheme)
+        .Sqlite => std.text.eq_ignore_ascii_case(scheme, "sqlite")
+    }
+}
+
+/// Whether `scheme` is one a Redis profile connects with.
+priv fn is_redis_scheme(scheme: str) -> bool {
+    scheme == "redis" || scheme == "rediss" || scheme == "valkey" || scheme == "valkeys"
+}
+
+/// Whether a Redis scheme encrypts the connection (`rediss://`, `valkeys://`).
+priv fn redis_scheme_uses_tls(scheme: str) -> bool {
+    scheme == "rediss" || scheme == "valkeys"
+}
+
+/// A connection URI in parts, as `qdx` reads and rewrites one.
+///
+/// Every part is the text as the URI spells it: the user information, the host and the path
+/// stay percent-encoded, and the query is the whole text after `?`.
+priv struct Uri {
+    priv scheme: str
+    /// `user:password` as written; empty when the URI has no user information.
+    priv userinfo: str
+    priv host: str
+    priv port: Option<u16>
+    priv path: str
+    priv query: Option<str>
+    priv fragment: Option<str>
+}
+
+/// Reads `raw` (surrounding whitespace ignored) as a URL. A URI that is not one is refused
+/// here rather than read partly.
+priv fn parse_uri(raw: str) -> Uri fails { QdxError } {
+    let parsed = try { std.url.parse(raw.trim())? } catch { std.Malformed { at } => fail invalid_uri("malformed at byte $at") }
+    let query: Option<str> = if parsed.query is .Some(q) { .Some(q.clone()) } else { .None }
+    let fragment: Option<str> = if parsed.fragment is .Some(f) { .Some(f.clone()) } else { .None }
+    Uri {
+        scheme: parsed.scheme.clone(),
+        userinfo: parsed.userinfo.clone(),
+        host: parsed.host.clone(),
+        port: parsed.port,
+        path: parsed.path.clone(),
+        query: query,
+        fragment: fragment,
+    }
+}
+
+priv fn uri_clone(u: Uri) -> Uri {
+    Uri {
+        scheme: u.scheme.clone(),
+        userinfo: u.userinfo.clone(),
+        host: u.host.clone(),
+        port: u.port,
+        path: u.path.clone(),
+        query: u.query.clone(),
+        fragment: u.fragment.clone(),
+    }
+}
+
+/// `u` as URI text. An IPv6 host keeps its brackets.
+priv fn uri_str(u: Uri) -> str {
+    let bracketed = if u.host.contains(":") && !u.host.starts_with("[") { "[${u.host}]" } else { u.host.clone() }
+    let out = "${u.scheme}://"
+    if !u.userinfo.is_empty() {
+        out.push(u.userinfo)
+        out.push("@")
+    }
+    out.push(bracketed)
+    if u.port is .Some(port) {
+        out.push(":$port")
+    }
+    out.push(u.path)
+    if u.query is .Some(query) {
+        out.push("?$query")
+    }
+    if u.fragment is .Some(fragment) {
+        out.push("#$fragment")
+    }
+    out
+}
+
+/// The user name of `u`, as written.
+priv fn uri_username(u: Uri) -> str {
+    let split = try { std.text.split_once(u.userinfo, ":")? }
+    if split is .Ok(pair) {
+        return pair.before.clone()
+    }
+    u.userinfo.clone()
+}
+
+/// The password of `u` as written (percent-encoded), or `.None` when the URI has none.
+priv fn uri_password(u: Uri) -> Option<str> {
+    let split = try { std.text.split_once(u.userinfo, ":")? }
+    if split is .Ok(pair) {
+        return .Some(pair.after.clone())
+    }
+    .None
+}
+
+/// Decodes `text` the way a query field is decoded: `+` is a space and `%XX` its byte. A `%`
+/// that starts no escape is kept as written; bytes that do not decode to UTF-8 are refused.
+priv fn form_decode(text: str) -> str fails { QdxError } {
+    let bytes = percent_decode_bytes(text, true)
+    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail invalid_uri("a query field does not decode to UTF-8") }
+}
+
+/// The percent escapes of `text` as bytes. A `%` that starts no escape is kept as written.
+priv fn percent_decode_bytes(text: str, plus_is_space: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '%' && i + 2 < text.len() {
+            let hi = std.enc.hex_nibble(text.byte(i + 1))
+            let lo = std.enc.hex_nibble(text.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push(h * 16 + l)
+                i += 3
+            } else {
+                out.push(b)
+                i += 1
+            }
+        } else {
+            if b == '+' && plus_is_space {
+                out.push(' ')
+            } else {
+                out.push(b)
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+priv const HEX_DIGITS: str = "0123456789ABCDEF"
+
+/// The two hex digits of `b`, in upper case, the way a URL spells a percent escape.
+priv fn hex_byte(b: u8) -> str {
+    let high = (b >> 4).to_u64()
+    let low = (b & 0x0f).to_u64()
+    "${HEX_DIGITS[high..high + 1]}${HEX_DIGITS[low..low + 1]}"
+}
+
+/// `text` the way a form writes a query field: letters, digits, `*`, `-`, `.` and `_` stay,
+/// a space is `+` and every other byte is `%XX`.
+priv fn form_encode(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let plain = std.text.is_ascii_alnum(b) || b == '*' || b == '-' || b == '.' || b == '_'
+        if plain {
+            out.push_byte(b)
+        } else if b == ' ' {
+            out.push("+")
+        } else {
+            out.push("%")
+            out.push(hex_byte(b))
+        }
+    }
+    out
+}
+
+/// The fields of the query of `u`, keys and values decoded.
+priv fn uri_query_pairs(u: Uri) -> Vec<(str, str)> fails { QdxError } {
+    let pairs: Vec<(str, str)> = []
+    if u.query is .Some(query) {
+        for field in query.split("&") {
+            let split = try { std.text.split_once(field, "=")? }
+            if split is .Ok(pair) {
+                pairs.push((form_decode(pair.before)?, form_decode(pair.after)?))
+            } else {
+                pairs.push((form_decode(field)?, ""))
+            }
+        }
+    }
+    pairs
+}
+
+/// True when any field of `pairs` is one of the TLS switches of `driver`.
+priv fn uri_has_tls_hint(driver: DriverKind, pairs: Vec<(str, str)>) -> bool {
+    for pair in pairs {
+        if is_tls_mode_query_key(driver, pair.0) {
+            return true
+        }
+    }
+    false
+}
+
+/// `pairs` as query text, each field form-encoded.
+priv fn uri_form_pairs(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for i in 0..pairs.len() {
+        if i > 0 {
+            out.push("&")
+        }
+        out.push(form_encode(pairs[i].0))
+        out.push("=")
+        out.push(form_encode(pairs[i].1))
+    }
+    out
+}
+
+/// Canonical query pair that makes a connection URI carry `tls_mode` for `driver`:
+/// `sslmode=<mode>` for PostgreSQL and `tls=true|false` for MongoDB. MongoDB `Prefer` has no
+/// canonical pair (`.None`), so existing `tls`/`ssl` pairs are kept as saved. A Redis URI
+/// carries the mode in its scheme instead, so it never gets a pair, and a file-based driver
+/// has no transport to encrypt at all.
+priv fn tls_query_pair(driver: DriverKind, tls_mode: TlsMode) -> Option<(str, str)> {
+    match driver {
+        .Postgres => .Some(("sslmode", TlsMode.label(tls_mode)))
+        .Mongo => match tls_mode {
+            .Disable => .Some(("tls", "false")),
+            .Require | .VerifyFull => .Some(("tls", "true")),
+            .Prefer => .None,
+        },
+        .Redis | .Sqlite => .None,
+    }
+}
+
+/// True for the query keys that select the TLS mode for `driver` and are therefore owned by
+/// `TlsMode` instead of being preserved. Certificate parameters such as `sslrootcert`,
+/// `sslcert`, `sslkey` or `tlsCAFile` are never matched.
+priv fn is_tls_mode_query_key(driver: DriverKind, key: str) -> bool {
+    let libpq_hint = std.text.eq_ignore_ascii_case(key, "sslmode") || std.text.eq_ignore_ascii_case(key, "ssl-mode") || std.text.eq_ignore_ascii_case(key, "ssl_mode")
+    let tls_hint = std.text.eq_ignore_ascii_case(key, "tls") || std.text.eq_ignore_ascii_case(key, "ssl")
+    match driver {
+        .Postgres => libpq_hint
+        // A Redis URI is read with every hint; the mode is then written into its scheme and
+        // fragment, so the hints themselves are always dropped rather than left to disagree.
+        .Redis => libpq_hint || tls_hint
+        .Mongo => tls_hint
+        // A file-based URI has no query at all, so no key of one belongs to `TlsMode`.
+        .Sqlite => false
+    }
+}
+
+/// The TLS mode `u` itself asks for, when it says: an `sslmode` parameter, a `tls` or `ssl`
+/// switch, or, for Redis, a scheme that encrypts.
+priv fn uri_tls_mode(driver: DriverKind, u: Uri) -> Option<TlsMode> fails { QdxError } {
+    let from_scheme: Option<TlsMode> = if driver == .Redis && redis_scheme_uses_tls(u.scheme) { .Some(.Require) } else { .None }
+    let tls_mode = from_scheme
+    let pairs = uri_query_pairs(u)?
+    for pair in pairs {
+        let key = std.text.ascii_lower_str(pair.0)
+        let value = std.text.ascii_lower_str(pair.1)
+        if key == "sslmode" || key == "ssl-mode" || key == "ssl_mode" {
+            tls_mode = if value == "disable" {
+                .Some(.Disable)
+            } else if value == "prefer" || value == "allow" {
+                .Some(.Prefer)
+            } else if value == "require" {
+                .Some(.Require)
+            } else if value == "verify-ca" || value == "verify_ca" || value == "verify-full" || value == "verify_full" {
+                // qdx has no CA-only level: never downgrade a verifying mode to the
+                // unauthenticated Require, always take the stricter VerifyFull.
+                .Some(.VerifyFull)
+            } else {
+                .None
+            }
+        } else if (key == "tls" || key == "ssl") && value == "true" {
+            tls_mode = .Some(.Require)
+        } else if (key == "tls" || key == "ssl") && value == "false" {
+            tls_mode = .Some(.Disable)
+        }
+    }
+    // A Redis URI carries TLS in its scheme, so a query pair that says nothing usable
+    // (`?sslmode=bogus`) must not turn the `rediss://` scheme back into plaintext.
+    if from_scheme is .Some(_) && tls_mode is .None {
+        tls_mode = from_scheme
+    }
+    tls_mode
+}
+
+/// Refuses the parts of a Redis URI `qdx` does not support, so nothing in it is silently
+/// ignored: any fragment other than `#insecure` (the only one the client understands), a
+/// fragment on a plaintext scheme, and `?protocol=resp3`, whose reply shapes differ from the
+/// RESP2 ones the driver decodes.
+priv fn validate_redis_uri(u: Uri) fails { QdxError } {
+    let encrypted = redis_scheme_uses_tls(u.scheme)
+    if encrypted {
+        if u.fragment is .Some(f) && f != "insecure" {
+            fail invalid_uri("only '#insecure' is supported as a Redis URI fragment")
+        }
+    } else if u.fragment is .Some(_) {
+        fail invalid_uri("'#insecure' requires a rediss:// or valkeys:// URI")
+    }
+    let pairs = uri_query_pairs(u)?
+    for pair in pairs {
+        if std.text.eq_ignore_ascii_case(pair.0, "protocol") {
+            let value = std.text.ascii_lower_str(pair.1)
+            if value != "2" && value != "resp2" {
+                fail invalid_uri("Redis URI parameter 'protocol' must be resp2: RESP3 is not supported")
+            }
+        }
+    }
+}
+
+/// Database index named by the path of a Redis URI: `/0`, `/2`, ... (stored in canonical
+/// decimal form), or `.None` for no path at all, which connects to database 0.
+priv fn redis_database_index(path: str) -> Option<str> fails { QdxError } {
+    let raw = if path.starts_with("/") { path[1..] } else { path }
+    if raw.is_empty() {
+        return .None
+    }
+    for i in 0..raw.len() {
+        if !std.text.is_ascii_digit(raw.byte(i)) {
+            fail invalid_uri("Redis URI path must be a numeric database index such as /0 or /2")
+        }
+    }
+    let index = try { std.num.parse_u64(raw)? } catch { std.Overflow { .. } => fail invalid_uri("Redis database index is out of range"), std.Malformed { .. } => fail invalid_uri("Redis database index is out of range") }
+    if index > 4_294_967_295 {
+        fail invalid_uri("Redis database index is out of range")
+    }
+    .Some("$index")
+}
+
+/// The first path segment of `path` (what follows the host up to the next slash), or `.None`
+/// when the path is empty.
+priv fn first_path_segment(path: str) -> Option<str> {
+    let start: u64 = 0
+    while start < path.len() && path.byte(start) == '/' {
+        start += 1
+    }
+    let end = std.text.find_byte_in(path, start, path.len(), '/')
+    let segment = path[start..end]
+    if segment.is_empty() {
+        return .None
+    }
+    .Some(segment.clone())
+}
+
+/// True when any field of `pairs` has the key `wanted`, in any letter case.
+priv fn uri_has_key(pairs: Vec<(str, str)>, wanted: str) -> bool {
+    for pair in pairs {
+        if std.text.eq_ignore_ascii_case(pair.0, wanted) {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses a `sqlite://` URI into the path of the database file it names.
+///
+/// Accepted forms: `sqlite:///abs/path/db.sqlite`, `sqlite://rel/path` (relative to the
+/// working directory), `sqlite://:memory:` and `sqlite::memory:`. Nothing else about a URI is
+/// honoured on purpose: credentials, a port, a query string and a fragment are refused rather
+/// than silently dropped, and so is SQLite's own `file:` URI syntax. The parameters of such a
+/// URI (`vfs`, `mode`, `cache`, `immutable`, ...) decide how a file is opened, so none of them
+/// may reach the engine through a profile.
+///
+/// The path comes back as `database`; `host` is the fixed placeholder `local`, and the TLS
+/// mode is `Disable` because nothing travels over a network.
+priv fn parse_sqlite_uri(raw_uri: str) -> ParsedUriMetadata fails { QdxError } {
+    let uri = raw_uri.trim()
+    let split = try { std.text.split_once(uri, ":")? }
+    if split is .Err(_) {
+        fail invalid_uri(SQLITE_URI_HELP)
+    }
+    if split is .Ok(pair) {
+        if !std.text.eq_ignore_ascii_case(pair.before, "sqlite") {
+            fail invalid_uri("expected sqlite:// URI, got ${pair.before}://")
+        }
+        let path = if std.text.eq_ignore_ascii_case(pair.after, SQLITE_MEMORY_PATH) {
+            SQLITE_MEMORY_PATH.clone()
+        } else if pair.after.starts_with("//") {
+            let tail = pair.after[2..]
+            if std.text.eq_ignore_ascii_case(tail, SQLITE_MEMORY_PATH) {
+                SQLITE_MEMORY_PATH.clone()
+            } else {
+                sqlite_path_from_uri_tail(tail)?
+            }
+        } else {
+            fail invalid_uri(SQLITE_URI_HELP)
+        }
+        return ParsedUriMetadata { host: "local", port: .None, database: .Some(path), username: .None, tls_mode: .Some(.Disable) }
+    }
+    fail invalid_uri(SQLITE_URI_HELP)
+}
+
+/// The database file named by what follows `sqlite://`: an absolute path (`sqlite:///abs/path`
+/// keeps its leading slash), or a path relative to the working directory (`sqlite://rel/path`,
+/// `sqlite://./rel.db`). The text is read as exactly that, a file name, and never through the
+/// rules of a network URL: there a `?` or `#` would start a query or a fragment, an `@` in the
+/// first segment credentials, and a `:` in it a port. Each of those is refused in the position
+/// a URL would give it a meaning.
+priv fn sqlite_path_from_uri_tail(tail: str) -> str fails { QdxError } {
+    if tail.contains("?") {
+        fail invalid_uri("SQLite URIs carry no query parameters: SQLite `file:` URI parameters (mode, cache, vfs, ...) are never passed through; give the plain path of the database file")
+    }
+    if tail.contains("#") {
+        fail invalid_uri("SQLite URIs carry no fragment")
+    }
+    // Only the first segment of a relative path is where a URL would look for these; in an
+    // absolute path, and after the first slash, both are ordinary bytes of a file name.
+    let first_segment_end = tail.find("/") ?? tail.len()
+    if !tail.starts_with("/") {
+        let first_segment = tail[..first_segment_end]
+        if first_segment.contains("@") {
+            fail invalid_uri("SQLite URIs carry no credentials (user:password@ is not supported)")
+        }
+        if first_segment.contains(":") {
+            fail invalid_uri("SQLite URIs carry no port")
+        }
+    }
+    // Spaces and non-ASCII bytes may arrive percent-encoded, as a URL would write them.
+    let path = percent_decode_strict(tail)?
+    if path.is_empty() || path.ends_with("/") {
+        fail invalid_uri("the URI names no database file")
+    }
+    if path.contains("\x00") {
+        fail invalid_uri("the database path must not contain NUL bytes")
+    }
+    if path.len() >= 5 && std.text.eq_ignore_ascii_case(path[..5], "file:") {
+        fail invalid_uri("SQLite URI filenames (`file:...`) are not supported; give the plain path of the database file")
+    }
+    path
+}
+
+/// Decodes the `%XX` escapes of `value`; a `%` that starts no escape is kept as written. Bytes
+/// that do not decode to valid UTF-8 are refused, since `qdx` could not carry such a file
+/// name in a profile.
+priv fn percent_decode_strict(value: str) -> str fails { QdxError } {
+    let bytes = percent_decode_bytes(value, false)
+    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail invalid_uri("the database path does not decode to valid UTF-8") }
+}
+
+/// The `sqlite://` URI naming the database file `path`, whatever form it takes (absolute,
+/// relative, or `:memory:`). The URI is parsed again before it is returned, so a path that
+/// would not survive the round trip (`?`, `#`, a `:` or `@` in the first segment of a relative
+/// path, a leading `file:` ...) is refused here instead of naming a different file than the
+/// one asked for.
+priv fn build_sqlite_uri(path: str) -> qdx.crypto.SecretString fails { QdxError } {
+    let uri = "sqlite://$path"
+    let parsed = try { parse_sqlite_uri(uri)? }
+    if parsed is .Ok(meta) {
+        if meta.database is .Some(found) && found == path {
+            return qdx.crypto.SecretString.new(uri)
+        }
+    }
+    fail invalid_uri("the database path cannot be written as a sqlite:// URI: use an absolute path, a plain relative path, or :memory:")
+}
+
+/// Makes a Redis URI carry `tls_mode` in its scheme and fragment: the scheme says whether the
+/// connection is encrypted and `#insecure` says whether the server certificate is verified.
+/// `Require` encrypts without authenticating the server (the usual self-signed deployment),
+/// `VerifyFull` verifies the certificate chain and host name, `Disable` is plaintext, and
+/// `valkey(s)://` is written back in its canonical `redis(s)://` form. `Prefer` keeps whatever
+/// the URI already says, as it does for every other parameter.
+priv fn rewrite_redis_tls(mut u: Uri, tls_mode: TlsMode) {
+    match tls_mode {
+        .Prefer => return
+        .Disable => {
+            u.scheme = "redis"
+            u.fragment = .None
+        }
+        .Require => {
+            u.scheme = "rediss"
+            u.fragment = .Some("insecure")
+        }
+        .VerifyFull => {
+            u.scheme = "rediss"
+            u.fragment = .None
+        }
+    }
+}
+
+/// Whether a Redis URI already carries `tls_mode` in its scheme and fragment, so that applying
+/// the mode again would only re-serialize it. The other drivers carry it in a query pair,
+/// which the caller looks for itself.
+priv fn redis_uri_carries_tls_mode(driver: DriverKind, u: Uri, tls_mode: TlsMode) -> bool {
+    if driver != .Redis {
+        return true
+    }
+    let encrypted = redis_scheme_uses_tls(u.scheme)
+    match tls_mode {
+        .Prefer => true
+        .Disable => !encrypted && u.fragment is .None
+        .Require => encrypted && u.fragment == .Some("insecure")
+        .VerifyFull => encrypted && u.fragment is .None
+    }
+}
+
+/// Rewrites the query of `u` so the URI carries `tls_mode` for `driver`: every non-TLS field
+/// is kept in order, existing TLS mode fields are dropped and the canonical pair from
+/// `tls_query_pair` is appended. `(MongoDB, Prefer)` has no canonical pair, so its existing
+/// `tls`/`ssl` fields are kept rather than silently adding or removing TLS. A Redis URI has
+/// no pair at all: its scheme and fragment are rewritten instead.
+priv fn rewrite_tls_query(u: Uri, driver: DriverKind, tls_mode: TlsMode) -> Uri fails { QdxError } {
+    let out = uri_clone(u)
+    if driver == .Redis {
+        rewrite_redis_tls(mut out, tls_mode)
+    }
+    let keep_tls_pairs = driver == .Mongo && tls_mode == .Prefer
+    let pairs = uri_query_pairs(u)?
+    let kept: Vec<(str, str)> = []
+    for pair in pairs {
+        if keep_tls_pairs || !is_tls_mode_query_key(driver, pair.0) {
+            kept.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    let hint = tls_query_pair(driver, tls_mode)
+    if hint is .Some(h) {
+        kept.push((h.0.clone(), h.1.clone()))
+    }
+    out.query = if kept.is_empty() { .None } else { .Some(uri_form_pairs(kept)) }
+    out
+}
+
+/// Normalizes a connection URI so the driver's own URI parsing always agrees with `tls_mode`
+/// (`sslmode=<mode>` for PostgreSQL, `tls=true|false` for MongoDB, the scheme and `#insecure`
+/// fragment for Redis) while every other query parameter (certificate paths,
+/// `channel_binding`, `authSource`, `replicaSet`, ...) is preserved. A URI that cannot be
+/// parsed, or rewritten, is returned unchanged (trimmed).
+pub fn apply_tls_mode_to_uri(driver: DriverKind, uri: str, tls_mode: TlsMode) -> qdx.crypto.SecretString {
+    let trimmed = uri.trim()
+    let parsed = try { parse_uri(trimmed)? }
+    if parsed is .Err(_) {
+        return qdx.crypto.SecretString.new(trimmed)
+    }
+    if parsed is .Ok(u) {
+        let decoded = try { uri_query_pairs(u)? }
+        let carries_hint = if decoded is .Ok(pairs) { uri_has_tls_hint(driver, pairs) } else { true }
+        let nothing_to_append = tls_query_pair(driver, tls_mode) is .None
+        // Nothing to append, no TLS pair present and the scheme already right: the URI is
+        // normalized, keep it verbatim.
+        if nothing_to_append && !carries_hint && redis_uri_carries_tls_mode(driver, u, tls_mode) {
+            return qdx.crypto.SecretString.new(trimmed)
+        }
+        let rewritten = try { rewrite_tls_query(u, driver, tls_mode)? }
+        if rewritten is .Ok(r) {
+            return qdx.crypto.SecretString.new(uri_str(r))
+        }
+    }
+    qdx.crypto.SecretString.new(trimmed)
+}
+
+/// `value` trimmed, or `.None` when it is `.None` or nothing is left after trimming.
+priv fn blank_to_none(value: Option<str>) -> Option<str> {
+    if value is .Some(text) {
+        let trimmed = text.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed.clone())
+        }
+    }
+    .None
+}
+
+/// True for the bytes that may stay as written in a user name, a password or a path segment.
+priv fn is_uri_safe_byte(b: u8) -> bool {
+    let unreserved = std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~'
+    let sub_delim = b == '!' || b == '$' || b == '&' || b == '\'' || b == '(' || b == ')' || b == '*' || b == '+' || b == ',' || b == ';' || b == '='
+    unreserved || sub_delim
+}
+
+/// `text` with every byte that is not always safe written as `%XX`. In a path segment `:` and
+/// `@` are safe too; in a `user:password@` block they are not.
+priv fn percent_encode(text: str, in_path: bool) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let path_extra = in_path && (b == ':' || b == '@')
+        if is_uri_safe_byte(b) || path_extra {
+            out.push_byte(b)
+        } else {
+            out.push("%")
+            out.push(hex_byte(b))
+        }
+    }
+    out
+}
+
+/// A user name or password for the `user:password@` block: everything but the always safe
+/// bytes is percent-encoded, `:`, `@` and `/` included, so none of them can move a boundary.
+priv fn encode_userinfo_part(text: str) -> str {
+    percent_encode(text, false)
+}
+
+/// One path segment, where `:` and `@` are ordinary bytes and `/`, `?` and `#` are not.
+priv fn encode_path_segment(text: str) -> str {
+    percent_encode(text, true)
+}
+
+/// Builds a connection URI from individual form fields, for a form or a test.
+///
+/// A file-based driver needs nothing but the database path: it is read from `database`, or
+/// from `host` when the form kept it there (`local` being the placeholder a parsed URI
+/// stores, never a file name). Otherwise the credential is written into the `user:password@`
+/// block and the TLS mode into the URI, the way the driver of `driver` reads it.
+pub fn build_uri_from_fields(driver: DriverKind, host: str, port: Option<u16>, database: Option<str>, username: Option<str>, password: Option<str>, tls_mode: TlsMode) -> qdx.crypto.SecretString fails { QdxError } {
+    if driver_is_file_based(driver) {
+        let from_database = blank_to_none(database)
+        let path = if from_database is .Some(name) { name.trim().clone() } else { host.trim().clone() }
+        if path.is_empty() || path == "local" {
+            fail invalid_uri("database path must not be empty")
+        }
+        return build_sqlite_uri(path)?
+    }
+    let host = host.trim()
+    if host.is_empty() {
+        fail invalid_uri("host must not be empty")
+    }
+    // A Redis URI says nothing about TLS in a query pair: `rediss://` encrypts and `#insecure`
+    // skips certificate verification, so both come straight from `tls_mode`.
+    let scheme = match driver {
+        .Postgres => "postgres",
+        .Mongo => "mongodb",
+        .Redis => match tls_mode {
+            .Require | .VerifyFull => "rediss",
+            .Prefer | .Disable => "redis",
+        },
+        .Sqlite => "sqlite",
+    }
+    let fragment: Option<str> = match driver {
+        .Redis => match tls_mode {
+            .Require => .Some("insecure"),
+            _ => .None,
+        },
+        _ => .None,
+    }
+    let u = parse_uri("$scheme://$host")?
+    u.port = port
+    let user = blank_to_none(username)
+    if user is .Some(name) {
+        u.userinfo = encode_userinfo_part(name)
+    }
+    // Redis authenticates with a password alone (`redis://:password@host`) more often than
+    // with a user name, so for it the password is kept even when the user name is blank.
+    if password is .Some(pass) && !pass.is_empty() {
+        if driver == .Redis || !u.userinfo.is_empty() {
+            u.userinfo = "${uri_username(u)}:${encode_userinfo_part(pass)}"
+        }
+    }
+    let db = blank_to_none(database)
+    if db is .Some(name) {
+        u.path = "/${encode_path_segment(name)}"
+    }
+    u.fragment = fragment
+    let hint = tls_query_pair(driver, tls_mode)
+    if hint is .Some(pair) {
+        u.query = .Some("${pair.0}=${pair.1}")
+    }
+    qdx.crypto.SecretString.new(uri_str(u))
+}
+
+/// Rewrites the database path segment of a connection URI in memory while preserving host,
+/// port, credentials, TLS parameters, and (for MongoDB) authentication database. For Redis the
+/// segment is the numeric database index, and nothing but an index is accepted. A file-based
+/// driver has one database per URI: the override is the path of another file, and `main` (the
+/// one schema every SQLite database has) names the database already connected to.
+pub fn with_uri_database(driver: DriverKind, raw_uri: str, database: str) -> qdx.crypto.SecretString fails { QdxError } {
+    let db = database.trim()
+    if db.is_empty() {
+        fail invalid_uri("database name must not be empty")
+    }
+    if driver_is_file_based(driver) {
+        if std.text.eq_ignore_ascii_case(db, "main") {
+            return qdx.crypto.SecretString.new(raw_uri.trim())
+        }
+        return build_sqlite_uri(db)?
+    }
+    // The override names a database index (`0`, `2`), never a name; it is written in canonical
+    // decimal form so `"0"` and `"007"` cannot pass as two different databases.
+    let name = if driver == .Redis {
+        redis_database_index("/$db")? ?? ""
+    } else {
+        db.clone()
+    }
+    let u = parse_uri(raw_uri.trim())?
+    if driver == .Mongo && !uri_username(u).is_empty() {
+        // The database a MongoDB URI names is the one authenticated against: moving to
+        // another keeps that one as `authSource`, unless the URI already names one.
+        let pairs = uri_query_pairs(u)?
+        if !uri_has_key(pairs, "authsource") {
+            let auth_db = if first_path_segment(u.path) is .Some(orig) { orig.clone() } else { "admin" }
+            if auth_db != name {
+                pairs.push(("authSource", auth_db))
+                u.query = .Some(uri_form_pairs(pairs))
+            }
+        }
+    }
+    u.path = "/${encode_path_segment(name)}"
+    qdx.crypto.SecretString.new(uri_str(u))
+}
+
+/// `raw` as a URI of `driver`, or `.None` when it is not one that `driver` connects with.
+priv fn parse_matching_uri(driver: DriverKind, raw: str) -> Option<Uri> {
+    let parsed = try { parse_uri(raw)? }
+    if parsed is .Err(_) {
+        return .None
+    }
+    if parsed is .Ok(u) {
+        if !scheme_matches(driver, u.scheme) {
+            return .None
+        }
+    }
+    match move parsed {
+        .Ok(u) => .Some(u),
+        .Err(_) => .None,
+    }
+}
+
+/// Rebuilds a connection URI from edited form fields by editing the saved URI in place, so
+/// every non-TLS query parameter (certificate paths, `channel_binding`, MongoDB `authSource` /
+/// `replicaSet`, ...) survives and `tls_mode` is re-applied. The saved password is kept when
+/// `new_password` is omitted or blank. Only when no usable URI exists for `driver` is the URI
+/// rebuilt from the fields alone.
+pub fn update_uri_preserving_password(driver: DriverKind, existing_uri: str, host: str, port: Option<u16>, database: Option<str>, username: Option<str>, new_password: Option<str>, tls_mode: TlsMode) -> qdx.crypto.SecretString fails { QdxError } {
+    if driver_is_file_based(driver) {
+        // There are no parameters to preserve: the URI is the path. An empty path keeps the
+        // saved URI, as a blank password does for the other drivers.
+        let path = blank_to_none(database)
+        if path is .Some(name) {
+            return build_sqlite_uri(name.trim())?
+        }
+        let trimmed = existing_uri.trim()
+        let saved = try { parse_sqlite_uri(trimmed)? }
+        if saved is .Ok(_) {
+            return qdx.crypto.SecretString.new(trimmed)
+        }
+        fail invalid_uri("database path must not be empty")
+    }
+    let host = host.trim()
+    if host.is_empty() {
+        fail invalid_uri("host must not be empty")
+    }
+    let replacement: Option<str> = if new_password is .Some(pass) && pass.is_empty() { .None } else { new_password.clone() }
+    let existing = parse_matching_uri(driver, existing_uri.trim())
+    let u = match move existing {
+        .Some(parsed) => parsed,
+        .None => return build_uri_from_fields(driver, host, port, database, username, replacement, tls_mode)?,
+    }
+    let scheme = u.scheme.clone()
+    // A host typed with a port is split the way a URL reads it.
+    let typed = parse_uri("$scheme://$host")?
+    u.host = typed.host.clone()
+    if scheme != "mongodb+srv" {
+        u.port = port
+    }
+    let user = blank_to_none(username)
+    let saved_password = uri_password(u)
+    if user is .Some(name) {
+        let user_part = encode_userinfo_part(name)
+        u.userinfo = if replacement is .Some(pass) {
+            "$user_part:${encode_userinfo_part(pass)}"
+        } else if saved_password is .Some(saved) {
+            "$user_part:$saved"
+        } else {
+            user_part.clone()
+        }
+    } else {
+        // A Redis password stands on its own (`redis://:password@host`), so a blank user
+        // name keeps the saved one and a new one still replaces it; every other driver loses
+        // the whole `user:password@` block with its user name.
+        u.userinfo = if driver == .Redis && saved_password is .Some(saved) { ":$saved" } else { "" }
+        if driver == .Redis && replacement is .Some(pass) {
+            u.userinfo = ":${encode_userinfo_part(pass)}"
+        }
+    }
+    let db = blank_to_none(database)
+    if db is .Some(name) {
+        u.path = "/${encode_path_segment(name)}"
+    } else {
+        u.path = ""
+    }
+    let rewritten = rewrite_tls_query(u, driver, tls_mode)?
+    qdx.crypto.SecretString.new(uri_str(rewritten))
+}
+
+/// The non-secret table `connections.toml` holds.
+priv struct ProfileManifest {
+    priv version: u64 = CURRENT_MANIFEST_VERSION
+    /// Schema version of the profile table. The field is absent (`0`) in every manifest
+    /// written before the fail-closed TLS default existed, which marks the manifest for the
+    /// one-time `migrate_legacy_tls_defaults` upgrade on first load.
+    priv manifest_version: u64 = CURRENT_MANIFEST_VERSION
+    priv profiles: Vec<ConnectionProfile> = []
+}
+
+/// Persistent profile store: `connections.toml` paired with a `SecretStore` for the
+/// credentials.
+///
+/// Every operation needs the `SecretStore` service. A root provides the layer that holds the
+/// credentials, as in `provide { SecretStore.Vault(vault), SecretStore.Memory(mem) } { .. }`,
+/// and the store itself only ever reads and writes the non-secret half of a profile.
+pub struct ProfileStore {
+    priv manifest_file: str
+    /// The manifest of a store that keeps everything in memory and touches no disk.
+    priv in_memory: Option<ProfileManifest> = .None
+}
+
+/// A store whose manifest is the file at `manifest_path`, created on the first save.
+pub fn ProfileStore.with_path(manifest_path: str) -> ProfileStore {
+    ProfileStore { manifest_file: manifest_path.clone() }
+}
+
+/// A store with no disk and no file at all: for a test, or a run that is given its profiles.
+pub fn ProfileStore.in_memory() -> ProfileStore {
+    ProfileStore { manifest_file: "in-memory-connections.toml", in_memory: .Some(ProfileManifest {}) }
+}
+
+/// The store rooted at the config directory's `connections.toml`. A legacy `profiles.toml`
+/// that is still there and has never been migrated is copied to `connections.toml` first.
+pub fn ProfileStore.default_store() -> ProfileStore needs { std.sys.Env, std.sys.Fs } fails { QdxError } {
+    let dir = default_config_dir()?
+    let primary = std.path.join(dir, "connections.toml")
+    let legacy = std.path.join(dir, "profiles.toml")
+    if !io_exists(primary)? && io_exists(legacy)? {
+        let raw = try { std.sys.Fs.read(legacy)? } catch { e => fail io_error(e) }
+        let text = try { std.text.from_utf8(raw)? } catch { std.Malformed { .. } => fail .Config("'$legacy' is not UTF-8 text") }
+        write_private_file(primary, text)?
+    }
+    ProfileStore.with_path(primary)
+}
+
+/// The file the store reads and writes.
+pub fn ProfileStore.manifest_path(s: ProfileStore) -> view str from { s } {
+    s.manifest_file
+}
+
+/// Directory holding this store's `connections.toml` and its companion files.
+pub fn ProfileStore.config_dir(s: ProfileStore) -> str {
+    let parent = try { std.path.parent(s.manifest_file)? }
+    if parent is .Ok(dir) {
+        return dir.clone()
+    }
+    "."
+}
+
+/// Every profile, in the order the manifest lists them.
+pub fn ProfileStore.list_profiles(mut s: ProfileStore) -> Vec<ConnectionProfile> needs { SecretStore, std.sys.Fs } fails { QdxError } {
+    let manifest = load_manifest(mut s)?
+    manifest.profiles
+}
+
+/// The profile called `name`, or `NotFound`.
+pub fn ProfileStore.get_profile(mut s: ProfileStore, name: str) -> ConnectionProfile needs { SecretStore, std.sys.Fs } fails { QdxError } {
+    let manifest = load_manifest(mut s)?
+    profile_at(manifest, name)?
+}
+
+/// Adds a profile, or replaces one when `req.replace` is true.
+///
+/// The secret URI is written to the `SecretStore` BEFORE the manifest is updated, and a
+/// secret stored for a new profile is removed again when the manifest cannot be written, so
+/// nothing ever points at a credential without a profile.
+pub fn ProfileStore.add_profile(mut s: ProfileStore, req: AddProfileRequest) -> ConnectionProfile needs { SecretStore, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { QdxError } {
+    validate_profile_name(req.name)?
+    let parsed = parse_connection_uri(req.driver, qdx.crypto.SecretString.expose(req.uri))?
+    let manifest = load_manifest(mut s)?
+    let existing = profile_index(manifest, req.name)
+    if !req.replace && existing is .Some(_) {
+        fail .Config("profile '${req.name}' already exists")
+    }
+    // A profile that is replaced keeps the secret entry it already has; a new one gets a
+    // fresh key, so an old credential is never shown under a new profile.
+    let old_secret_key: Option<str> = if existing is .Some(i) { .Some(manifest.profiles[i].secret_key.clone()) } else { .None }
+    let now = now_rfc3339()
+    let created_at = if existing is .Some(i) { manifest.profiles[i].created_at.clone() } else { now.clone() }
+    let secret_key = if old_secret_key is .Some(key) { key.clone() } else { "profile:${req.name}:${uuid_text()?}" }
+    let readonly = req.readonly.unwrap_or(req.env == .Prod)
+    let tls_mode = resolve_tls_mode(req.driver, req.tls_mode, parsed.tls_mode, req.env)
+    // The drivers take the TLS decision from the URI, so make it carry the effective mode.
+    let secret_uri = apply_tls_mode_to_uri(req.driver, qdx.crypto.SecretString.expose(req.uri), tls_mode)
+    // Store the secret strictly in the secret store before persisting the non-secret manifest.
+    SecretStore.set_secret(secret_key, secret_uri)?
+    let profile = ConnectionProfile {
+        name: req.name.clone(),
+        driver: req.driver,
+        env: req.env,
+        readonly: readonly,
+        show_all_databases: req.show_all_databases,
+        host: parsed.host.clone(),
+        port: parsed.port,
+        database: parsed.database.clone(),
+        username: parsed.username.clone(),
+        tls_mode: tls_mode,
+        secret_key: secret_key.clone(),
+        remote: .None,
+        created_at: created_at,
+        updated_at: now,
+    }
+    upsert_profile(mut manifest, profile)
+    if (try { save_manifest(mut s, manifest)? }) is .Err(e) {
+        if old_secret_key is .None {
+            let _ = try { SecretStore.delete_secret(secret_key)? }
+        }
+        fail e.clone()
+    }
+    profile
+}
+
+/// Updates an existing profile (including an optional rename), storing the updated secret in
+/// the `SecretStore` before persisting the non-secret manifest.
+pub fn ProfileStore.update_profile(mut s: ProfileStore, original_name: str, req: AddProfileRequest) -> ConnectionProfile needs { SecretStore, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { QdxError } {
+    validate_profile_name(req.name)?
+    let parsed = parse_connection_uri(req.driver, qdx.crypto.SecretString.expose(req.uri))?
+    let manifest = load_manifest(mut s)?
+    let existing = profile_at(manifest, original_name)?
+    if req.name != original_name && profile_index(manifest, req.name) is .Some(_) {
+        fail .Config("profile '${req.name}' already exists")
+    }
+    let tls_mode = resolve_tls_mode(req.driver, req.tls_mode, parsed.tls_mode, req.env)
+    let secret_uri = apply_tls_mode_to_uri(req.driver, qdx.crypto.SecretString.expose(req.uri), tls_mode)
+    SecretStore.set_secret(existing.secret_key, secret_uri)?
+    let profile = ConnectionProfile {
+        name: req.name.clone(),
+        driver: req.driver,
+        env: req.env,
+        readonly: req.readonly.unwrap_or(existing.readonly),
+        show_all_databases: req.show_all_databases,
+        host: parsed.host.clone(),
+        port: parsed.port,
+        database: parsed.database.clone(),
+        username: parsed.username.clone(),
+        tls_mode: tls_mode,
+        secret_key: existing.secret_key.clone(),
+        remote: existing.remote.clone(),
+        created_at: existing.created_at.clone(),
+        updated_at: now_rfc3339(),
+    }
+    drop_profile(mut manifest, original_name)
+    upsert_profile(mut manifest, profile)
+    save_manifest(mut s, manifest)?
+    profile
+}
+
+/// Removes a profile and its credential.
+pub fn ProfileStore.remove_profile(mut s: ProfileStore, name: str) -> ConnectionProfile needs { SecretStore, std.sys.Fs } fails { QdxError } {
+    let manifest = load_manifest(mut s)?
+    let removed = profile_at(manifest, name)?
+    SecretStore.delete_secret(removed.secret_key)?
+    drop_profile(mut manifest, name)
+    save_manifest(mut s, manifest)?
+    removed
+}
+
+/// Creates an independent duplicate of an existing profile, with its own secret entry.
+pub fn ProfileStore.duplicate_profile(mut s: ProfileStore, source_name: str) -> ConnectionProfile needs { SecretStore, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { QdxError } {
+    let source = profile_at(load_manifest(mut s)?, source_name)?
+    let secret = ProfileStore.resolve_secret(mut s, source_name)?
+    let manifest = load_manifest(mut s)?
+    let prefix = std.text.trim_matches(source.name, "-_")
+    if prefix.len() > 55 {
+        prefix = prefix[..55].clone()
+    }
+    if prefix.is_empty() {
+        prefix = "connection"
+    }
+    let copy_name = "$prefix-copy"
+    let suffix: u64 = 2
+    while profile_index(manifest, copy_name) is .Some(_) || (try { validate_profile_name(copy_name)? }) is .Err(_) {
+        copy_name = "$prefix-copy-$suffix"
+        suffix += 1
+    }
+    ProfileStore.add_profile(mut s, AddProfileRequest {
+        name: copy_name,
+        driver: source.driver,
+        uri: secret,
+        env: source.env,
+        readonly: .Some(source.readonly),
+        show_all_databases: source.show_all_databases,
+        tls_mode: .Some(source.tls_mode),
+        replace: false,
+    })?
+}
+
+/// Turns readonly on or off for one profile.
+pub fn ProfileStore.set_readonly(mut s: ProfileStore, name: str, readonly: bool) -> ConnectionProfile needs { SecretStore, std.sys.Fs, std.sys.Clock } fails { QdxError } {
+    let manifest = load_manifest(mut s)?
+    let found = profile_index(manifest, name)
+    if found is .None {
+        fail .NotFound("profile '$name'")
+    }
+    if found is .Some(i) {
+        manifest.profiles[i].readonly = readonly
+        manifest.profiles[i].updated_at = now_rfc3339()
+    }
+    save_manifest(mut s, manifest.clone())?
+    profile_at(manifest, name)?
+}
+
+/// Chooses whether a profile lists every database it can see or only the one it connects to.
+pub fn ProfileStore.set_show_all_databases(mut s: ProfileStore, name: str, show: bool) -> ConnectionProfile needs { SecretStore, std.sys.Fs, std.sys.Clock } fails { QdxError } {
+    let manifest = load_manifest(mut s)?
+    let found = profile_index(manifest, name)
+    if found is .None {
+        fail .NotFound("profile '$name'")
+    }
+    if found is .Some(i) {
+        manifest.profiles[i].show_all_databases = show
+        manifest.profiles[i].updated_at = now_rfc3339()
+    }
+    save_manifest(mut s, manifest.clone())?
+    profile_at(manifest, name)?
+}
+
+/// The credential URI of a profile, as the `SecretStore` holds it. The caller wipes it.
+pub fn ProfileStore.resolve_secret(mut s: ProfileStore, name: str) -> qdx.crypto.SecretString needs { SecretStore, std.sys.Fs } fails { QdxError } {
+    let profile = ProfileStore.get_profile(mut s, name)?
+    let found = SecretStore.get_secret(profile.secret_key)?
+    if found is .Some(secret) {
+        return secret.clone()
+    }
+    fail .Keychain("no credential found in the secret store for profile '$name'")
+}
+
+/// Where `name` is in the manifest, or `.None` when it is not there.
+priv fn profile_index(manifest: ProfileManifest, name: str) -> Option<u64> {
+    for i in 0..manifest.profiles.len() {
+        if manifest.profiles[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The profile called `name`, or `NotFound`.
+priv fn profile_at(manifest: ProfileManifest, name: str) -> ConnectionProfile fails { QdxError } {
+    let found = profile_index(manifest, name)
+    if found is .Some(i) {
+        return manifest.profiles[i].clone()
+    }
+    fail .NotFound("profile '$name'")
+}
+
+/// Adds `profile`, replacing the profile of the same name in place.
+priv fn upsert_profile(mut m: ProfileManifest, profile: ConnectionProfile) {
+    for i in 0..m.profiles.len() {
+        if m.profiles[i].name == profile.name {
+            m.profiles[i] = profile.clone()
+            return
+        }
+    }
+    m.profiles.push(profile.clone())
+}
+
+priv fn drop_profile(mut m: ProfileManifest, name: str) {
+    m.profiles.retain { p => p.name != name }
+}
+
+priv fn load_manifest(mut s: ProfileStore) -> ProfileManifest needs { SecretStore, std.sys.Fs } fails { QdxError } {
+    if s.in_memory is .Some(mem) {
+        return mem.clone()
+    }
+    if !io_exists(s.manifest_file)? {
+        return ProfileManifest {}
+    }
+    let raw = io_read_text(s.manifest_file)?
+    let manifest = manifest_from_toml(raw)?
+    if manifest.manifest_version < CURRENT_MANIFEST_VERSION {
+        migrate_legacy_tls_defaults(mut manifest)?
+        // Persisted together with the upgrade, so it runs exactly once and an explicit
+        // `prefer` chosen afterwards is left alone.
+        manifest.manifest_version = CURRENT_MANIFEST_VERSION
+        save_manifest(mut s, manifest.clone())?
+    }
+    manifest
+}
+
+priv fn save_manifest(mut s: ProfileStore, manifest: ProfileManifest) needs { std.sys.Fs } fails { QdxError } {
+    if s.in_memory is .Some(_) {
+        s.in_memory = .Some(manifest.clone())
+        return
+    }
+    write_private_file(s.manifest_file, manifest_to_toml(manifest))?
+}
+
+/// Moves every profile that still carries the old implicit `prefer` default to
+/// `TlsMode.default_for_env` and makes its secret URI carry that mode, so the fail-closed
+/// rule of `add_profile` also reaches profiles saved before it existed.
+///
+/// A profile whose credential is missing from the `SecretStore` (it cannot connect anyway)
+/// only has its metadata moved; `update_profile` writes the mode into the URI once one is.
+priv fn migrate_legacy_tls_defaults(mut manifest: ProfileManifest) needs { SecretStore } fails { QdxError } {
+    for i in 0..manifest.profiles.len() {
+        if manifest.profiles[i].tls_mode != .Prefer {
+            continue
+        }
+        let tls_mode = TlsMode.default_for_env(manifest.profiles[i].env)
+        if !manifest.profiles[i].secret_key.is_empty() {
+            if SecretStore.get_secret(manifest.profiles[i].secret_key)? is .Some(uri) {
+                let migrated = apply_tls_mode_to_uri(manifest.profiles[i].driver, qdx.crypto.SecretString.expose(uri), tls_mode)
+                SecretStore.set_secret(manifest.profiles[i].secret_key, migrated)?
+            }
+        }
+        manifest.profiles[i].tls_mode = tls_mode
+    }
+}
+
+/// A fresh random id, as the 36 characters of a UUID.
+priv fn uuid_text() -> str needs { std.sys.Random } fails { QdxError } {
+    let id = try { std.Uuid.v4()? } catch { e => fail .Other("could not generate an id: ${std.os.Errno.message(e)}") }
+    std.Uuid.text(id)
+}
+
+/// The manifest as the `connections.toml` text that is written, one `[profiles.<name>]` table
+/// per profile in name order.
+priv fn manifest_to_toml(m: ProfileManifest) -> str fails { QdxError } {
+    let out = "version = ${m.version}\nmanifest_version = ${m.manifest_version}\n"
+    let names: Vec<str> = []
+    for p in m.profiles {
+        names.push(p.name.clone())
+    }
+    names.sort()
+    for name in names {
+        out.push(profile_to_toml(profile_at(m, name)?))
+    }
+    out
+}
+
+priv fn profile_to_toml(p: ConnectionProfile) -> str {
+    let out = "\n[profiles.${toml_key(p.name)}]\n"
+    out.push("name = ${toml_str(p.name)}\n")
+    out.push("driver = \"${DriverKind.label(p.driver)}\"\n")
+    out.push("env = \"${EnvironmentTag.label(p.env)}\"\n")
+    out.push("readonly = ${p.readonly}\n")
+    out.push("show_all_databases = ${p.show_all_databases}\n")
+    out.push("host = ${toml_str(p.host)}\n")
+    if p.port is .Some(port) {
+        out.push("port = $port\n")
+    }
+    if p.database is .Some(db) {
+        out.push("database = ${toml_str(db)}\n")
+    }
+    if p.username is .Some(user) {
+        out.push("username = ${toml_str(user)}\n")
+    }
+    out.push("tls_mode = \"${TlsMode.label(p.tls_mode)}\"\n")
+    out.push("secret_key = ${toml_str(p.secret_key)}\n")
+    out.push("created_at = ${toml_str(p.created_at)}\n")
+    out.push("updated_at = ${toml_str(p.updated_at)}\n")
+    if p.remote is .Some(r) {
+        out.push("\n[profiles.${toml_key(p.name)}.remote]\n")
+        out.push("remote_name = ${toml_str(r.remote_name)}\n")
+        out.push("connection_name = ${toml_str(r.connection_name)}\n")
+        out.push("base_url = ${toml_str(r.base_url)}\n")
+    }
+    out
+}
+
+/// The manifest from the text of a `connections.toml`. Keys a newer `qdx` may write are
+/// ignored; a value of the wrong shape is refused.
+priv fn manifest_from_toml(raw: str) -> ProfileManifest fails { QdxError } {
+    let doc = toml_parse(raw)?
+    let manifest = ProfileManifest {
+        version: toml_count_at(doc, ["version"], CURRENT_MANIFEST_VERSION)?,
+        // Absent in every manifest written before the fail-closed TLS default existed.
+        manifest_version: toml_count_at(doc, ["manifest_version"], 0)?,
+    }
+    for name in toml_tables_under(doc, ["profiles"]) {
+        manifest.profiles.push(profile_from_toml(name, doc)?)
+    }
+    manifest
+}
+
+priv fn profile_from_toml(name: str, doc: TomlDoc) -> ConnectionProfile fails { QdxError } {
+    validate_profile_name(name)?
+    let has_remote = toml_get(doc, ["profiles", name.clone(), "remote", "remote_name"]) is .Some(_)
+    ConnectionProfile {
+        name: name.clone(),
+        driver: driver_from_label(toml_str_at(doc, ["profiles", name.clone(), "driver"], "")?)?,
+        env: EnvironmentTag.parse(toml_str_at(doc, ["profiles", name.clone(), "env"], "local")?)?,
+        readonly: toml_bool_at(doc, ["profiles", name.clone(), "readonly"], false)?,
+        show_all_databases: toml_bool_at(doc, ["profiles", name.clone(), "show_all_databases"], false)?,
+        host: toml_str_at(doc, ["profiles", name.clone(), "host"], "")?,
+        port: toml_port_at(doc, ["profiles", name.clone(), "port"])?,
+        database: blank_to_none(.Some(toml_str_at(doc, ["profiles", name.clone(), "database"], "")?)),
+        username: blank_to_none(.Some(toml_str_at(doc, ["profiles", name.clone(), "username"], "")?)),
+        tls_mode: TlsMode.parse(toml_str_at(doc, ["profiles", name.clone(), "tls_mode"], "")?)?,
+        secret_key: toml_str_at(doc, ["profiles", name.clone(), "secret_key"], "")?,
+        remote: if has_remote {
+            .Some(RemoteOrigin {
+                remote_name: toml_str_at(doc, ["profiles", name.clone(), "remote", "remote_name"], "")?,
+                connection_name: toml_str_at(doc, ["profiles", name.clone(), "remote", "connection_name"], "")?,
+                base_url: toml_str_at(doc, ["profiles", name.clone(), "remote", "base_url"], "")?,
+            })
+        } else {
+            .None
+        },
+        created_at: toml_str_at(doc, ["profiles", name.clone(), "created_at"], "")?,
+        updated_at: toml_str_at(doc, ["profiles", name.clone(), "updated_at"], "")?,
+    }
+}
+
+/// The driver a profile file names, in any letter case and with the usual spellings.
+priv fn driver_from_label(value: str) -> DriverKind fails { QdxError } {
+    let lower = std.text.ascii_lower_str(value.trim())
+    if lower == "postgres" || lower == "postgresql" || lower == "pg" {
+        return .Postgres
+    }
+    if lower == "mongo" || lower == "mongodb" {
+        return .Mongo
+    }
+    if lower == "redis" || lower == "valkey" || lower == "dragonfly" {
+        return .Redis
+    }
+    if lower == "sqlite" || lower == "sqlite3" {
+        return .Sqlite
+    }
+    fail .Config("unknown driver '$value'")
+}

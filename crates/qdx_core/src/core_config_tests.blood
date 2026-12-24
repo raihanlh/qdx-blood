@@ -1,0 +1,1047 @@
+/// Tests for the four configuration modules: redaction and the secret stores, connection
+/// profiles and their URIs, settings, and API keys.
+///
+/// The stores that write a file run on a temporary directory of their own, removed on every
+/// exit. The ones that reach libcrypto wire `provide { qdx.crypto.Openssl }`, and a secret
+/// store is exercised through its layers, the way a program root provides them:
+/// `SecretStore.Memory` alone, or with `SecretStore.Vault` stacked on it.
+namespace qdx.core
+
+/// A directory of this test run's own, under the system temp directory.
+priv fn scratch_dir() -> std.test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.test.TempDir.with_prefix("qdx-core-config")?
+}
+
+/// The permission bits of whatever is at `path`.
+priv fn file_mode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    (std.sys.Fs.stat(path)?.mode).to_u32() & 0o777
+}
+
+/// Writes `text` to `path` the plain way, with the default mode: what a person or an older
+/// `qdx` may have left behind.
+priv fn write_plain(path: str, text: str) needs { std.sys.Fs } fails { QdxError } {
+    let bytes: Vec<u8> = []
+    bytes.push_str(text)
+    let _ = try { std.sys.Fs.write(path, bytes)? } catch { e => fail io_error(e) }
+}
+
+/// The secret the current `SecretStore` layers hold under `key`, as text, or `.None`.
+priv fn stored_secret(key: str) -> Option<str> needs { SecretStore } fails { QdxError } {
+    let found = SecretStore.get_secret(key)?
+    if found is .Some(secret) {
+        return .Some(qdx.crypto.SecretString.expose(secret).to_owned())
+    }
+    .None
+}
+
+/// An `AddProfileRequest` for `name`, with everything but the URI left to its defaults unless
+/// `tls` says.
+priv fn profile_request(name: str, driver: DriverKind, uri: str, env: EnvironmentTag, tls: Option<TlsMode>) -> AddProfileRequest {
+    AddProfileRequest { name: name.clone(), driver: driver, uri: qdx.crypto.SecretString.new(uri), env: env, tls_mode: tls }
+}
+
+/// Every query parameter `qdx` knows to carry a secret.
+priv fn secret_query_keys() -> Vec<str> {
+    [
+        "password",
+        "pass",
+        "passwd",
+        "pwd",
+        "passfile",
+        "pgpassfile",
+        "sslpassword",
+        "sslkey",
+        "tlscertificatekeyfilepassword",
+        "tlscertificatekeyfile",
+        "authmechanismproperties",
+        "x-clickhouse-key",
+        "ssl-key",
+        "ssl_key",
+        "ssl-password",
+        "sslcert",
+        "ssl-cert",
+        "ssl_cert",
+        "ssl-ca",
+        "server-key",
+        "server-key-password",
+        "server-cert",
+        "client-key",
+        "client-key-password",
+        "client-cert",
+        "token",
+        "authtoken",
+        "access_token",
+        "id_token",
+        "refresh_token",
+        "aws_session_token",
+        "secret",
+        "client_secret",
+        "apikey",
+        "api_key",
+        "credential",
+        "credentials",
+        "authorization",
+        "bearer",
+        "key",
+    ]
+}
+
+test "sanitize_uri masks the password and every secret-bearing query key, in any case" {
+    let sanitized = sanitize_uri("postgres://alice:s3cr3t@db.internal:5432/app?sslmode=require&password=foo")
+    assert sanitized == "postgres://alice:***@db.internal:5432/app?sslmode=require&password=***"
+    for key in secret_query_keys() {
+        let lower = sanitize_uri("postgresql://db.internal:5432/app?keep=1&$key=leaked&also_keep=2")
+        assert !lower.contains("leaked")
+        assert lower.contains("$key=***")
+        assert lower.contains("keep=1") && lower.contains("also_keep=2")
+        let upper_key = std.text.ascii_upper_str(key)
+        let upper = sanitize_uri("postgresql://db.internal:5432/app?keep=1&$upper_key=leaked&also_keep=2")
+        assert !upper.contains("leaked")
+        assert upper.contains("$upper_key=***")
+        assert upper.contains("keep=1") && upper.contains("also_keep=2")
+    }
+}
+
+test "sanitize_uri decodes a query key before judging it and leaves every other parameter alone" {
+    assert sanitize_uri("postgresql://db.internal/app?%70assfile=leaked&ssl%50assword=leaked&%73slmode=require") == "postgresql://db.internal/app?passfile=***&sslPassword=***&sslmode=require"
+    // Substring matching over-redacts on purpose: fail-safe beats leaking a variant.
+    let fragments = sanitize_uri("postgresql://db.internal/app?db_password=leaked1&x-apikey=leaked2&sessionToken=leaked3&client-secret=leaked4&bypass=leaked5&reconnect_timeout=10")
+    assert !fragments.contains("leaked")
+    assert fragments.contains("db_password=***") && fragments.contains("x-apikey=***") && fragments.contains("sessionToken=***") && fragments.contains("client-secret=***")
+    assert fragments.contains("bypass=***") && fragments.contains("reconnect_timeout=10")
+
+    let tls = sanitize_uri("postgres://alice:leaked-pw@db.internal:5432/app?sslmode=verify-full&sslrootcert=root.crt&sslcert=client.crt&sslkey=leaked-key&sslpassword=leaked-ssl-pw&passfile=leaked-pgpass&pgpassfile=leaked-pgpassfile")
+    assert !tls.contains("leaked")
+    assert tls.contains("alice:***@db.internal:5432/app")
+    // The TLS mode and the CA certificate survive; a client certificate is withheld with its key.
+    assert tls.contains("sslmode=verify-full") && tls.contains("sslrootcert=root.crt") && tls.contains("sslcert=***")
+    assert tls.contains("sslkey=***") && tls.contains("sslpassword=***") && tls.contains("passfile=***") && tls.contains("pgpassfile=***")
+
+    // Certificate paths name private material: a client certificate goes with its key, and
+    // none of these names holds a fragment that would catch it on its own.
+    let certs = sanitize_uri("mysql://h/d?ssl-ca=leaked-ca.pem&ssl-cert=leaked-cert.pem&server-cert=leaked-server.pem&client-key-password=leaked-pw&Server-Cert=leaked-too&sslmode=required")
+    assert !certs.contains("leaked")
+    assert certs.contains("ssl-ca=***") && certs.contains("ssl-cert=***") && certs.contains("server-cert=***") && certs.contains("client-key-password=***") && certs.contains("Server-Cert=***")
+    assert certs.contains("sslmode=required")
+
+    let mongo = sanitize_uri("mongodb+srv://alice:leaked-pw@cluster0.abc123.mongodb.net/app?authSource=admin&authMechanism=MONGODB-AWS&authMechanismProperties=AWS_SESSION_TOKEN:leaked-session-token&tls=true&tlsCAFile=ca.pem&tlsCertificateKeyFile=leaked-client.pem&tlsCertificateKeyFilePassword=leaked-tls-pw&retryWrites=true")
+    assert !mongo.contains("leaked")
+    assert mongo.contains("alice:***@cluster0.abc123.mongodb.net/app")
+    assert mongo.contains("authSource=admin") && mongo.contains("authMechanism=MONGODB-AWS")
+    // `authMechanismProperties` embeds the AWS session token, so its whole value goes.
+    assert mongo.contains("authMechanismProperties=***") && mongo.contains("tls=true") && mongo.contains("tlsCAFile=ca.pem")
+    assert mongo.contains("tlsCertificateKeyFile=***") && mongo.contains("tlsCertificateKeyFilePassword=***") && mongo.contains("retryWrites=true")
+
+    let plain = sanitize_uri("postgresql://db.internal:5432/app?sslmode=require&connect_timeout=10&application_name=qdx&target_session_attrs=read-write&options=-c%20search_path%3Dqdx")
+    assert !plain.contains("***")
+    assert plain.contains("sslmode=require") && plain.contains("connect_timeout=10") && plain.contains("application_name=qdx") && plain.contains("target_session_attrs=read-write")
+    assert plain.contains("options=-c+search_path%3Dqdx")
+
+    // A URI with no password keeps its user name; an IPv6 host keeps its brackets.
+    assert sanitize_uri("postgres://u@h/db") == "postgres://u@h/db"
+    assert sanitize_uri("postgres://u:p@[::1]:5432/db") == "postgres://u:***@[::1]:5432/db"
+}
+
+test "sanitize_uri keeps what a Redis or SQLite URI says that is not secret, and withholds what it cannot read" {
+    // A Redis credential usually stands without a username (`redis://:password@host`).
+    let schemes: Vec<str> = ["redis", "rediss", "valkey", "valkeys"]
+    for scheme in schemes {
+        let sanitized = sanitize_uri("$scheme://:leaked-pw@cache.internal:6379/2?protocol=resp2#insecure")
+        assert sanitized == "$scheme://:***@cache.internal:6379/2?protocol=resp2#insecure"
+        assert sanitize_uri("$scheme://default:leaked-pw@cache.internal/0") == "$scheme://default:***@cache.internal/0"
+    }
+    // Secret-bearing query parameters are redacted on these schemes like on any other.
+    let query = sanitize_uri("rediss://cache.internal:6379/0?password=leaked1&token=leaked2&pass=leaked3&protocol=resp2")
+    assert !query.contains("leaked")
+    assert query.contains("password=***") && query.contains("token=***") && query.contains("pass=***") && query.contains("protocol=resp2")
+    // A percent-encoded password goes the same way, and a URI that does not parse is never
+    // echoed back.
+    assert sanitize_uri("redis://:leaked%40pw@cache.internal:6379/0") == "redis://:***@cache.internal:6379/0"
+    assert sanitize_uri("redis://:leaked-pw@") == REDACTED_URI
+    assert sanitize_uri("not a uri at all") == REDACTED_URI
+    let uri = RedactedUri.from_raw("rediss://:leaked-pw@cache.internal#insecure")
+    assert RedactedUri.as_str(uri) == "rediss://:***@cache.internal#insecure"
+
+    // A file path is no credential and carries no query: a valid URI is shown as written.
+    let shown: Vec<str> = ["sqlite:///Users/me/app/db.sqlite3", " SQLITE:///tmp/app.db ", "sqlite://relative/app.db", "sqlite://:memory:", "sqlite::memory:"]
+    for raw in shown {
+        assert sanitize_uri(raw) == raw.trim()
+    }
+    // What a SQLite URI may never hold is not redacted piece by piece, where a reading could
+    // miss one: the whole URI is withheld.
+    let withheld: Vec<str> = ["sqlite:///app.db?password=leaked&mode=rw", "sqlite:///app.db#leaked", "sqlite://user:leaked@/app.db", "sqlite:pass:leaked@/app.db", "sqlite://"]
+    for raw in withheld {
+        assert sanitize_uri(raw) == REDACTED_URI
+    }
+    // A `file:` URL is not a qdx SQLite URI; its secret parameters are redacted like any
+    // other URL's.
+    assert sanitize_uri("file:///app.db?password=leaked&cache=shared") == "file:///app.db?password=***&cache=shared"
+}
+
+test "RedactedUri shows its redacted text and never the credential" {
+    let uri = RedactedUri.from_raw("postgres://alice:s3cr3t@db.internal:5432/app?token=abc")
+    let shown = "$uri"
+    assert !shown.contains("s3cr3t") && !shown.contains("abc")
+    assert shown == "postgres://alice:***@db.internal:5432/app?token=***"
+    assert RedactedUri.as_str(uri) == "postgres://alice:***@db.internal:5432/app?token=***"
+    assert uri == RedactedUri.from_raw("postgres://alice:other@db.internal:5432/app?token=xyz")
+}
+
+test "redact_secrets removes a bare secret, a whole URI and a password a driver quoted on its own" {
+    let bare = redact_secrets("failed connecting to postgres://alice:topsecret@localhost:5432/db", ["topsecret"])
+    assert !bare.contains("topsecret") && bare.contains("[REDACTED]")
+
+    let uri = "postgres://alice:p%40ssw0rd@db.internal:5432/app?sslmode=require"
+    // The password alone, in both encodings and inside a `user:password@` block, without the
+    // full URI (a driver naming a different host).
+    let redacted = redact_secrets("auth failed for alice:p%40ssw0rd@replica.internal:5432: password 'p@ssw0rd' rejected for p%40ssw0rd", [uri.clone()])
+    assert !redacted.contains("p%40ssw0rd") && !redacted.contains("p@ssw0rd")
+    assert redacted.contains("alice:[REDACTED]@replica.internal:5432")
+    assert redacted.contains("auth failed for")
+    // The URI with its password masked is replaced as a whole, and so is the raw URI.
+    let masked = redact_secrets("at postgres://alice:***@db.internal:5432/app?sslmode=require", [uri.clone()])
+    assert masked == "at [REDACTED_URI]"
+    assert redact_secrets("at $uri", [uri.clone()]) == "at [REDACTED]"
+    // A short decoded password is removed only in its stored form and inside the block, never
+    // as a bare three-character word.
+    let short = redact_secrets("alice:p%40w@h and p@w alone", ["postgres://alice:p%40w@h/db"])
+    assert !short.contains("p%40w")
+    assert short.contains("alice:[REDACTED]@h and p@w alone")
+    // A URI without a password and a plain secret keep the whole-value behaviour.
+    assert redact_secrets("connect postgres://u@h/db", ["postgres://u@h/db"]) == "connect [REDACTED]"
+    assert redact_secrets("token abc123", ["abc123"]) == "token [REDACTED]"
+    assert redact_secrets("nothing to do", []) == "nothing to do"
+    // An empty secret names nothing and is skipped.
+    assert redact_secrets("nothing to do", [""]) == "nothing to do"
+}
+
+test "write_private_file creates its directories 0700 and its file 0600, and tightens what is already there" {
+    provide { std.sys.Host } {
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = std.test.TempDir.join(dir, "a")?
+        let b = std.test.TempDir.join(dir, "a/b")?
+        let path = std.test.TempDir.join(dir, "a/b/settings.toml")?
+        assert !io_exists(path)?
+        write_private_file(path, "one\n")?
+        assert std.sys.Fs.read_text(path)? == "one\n"
+        assert file_mode(path)? == PRIVATE_FILE_MODE
+        assert file_mode(a)? == PRIVATE_DIR_MODE && file_mode(b)? == PRIVATE_DIR_MODE
+        // A file written again is replaced whole and keeps its mode.
+        write_private_file(path, "two\n")?
+        assert std.sys.Fs.read_text(path)? == "two\n"
+        assert file_mode(path)? == PRIVATE_FILE_MODE
+        // Bytes that are not text go through the same door.
+        write_private_bytes(std.path.join(b, "blob.bin"), [0x00, 0xff, 0x10])?
+        assert file_mode(std.path.join(b, "blob.bin"))? == PRIVATE_FILE_MODE
+        // A directory, or a file, that is too open is tightened on the next write.
+        let opened = std.sys.Fs.open(b, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move opened)
+        std.sys.set_file_mode(opened, 0o755)?
+        let loose = std.path.join(b, "loose.txt")
+        write_plain(loose, "loose")?
+        let widened = std.sys.Fs.open(loose, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move widened)
+        std.sys.set_file_mode(widened, 0o644)?
+        assert file_mode(b)? == 0o755 && file_mode(loose)? == 0o644
+        write_private_file(path, "three\n")?
+        write_private_file(loose, "tight\n")?
+        assert file_mode(b)? == PRIVATE_DIR_MODE && file_mode(loose)? == PRIVATE_FILE_MODE
+        assert std.sys.Fs.read_text(path)? == "three\n" && std.sys.Fs.read_text(loose)? == "tight\n"
+        // A path with no file name in it is refused before anything is written.
+        let nowhere = try { write_private_file("", "x")?; "" } catch { e => QdxError.display(e) }
+        assert nowhere == "configuration error: invalid config path ''"
+    }
+}
+
+test "SecretStore.Vault keeps every secret in one encrypted file under a single master key" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        let vault_path = std.test.TempDir.join(dir, "vault.enc")?
+        let vault = VaultSecretStore.new(vault_path.clone())
+        provide { SecretStore.Memory(mem), SecretStore.Vault(vault) } {
+            assert stored_secret("prof-a")? is .None
+            SecretStore.set_secret("prof-a", qdx.crypto.SecretString.new("postgres://u:pw_a@host/db"))?
+            SecretStore.set_secret("prof-b", qdx.crypto.SecretString.new("mongodb://u:pw_b@host/db"))?
+            assert stored_secret("prof-a")? == .Some("postgres://u:pw_a@host/db")
+            assert stored_secret("prof-b")? == .Some("mongodb://u:pw_b@host/db")
+            // The master key is the one thing in the keychain, and the vault passes it through.
+            assert MemorySecretStore.get(mem, VAULT_MASTER_KEY_ACCOUNT)? is .Some(_)
+            assert stored_secret(VAULT_MASTER_KEY_ACCOUNT)? is .Some(_)
+            assert MemorySecretStore.get(mem, "prof-a")? is .None
+            assert MemorySecretStore.get(mem, "prof-b")? is .None
+        }
+        // Nothing readable is on disk, and the file is private: the header and nonce, then
+        // the sealed entries, keys included.
+        let disk = std.sys.Fs.read(vault_path)?
+        let payload = "{\"prof-a\":\"postgres://u:pw_a@host/db\",\"prof-b\":\"mongodb://u:pw_b@host/db\"}"
+        assert disk.len() == 4 + 1 + qdx.crypto.AES_256_GCM_NONCE_LEN + qdx.crypto.AES_256_GCM_TAG_LEN + payload.len()
+        assert disk[0] == 'Q' && disk[1] == 'D' && disk[2] == 'X' && disk[3] == 'V' && disk[4] == 1
+        let lossy = std.text.from_utf8_lossy(disk)
+        assert !lossy.contains("pw_a") && !lossy.contains("pw_b") && !lossy.contains("prof-a")
+        assert file_mode(vault_path)? == PRIVATE_FILE_MODE
+
+        // A store that has never had the secrets in memory reads them from the file alone.
+        let again = VaultSecretStore.new(vault_path.clone())
+        provide { SecretStore.Memory(mem), SecretStore.Vault(again) } {
+            assert stored_secret("prof-a")? == .Some("postgres://u:pw_a@host/db")
+            assert stored_secret("prof-b")? == .Some("mongodb://u:pw_b@host/db")
+            SecretStore.delete_secret("prof-a")?
+            assert stored_secret("prof-a")? is .None
+            assert stored_secret("prof-b")? == .Some("mongodb://u:pw_b@host/db")
+            // Storing a key again replaces its entry, and removing what is not there is fine.
+            SecretStore.set_secret("prof-b", qdx.crypto.SecretString.new("rotated"))?
+            assert stored_secret("prof-b")? == .Some("rotated")
+            SecretStore.delete_secret("not-there")?
+            assert stored_secret("prof-b")? == .Some("rotated")
+        }
+    }
+}
+
+test "SecretStore.Vault refuses a vault file that was tampered with" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        let vault_path = std.test.TempDir.join(dir, "vault.enc")?
+        provide { SecretStore.Memory(mem), SecretStore.Vault(VaultSecretStore.new(vault_path.clone())) } {
+            SecretStore.set_secret("prof-a", qdx.crypto.SecretString.new("secret-val"))?
+        }
+        // Flip the last byte of the authentication tag: the file no longer authenticates.
+        let raw = std.sys.Fs.read(vault_path)?
+        let last = raw.len() - 1
+        raw[last] = raw[last] ^ 0xff
+        let _ = try { std.sys.Fs.write(vault_path, raw)? } catch { e => fail io_error(e) }
+        provide { SecretStore.Memory(mem), SecretStore.Vault(VaultSecretStore.new(vault_path.clone())) } {
+            let tampered = try { stored_secret("prof-a")?; "" } catch { e => QdxError.display(e) }
+            assert tampered == "OS keychain error: failed decrypting vault (master key mismatch or corrupted ciphertext)"
+        }
+    }
+}
+
+test "SecretStore.Vault fails loudly when a vault exists but its master key is gone" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        let orphan = MemorySecretStore.new()
+        defer MemorySecretStore.release(move orphan)
+        let vault_path = std.test.TempDir.join(dir, "vault.enc")?
+        provide { SecretStore.Memory(mem), SecretStore.Vault(VaultSecretStore.new(vault_path.clone())) } {
+            SecretStore.set_secret("prof-a", qdx.crypto.SecretString.new("secret-val"))?
+        }
+        let before = std.sys.Fs.read(vault_path)?
+        // A keychain without the master key must not report a deletion that never happened.
+        provide { SecretStore.Memory(orphan), SecretStore.Vault(VaultSecretStore.new(vault_path.clone())) } {
+            let refused = try { SecretStore.delete_secret("prof-a")?; "" } catch { e => QdxError.display(e) }
+            assert refused == "OS keychain error: encrypted vault '$vault_path' exists, but master key 'vault-master-key-v1' was not found in the keychain"
+            let unreadable = try { stored_secret("prof-a")?; "" } catch { e => QdxError.display(e) }
+            assert unreadable.contains("master key 'vault-master-key-v1' was not found")
+            // Without a vault file there is nothing to decrypt, so deletion still succeeds.
+            provide { SecretStore.Memory(orphan), SecretStore.Vault(VaultSecretStore.new(std.test.TempDir.join(dir, "missing.enc")?)) } {
+                SecretStore.delete_secret("prof-a")?
+                assert stored_secret("prof-a")? is .None
+            }
+        }
+        // The vault is left untouched, so the secret is still there for the real key.
+        assert std.sys.Fs.read(vault_path)? == before
+        provide { SecretStore.Memory(mem), SecretStore.Vault(VaultSecretStore.new(vault_path.clone())) } {
+            assert stored_secret("prof-a")? == .Some("secret-val")
+        }
+    }
+}
+
+test "SecretStore.Vault moves a legacy keychain entry into the vault on first read" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        let vault_path = std.test.TempDir.join(dir, "vault.enc")?
+        // A profile stored before the vault existed sits in the keychain on its own.
+        provide { SecretStore.Memory(mem) } {
+            SecretStore.set_secret("legacy-prof", qdx.crypto.SecretString.new("postgres://u:legacy_pw@h/d"))?
+            assert stored_secret("legacy-prof")? == .Some("postgres://u:legacy_pw@h/d")
+        }
+        assert !io_exists(vault_path)?
+        provide { SecretStore.Memory(mem), SecretStore.Vault(VaultSecretStore.new(vault_path.clone())) } {
+            assert stored_secret("legacy-prof")? == .Some("postgres://u:legacy_pw@h/d")
+        }
+        // It now lives in the vault, and the keychain holds the master key and nothing else.
+        assert io_exists(vault_path)?
+        assert MemorySecretStore.get(mem, "legacy-prof")? is .None
+        assert MemorySecretStore.get(mem, VAULT_MASTER_KEY_ACCOUNT)? is .Some(_)
+        provide { SecretStore.Memory(mem), SecretStore.Vault(VaultSecretStore.new(vault_path.clone())) } {
+            assert stored_secret("legacy-prof")? == .Some("postgres://u:legacy_pw@h/d")
+        }
+        // The keychain layers refuse a key that cannot name an entry, empty or with a NUL.
+        provide { SecretStore.Memory(mem) } {
+            let blank = try { SecretStore.set_secret("", qdx.crypto.SecretString.new("x"))?; "" } catch { e => QdxError.display(e) }
+            assert blank.starts_with("OS keychain error: ")
+            let nul = try { SecretStore.set_secret("remote\x00:api_key", qdx.crypto.SecretString.new("x"))?; "" } catch { e => QdxError.display(e) }
+            assert nul.starts_with("OS keychain error: ")
+        }
+    }
+}
+
+test "ProfileStore.add_profile keeps the credential out of connections.toml and defaults a production profile to verify-full and readonly" {
+    provide { std.sys.Host } {
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        let path = std.test.TempDir.join(dir, "connections.toml")?
+        let store = ProfileStore.with_path(path.clone())
+        assert ProfileStore.manifest_path(store) == path
+        assert ProfileStore.config_dir(store) == std.test.TempDir.path(dir)
+        provide { SecretStore.Memory(mem) } {
+            let profile = store.add_profile(profile_request("prod-pg", .Postgres, "postgres://readonly:super_secret_pw@db.internal:5432/app", .Prod, .None))?
+            assert profile.tls_mode == .VerifyFull && profile.readonly
+            assert profile.host == "db.internal" && profile.port == .Some(5432) && profile.database == .Some("app") && profile.username == .Some("readonly")
+            assert profile.secret_key.starts_with("profile:prod-pg:")
+            assert !ConnectionProfile.is_remote(profile)
+            // The drivers read TLS from the URI, so the stored credential carries the mode.
+            assert stored_secret(profile.secret_key)? == .Some("postgres://readonly:super_secret_pw@db.internal:5432/app?sslmode=verify-full")
+            // The file on disk holds everything but the credential, and is private.
+            let on_disk = std.sys.Fs.read_text(path)?
+            assert !on_disk.contains("super_secret_pw")
+            assert on_disk.contains("version = 1\nmanifest_version = 1\n")
+            assert on_disk.contains("[profiles.prod-pg]") && on_disk.contains("host = \"db.internal\"") && on_disk.contains("tls_mode = \"verify-full\"") && on_disk.contains("readonly = true")
+            assert file_mode(path)? == PRIVATE_FILE_MODE
+            // A summary for the CLI and MCP leaves out where the credential is stored.
+            let summary = ConnectionProfile.sanitized(profile)
+            assert summary.name == "prod-pg" && summary.host == "db.internal" && summary.tls_mode == .VerifyFull && summary.remote is .None
+            // A fresh store reads the same profile back and resolves the same credential.
+            let reloaded = ProfileStore.with_path(path.clone())
+            assert reloaded.get_profile("prod-pg")? == profile
+            assert reloaded.list_profiles()?.len() == 1
+            let resolved = ProfileStore.resolve_secret(mut reloaded, "prod-pg")?
+            assert qdx.crypto.SecretString.expose(resolved) == "postgres://readonly:super_secret_pw@db.internal:5432/app?sslmode=verify-full"
+            // A name that is taken is refused; replacing keeps the profile's secret entry.
+            let dup = try { store.add_profile(profile_request("prod-pg", .Postgres, "postgres://h:5432/d", .Prod, .None))?; "" } catch { e => QdxError.display(e) }
+            assert dup == "configuration error: profile 'prod-pg' already exists"
+            let replace = AddProfileRequest { replace: true, ..profile_request("prod-pg", .Postgres, "postgres://h:5432/d", .Prod, .None) }
+            let replaced = store.add_profile(replace)?
+            assert replaced.secret_key == profile.secret_key && replaced.created_at == profile.created_at
+            assert replaced.host == "h" && replaced.database == .Some("d")
+            assert stored_secret(profile.secret_key)? == .Some("postgres://h:5432/d?sslmode=verify-full")
+            // Without its credential a profile is still listed, but resolves to an error.
+            SecretStore.delete_secret(profile.secret_key)?
+            let gone = try { ProfileStore.resolve_secret(mut reloaded, "prod-pg")?; "" } catch { e => QdxError.display(e) }
+            assert gone == "OS keychain error: no credential found in the secret store for profile 'prod-pg'"
+            let missing = try { reloaded.get_profile("nope")?; 0 } catch { e => QdxError.exit_code(e) }
+            assert missing == EXIT_USAGE
+        }
+    }
+}
+
+test "ProfileStore takes the TLS mode from the request, then the URI, then the fail-closed default of the environment" {
+    provide { std.sys.Host } {
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        provide { SecretStore.Memory(mem) } {
+            let store = ProfileStore.in_memory()
+            assert store.list_profiles()?.is_empty()
+            // Nothing asked for and nothing in the URI: local and staging require encryption.
+            let local = store.add_profile(profile_request("local-pg", .Postgres, "postgres://u@h/d", .Local, .None))?
+            assert local.tls_mode == .Require && !local.readonly
+            assert stored_secret(local.secret_key)? == .Some("postgres://u@h/d?sslmode=require")
+            let staging = store.add_profile(profile_request("staging-pg", .Postgres, "postgres://u@h", .Staging, .None))?
+            assert staging.tls_mode == .Require && !staging.readonly
+            // Production verifies the certificate and the host name, and starts out readonly.
+            let prod = store.add_profile(profile_request("prod-pg", .Postgres, "postgres://u@h/d", .Prod, .None))?
+            assert prod.tls_mode == .VerifyFull && prod.readonly
+            assert stored_secret(prod.secret_key)? == .Some("postgres://u@h/d?sslmode=verify-full")
+            let writable = store.add_profile(AddProfileRequest { readonly: .Some(false), ..profile_request("prod-rw", .Postgres, "postgres://u@h/d", .Prod, .None) })?
+            assert writable.tls_mode == .VerifyFull && !writable.readonly
+            // The URI's own parameter is honoured before the default of the environment.
+            let prod_uri = store.add_profile(profile_request("prod-uri", .Postgres, "postgres://u@h/d?sslmode=require", .Prod, .None))?
+            assert prod_uri.tls_mode == .Require
+            assert stored_secret(prod_uri.secret_key)? == .Some("postgres://u@h/d?sslmode=require")
+            // An explicit request wins over both.
+            let prod_prefer = store.add_profile(profile_request("prod-prefer", .Postgres, "postgres://u@h/d?sslmode=require", .Prod, .Some(.Prefer)))?
+            assert prod_prefer.tls_mode == .Prefer
+            assert stored_secret(prod_prefer.secret_key)? == .Some("postgres://u@h/d?sslmode=prefer")
+            // `verify-ca` is read as the stricter VerifyFull, and `allow` as Prefer.
+            assert store.add_profile(profile_request("ca", .Postgres, "postgres://u@h/d?sslmode=verify-ca", .Local, .None))?.tls_mode == .VerifyFull
+            assert store.add_profile(profile_request("allow", .Postgres, "postgres://u@h/d?sslmode=allow", .Local, .None))?.tls_mode == .Prefer
+            // MongoDB and Redis carry the mode their own way.
+            let mongo = store.add_profile(profile_request("mongo", .Mongo, "mongodb://u@h/d", .Prod, .None))?
+            assert mongo.tls_mode == .VerifyFull && stored_secret(mongo.secret_key)? == .Some("mongodb://u@h/d?tls=true")
+            let mongo_off = store.add_profile(profile_request("mongo-off", .Mongo, "mongodb://u@h/d?tls=false", .Local, .None))?
+            assert mongo_off.tls_mode == .Disable
+            let rediss = store.add_profile(profile_request("cache", .Redis, "rediss://:pw@cache.internal/2", .Local, .None))?
+            assert rediss.tls_mode == .Require && rediss.database == .Some("2") && rediss.username is .None
+            // A file-based driver has no transport to encrypt, whatever is asked of it.
+            let file = store.add_profile(profile_request("local-db", .Sqlite, "sqlite:///tmp/app.db", .Prod, .Some(.VerifyFull)))?
+            assert file.tls_mode == .Disable && file.host == "local" && file.database == .Some("/tmp/app.db")
+            assert stored_secret(file.secret_key)? == .Some("sqlite:///tmp/app.db")
+            assert store.list_profiles()?.len() == 12
+            // The rule on its own.
+            assert resolve_tls_mode(.Postgres, .None, .None, .Local) == .Require
+            assert resolve_tls_mode(.Postgres, .None, .None, .Prod) == .VerifyFull
+            assert resolve_tls_mode(.Postgres, .Some(.Disable), .Some(.Require), .Prod) == .Disable
+            assert resolve_tls_mode(.Postgres, .None, .Some(.Prefer), .Prod) == .Prefer
+            assert resolve_tls_mode(.Sqlite, .Some(.Require), .None, .Prod) == .Disable
+            assert TlsMode.default_for_env(.Staging) == .Require && TlsMode.default_for_env(.Prod) == .VerifyFull
+        }
+    }
+}
+
+test "ProfileStore updates, duplicates, toggles and removes a profile together with its credential" {
+    provide { std.sys.Host } {
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        let path = std.test.TempDir.join(dir, "connections.toml")?
+        let store = ProfileStore.with_path(path.clone())
+        provide { SecretStore.Memory(mem) } {
+            let first = store.add_profile(profile_request("local-pg", .Postgres, "postgres://alice:s3cr3t@db.internal:5432/app", .Local, .None))?
+            assert stored_secret(first.secret_key)? == .Some("postgres://alice:s3cr3t@db.internal:5432/app?sslmode=require")
+            // An update rewrites the credential under the same key and keeps when the profile
+            // was created.
+            let updated = store.update_profile("local-pg", profile_request("local-pg", .Postgres, "postgres://alice:rotated@replica.internal:5432/analytics", .Staging, .Some(.VerifyFull)))?
+            assert updated.env == .Staging && updated.host == "replica.internal" && updated.database == .Some("analytics") && updated.tls_mode == .VerifyFull
+            assert updated.secret_key == first.secret_key && updated.created_at == first.created_at
+            assert stored_secret(first.secret_key)? == .Some("postgres://alice:rotated@replica.internal:5432/analytics?sslmode=verify-full")
+            // A rename moves the profile: the old name is gone, the credential stays put.
+            let renamed = store.update_profile("local-pg", profile_request("analytics-pg", .Postgres, "postgres://alice:rotated@replica.internal:5432/analytics", .Staging, .None))?
+            assert renamed.name == "analytics-pg" && renamed.secret_key == first.secret_key
+            let old = try { store.get_profile("local-pg")?; 0 } catch { e => QdxError.exit_code(e) }
+            assert old == EXIT_USAGE
+            // The toggles touch the manifest only.
+            assert store.set_readonly("analytics-pg", true)?.readonly
+            assert store.set_show_all_databases("analytics-pg", true)?.show_all_databases
+            let current = store.get_profile("analytics-pg")?
+            assert current.readonly && current.show_all_databases
+            assert stored_secret(current.secret_key)? == stored_secret(renamed.secret_key)?
+            // A duplicate is an independent profile with its own secret entry and the same
+            // credential, limits and TLS mode.
+            let copy = store.duplicate_profile("analytics-pg")?
+            assert copy.name == "analytics-pg-copy" && copy.secret_key != renamed.secret_key
+            assert copy.tls_mode == renamed.tls_mode && copy.readonly
+            assert stored_secret(copy.secret_key)? == stored_secret(renamed.secret_key)?
+            assert store.list_profiles()?.len() == 2
+            // Removing takes the credential with it.
+            let removed = store.remove_profile("analytics-pg-copy")?
+            assert removed.name == "analytics-pg-copy"
+            assert stored_secret(copy.secret_key)? is .None
+            assert store.list_profiles()?.len() == 1
+            let twice = try { store.remove_profile("analytics-pg-copy")?; "" } catch { e => QdxError.display(e) }
+            assert twice == "not found: profile 'analytics-pg-copy'"
+            // A name that is not a slug, or a URI of another driver, never reaches a file or
+            // the secret store.
+            let bad = try { store.add_profile(profile_request("Bad Name", .Postgres, "postgres://h/d", .Local, .None))?; "" } catch { e => QdxError.display(e) }
+            assert bad == "invalid input: invalid profile name 'Bad Name'"
+            let wrong_driver = try { store.add_profile(profile_request("fine", .Postgres, "mongodb://h/d", .Local, .None))?; "" } catch { e => QdxError.display(e) }
+            assert wrong_driver == "invalid input: invalid connection URI: expected postgres:// or postgresql:// URI, got mongodb://"
+            assert store.list_profiles()?.len() == 1
+            // A profile cannot be renamed onto a name that is taken.
+            let other = store.add_profile(profile_request("other", .Mongo, "mongodb://h/d", .Local, .None))?
+            assert other.tls_mode == .Require
+            let taken = try { store.update_profile("analytics-pg", profile_request("other", .Postgres, "postgres://h/d", .Local, .None))?; "" } catch { e => QdxError.display(e) }
+            assert taken == "configuration error: profile 'other' already exists"
+            assert store.list_profiles()?.len() == 2
+        }
+        // Profiles are written in name order, whatever order they came in.
+        let on_disk = std.sys.Fs.read_text(path)?
+        assert on_disk.contains("[profiles.analytics-pg]") && on_disk.contains("[profiles.other]")
+        assert on_disk.find("[profiles.analytics-pg]")? < on_disk.find("[profiles.other]")?
+    }
+}
+
+test "ProfileStore upgrades a manifest from before the fail-closed TLS default the first time it is loaded" {
+    provide { std.sys.Host } {
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        let path = std.test.TempDir.join(dir, "connections.toml")?
+        provide { SecretStore.Memory(mem) } {
+            SecretStore.set_secret("profile:old:1", qdx.crypto.SecretString.new("postgres://u:p@h/d"))?
+            SecretStore.set_secret("profile:critical:1", qdx.crypto.SecretString.new("redis://:pw@cache/0?sslmode=prefer"))?
+        }
+        // A file from an older qdx: comments, keys missing that have defaults, a bare
+        // date-time, and no manifest_version to say the TLS default was already applied.
+        write_plain(path, "# written before the fail-closed TLS default existed\nversion = 1\n\n[profiles.old]\nname = \"old\"\ndriver = \"postgres\"\nenv = \"local\"\nreadonly = false\nhost = \"h\"\ndatabase = \"d\"\ntls_mode = \"prefer\"\nsecret_key = \"profile:old:1\"\ncreated_at = 2025-01-01T00:00:00Z\nupdated_at = \"2025-01-01T00:00:00Z\"\n\n[profiles.critical]\nname = \"critical\"\ndriver = \"redis\"\nenv = \"prod\"\nreadonly = true\nhost = \"cache\"\ntls_mode = \"prefer\"\nsecret_key = \"profile:critical:1\"\ncreated_at = \"2025-01-01T00:00:00Z\"\nupdated_at = \"2025-01-01T00:00:00Z\"\n")?
+        let store = ProfileStore.with_path(path.clone())
+        provide { SecretStore.Memory(mem) } {
+            let old = store.get_profile("old")?
+            // What was the implicit `prefer` becomes the default of the environment.
+            assert old.tls_mode == .Require && !old.readonly && old.driver == .Postgres && old.env == .Local
+            assert old.created_at == "2025-01-01T00:00:00Z" && old.port is .None && old.username is .None
+            assert stored_secret(old.secret_key)? == .Some("postgres://u:p@h/d?sslmode=require")
+            let critical = store.get_profile("critical")?
+            assert critical.tls_mode == .VerifyFull && critical.readonly
+            assert stored_secret(critical.secret_key)? == .Some("rediss://:pw@cache/0")
+            // The upgrade is persisted with what it changed, once, as a private file.
+            let on_disk = std.sys.Fs.read_text(path)?
+            assert on_disk.contains("manifest_version = 1\n") && on_disk.contains("tls_mode = \"verify-full\"")
+            assert file_mode(path)? == PRIVATE_FILE_MODE
+            // Loading again finds nothing left to upgrade and leaves an explicit mode alone.
+            let fresh = ProfileStore.with_path(path.clone())
+            assert fresh.get_profile("old")?.tls_mode == .Require
+        }
+    }
+}
+
+test "parse_connection_uri reads the non-secret half of a URI and the TLS mode it asks for" {
+    let pg = parse_connection_uri(.Postgres, " postgres://alice:s3cr3t@db.internal:5432/app?sslmode=verify-full ")?
+    assert pg.host == "db.internal" && pg.port == .Some(5432) && pg.database == .Some("app")
+    assert pg.username == .Some("alice") && pg.tls_mode == .Some(.VerifyFull)
+    assert pg == ParsedUriMetadata { host: "db.internal", port: .Some(5432), database: .Some("app"), username: .Some("alice"), tls_mode: .Some(.VerifyFull) }
+    let srv = parse_connection_uri(.Mongo, "mongodb+srv://alice:pw@cluster0.abc123.mongodb.net/app?tls=false&replicaSet=rs0")?
+    assert srv.host == "cluster0.abc123.mongodb.net" && srv.port is .None && srv.tls_mode == .Some(.Disable)
+    assert parse_connection_uri(.Mongo, "mongodb://h/db?tls=true")?.tls_mode == .Some(.Require)
+    assert parse_connection_uri(.Mongo, "mongodb://h/db?ssl=false")?.tls_mode == .Some(.Disable)
+    let rediss = parse_connection_uri(.Redis, "rediss://:pw@cache.internal:6379/2?protocol=resp2#insecure")?
+    assert rediss.host == "cache.internal" && rediss.port == .Some(6379) && rediss.database == .Some("2")
+    assert rediss.username is .None && rediss.tls_mode == .Some(.Require)
+    assert parse_connection_uri(.Redis, "redis://cache.internal")?.database is .None
+    // The index is stored in canonical decimal form.
+    assert parse_connection_uri(.Redis, "redis://cache/007")?.database == .Some("7")
+    assert parse_connection_uri(.Postgres, "postgres://h")?.database is .None && parse_connection_uri(.Postgres, "postgres://h")?.port is .None
+    assert parse_connection_uri(.Postgres, "postgres://u@h/a/b")?.database == .Some("a")
+    // The spellings of the TLS switch and its values.
+    assert parse_connection_uri(.Postgres, "postgres://h/d?ssl-mode=disable")?.tls_mode == .Some(.Disable)
+    assert parse_connection_uri(.Postgres, "postgres://h/d?sslmode=verify_ca")?.tls_mode == .Some(.VerifyFull)
+    assert parse_connection_uri(.Postgres, "postgres://h/d?sslmode=allow")?.tls_mode == .Some(.Prefer)
+    assert parse_connection_uri(.Postgres, "postgres://h/d?sslmode=bogus")?.tls_mode is .None
+    // A query pair that says nothing usable does not turn an encrypting scheme back into plaintext.
+    assert parse_connection_uri(.Redis, "rediss://cache/0?sslmode=bogus")?.tls_mode == .Some(.Require)
+    // A `sqlite://` URI is a path.
+    let file = parse_connection_uri(.Sqlite, "sqlite:///Users/me/app/db.sqlite3")?
+    assert file.host == "local" && file.port is .None && file.database == .Some("/Users/me/app/db.sqlite3") && file.tls_mode == .Some(.Disable)
+    assert parse_connection_uri(.Sqlite, "sqlite://:memory:")?.database == .Some(":memory:")
+    assert parse_connection_uri(.Sqlite, " SQLITE:///tmp/app.db ")?.database == .Some("/tmp/app.db")
+}
+
+test "parse_connection_uri refuses what qdx cannot read exactly" {
+    let wrong_scheme = try { parse_connection_uri(.Postgres, "mongodb://h/d")?; "" } catch { e => QdxError.display(e) }
+    assert wrong_scheme == "invalid input: invalid connection URI: expected postgres:// or postgresql:// URI, got mongodb://"
+    let redis_as_pg = try { parse_connection_uri(.Postgres, "rediss://h")?; 0 } catch { e => QdxError.exit_code(e) }
+    assert redis_as_pg == EXIT_USAGE
+    let no_host = try { parse_connection_uri(.Postgres, "postgres:///db")?; "" } catch { e => QdxError.display(e) }
+    assert no_host == "invalid input: invalid connection URI: URI is missing a host"
+    let resp3 = try { parse_connection_uri(.Redis, "redis://cache/0?protocol=resp3")?; "" } catch { e => QdxError.display(e) }
+    assert resp3.contains("RESP3 is not supported")
+    let insecure = try { parse_connection_uri(.Redis, "redis://cache/0#insecure")?; "" } catch { e => QdxError.display(e) }
+    assert insecure.contains("'#insecure' requires a rediss:// or valkeys:// URI")
+    let fragment = try { parse_connection_uri(.Redis, "rediss://cache/0#whatever")?; "" } catch { e => QdxError.display(e) }
+    assert fragment.contains("only '#insecure' is supported")
+    let index = try { parse_connection_uri(.Redis, "redis://cache/sessions")?; "" } catch { e => QdxError.display(e) }
+    assert index.contains("Redis URI path must be a numeric database index")
+    let huge = try { parse_connection_uri(.Redis, "redis://cache/99999999999")?; "" } catch { e => QdxError.display(e) }
+    assert huge.contains("Redis database index is out of range")
+    let query = try { parse_connection_uri(.Sqlite, "sqlite:///app.db?mode=rw")?; "" } catch { e => QdxError.display(e) }
+    assert query.contains("SQLite URIs carry no query parameters")
+    let hash = try { parse_connection_uri(.Sqlite, "sqlite:///app.db#x")?; "" } catch { e => QdxError.display(e) }
+    assert hash.contains("SQLite URIs carry no fragment")
+    let creds = try { parse_connection_uri(.Sqlite, "sqlite://user:pw@/app.db")?; "" } catch { e => QdxError.display(e) }
+    assert creds.contains("SQLite URIs carry no credentials")
+    let port = try { parse_connection_uri(.Sqlite, "sqlite://host:5432/app.db")?; "" } catch { e => QdxError.display(e) }
+    assert port.contains("SQLite URIs carry no port")
+    let file = try { parse_connection_uri(.Sqlite, "file:/tmp/app.db")?; "" } catch { e => QdxError.display(e) }
+    assert file == "invalid input: invalid connection URI: expected sqlite:// URI, got file://"
+    // SQLite's own `file:` syntax is read as what it would be here, a host and a path.
+    let sqlite_file = try { parse_connection_uri(.Sqlite, "sqlite://file:/tmp/app.db")?; "" } catch { e => QdxError.display(e) }
+    assert sqlite_file.contains("SQLite URIs carry no port")
+    let nothing = try { parse_connection_uri(.Sqlite, "sqlite:///")?; "" } catch { e => QdxError.display(e) }
+    assert nothing.contains("the URI names no database file")
+    let short = try { parse_connection_uri(.Sqlite, "sqlite:db.db")?; "" } catch { e => QdxError.display(e) }
+    assert short.contains("expected sqlite:///path/to/database")
+    let not_uri = try { parse_connection_uri(.Postgres, "not a uri")?; "" } catch { e => QdxError.display(e) }
+    assert not_uri.contains("invalid connection URI: malformed")
+}
+
+test "build_uri_from_fields, with_uri_database and update_uri_preserving_password write what the driver reads" {
+    let from_fields = build_uri_from_fields(.Postgres, "db.internal", .Some(5432), .Some("app"), .Some("alice"), .Some("s3cr3t"), .VerifyFull)?
+    assert qdx.crypto.SecretString.expose(from_fields) == "postgres://alice:s3cr3t@db.internal:5432/app?sslmode=verify-full"
+    let bare = build_uri_from_fields(.Postgres, " db.internal ", .None, .None, .None, .None, .Require)?
+    assert qdx.crypto.SecretString.expose(bare) == "postgres://db.internal?sslmode=require"
+    let mongo = build_uri_from_fields(.Mongo, "h", .Some(27017), .Some("db"), .Some("u"), .Some("p w"), .Disable)?
+    assert qdx.crypto.SecretString.expose(mongo) == "mongodb://u:p%20w@h:27017/db?tls=false"
+    let cache = build_uri_from_fields(.Redis, "cache", .None, .Some("2"), .None, .Some("pw"), .Require)?
+    assert qdx.crypto.SecretString.expose(cache) == "rediss://:pw@cache/2#insecure"
+    let verified = build_uri_from_fields(.Redis, "cache", .None, .None, .None, .None, .VerifyFull)?
+    assert qdx.crypto.SecretString.expose(verified) == "rediss://cache"
+    let plain = build_uri_from_fields(.Redis, "cache", .None, .None, .None, .None, .Prefer)?
+    assert qdx.crypto.SecretString.expose(plain) == "redis://cache"
+    // For every driver but Redis a password without a user name is not written.
+    let orphan = build_uri_from_fields(.Postgres, "h", .None, .None, .None, .Some("pw"), .Require)?
+    assert qdx.crypto.SecretString.expose(orphan) == "postgres://h?sslmode=require"
+    let local = build_uri_from_fields(.Sqlite, "local", .None, .Some("/tmp/app.db"), .None, .None, .Require)?
+    assert qdx.crypto.SecretString.expose(local) == "sqlite:///tmp/app.db"
+    let no_path = try { build_uri_from_fields(.Sqlite, "local", .None, .None, .None, .None, .Require)?; "" } catch { e => QdxError.display(e) }
+    assert no_path == "invalid input: invalid connection URI: database path must not be empty"
+    let no_host = try { build_uri_from_fields(.Postgres, "  ", .None, .None, .None, .None, .Require)?; "" } catch { e => QdxError.display(e) }
+    assert no_host.contains("host must not be empty")
+
+    // with_uri_database keeps everything but the path.
+    let moved = with_uri_database(.Postgres, "postgres://u:p@h:5432/old?sslmode=require", "new")?
+    assert qdx.crypto.SecretString.expose(moved) == "postgres://u:p@h:5432/new?sslmode=require"
+    let added = with_uri_database(.Postgres, "postgres://u:p@h", "new")?
+    assert qdx.crypto.SecretString.expose(added) == "postgres://u:p@h/new"
+    // The database a MongoDB URI names is the one authenticated against: moving to another
+    // keeps it as authSource, unless the URI already names one.
+    let auth = with_uri_database(.Mongo, "mongodb://u:p@h/old?replicaSet=rs0", "new")?
+    assert qdx.crypto.SecretString.expose(auth) == "mongodb://u:p@h/new?replicaSet=rs0&authSource=old"
+    let admin = with_uri_database(.Mongo, "mongodb://u:p@h/?tls=true", "x")?
+    assert qdx.crypto.SecretString.expose(admin) == "mongodb://u:p@h/x?tls=true&authSource=admin"
+    let named = with_uri_database(.Mongo, "mongodb://u:p@h/old?authSource=admin", "new")?
+    assert qdx.crypto.SecretString.expose(named) == "mongodb://u:p@h/new?authSource=admin"
+    let anonymous = with_uri_database(.Mongo, "mongodb://h/old", "new")?
+    assert qdx.crypto.SecretString.expose(anonymous) == "mongodb://h/new"
+    let index = with_uri_database(.Redis, "redis://h/0", "007")?
+    assert qdx.crypto.SecretString.expose(index) == "redis://h/7"
+    let not_index = try { with_uri_database(.Redis, "redis://h/0", "sessions")?; "" } catch { e => QdxError.display(e) }
+    assert not_index.contains("numeric database index")
+    let blank = try { with_uri_database(.Postgres, "postgres://h/old", "  ")?; "" } catch { e => QdxError.display(e) }
+    assert blank.contains("database name must not be empty")
+    // A file-based driver has one database per URI: another path, or the one it is on.
+    let other_file = with_uri_database(.Sqlite, "sqlite:///tmp/a.db", "/tmp/b db.db")?
+    assert qdx.crypto.SecretString.expose(other_file) == "sqlite:///tmp/b db.db"
+    let same = with_uri_database(.Sqlite, "sqlite:///tmp/a.db", "main")?
+    assert qdx.crypto.SecretString.expose(same) == "sqlite:///tmp/a.db"
+
+    // update_uri_preserving_password keeps the saved password and every parameter that is
+    // not TLS, and applies the TLS mode again.
+    let existing = "postgres://alice:s3cr3t@db.internal:5432/app?sslmode=require&channel_binding=require"
+    let replaced = update_uri_preserving_password(.Postgres, existing, "replica.internal", .None, .None, .None, .None, .VerifyFull)?
+    assert qdx.crypto.SecretString.expose(replaced) == "postgres://replica.internal?channel_binding=require&sslmode=verify-full"
+    let kept = update_uri_preserving_password(.Postgres, existing, "db.internal", .Some(5433), .Some("analytics"), .Some("alice"), .None, .VerifyFull)?
+    assert qdx.crypto.SecretString.expose(kept) == "postgres://alice:s3cr3t@db.internal:5433/analytics?channel_binding=require&sslmode=verify-full"
+    let rotated = update_uri_preserving_password(.Postgres, existing, "db.internal", .None, .None, .Some("bob"), .Some("n3w"), .Require)?
+    assert qdx.crypto.SecretString.expose(rotated) == "postgres://bob:n3w@db.internal?channel_binding=require&sslmode=require"
+    // An empty new password keeps the saved one; no database clears the path. A password of
+    // spaces is a password, and is written percent-encoded.
+    let blank_pw = update_uri_preserving_password(.Postgres, existing, "db.internal", .Some(5432), .None, .Some("alice"), .Some(""), .Require)?
+    assert qdx.crypto.SecretString.expose(blank_pw) == "postgres://alice:s3cr3t@db.internal:5432?channel_binding=require&sslmode=require"
+    let spaces = update_uri_preserving_password(.Postgres, existing, "db.internal", .Some(5432), .None, .Some("alice"), .Some("  "), .Require)?
+    assert qdx.crypto.SecretString.expose(spaces) == "postgres://alice:%20%20@db.internal:5432?channel_binding=require&sslmode=require"
+    let mongo_prefer = update_uri_preserving_password(.Mongo, "mongodb://u:p@h/db?tls=true&replicaSet=rs", "h2", .None, .Some("other"), .None, .None, .Prefer)?
+    assert qdx.crypto.SecretString.expose(mongo_prefer) == "mongodb://h2/other?tls=true&replicaSet=rs"
+    // An SRV URI carries no port.
+    let srv = update_uri_preserving_password(.Mongo, "mongodb+srv://u:p@h/db", "h", .Some(9999), .None, .None, .None, .VerifyFull)?
+    assert qdx.crypto.SecretString.expose(srv) == "mongodb+srv://h?tls=true"
+    let redis = update_uri_preserving_password(.Redis, "redis://:pw@cache/0", "cache2", .None, .Some("1"), .None, .None, .VerifyFull)?
+    assert qdx.crypto.SecretString.expose(redis) == "rediss://:pw@cache2/1"
+    let redis_new = update_uri_preserving_password(.Redis, "redis://:pw@cache/0", "cache2", .None, .None, .None, .Some("n3w"), .Require)?
+    assert qdx.crypto.SecretString.expose(redis_new) == "rediss://:n3w@cache2#insecure"
+    // A saved URI of another driver is not usable: the URI is built from the fields alone.
+    let rebuilt = update_uri_preserving_password(.Postgres, "mongodb://u:p@h/db", "h2", .None, .None, .Some("u"), .Some("p"), .Require)?
+    assert qdx.crypto.SecretString.expose(rebuilt) == "postgres://u:p@h2?sslmode=require"
+    // A file-based URI is the path: an empty path keeps the saved one.
+    let same_file = update_uri_preserving_password(.Sqlite, "sqlite:///tmp/a.db", "", .None, .None, .None, .None, .Disable)?
+    assert qdx.crypto.SecretString.expose(same_file) == "sqlite:///tmp/a.db"
+    let new_file = update_uri_preserving_password(.Sqlite, "sqlite:///tmp/a.db", "", .None, .Some("/tmp/b.db"), .None, .None, .Disable)?
+    assert qdx.crypto.SecretString.expose(new_file) == "sqlite:///tmp/b.db"
+
+    // A URI that already carries the mode is kept verbatim; one that cannot be read is
+    // returned as it came.
+    assert qdx.crypto.SecretString.expose(apply_tls_mode_to_uri(.Redis, "rediss://cache/0", .VerifyFull)) == "rediss://cache/0"
+    assert qdx.crypto.SecretString.expose(apply_tls_mode_to_uri(.Redis, "rediss://cache/0#insecure", .VerifyFull)) == "rediss://cache/0"
+    assert qdx.crypto.SecretString.expose(apply_tls_mode_to_uri(.Redis, "redis://cache/0#insecure", .Require)) == "rediss://cache/0#insecure"
+    assert qdx.crypto.SecretString.expose(apply_tls_mode_to_uri(.Mongo, "mongodb://h/db?tls=true", .Prefer)) == "mongodb://h/db?tls=true"
+    assert qdx.crypto.SecretString.expose(apply_tls_mode_to_uri(.Postgres, "postgres://h/d?sslmode=verify-ca&channel_binding=require", .Disable)) == "postgres://h/d?channel_binding=require&sslmode=disable"
+    assert qdx.crypto.SecretString.expose(apply_tls_mode_to_uri(.Postgres, "  not a uri ", .Require)) == "not a uri"
+}
+
+test "validate_profile_name and split_federated_name accept only slugs" {
+    let good: Vec<str> = ["a", "prod-pg", "dev_1", "0", "a-b_c9"]
+    for name in good {
+        assert (try { validate_profile_name(name)? }) is .Ok(_)
+    }
+    let longest = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijkl"
+    assert longest.len() == 64 && (try { validate_profile_name(longest)? }) is .Ok(_)
+    assert (try { validate_profile_name("${longest}m")? }) is .Err(_)
+    let bad: Vec<str> = ["", "Prod", "prod-pg ", "-x", "_x", "a b", "a/b", "a.b", "a:b", "prod pg", "p@ss", "é"]
+    for name in bad {
+        let refused = try { validate_profile_name(name)? }
+        assert refused is .Err(.InvalidInput(_))
+    }
+    assert split_federated_name("bastion/orders") == .Some(("bastion", "orders"))
+    assert split_federated_name("bastion/orders/extra") is .None
+    assert split_federated_name("Bastion/orders") is .None
+    assert split_federated_name("bastion/ord ers") is .None
+    assert split_federated_name("plain") is .None
+    assert split_federated_name("/orders") is .None
+}
+
+test "EnvironmentTag and TlsMode name themselves and read their names back" {
+    assert EnvironmentTag.label(.Local) == "local" && EnvironmentTag.label(.Staging) == "staging" && EnvironmentTag.label(.Prod) == "prod"
+    assert EnvironmentTag.display_name(.Prod) == "Production" && EnvironmentTag.display_name(.Local) == "Local" && EnvironmentTag.display_name(.Staging) == "Staging"
+    assert EnvironmentTag.parse(" Local ")? == .Local && EnvironmentTag.parse("STAGING")? == .Staging
+    assert EnvironmentTag.parse("stage")? == .Staging && EnvironmentTag.parse("stg")? == .Staging
+    assert EnvironmentTag.parse("production")? == .Prod && EnvironmentTag.parse("PROD")? == .Prod
+    let unknown_env = try { EnvironmentTag.parse("qa")?; "" } catch { e => QdxError.display(e) }
+    assert unknown_env == "configuration error: unknown environment 'qa'"
+    assert TlsMode.label(.Disable) == "disable" && TlsMode.label(.Prefer) == "prefer" && TlsMode.label(.Require) == "require" && TlsMode.label(.VerifyFull) == "verify-full"
+    assert TlsMode.parse(" Verify-Full ")? == .VerifyFull && TlsMode.parse("verify_full")? == .VerifyFull
+    assert TlsMode.parse("REQUIRE")? == .Require && TlsMode.parse("prefer")? == .Prefer && TlsMode.parse("disable")? == .Disable
+    let unknown_tls = try { TlsMode.parse("verify-ca")?; "" } catch { e => QdxError.display(e) }
+    assert unknown_tls == "configuration error: unknown TLS mode 'verify-ca'"
+}
+
+test "driver_catalog lists the active drivers and the reserved slots as inactive" {
+    let catalog = driver_catalog()
+    assert catalog.len() == 8
+    assert catalog[0].id == "postgres" && catalog[0].label == "PostgreSQL" && catalog[0].default_port == .Some(5432) && catalog[0].uri_scheme == "postgres://"
+    assert DriverCatalogEntry.is_active(catalog[0]) && catalog[0].driver_kind == .Some(.Postgres)
+    assert catalog[1].driver_kind == .Some(.Mongo) && catalog[1].default_port == .Some(27017)
+    assert catalog[2].driver_kind == .Some(.Sqlite) && catalog[2].default_port is .None && catalog[2].category == "Embedded"
+    assert catalog[5].driver_kind == .Some(.Redis) && catalog[5].default_port == .Some(6379)
+    // MySQL, MariaDB, ClickHouse and DuckDB are shown but cannot be connected to.
+    assert !DriverCatalogEntry.is_active(catalog[3]) && !DriverCatalogEntry.is_active(catalog[4])
+    assert !DriverCatalogEntry.is_active(catalog[6]) && !DriverCatalogEntry.is_active(catalog[7])
+    assert catalog[3].driver_kind is .None && catalog[6].id == "clickhouse" && catalog[7].id == "duckdb"
+}
+
+test "SettingsStore fills in defaults for a hand-written settings.toml and refuses a value of the wrong shape" {
+    provide { std.sys.Host } {
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let store = SettingsStore.with_dir(root)
+        let settings_path = SettingsStore.path(store).to_owned()
+        assert settings_path == std.path.join(root, "settings.toml")
+        // Never configured: every value at its default.
+        let defaults = store.load()?
+        assert defaults == AppSettings.default()
+        assert DEFAULT_MCP_PORT == 28430 && DEFAULT_REMOTE_API_PORT == 28431
+        assert defaults.mcp.preferred_port == 28430 && defaults.remote_api.preferred_port == 28431
+        assert defaults.security.approval_needed_for_unsafe_query && defaults.security.redact_uris_in_ui && defaults.security.default_prod_readonly
+        assert !defaults.mcp.enabled && !defaults.mcp.allow_remote_tls && defaults.mcp.auto_generate_token
+        assert defaults.mcp.default_max_rows == 100 && defaults.mcp.default_timeout_ms == 10_000
+        assert !defaults.remote_api.enabled && !defaults.remote_api.allow_remote_tls && !defaults.remote_api.allow_insecure_http
+        assert defaults.remote_api.tls_sans.is_empty() && defaults.remote_api.default_max_rows == 10_000 && defaults.remote_api.default_timeout_ms == 30_000
+        assert defaults.general.restore_tabs_on_launch && defaults.general.default_row_limit == 1_000 && defaults.general.default_timeout_ms == 10_000
+        assert defaults.table.compact_density && defaults.table.striped_rows && defaults.table.show_null_badges
+        assert defaults.editor.show_line_numbers && defaults.editor.tab_size == 2 && !defaults.editor.auto_format_on_explain
+        assert defaults.appearance.dark_mode && defaults.appearance.font_size == 13 && defaults.appearance.mono_font_size == 12
+
+        // A file that says only some of it: the rest stays at its default.
+        write_plain(settings_path, "# only what this machine changed\n[general]\ndefault_row_limit = 500\n\n[editor]\nshow_line_numbers = false  # a trailing comment\ntab_size = 4\n\n[mcp]\nenabled = true\npreferred_port = 28435\n\n[remote_api]\ntls_sans = [\n  \"qdx.internal\",\n  \"127.0.0.1\",\n]\n")?
+        let partial = store.load()?
+        assert partial.general.default_row_limit == 500 && partial.general.default_timeout_ms == 10_000 && partial.general.restore_tabs_on_launch
+        assert !partial.editor.show_line_numbers && partial.editor.tab_size == 4
+        assert partial.mcp.enabled && partial.mcp.preferred_port == 28435 && !partial.mcp.allow_remote_tls
+        assert partial.remote_api.tls_sans.len() == 2 && partial.remote_api.tls_sans[0] == "qdx.internal" && partial.remote_api.tls_sans[1] == "127.0.0.1"
+        assert partial.table == defaults.table && partial.security == defaults.security
+
+        // A round trip through the file loses nothing.
+        partial.mcp.preferred_port = 28436
+        partial.appearance.dark_mode = false
+        partial.security.default_prod_readonly = false
+        store.save(partial)?
+        assert store.load()? == partial
+        assert file_mode(settings_path)? == PRIVATE_FILE_MODE
+        let on_disk = std.sys.Fs.read_text(settings_path)?
+        assert on_disk.contains("[mcp]\nenabled = true\npreferred_port = 28436\n")
+        assert on_disk.contains("tls_sans = [\"qdx.internal\", \"127.0.0.1\"]\n")
+        assert on_disk.contains("dark_mode = false\n") && on_disk.contains("default_prod_readonly = false\n")
+
+        // A value of the wrong shape is refused rather than guessed at.
+        write_plain(settings_path, "[general]\ndefault_row_limit = \"many\"\n")?
+        let wrong = try { store.load()?; "" } catch { e => QdxError.display(e) }
+        assert wrong == "configuration error: 'general.default_row_limit' must be an integer"
+        write_plain(settings_path, "[general]\ndefault_row_limit = -1\n")?
+        let negative = try { store.load()?; "" } catch { e => QdxError.display(e) }
+        assert negative == "configuration error: 'general.default_row_limit' must not be negative"
+        write_plain(settings_path, "[editor]\ntab_size = 300\n")?
+        let too_big = try { store.load()?; "" } catch { e => QdxError.display(e) }
+        assert too_big == "configuration error: 'editor.tab_size' must be between 0 and 255"
+        write_plain(settings_path, "[mcp]\nenabled = \"yes\"\n")?
+        let text_bool = try { store.load()?; "" } catch { e => QdxError.display(e) }
+        assert text_bool == "configuration error: 'mcp.enabled' must be true or false"
+        write_plain(settings_path, "[general]\ndefault_row_limit = 1\n[general]\ndefault_row_limit = 2\n")?
+        let twice = try { store.load()?; "" } catch { e => QdxError.display(e) }
+        assert twice == "configuration error: the TOML document defines 'general.default_row_limit' twice"
+        write_plain(settings_path, "[general\n")?
+        let broken = try { store.load()?; "" } catch { e => QdxError.display(e) }
+        assert broken == "configuration error: line 1 of the TOML document: expected ']'"
+        write_plain(settings_path, "[general]\nrestore_tabs_on_launch = true junk\n")?
+        let junk = try { store.load()?; "" } catch { e => QdxError.display(e) }
+        assert junk == "configuration error: line 2 of the TOML document: expected the end of the line"
+        // A key from a newer qdx is ignored.
+        write_plain(settings_path, "[general]\nfrom_the_future = \"x\"\n")?
+        assert store.load()? == AppSettings.default()
+    }
+}
+
+test "generate_api_key, hash_api_key and constant_time_eq give a key that is random, prefixed and only ever hashed" {
+    provide { qdx.crypto.Openssl } {
+        let first = generate_api_key()?
+        let second = generate_api_key()?
+        let raw = qdx.crypto.SecretString.expose(first).to_owned()
+        assert raw.starts_with(API_KEY_PREFIX) && raw.len() == API_KEY_PREFIX.len() + 64
+        assert qdx.crypto.SecretString.expose(second).starts_with(API_KEY_PREFIX) && std.enc.is_lower_hex(qdx.crypto.SecretString.expose(second)[API_KEY_PREFIX.len()..])
+        assert raw != qdx.crypto.SecretString.expose(second)
+        // The key itself still only shows redacted.
+        assert "$first" == "[REDACTED]"
+        let digest = hash_api_key(raw)
+        assert digest.len() == 64 && std.enc.is_lower_hex(digest)
+        assert digest == hash_api_key(raw) && digest != hash_api_key("qdx_ak_other")
+        assert api_key_preview_prefix(raw) == "${raw[..14]}…"
+        assert api_key_preview_prefix("short") == "short"
+        // Fourteen characters are shown whole; the fifteenth is where the ellipsis starts.
+        assert api_key_preview_prefix("qdx_ak_abcdefg") == "qdx_ak_abcdefg"
+        assert api_key_preview_prefix("qdx_ak_abcdefgh") == "qdx_ak_abcdefg…"
+        // Equal lengths compare every byte; different lengths are not secret and say so at once.
+        assert constant_time_eq(digest, std.text.ascii_lower_str(digest))
+        assert !constant_time_eq(digest, "0")
+        assert !constant_time_eq([1, 2, 3], [1, 2, 4])
+    }
+}
+
+test "ApiKeyStore creates, lists, verifies, updates and revokes a key, and keeps only its hash on disk" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store = ApiKeyStore.with_dir(std.test.TempDir.path(dir))
+        let keys_path = ApiKeyStore.path(store).to_owned()
+        assert keys_path == std.path.join(std.test.TempDir.path(dir), "api_keys.json")
+        assert store.list()?.is_empty()
+        assert store.verify("qdx_ak_nope")? is .None
+        let created = store.create(CreateApiKeyRequest {
+            label: "Laptop Dev",
+            connections: ["local-pg", "staging-mongo", "local-pg", " "],
+            max_rows: .Some(500),
+            timeout_ms: .Some(15_000),
+        })?
+        let record = created.record
+        let raw = qdx.crypto.SecretString.expose(created.raw_key).to_owned()
+        assert raw.starts_with(API_KEY_PREFIX)
+        // The id comes from the label; doubles and blanks in the scope are dropped.
+        assert record.id == "laptop-dev" && record.label == "Laptop Dev" && record.enabled
+        assert record.key_prefix == api_key_preview_prefix(raw) && record.key_sha256 == hash_api_key(raw)
+        assert !record.allow_write && record.max_rows == .Some(500) && record.timeout_ms == .Some(15_000)
+        assert record.last_used_at is .None && record.expires_at is .None
+        assert record.connections.len() == 2
+        assert !ApiKeyRecord.is_all_connections(record)
+        assert ApiKeyRecord.allows_connection(record, "local-pg") && ApiKeyRecord.allows_connection(record, "staging-mongo") && !ApiKeyRecord.allows_connection(record, "prod-pg")
+        // The raw key is never stored on disk; only its digest is.
+        let on_disk = std.sys.Fs.read_text(keys_path)?
+        assert !on_disk.contains(raw) && on_disk.contains(record.key_sha256)
+        assert file_mode(keys_path)? == PRIVATE_FILE_MODE
+        // The raw key authenticates, even with whitespace around it; a tampered one does not.
+        assert store.verify(raw)? == .Some(record.clone())
+        assert store.verify("  $raw  ")? == .Some(record.clone())
+        assert store.verify("qdx_ak_wrong")? is .None
+        assert store.verify("   ")? is .None
+        assert store.get("laptop-dev")? == record
+        // Disabling a key stops it from authenticating.
+        let disabled = store.update("laptop-dev", UpdateApiKeyRequest { enabled: .Some(false) })?
+        assert !disabled.enabled
+        assert store.verify(raw)? is .None
+        // Re-enabling, widening to every connection, allowing writes and taking a limit off.
+        let widened = store.update("laptop-dev", UpdateApiKeyRequest {
+            enabled: .Some(true),
+            allow_write: .Some(true),
+            connections: .Some(["*"]),
+            max_rows: .Some(.None),
+        })?
+        assert widened.enabled && widened.allow_write && widened.max_rows is .None && widened.timeout_ms == .Some(15_000)
+        assert ApiKeyRecord.is_all_connections(widened) && ApiKeyRecord.allows_connection(widened, "prod-pg")
+        assert store.verify(raw)? == .Some(widened.clone())
+        // A narrower scope, without doubles, and a new label; a limit below the floor is
+        // raised to it.
+        let narrowed = store.update("laptop-dev", UpdateApiKeyRequest {
+            label: .Some("  Renamed  "),
+            connections: .Some([" only-this ", "only-this"]),
+            timeout_ms: .Some(.Some(1)),
+        })?
+        assert narrowed.label == "Renamed" && narrowed.connections.len() == 1 && narrowed.connections[0] == "only-this"
+        assert narrowed.timeout_ms == .Some(100)
+        assert !ApiKeyRecord.allows_connection(narrowed, "prod-pg") && ApiKeyRecord.allows_connection(narrowed, "only-this")
+        let all = store.update("laptop-dev", UpdateApiKeyRequest { connections: .Some(["all"]) })?
+        assert ApiKeyRecord.is_all_connections(all) && all.connections.len() == 1
+        let blank = try { store.update("laptop-dev", UpdateApiKeyRequest { label: .Some("  ") })?; "" } catch { e => QdxError.display(e) }
+        assert blank == "configuration error: API key label must not be empty"
+        // A key with an explicit id keeps it, and an id is taken only once.
+        let explicit = store.create(CreateApiKeyRequest { id: .Some("short-lived"), label: "Short" })?
+        assert explicit.record.id == "short-lived" && ApiKeyRecord.is_all_connections(explicit.record)
+        let taken = try { store.create(CreateApiKeyRequest { id: .Some("short-lived"), label: "Short" })?; "" } catch { e => QdxError.display(e) }
+        assert taken == "configuration error: API key 'short-lived' already exists"
+        let bad_id = try { store.create(CreateApiKeyRequest { id: .Some("Not A Slug"), label: "Short" })?; "" } catch { e => QdxError.display(e) }
+        assert bad_id == "invalid input: invalid profile name 'Not A Slug'"
+        // The same label twice gets a number, and a label with nothing usable in it a random id.
+        assert store.create(CreateApiKeyRequest { label: "Laptop Dev" })?.record.id == "laptop-dev-2"
+        assert store.create(CreateApiKeyRequest { label: "Laptop  --  Dev" })?.record.id == "laptop-dev-3"
+        let odd = store.create(CreateApiKeyRequest { label: "***" })?.record.id
+        assert odd.starts_with("key-") && odd.len() == 12
+        // Everything is listed in id order.
+        let ids: Vec<str> = []
+        for r in store.list()? {
+            ids.push(r.id.clone())
+        }
+        assert ids.len() == 5
+        assert ids[0].starts_with("key-") && ids[1] == "laptop-dev" && ids[2] == "laptop-dev-2" && ids[3] == "laptop-dev-3" && ids[4] == "short-lived"
+        // Revocation removes the record for good.
+        let removed = store.revoke("laptop-dev")?
+        assert removed.id == "laptop-dev" && removed.label == "Renamed"
+        assert store.verify(raw)? is .None
+        assert store.list()?.len() == 4
+        assert !std.sys.Fs.read_text(keys_path)?.contains(record.key_sha256)
+        let gone = try { store.revoke("laptop-dev")?; "" } catch { e => QdxError.display(e) }
+        assert gone == "configuration error: API key 'laptop-dev' was not found"
+        let absent = try { store.update("laptop-dev", UpdateApiKeyRequest {})?; "" } catch { e => QdxError.display(e) }
+        assert absent == "configuration error: API key 'laptop-dev' was not found"
+        let no_label = try { store.create(CreateApiKeyRequest { label: "   " })?; "" } catch { e => QdxError.display(e) }
+        assert no_label == "configuration error: API key label must not be empty"
+    }
+}
+
+test "an expired key, or one whose expiry cannot be read, stays refused" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store = ApiKeyStore.with_dir(std.test.TempDir.path(dir))
+        // A key that expired a minute ago.
+        let minute_ago = std.time.format_rfc3339(std.time.add(std.sys.Clock.wall(), std.time.seconds(-60))?)
+        let expired = store.create(CreateApiKeyRequest { id: .Some("short-lived"), label: "Short", expires_at: .Some(minute_ago.clone()) })?
+        assert store.verify(qdx.crypto.SecretString.expose(expired.raw_key).to_owned())? is .None
+        // One that runs out in an hour still works.
+        let hour = std.time.format_rfc3339(std.time.add(std.sys.Clock.wall(), std.time.seconds(3_600))?)
+        let live = store.create(CreateApiKeyRequest { id: .Some("long-lived"), label: "Long", expires_at: .Some(hour.clone()) })?
+        assert store.verify(qdx.crypto.SecretString.expose(live.raw_key).to_owned())? == .Some(live.record.clone())
+        // On its own: a disabled key is off whatever its expiry says, and an expiry that is
+        // not a time says nothing about when the key ends, so the key stays refused.
+        let now = now_rfc3339()
+        assert ApiKeyRecord.is_active_at(live.record, now) && !ApiKeyRecord.is_active_at(expired.record, now)
+        let off = ApiKeyRecord { enabled: false, ..live.record.clone() }
+        assert !ApiKeyRecord.is_active_at(off, now)
+        let unreadable = ApiKeyRecord { expires_at: .Some("not a time"), ..live.record.clone() }
+        assert !ApiKeyRecord.is_active_at(unreadable, now)
+        let never = ApiKeyRecord { expires_at: .None, ..live.record.clone() }
+        assert ApiKeyRecord.is_active_at(never, now)
+    }
+}
+
+test "ApiKeyStore.touch_last_used records a use at most once a minute and never brings back a revoked key" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store = ApiKeyStore.with_dir(std.test.TempDir.path(dir))
+        let created = store.create(CreateApiKeyRequest { label: "Integration" })?
+        assert created.record.last_used_at is .None
+        let id = created.record.id.clone()
+        // The first use is persisted; a second one inside the minute changes nothing.
+        store.touch_last_used(id)?
+        let first = store.get(id)?.last_used_at
+        assert first is .Some(_)
+        store.touch_last_used(id)?
+        assert store.get(id)?.last_used_at == first
+        // A key that is not there is skipped, and a revoked one is never put back.
+        store.touch_last_used("no-such-key")?
+        store.revoke(id)?
+        store.touch_last_used(id)?
+        assert store.list()?.is_empty()
+    }
+}

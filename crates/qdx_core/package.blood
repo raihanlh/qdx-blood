@@ -1,14 +1,21 @@
 /// `qdx.core`: the foundation `qdx` is built on. Its one error type, the model every driver
-/// hands back, the driver contract with its registry and connection pool, and the edits a
-/// user stages before confirming them.
+/// hands back, the driver contract with its registry and connection pool, the edits a user
+/// stages before confirming them, and where a credential, a profile, a setting and an API
+/// key are kept.
 ///
 /// `qdx.crypto` and `qdx.keychain` link C through their shims, and `qdx.mongo_wire` is built
 /// on `qdx.crypto`, so all three reach FFI, directly or indirectly. Each is therefore opted
 /// into with `allow_ffi: true`, and a package that depends on this one does the same on its
 /// edge to it, with `provide { qdx.crypto.Openssl }` and `provide { qdx.keychain.Security }`
 /// at its roots.
+///
+/// The package compiles no C of its own. It declares the capability all the same, because its
+/// `SecretStore` layers reach those services: the vault seals with `qdx.crypto`, and the OS
+/// keychain layer is `qdx.keychain`. A root provides the extern services beside the layer, as
+/// in `provide { qdx.crypto.Openssl, SecretStore.Vault(vault), SecretStore.Memory(mem) }`.
 Package {
     name: "qdx.core"
+    ffi: Ffi {}
     deps: [
         Dep { name: "qdx.crypto", source: .Path { path: "../../deps/crypto" }, allow_ffi: true }
         Dep { name: "qdx.keychain", source: .Path { path: "../../deps/keychain" }, allow_ffi: true }

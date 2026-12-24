@@ -1,0 +1,803 @@
+/// User preferences: the settings every part of `qdx` keeps in `settings.toml`, and the store
+/// that reads and writes that file.
+///
+/// A setting is never a secret. The file is still written with `write_private_file` (mode
+/// `0600`), because it says which hosts `qdx` may be reached from and what it may run without
+/// asking. It is written in a simple TOML, one table per settings group, and read back with
+/// the same codec that reads `connections.toml`: a key that is missing takes its default, and
+/// a value of the wrong shape is refused rather than guessed at.
+namespace qdx.core
+
+/// Port the MCP server listens on unless the settings say otherwise.
+pub const DEFAULT_MCP_PORT: u16 = 28430
+
+/// Port the remote API listens on unless the settings say otherwise.
+pub const DEFAULT_REMOTE_API_PORT: u16 = 28431
+
+/// Tabs, and how far a query may go by default.
+@derive(Eq)
+pub struct GeneralSettings {
+    pub restore_tabs_on_launch: bool = true
+    pub default_row_limit: u64 = 1_000
+    pub default_timeout_ms: u64 = 10_000
+}
+
+/// How the grid draws a table.
+@derive(Eq)
+pub struct TableSettings {
+    pub compact_density: bool = true
+    pub striped_rows: bool = true
+    pub show_null_badges: bool = true
+}
+
+/// The SQL and MongoDB editor.
+@derive(Eq)
+pub struct EditorSettings {
+    pub show_line_numbers: bool = true
+    pub tab_size: u8 = 2
+    pub auto_format_on_explain: bool = false
+}
+
+/// Light or dark, and how large the text is.
+@derive(Eq)
+pub struct AppearanceSettings {
+    pub dark_mode: bool = true
+    pub font_size: u16 = 13
+    pub mono_font_size: u16 = 12
+}
+
+/// What `qdx` refuses to do without the person at the screen.
+///
+/// Every default is the safe side: an unsafe query asks first, a URI is shown redacted, and a
+/// production profile starts out readonly.
+@derive(Eq)
+pub struct SecuritySettings {
+    pub approval_needed_for_unsafe_query: bool = true
+    pub redact_uris_in_ui: bool = true
+    pub default_prod_readonly: bool = true
+}
+
+/// The local MCP server. Off, and reachable from other machines only when that is turned on.
+@derive(Eq)
+pub struct McpSettings {
+    pub enabled: bool = false
+    pub preferred_port: u16 = DEFAULT_MCP_PORT
+    pub allow_remote_tls: bool = false
+    pub auto_generate_token: bool = true
+    pub default_max_rows: u64 = 100
+    pub default_timeout_ms: u64 = 10_000
+}
+
+/// The remote API. Off, plaintext only when that is turned on, and TLS off until a name is
+/// given for its certificate.
+@derive(Eq)
+pub struct RemoteApiSettings {
+    pub enabled: bool = false
+    pub preferred_port: u16 = DEFAULT_REMOTE_API_PORT
+    pub allow_remote_tls: bool = false
+    pub allow_insecure_http: bool = false
+    /// The host names the self-signed TLS certificate covers.
+    pub tls_sans: Vec<str> = []
+    pub default_max_rows: u64 = 10_000
+    pub default_timeout_ms: u64 = 30_000
+}
+
+/// Non-secret user preferences persisted in `settings.toml`.
+@derive(Eq)
+pub struct AppSettings {
+    pub general: GeneralSettings = GeneralSettings {}
+    pub table: TableSettings = TableSettings {}
+    pub editor: EditorSettings = EditorSettings {}
+    pub appearance: AppearanceSettings = AppearanceSettings {}
+    pub security: SecuritySettings = SecuritySettings {}
+    pub mcp: McpSettings = McpSettings {}
+    pub remote_api: RemoteApiSettings = RemoteApiSettings {}
+}
+
+/// The settings of a `qdx` that has never been configured: every value at its default.
+pub fn AppSettings.default() -> AppSettings {
+    AppSettings {}
+}
+
+/// Reads and writes `settings.toml` in one directory.
+pub struct SettingsStore {
+    priv file: str
+}
+
+/// The store of `settings.toml` in `dir`.
+pub fn SettingsStore.with_dir(dir: str) -> SettingsStore {
+    SettingsStore { file: std.path.join(dir, "settings.toml") }
+}
+
+/// The store of `settings.toml` in the `qdx` config directory.
+pub fn SettingsStore.default_store() -> SettingsStore needs { std.sys.Env } fails { QdxError } {
+    SettingsStore.with_dir(default_config_dir()?)
+}
+
+/// The file the store reads and writes.
+pub fn SettingsStore.path(s: SettingsStore) -> view str from { s } {
+    s.file
+}
+
+/// The settings as saved, with every key the file does not hold at its default. A file that
+/// is not there yet is a `qdx` that has never been configured.
+pub fn SettingsStore.load(s: SettingsStore) -> AppSettings needs { std.sys.Fs } fails { QdxError } {
+    if !io_exists(s.file)? {
+        return AppSettings.default()
+    }
+    let doc = toml_parse(io_read_text(s.file)?)?
+    AppSettings {
+        general: GeneralSettings {
+            restore_tabs_on_launch: toml_bool_at(doc, ["general", "restore_tabs_on_launch"], true)?,
+            default_row_limit: toml_count_at(doc, ["general", "default_row_limit"], 1_000)?,
+            default_timeout_ms: toml_count_at(doc, ["general", "default_timeout_ms"], 10_000)?,
+        },
+        table: TableSettings {
+            compact_density: toml_bool_at(doc, ["table", "compact_density"], true)?,
+            striped_rows: toml_bool_at(doc, ["table", "striped_rows"], true)?,
+            show_null_badges: toml_bool_at(doc, ["table", "show_null_badges"], true)?,
+        },
+        editor: EditorSettings {
+            show_line_numbers: toml_bool_at(doc, ["editor", "show_line_numbers"], true)?,
+            tab_size: toml_u8_at(doc, ["editor", "tab_size"], 2)?,
+            auto_format_on_explain: toml_bool_at(doc, ["editor", "auto_format_on_explain"], false)?,
+        },
+        appearance: AppearanceSettings {
+            dark_mode: toml_bool_at(doc, ["appearance", "dark_mode"], true)?,
+            font_size: toml_u16_at(doc, ["appearance", "font_size"], 13)?,
+            mono_font_size: toml_u16_at(doc, ["appearance", "mono_font_size"], 12)?,
+        },
+        security: SecuritySettings {
+            approval_needed_for_unsafe_query: toml_bool_at(doc, ["security", "approval_needed_for_unsafe_query"], true)?,
+            redact_uris_in_ui: toml_bool_at(doc, ["security", "redact_uris_in_ui"], true)?,
+            default_prod_readonly: toml_bool_at(doc, ["security", "default_prod_readonly"], true)?,
+        },
+        mcp: McpSettings {
+            enabled: toml_bool_at(doc, ["mcp", "enabled"], false)?,
+            preferred_port: toml_port_at(doc, ["mcp", "preferred_port"])?.unwrap_or(DEFAULT_MCP_PORT),
+            allow_remote_tls: toml_bool_at(doc, ["mcp", "allow_remote_tls"], false)?,
+            auto_generate_token: toml_bool_at(doc, ["mcp", "auto_generate_token"], true)?,
+            default_max_rows: toml_count_at(doc, ["mcp", "default_max_rows"], 100)?,
+            default_timeout_ms: toml_count_at(doc, ["mcp", "default_timeout_ms"], 10_000)?,
+        },
+        remote_api: RemoteApiSettings {
+            enabled: toml_bool_at(doc, ["remote_api", "enabled"], false)?,
+            preferred_port: toml_port_at(doc, ["remote_api", "preferred_port"])?.unwrap_or(DEFAULT_REMOTE_API_PORT),
+            allow_remote_tls: toml_bool_at(doc, ["remote_api", "allow_remote_tls"], false)?,
+            allow_insecure_http: toml_bool_at(doc, ["remote_api", "allow_insecure_http"], false)?,
+            tls_sans: toml_str_array_at(doc, ["remote_api", "tls_sans"])?,
+            default_max_rows: toml_count_at(doc, ["remote_api", "default_max_rows"], 10_000)?,
+            default_timeout_ms: toml_count_at(doc, ["remote_api", "default_timeout_ms"], 30_000)?,
+        },
+    }
+}
+
+/// Writes every setting to `settings.toml`, as a private file.
+pub fn SettingsStore.save(s: SettingsStore, settings: AppSettings) needs { std.sys.Fs } fails { QdxError } {
+    write_private_file(s.file, settings_to_toml(settings))?
+}
+
+priv fn settings_to_toml(s: AppSettings) -> str {
+    let out = "[general]\n"
+    out.push("restore_tabs_on_launch = ${s.general.restore_tabs_on_launch}\n")
+    out.push("default_row_limit = ${s.general.default_row_limit}\n")
+    out.push("default_timeout_ms = ${s.general.default_timeout_ms}\n")
+    out.push("\n[table]\n")
+    out.push("compact_density = ${s.table.compact_density}\n")
+    out.push("striped_rows = ${s.table.striped_rows}\n")
+    out.push("show_null_badges = ${s.table.show_null_badges}\n")
+    out.push("\n[editor]\n")
+    out.push("show_line_numbers = ${s.editor.show_line_numbers}\n")
+    out.push("tab_size = ${s.editor.tab_size}\n")
+    out.push("auto_format_on_explain = ${s.editor.auto_format_on_explain}\n")
+    out.push("\n[appearance]\n")
+    out.push("dark_mode = ${s.appearance.dark_mode}\n")
+    out.push("font_size = ${s.appearance.font_size}\n")
+    out.push("mono_font_size = ${s.appearance.mono_font_size}\n")
+    out.push("\n[security]\n")
+    out.push("approval_needed_for_unsafe_query = ${s.security.approval_needed_for_unsafe_query}\n")
+    out.push("redact_uris_in_ui = ${s.security.redact_uris_in_ui}\n")
+    out.push("default_prod_readonly = ${s.security.default_prod_readonly}\n")
+    out.push("\n[mcp]\n")
+    out.push("enabled = ${s.mcp.enabled}\n")
+    out.push("preferred_port = ${s.mcp.preferred_port}\n")
+    out.push("allow_remote_tls = ${s.mcp.allow_remote_tls}\n")
+    out.push("auto_generate_token = ${s.mcp.auto_generate_token}\n")
+    out.push("default_max_rows = ${s.mcp.default_max_rows}\n")
+    out.push("default_timeout_ms = ${s.mcp.default_timeout_ms}\n")
+    out.push("\n[remote_api]\n")
+    out.push("enabled = ${s.remote_api.enabled}\n")
+    out.push("preferred_port = ${s.remote_api.preferred_port}\n")
+    out.push("allow_remote_tls = ${s.remote_api.allow_remote_tls}\n")
+    out.push("allow_insecure_http = ${s.remote_api.allow_insecure_http}\n")
+    out.push("tls_sans = ${toml_str_array(s.remote_api.tls_sans)}\n")
+    out.push("default_max_rows = ${s.remote_api.default_max_rows}\n")
+    out.push("default_timeout_ms = ${s.remote_api.default_timeout_ms}\n")
+    out
+}
+
+/// `text` as a TOML basic string.
+priv fn toml_str(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20 || b == 0x7f {
+            out.push_str("\\u00")
+            out.push_str(hex_byte(b))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+/// `key` as a TOML key: bare when it can be, quoted when it has to be.
+priv fn toml_key(key: str) -> str {
+    if key.is_empty() {
+        return toml_str(key)
+    }
+    for i in 0..key.len() {
+        if !is_toml_bare_key_char(key.byte(i)) {
+            return toml_str(key)
+        }
+    }
+    key.clone()
+}
+
+/// `items` as a TOML array of strings.
+priv fn toml_str_array(items: Vec<str>) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(toml_str(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+/// One value of the simple TOML `qdx` reads: a string, an integer, a float, a boolean, or an
+/// array of those.
+priv enum TomlValue {
+    Str(str)
+    Int(i64)
+    Float(f64)
+    Bool(bool)
+    Array(Vec<TomlValue>)
+}
+
+/// A TOML document as `qdx` keeps it: every value with the full path of its key. A table
+/// header adds nothing by itself; it only says where the keys after it live, and the keys of
+/// an inline table are filed under the key of the table.
+priv struct TomlDoc {
+    priv leaves: Vec<(Vec<str>, TomlValue)>
+}
+
+priv struct TomlParser {
+    priv text: str
+    priv at: u64
+}
+
+/// The error for what is wrong at the parser's position, with the line it is on.
+priv fn toml_error(p: TomlParser, detail: str) -> QdxError {
+    let line = p.text[..std.text.floor_char_boundary(p.text, p.at)].count("\n") + 1
+    .Config("line $line of the TOML document: $detail")
+}
+
+priv fn toml_utf8(p: TomlParser, bytes: Vec<u8>) -> str fails { QdxError } {
+    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail toml_error(p, "a string is not valid UTF-8") }
+}
+
+priv fn TomlParser.peek(p: TomlParser) -> u8 {
+    if p.at >= p.text.len() {
+        return 0
+    }
+    p.text.byte(p.at)
+}
+
+priv fn TomlParser.peek_at(p: TomlParser, offset: u64) -> u8 {
+    if p.at + offset >= p.text.len() {
+        return 0
+    }
+    p.text.byte(p.at + offset)
+}
+
+priv fn TomlParser.take(mut p: TomlParser) -> u8 fails { QdxError } {
+    if p.at >= p.text.len() {
+        fail toml_error(p, "unexpected end of the document")
+    }
+    let b = p.text.byte(p.at)
+    p.at += 1
+    b
+}
+
+priv fn TomlParser.skip_ws(mut p: TomlParser) {
+    while TomlParser.peek(p) == ' ' || TomlParser.peek(p) == '\t' {
+        p.at += 1
+    }
+}
+
+priv fn TomlParser.skip_comment(mut p: TomlParser) {
+    if TomlParser.peek(p) == '#' {
+        while p.at < p.text.len() && TomlParser.peek(p) != '\n' {
+            p.at += 1
+        }
+    }
+}
+
+/// Skips what separates two things in a document: spaces, line breaks and comments.
+priv fn TomlParser.skip_trivia(mut p: TomlParser) {
+    loop {
+        TomlParser.skip_ws(mut p)
+        if TomlParser.peek(p) == '#' {
+            TomlParser.skip_comment(mut p)
+        } else if TomlParser.peek(p) == '\r' && TomlParser.peek_at(p, 1) == '\n' {
+            p.at += 2
+        } else if TomlParser.peek(p) == '\n' {
+            p.at += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn is_toml_bare_key_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '_'
+}
+
+/// One key: bare, or a quoted string.
+priv fn TomlParser.parse_key(mut p: TomlParser) -> str fails { QdxError } {
+    let c = TomlParser.peek(p)
+    if c == '"' {
+        if TomlParser.peek_at(p, 1) == '"' {
+            fail toml_error(p, "multi-line strings are not supported")
+        }
+        return TomlParser.parse_basic_string(mut p)?
+    }
+    if c == '\'' {
+        if TomlParser.peek_at(p, 1) == '\'' {
+            fail toml_error(p, "multi-line strings are not supported")
+        }
+        return TomlParser.parse_literal_string(mut p)?
+    }
+    let start = p.at
+    while is_toml_bare_key_char(TomlParser.peek(p)) {
+        p.at += 1
+    }
+    if p.at == start {
+        fail toml_error(p, "expected a key")
+    }
+    p.text[start..p.at].clone()
+}
+
+/// A dotted key path (`a.b."c d"`), read up to and consuming `end`. `what` names `end` in the
+/// error.
+priv fn TomlParser.parse_key_path(mut p: TomlParser, end: u8, what: str) -> Vec<str> fails { QdxError } {
+    let path: Vec<str> = []
+    loop {
+        TomlParser.skip_ws(mut p)
+        path.push(TomlParser.parse_key(mut p)?)
+        TomlParser.skip_ws(mut p)
+        if TomlParser.peek(p) != '.' {
+            break
+        }
+        p.at += 1
+    }
+    if TomlParser.peek(p) != end {
+        fail toml_error(p, "expected $what")
+    }
+    p.at += 1
+    path
+}
+
+priv fn TomlParser.parse_basic_string(mut p: TomlParser) -> str fails { QdxError } {
+    let _ = TomlParser.take(mut p)?
+    let bytes: Vec<u8> = []
+    loop {
+        let c = TomlParser.take(mut p)?
+        if c == '"' {
+            break
+        }
+        if c == '\\' {
+            let e = TomlParser.take(mut p)?
+            if e == 'b' {
+                bytes.push(0x08)
+            } else if e == 't' {
+                bytes.push('\t')
+            } else if e == 'n' {
+                bytes.push('\n')
+            } else if e == 'f' {
+                bytes.push(0x0c)
+            } else if e == 'r' {
+                bytes.push('\r')
+            } else if e == '"' {
+                bytes.push('"')
+            } else if e == '\\' {
+                bytes.push('\\')
+            } else if e == 'u' || e == 'U' {
+                let width: u64 = if e == 'u' { 4 } else { 8 }
+                let scalar = TomlParser.parse_hex(mut p, width)?
+                let _ = std.Vec.push_scalar(mut bytes, scalar)
+            } else {
+                fail toml_error(p, "unknown escape in a string")
+            }
+        } else if (c < 0x20 && c != '\t') || c == 0x7f {
+            fail toml_error(p, "a control character in a string must be escaped")
+        } else {
+            bytes.push(c)
+        }
+    }
+    toml_utf8(p, bytes)?
+}
+
+priv fn TomlParser.parse_hex(mut p: TomlParser, width: u64) -> u32 fails { QdxError } {
+    let value: u32 = 0
+    for _ in 0..width {
+        let digit = std.enc.hex_nibble(TomlParser.take(mut p)?)
+        if digit is .None {
+            fail toml_error(p, "a string escape holds a character that is not a hex digit")
+        }
+        if digit is .Some(d) {
+            value = value * 16 + d.to_u32()
+        }
+    }
+    if value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) {
+        fail toml_error(p, "a string escape is not a Unicode scalar value")
+    }
+    value
+}
+
+priv fn TomlParser.parse_literal_string(mut p: TomlParser) -> str fails { QdxError } {
+    let _ = TomlParser.take(mut p)?
+    let bytes: Vec<u8> = []
+    loop {
+        let c = TomlParser.take(mut p)?
+        if c == '\'' {
+            break
+        }
+        if (c < 0x20 && c != '\t') || c == 0x7f {
+            fail toml_error(p, "a control character in a string must be escaped")
+        }
+        bytes.push(c)
+    }
+    toml_utf8(p, bytes)?
+}
+
+priv fn is_toml_token_char(b: u8) -> bool {
+    b != 0 && b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != ',' && b != ']' && b != '}' && b != '#'
+}
+
+/// True for a bare date or date-time (`2026-01-31`, `2026-01-31T10:00:00Z`), which is kept as
+/// the text it is.
+priv fn TomlParser.looks_like_datetime(token: str) -> bool {
+    if token.len() < 10 {
+        return false
+    }
+    for i in 0..4 {
+        if !std.text.is_ascii_digit(token.byte(i)) {
+            return false
+        }
+    }
+    if token.byte(4) != '-' || token.byte(7) != '-' {
+        return false
+    }
+    std.text.is_ascii_digit(token.byte(5)) && std.text.is_ascii_digit(token.byte(6)) && std.text.is_ascii_digit(token.byte(8)) && std.text.is_ascii_digit(token.byte(9))
+}
+
+priv fn TomlParser.parse_value(mut p: TomlParser) -> TomlValue fails { QdxError } {
+    let c = TomlParser.peek(p)
+    if c == '"' {
+        if TomlParser.peek_at(p, 1) == '"' && TomlParser.peek_at(p, 2) == '"' {
+            fail toml_error(p, "multi-line strings are not supported")
+        }
+        return .Str(TomlParser.parse_basic_string(mut p)?)
+    }
+    if c == '\'' {
+        if TomlParser.peek_at(p, 1) == '\'' && TomlParser.peek_at(p, 2) == '\'' {
+            fail toml_error(p, "multi-line strings are not supported")
+        }
+        return .Str(TomlParser.parse_literal_string(mut p)?)
+    }
+    if c == '[' {
+        return .Array(TomlParser.parse_array(mut p)?)
+    }
+    let start = p.at
+    while is_toml_token_char(TomlParser.peek(p)) {
+        p.at += 1
+    }
+    let token = p.text[start..p.at].clone()
+    if token.is_empty() {
+        fail toml_error(p, "expected a value")
+    }
+    if token == "true" {
+        return .Bool(true)
+    }
+    if token == "false" {
+        return .Bool(false)
+    }
+    if TomlParser.looks_like_datetime(token) {
+        return .Str(token.clone())
+    }
+    let digits = token.replace("_", "")
+    let int: Option<i64> = try { std.num.parse_i64(digits)? }
+    if int is .Some(n) {
+        return .Int(n)
+    }
+    let float: Option<f64> = try { std.num.parse_f64(digits)? }
+    if float is .Some(f) {
+        return .Float(f)
+    }
+    fail toml_error(p, "cannot read the value '$token'")
+}
+
+priv fn TomlParser.parse_array(mut p: TomlParser) -> Vec<TomlValue> fails { QdxError } {
+    let _ = TomlParser.take(mut p)?
+    let items: Vec<TomlValue> = []
+    loop {
+        TomlParser.skip_trivia(mut p)
+        if TomlParser.peek(p) == ']' {
+            p.at += 1
+            break
+        }
+        if TomlParser.peek(p) == '{' {
+            fail toml_error(p, "inline tables inside arrays are not supported")
+        }
+        items.push(TomlParser.parse_value(mut p)?)
+        TomlParser.skip_trivia(mut p)
+        let c = TomlParser.peek(p)
+        if c == ',' {
+            p.at += 1
+        } else if c == ']' {
+            p.at += 1
+            break
+        } else {
+            fail toml_error(p, "expected ',' or ']' in an array")
+        }
+    }
+    items
+}
+
+/// After a key and value: nothing but spaces, a comment and the end of the line.
+priv fn toml_end_of_line(mut p: TomlParser) fails { QdxError } {
+    TomlParser.skip_ws(mut p)
+    TomlParser.skip_comment(mut p)
+    if p.at >= p.text.len() {
+        return
+    }
+    if TomlParser.peek(p) == '\n' {
+        p.at += 1
+        return
+    }
+    if TomlParser.peek(p) == '\r' && TomlParser.peek_at(p, 1) == '\n' {
+        p.at += 2
+        return
+    }
+    fail toml_error(p, "expected the end of the line")
+}
+
+priv fn toml_join(head: Vec<str>, tail: Vec<str>) -> Vec<str> {
+    let path: Vec<str> = []
+    for part in head {
+        path.push(part.clone())
+    }
+    for part in tail {
+        path.push(part.clone())
+    }
+    path
+}
+
+priv fn toml_add_leaf(mut doc: TomlDoc, path: Vec<str>, value: TomlValue) fails { QdxError } {
+    for leaf in doc.leaves {
+        if leaf.0 == path {
+            fail .Config("the TOML document defines '${toml_path_text(path)}' twice")
+        }
+    }
+    doc.leaves.push((path.clone(), value.clone()))
+}
+
+/// The entries of an inline table, filed under `base`.
+priv fn toml_inline_table(mut p: TomlParser, mut doc: TomlDoc, base: Vec<str>) fails { QdxError } {
+    loop {
+        TomlParser.skip_trivia(mut p)
+        if TomlParser.peek(p) == '}' {
+            p.at += 1
+            break
+        }
+        if TomlParser.peek(p) == '{' {
+            fail toml_error(p, "nested inline tables are not supported")
+        }
+        let inner = TomlParser.parse_key_path(mut p, '=', "'='")?
+        TomlParser.skip_ws(mut p)
+        if TomlParser.peek(p) == '{' {
+            fail toml_error(p, "nested inline tables are not supported")
+        }
+        let value = TomlParser.parse_value(mut p)?
+        toml_add_leaf(mut doc, toml_join(base, inner), value)?
+        TomlParser.skip_ws(mut p)
+        let c = TomlParser.peek(p)
+        if c == ',' {
+            p.at += 1
+        } else if c == '}' {
+            p.at += 1
+            break
+        } else {
+            fail toml_error(p, "expected ',' or '}' in an inline table")
+        }
+    }
+}
+
+/// Reads the simple TOML `qdx` writes: tables, dotted keys, strings, integers, floats,
+/// booleans, arrays (over several lines if need be) and inline tables. A key defined twice, a
+/// multi-line string, an array of tables and anything else is refused, so a value is never
+/// silently read as another one. A comment may follow any value.
+priv fn toml_parse(text: str) -> TomlDoc fails { QdxError } {
+    let doc = TomlDoc { leaves: [] }
+    let p = TomlParser { text: text.clone(), at: 0 }
+    let table: Vec<str> = []
+    loop {
+        TomlParser.skip_trivia(mut p)
+        if p.at >= p.text.len() {
+            break
+        }
+        if TomlParser.peek(p) == '[' {
+            p.at += 1
+            if TomlParser.peek(p) == '[' {
+                fail toml_error(p, "arrays of tables are not supported")
+            }
+            table = TomlParser.parse_key_path(mut p, ']', "']'")?
+        } else {
+            let key_path = TomlParser.parse_key_path(mut p, '=', "'='")?
+            TomlParser.skip_ws(mut p)
+            if TomlParser.peek(p) == '{' {
+                p.at += 1
+                toml_inline_table(mut p, mut doc, toml_join(table, key_path))?
+            } else {
+                let value = TomlParser.parse_value(mut p)?
+                toml_add_leaf(mut doc, toml_join(table, key_path), value)?
+            }
+            toml_end_of_line(mut p)?
+        }
+    }
+    doc
+}
+
+priv fn toml_path_text(path: Vec<str>) -> str {
+    std.text.join(path, ".")
+}
+
+priv fn toml_get(doc: TomlDoc, path: Vec<str>) -> Option<TomlValue> {
+    for leaf in doc.leaves {
+        if leaf.0 == path {
+            return .Some(leaf.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn toml_starts_with(path: Vec<str>, prefix: Vec<str>) -> bool {
+    if path.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if path[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// The names of the tables directly under `prefix`, each once, in the order they first appear.
+priv fn toml_tables_under(doc: TomlDoc, prefix: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for leaf in doc.leaves {
+        if leaf.0.len() > prefix.len() + 1 && toml_starts_with(leaf.0, prefix) {
+            let name = leaf.0[prefix.len()]
+            if !names.contains(name) {
+                names.push(name.clone())
+            }
+        }
+    }
+    names
+}
+
+priv fn toml_str_at(doc: TomlDoc, path: Vec<str>, default: str) -> str fails { QdxError } {
+    let found = toml_get(doc, path)
+    if found is .None {
+        return default.clone()
+    }
+    if found is .Some(.Str(text)) {
+        return text.clone()
+    }
+    fail .Config("'${toml_path_text(path)}' must be a string")
+}
+
+priv fn toml_bool_at(doc: TomlDoc, path: Vec<str>, default: bool) -> bool fails { QdxError } {
+    let found = toml_get(doc, path)
+    if found is .None {
+        return default
+    }
+    if found is .Some(.Bool(b)) {
+        return b
+    }
+    fail .Config("'${toml_path_text(path)}' must be true or false")
+}
+
+priv fn toml_integer(doc: TomlDoc, path: Vec<str>) -> Option<i64> fails { QdxError } {
+    let found = toml_get(doc, path)
+    if found is .None {
+        return .None
+    }
+    if found is .Some(.Int(n)) {
+        return .Some(n)
+    }
+    fail .Config("'${toml_path_text(path)}' must be an integer")
+}
+
+/// The integer at `path` when it is there and between 0 and `max`.
+priv fn toml_bounded(doc: TomlDoc, path: Vec<str>, max: u64) -> Option<u64> fails { QdxError } {
+    let found = toml_integer(doc, path)?
+    if found is .Some(n) {
+        if n < 0 {
+            fail .Config("'${toml_path_text(path)}' must not be negative")
+        }
+        if n.to_u64() > max {
+            fail .Config("'${toml_path_text(path)}' must be between 0 and $max")
+        }
+        return .Some(n.to_u64())
+    }
+    .None
+}
+
+priv fn toml_count_at(doc: TomlDoc, path: Vec<str>, default: u64) -> u64 fails { QdxError } {
+    toml_bounded(doc, path, std.u64.MAX)?.unwrap_or(default)
+}
+
+priv fn toml_u8_at(doc: TomlDoc, path: Vec<str>, default: u8) -> u8 fails { QdxError } {
+    toml_bounded(doc, path, 255)?.unwrap_or(default.to_u64()).to_u8()
+}
+
+priv fn toml_u16_at(doc: TomlDoc, path: Vec<str>, default: u16) -> u16 fails { QdxError } {
+    toml_bounded(doc, path, 65_535)?.unwrap_or(default.to_u64()).to_u16()
+}
+
+/// A port at `path`, when there is one.
+priv fn toml_port_at(doc: TomlDoc, path: Vec<str>) -> Option<u16> fails { QdxError } {
+    let found = toml_bounded(doc, path, 65_535)?
+    if found is .Some(port) {
+        return .Some(port.to_u16())
+    }
+    .None
+}
+
+/// The array of strings at `path`, or an empty one when there is none.
+priv fn toml_str_array_at(doc: TomlDoc, path: Vec<str>) -> Vec<str> fails { QdxError } {
+    let found = toml_get(doc, path)
+    let items: Vec<str> = []
+    if found is .None {
+        return items
+    }
+    if found is .Some(.Array(values)) {
+        for value in values {
+            if value is .Str(text) {
+                items.push(text.clone())
+            } else {
+                fail .Config("'${toml_path_text(path)}' must be an array of strings")
+            }
+        }
+        return items
+    }
+    fail .Config("'${toml_path_text(path)}' must be an array of strings")
+}
