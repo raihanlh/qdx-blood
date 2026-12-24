@@ -1,0 +1,18 @@
+/// `qdx.core`: the foundation `qdx` is built on. Its one error type, the model every driver
+/// hands back, the driver contract with its registry and connection pool, and the edits a
+/// user stages before confirming them.
+///
+/// `qdx.crypto` and `qdx.keychain` link C through their shims, and `qdx.mongo_wire` is built
+/// on `qdx.crypto`, so all three reach FFI, directly or indirectly. Each is therefore opted
+/// into with `allow_ffi: true`, and a package that depends on this one does the same on its
+/// edge to it, with `provide { qdx.crypto.Openssl }` and `provide { qdx.keychain.Security }`
+/// at its roots.
+Package {
+    name: "qdx.core"
+    deps: [
+        Dep { name: "qdx.crypto", source: .Path { path: "../../deps/crypto" }, allow_ffi: true }
+        Dep { name: "qdx.keychain", source: .Path { path: "../../deps/keychain" }, allow_ffi: true }
+        Dep { name: "qdx.sql_parser", source: .Path { path: "../../deps/sql_parser" } }
+        Dep { name: "qdx.mongo_wire", source: .Path { path: "../../deps/mongo_wire" }, allow_ffi: true }
+    ]
+}

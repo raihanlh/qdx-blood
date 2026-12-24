@@ -1,0 +1,97 @@
+/// The one failure type of `qdx`: what refused an operation in the core, a driver, the CLI,
+/// MCP, the remote API or the UI.
+///
+/// A variant names the cause and carries a message that says what was being done at the time.
+/// A message never holds a secret: a connection URI reaches an error only through
+/// `sanitize_uri`, and a key only as its preview. `display` is the text a person reads and
+/// `exit_code` the status the CLI ends with.
+namespace qdx.core
+
+/// Exit status of a command that failed while it ran: a connection, a query, a timeout.
+pub const EXIT_RUNTIME: i32 = 1
+
+/// Exit status of a command asked for something it cannot do: a setting, a profile or an
+/// argument is missing, malformed or not supported.
+pub const EXIT_USAGE: i32 = 2
+
+/// Exit status of a command the policy stopped before it ran anything.
+pub const EXIT_BLOCKED: i32 = 3
+
+/// What refused an operation.
+@derive(Eq, Show)
+pub enum QdxError {
+    /// A file, a socket or another stream could not be read or written.
+    Io(str)
+    /// A settings file, a manifest or a profile cannot be used as it is.
+    Config(str)
+    /// The OS keychain refused: there is no session, the prompt was dismissed, an item is
+    /// not where it was expected.
+    Keychain(str)
+    /// A database or a remote host could not be reached, or went away.
+    Connection(str)
+    /// The server refused a statement, a command or a filter.
+    Query(str)
+    /// A profile that may only read was asked to change something.
+    ReadOnlyViolation(str)
+    /// The policy refused a statement or a command before anything ran, readonly or not: a
+    /// risk the caller did not confirm, a function outside the allow-list, a construct the
+    /// validator does not recognise.
+    PolicyBlocked(str)
+    /// A row, a document or a file could not be turned into the shape that was asked for.
+    Serialization(str)
+    /// An argument names something it cannot: a blank or malformed name, an unknown driver.
+    InvalidInput(str)
+    /// A profile, a remote host, a saved query or an object is not there.
+    NotFound(str)
+    /// A statement or a command did not finish in its budget of that many milliseconds.
+    Timeout(u64)
+    /// The caller went away before the operation finished.
+    Cancelled
+    /// A federated remote host failed: its discovery, its transport or its answer.
+    Remote(str)
+    /// A password, an API key or a token was refused.
+    Auth(str)
+    /// Anything else. The message still says what.
+    Other(str)
+}
+
+/// The text a person reads for `e`, in the form the CLI prints it.
+pub fn QdxError.display(e: QdxError) -> str {
+    match e {
+        .Io(message) => "I/O error: $message"
+        .Config(message) => "configuration error: $message"
+        .Keychain(message) => "OS keychain error: $message"
+        .Connection(message) => "connection error: $message"
+        .Query(message) => "query error: $message"
+        .ReadOnlyViolation(message) => "operation blocked by readonly policy: $message"
+        .PolicyBlocked(message) => "operation blocked by policy: $message"
+        .Serialization(message) => "serialization error: $message"
+        .InvalidInput(message) => "invalid input: $message"
+        .NotFound(message) => "not found: $message"
+        .Timeout(ms) => "query timed out after $ms ms"
+        .Cancelled => "operation cancelled"
+        .Remote(message) => "remote host error: $message"
+        .Auth(message) => "unauthorized: $message"
+        .Other(message) => "error: $message"
+    }
+}
+
+/// The status the CLI exits with for `e`: `EXIT_BLOCKED` when the policy stopped the command,
+/// `EXIT_USAGE` when the command itself cannot be run as asked, and `EXIT_RUNTIME` for
+/// everything that failed while it ran.
+pub fn QdxError.exit_code(e: QdxError) -> i32 {
+    match e {
+        .ReadOnlyViolation(_) | .PolicyBlocked(_) => EXIT_BLOCKED
+        .Config(_) | .InvalidInput(_) | .NotFound(_) => EXIT_USAGE
+        .Io(_)
+        | .Keychain(_)
+        | .Connection(_)
+        | .Query(_)
+        | .Serialization(_)
+        | .Timeout(_)
+        | .Cancelled
+        | .Remote(_)
+        | .Auth(_)
+        | .Other(_) => EXIT_RUNTIME
+    }
+}

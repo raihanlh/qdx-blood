@@ -1,0 +1,671 @@
+/// What every driver hands back and every formatter, exporter and grid reads: a driver's
+/// capabilities, one cell, the three kinds of result set, the schema tree and an execution
+/// plan.
+///
+/// A driver turns what the server sends into these shapes, so nothing past a driver ever
+/// deals with a server's own types. Nothing here talks to a database.
+namespace qdx.core
+
+/// One thing a driver can do. Each is a single bit of a `DriverCapabilities`.
+@derive(Copy, Eq, Show, std.BitFlags)
+pub enum DriverCapability {
+    /// Speaks SQL: `execute_query` runs its statements and `explain_query` plans them.
+    SQL
+    /// Stores documents: a query comes back as documents rather than as rows.
+    DOCUMENT
+    /// Returns an execution plan for a statement.
+    EXPLAIN
+    /// Runs several statements so that all of them take effect or none does.
+    TRANSACTIONS
+    /// Has a fixed schema: every row of a table has that table's columns.
+    SCHEMA_STRICT
+}
+
+/// The name `DriverCapabilities.label` gives each capability, in the order it lists them.
+priv const CAPABILITY_ORDER: [DriverCapability; 5] = [
+    DriverCapability.SQL,
+    DriverCapability.DOCUMENT,
+    DriverCapability.EXPLAIN,
+    DriverCapability.TRANSACTIONS,
+    DriverCapability.SCHEMA_STRICT,
+]
+
+/// What a driver can do: any set of the `DriverCapability` flags.
+///
+/// Build one with `of` and add to it with `with`; ask one with `contains`. A driver reports
+/// its set through `capabilities`, and a caller that needs a capability the set lacks refuses
+/// the request itself instead of sending the server something it cannot do.
+@derive(Copy, Eq)
+pub struct DriverCapabilities {
+    priv flags: std.Flags<DriverCapability>
+}
+
+/// The set that holds `flag` and nothing else.
+pub fn DriverCapabilities.of(flag: DriverCapability) -> DriverCapabilities {
+    DriverCapabilities { flags: std.Flags.of(flag) }
+}
+
+/// The set that holds every capability.
+pub fn DriverCapabilities.all() -> DriverCapabilities {
+    DriverCapabilities { flags: std.Flags.all() }
+}
+
+/// `c` with `flag` added.
+pub fn DriverCapabilities.with(c: DriverCapabilities, flag: DriverCapability) -> DriverCapabilities {
+    DriverCapabilities { flags: c.flags.with(flag) }
+}
+
+/// `c` with `flag` taken out.
+pub fn DriverCapabilities.without(c: DriverCapabilities, flag: DriverCapability) -> DriverCapabilities {
+    DriverCapabilities { flags: c.flags.without(flag) }
+}
+
+/// True when `c` holds `flag`.
+pub fn DriverCapabilities.contains(c: DriverCapabilities, flag: DriverCapability) -> bool {
+    c.flags.contains(flag)
+}
+
+/// Every capability that is in `a` or in `b`.
+pub fn DriverCapabilities.union(a: DriverCapabilities, b: DriverCapabilities) -> DriverCapabilities {
+    DriverCapabilities { flags: std.Flags.union(a.flags, b.flags) }
+}
+
+/// True when `a` and `b` share at least one capability.
+pub fn DriverCapabilities.intersects(a: DriverCapabilities, b: DriverCapabilities) -> bool {
+    std.Flags.intersects(a.flags, b.flags)
+}
+
+/// True when `c` holds no capability at all.
+pub fn DriverCapabilities.is_empty(c: DriverCapabilities) -> bool {
+    c.flags.is_empty()
+}
+
+/// How many capabilities `c` holds.
+pub fn DriverCapabilities.count(c: DriverCapabilities) -> u64 {
+    c.flags.count()
+}
+
+/// The bits of `c`: one per capability in declaration order, so `SQL` is 1 and
+/// `SCHEMA_STRICT` is 16. This is the number a profile catalog and a remote host send.
+pub fn DriverCapabilities.bits(c: DriverCapabilities) -> u64 {
+    std.Flags.bits(c.flags)
+}
+
+/// The set whose bits are `bits`, and `.None` when a bit names no capability, so one that is
+/// unknown is refused rather than quietly dropped.
+pub fn DriverCapabilities.from_bits(bits: u64) -> Option<DriverCapabilities> {
+    if std.Flags.from_bits<DriverCapability>(bits) is .Some(flags) {
+        return .Some(DriverCapabilities { flags: flags })
+    }
+    .None
+}
+
+/// The capabilities of `c` joined with ` | ` (`SQL | EXPLAIN`), or `none` for an empty set.
+pub fn DriverCapabilities.label(c: DriverCapabilities) -> str {
+    let out = ""
+    for flag in CAPABILITY_ORDER {
+        if c.contains(flag) {
+            if !out.is_empty() {
+                out.push(" | ")
+            }
+            out.push(DriverCapability.label(flag))
+        }
+    }
+    if out.is_empty() {
+        return "none"
+    }
+    out
+}
+
+/// The upper-case name of `flag`, as `DriverCapabilities.label` writes it.
+pub fn DriverCapability.label(flag: DriverCapability) -> str {
+    match flag {
+        .SQL => "SQL"
+        .DOCUMENT => "DOCUMENT"
+        .EXPLAIN => "EXPLAIN"
+        .TRANSACTIONS => "TRANSACTIONS"
+        .SCHEMA_STRICT => "SCHEMA_STRICT"
+    }
+}
+
+/// One cell of a result, as every SQL and document driver, the formatters, MCP and the grid
+/// see it.
+pub enum DataValue {
+    /// SQL `NULL`, a field a document does not have, a JSON `null`.
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    /// An exact decimal kept as the server wrote it (`numeric`, Decimal128), so it is never
+    /// rounded through a double.
+    Decimal(str)
+    String(str)
+    Bytes(Vec<u8>)
+    /// A point in time kept as text, in the form the server sent it.
+    Timestamp(str)
+    Uuid(str)
+    ObjectId(str)
+    /// An array, an object, or any document with something nested inside it.
+    Json(std.json.Value)
+}
+
+/// True when `v` is `Null`.
+pub fn DataValue.is_null(v: DataValue) -> bool {
+    v is .Null
+}
+
+/// True when `v` is an `Int`, a `Float` or a `Decimal`.
+pub fn DataValue.is_numeric(v: DataValue) -> bool {
+    v is .Int(_) | .Float(_) | .Decimal(_)
+}
+
+/// A short stable name for the kind of `v` (`null`, `int`, `objectId`, ...), for a grid
+/// header, an export or a test.
+pub fn DataValue.type_label(v: DataValue) -> str {
+    match v {
+        .Null => "null"
+        .Bool(_) => "bool"
+        .Int(_) => "int"
+        .Float(_) => "float"
+        .Decimal(_) => "decimal"
+        .String(_) => "string"
+        .Bytes(_) => "bytes"
+        .Timestamp(_) => "timestamp"
+        .Uuid(_) => "uuid"
+        .ObjectId(_) => "objectId"
+        .Json(_) => "json"
+    }
+}
+
+/// Structural equality: two values are equal when they are of the same kind with equal
+/// contents. Two JSON values are equal when they encode to the same text.
+pub fn DataValue.eq(a: DataValue, b: DataValue) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool(x) => match b {
+            .Bool(y) => x == y,
+            _ => false,
+        }
+        .Int(x) => match b {
+            .Int(y) => x == y,
+            _ => false,
+        }
+        .Float(x) => match b {
+            .Float(y) => x == y,
+            _ => false,
+        }
+        .Decimal(x) => match b {
+            .Decimal(y) => x == y,
+            _ => false,
+        }
+        .String(x) => match b {
+            .String(y) => x == y,
+            _ => false,
+        }
+        .Bytes(x) => match b {
+            .Bytes(y) => std.bytes.eq(x, y),
+            _ => false,
+        }
+        .Timestamp(x) => match b {
+            .Timestamp(y) => x == y,
+            _ => false,
+        }
+        .Uuid(x) => match b {
+            .Uuid(y) => x == y,
+            _ => false,
+        }
+        .ObjectId(x) => match b {
+            .ObjectId(y) => x == y,
+            _ => false,
+        }
+        .Json(x) => match b {
+            .Json(y) => std.json.Value.encode(x) == std.json.Value.encode(y),
+            _ => false,
+        }
+    }
+}
+
+/// `v` as a person reads it in a grid or a printed table: `NULL`, the number, the text,
+/// `<N bytes>` for bytes, and JSON for a nested value.
+pub fn DataValue.to_display_string(v: DataValue) -> str {
+    match v {
+        .Null => "NULL"
+        .Bool(b) => "$b"
+        .Int(i) => "$i"
+        .Float(f) => "$f"
+        .Decimal(s) => s.clone()
+        .String(s) => s.clone()
+        .Bytes(bytes) => "<${bytes.len()} bytes>"
+        .Timestamp(s) => s.clone()
+        .Uuid(s) => s.clone()
+        .ObjectId(s) => s.clone()
+        .Json(value) => std.json.Value.encode(value)
+    }
+}
+
+/// `v` as JSON, for the JSON and JSONL exports and for MCP: `Null` for `Null`, a number for
+/// `Int`, a string for every kind JSON has no syntax for (bytes as `0x` and hex), and a
+/// non-finite float as its text, since JSON cannot write it.
+pub fn DataValue.to_json_value(v: DataValue) -> std.json.Value {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool { value: b }
+        .Int(i) => std.json.Value.from_i64(i)
+        .Float(f) => if f.is_finite() {
+            std.json.Value.from_f64(f)
+        } else if f.is_nan() {
+            .Str { value: "NaN" }
+        } else if f > 0.0 {
+            .Str { value: "inf" }
+        } else {
+            .Str { value: "-inf" }
+        }
+        .Decimal(s) => .Str { value: s.clone() }
+        .String(s) => .Str { value: s.clone() }
+        .Bytes(bytes) => .Str { value: "0x${std.enc.hex_str(bytes)}" }
+        .Timestamp(s) => .Str { value: s.clone() }
+        .Uuid(s) => .Str { value: s.clone() }
+        .ObjectId(s) => .Str { value: s.clone() }
+        .Json(value) => value.clone()
+    }
+}
+
+/// The `DataValue` for a JSON value: an exact integer is an `Int`, any other number a
+/// `Float`, and an array or an object stays a `Json` value.
+pub fn DataValue.from_json_value(value: std.json.Value) -> DataValue {
+    match value {
+        .Null => .Null
+        .Bool { value: b } => .Bool(b)
+        .Number { value: n } => {
+            if value.as_i64() is .Some(i) {
+                return .Int(i)
+            }
+            if value.as_f64() is .Some(f) {
+                return .Float(f)
+            }
+            .Decimal(n.text.clone())
+        }
+        .Str { value: s } => .String(s.clone())
+        .List { .. } => .Json(value.clone())
+        .Object { .. } => .Json(value.clone())
+    }
+}
+
+/// Metadata describing a result column.
+@derive(Eq, Show)
+pub struct ColumnMeta {
+    pub name: str
+    /// The type as the driver names it (`int8`, `objectId`, `json`).
+    pub data_type: str
+    pub nullable: bool
+    pub is_primary_key: bool
+}
+
+/// The one column a table view has when documents came back with no columns to infer: each
+/// cell is a whole document.
+priv const VALUE_COLUMN: ColumnMeta = ColumnMeta {
+    name: "value",
+    data_type: "json",
+    nullable: true,
+    is_primary_key: false,
+}
+
+/// A result set as rows and columns: what a relational query returns, and what a document
+/// result becomes in a grid.
+pub struct TabularResult {
+    pub columns: Vec<ColumnMeta> = []
+    /// One row of cells, in the order of `columns`.
+    pub rows: Vec<Vec<DataValue>> = []
+    /// How many rows the query would have returned without the policy's `max_rows`.
+    pub total_rows: Option<u64> = .None
+    /// True when `rows` holds fewer rows than the query found, because of `max_rows`.
+    pub truncated: bool = false
+}
+
+/// A result set as documents: what a document store returns for a find or an aggregation.
+pub struct DocumentResult {
+    pub documents: Vec<std.json.Value> = []
+    /// The columns a table view of the documents has, inferred from the fields they share.
+    pub inferred_columns: Vec<ColumnMeta> = []
+    /// How many documents the query would have returned without the policy's `max_rows`.
+    pub total_docs: Option<u64> = .None
+    /// True when `documents` holds fewer than the query found, because of `max_rows`.
+    pub truncated: bool = false
+}
+
+/// The columns a table view of `d` has: the inferred ones, or the single `value` column when
+/// there are documents but nothing was inferred.
+pub fn DocumentResult.columns(d: DocumentResult) -> Vec<ColumnMeta> {
+    if d.inferred_columns.is_empty() && !d.documents.is_empty() {
+        let one: Vec<ColumnMeta> = [VALUE_COLUMN]
+        return one
+    }
+    d.inferred_columns.clone()
+}
+
+/// `d` as rows: one row per document, a cell per column. A document without a column's field
+/// has `Null` there. When no column was inferred, each document is the one cell of its row,
+/// whatever it holds, so a row always has a cell for every column.
+pub fn DocumentResult.to_tabular(d: DocumentResult) -> TabularResult {
+    let rows: Vec<Vec<DataValue>> = []
+    for doc in d.documents {
+        let row: Vec<DataValue> = []
+        if doc is .Object { .. } && !d.inferred_columns.is_empty() {
+            for col in d.inferred_columns {
+                if doc.get_view(col.name) is .Some(field) {
+                    row.push(DataValue.from_json_value(field))
+                } else {
+                    row.push(.Null)
+                }
+            }
+        } else {
+            row.push(DataValue.from_json_value(doc))
+        }
+        rows.push(row)
+    }
+    TabularResult {
+        columns: DocumentResult.columns(d),
+        rows: rows,
+        total_rows: d.total_docs,
+        truncated: d.truncated,
+    }
+}
+
+/// What a write, a DDL statement or a data-changing command reports back.
+pub struct MutationResult {
+    pub affected_rows: u64
+    /// What happened, in the server's words (`UPDATE 3`, `Inserted 1`).
+    pub summary: str
+}
+
+/// Which kind of result a `QueryResult` carries.
+pub enum QueryResultKind {
+    Tabular(TabularResult)
+    Documents(DocumentResult)
+    Mutation(MutationResult)
+}
+
+/// What one statement of a query returned, which every driver hands back a list of.
+pub struct QueryResult {
+    /// Which statement of the batch this is, counted from 0.
+    pub statement_index: u64 = 0
+    /// How long the statement took, in milliseconds.
+    pub elapsed_ms: u64 = 0
+    pub result: QueryResultKind
+    /// What the server said besides the result: notices, hints, deprecations.
+    pub warnings: Vec<str> = []
+}
+
+/// How many rows or documents `r` holds and whether that is all the query found. `.None` for
+/// a mutation, which holds no rows.
+pub fn QueryResult.row_count_and_truncated(r: QueryResult) -> Option<(u64, bool)> {
+    match r.result {
+        .Tabular(t) => .Some((t.rows.len(), t.truncated)),
+        .Documents(d) => .Some((d.documents.len(), d.truncated)),
+        .Mutation(_) => .None,
+    }
+}
+
+/// The columns of a table view of `r`, and `.None` for a mutation. Nothing is projected: a
+/// document result only names the columns a table view of it would have.
+pub fn QueryResult.tabular_columns(r: QueryResult) -> Option<Vec<ColumnMeta>> {
+    match r.result {
+        .Tabular(t) => .Some(t.columns.clone()),
+        .Documents(d) => .Some(DocumentResult.columns(d)),
+        .Mutation(_) => .None,
+    }
+}
+
+/// `r` as rows and columns when it holds rows or documents, and `.None` for a mutation. A
+/// document result is projected here, with `DocumentResult.to_tabular`.
+pub fn QueryResult.as_tabular(r: QueryResult) -> Option<TabularResult> {
+    match r.result {
+        .Tabular(t) => .Some(t.clone()),
+        .Documents(d) => .Some(d.to_tabular()),
+        .Mutation(_) => .None,
+    }
+}
+
+/// `t` as one JSON object per row, a field per column. A row too short for its columns has
+/// `null` where a cell is missing.
+priv fn tabular_records(t: TabularResult) -> Vec<std.json.Value> {
+    let records: Vec<std.json.Value> = []
+    for row in t.rows {
+        let record = std.json.object()
+        for i in 0..t.columns.len() {
+            if row.get_view(i) is .Some(cell) {
+                record.push(t.columns[i].name, DataValue.to_json_value(cell.clone()))
+            } else {
+                record.push(t.columns[i].name, .Null)
+            }
+        }
+        records.push(record.finish())
+    }
+    records
+}
+
+/// `m` as the one record a mutation becomes: `affected_rows` and `summary`.
+priv fn mutation_record(m: MutationResult) -> std.json.Value {
+    let record = std.json.object()
+    record.push("affected_rows", std.json.Value.from_u64(m.affected_rows))
+    record.push("summary", .Str { value: m.summary.clone() })
+    record.finish()
+}
+
+/// `r` as JSON records, for the JSON and JSONL exports and for MCP: an object per row, the
+/// documents as they came, and one `affected_rows` / `summary` object for a mutation.
+pub fn QueryResult.to_json_records(r: QueryResult) -> Vec<std.json.Value> {
+    match r.result {
+        .Tabular(t) => tabular_records(t),
+        .Documents(d) => {
+            let records: Vec<std.json.Value> = []
+            for doc in d.documents {
+                records.push(doc.clone())
+            }
+            records
+        }
+        .Mutation(m) => {
+            let records: Vec<std.json.Value> = []
+            records.push(mutation_record(m))
+            records
+        }
+    }
+}
+
+/// The result of testing a connection: what the server is and how long one round trip took.
+pub struct ConnectionHealth {
+    pub driver_version: str
+    pub latency_ms: u64
+}
+
+/// The kind of namespace a driver groups its objects in: a schema in PostgreSQL, a database
+/// in MongoDB.
+@derive(Copy, Eq, Show)
+pub enum NamespaceKind {
+    Schema
+    Database
+}
+
+/// The kind of object inside a namespace that holds data.
+@derive(Copy, Eq, Show)
+pub enum ContainerKind {
+    Table
+    View
+    MaterializedView
+    Collection
+    /// The prefix of a key-value store: every key that starts with `<name>:`, or `*` for the
+    /// whole keyspace.
+    KeyPrefix
+}
+
+/// The short lower-case name of `k` (`table`, `matview`, `collection`, ...).
+pub fn ContainerKind.label(k: ContainerKind) -> str {
+    match k {
+        .Table => "table"
+        .View => "view"
+        .MaterializedView => "matview"
+        .Collection => "collection"
+        .KeyPrefix => "prefix"
+    }
+}
+
+/// One table, view or collection as the schema tree lists it.
+pub struct ContainerNode {
+    pub name: str
+    pub kind: ContainerKind
+    /// How many rows or documents the server estimates it holds, when it says.
+    pub estimated_rows: Option<u64> = .None
+}
+
+/// One schema or database as the schema tree lists it, with what it holds.
+pub struct NamespaceNode {
+    pub name: str
+    pub kind: NamespaceKind
+    pub containers: Vec<ContainerNode> = []
+}
+
+/// The container called `name` in `ns`, when it has one.
+pub fn NamespaceNode.find_container(ns: NamespaceNode, name: str) -> Option<view ContainerNode> {
+    for container in ns.containers {
+        if container.name == name {
+            return .Some(container)
+        }
+    }
+    .None
+}
+
+/// The schema of a connection as the sidebar tree, the CLI and MCP see it: every namespace,
+/// each with the objects it holds.
+pub struct SchemaTree {
+    pub namespaces: Vec<NamespaceNode> = []
+}
+
+/// The namespace called `name`, when the tree has one.
+pub fn SchemaTree.find_namespace(t: SchemaTree, name: str) -> Option<view NamespaceNode> {
+    for ns in t.namespaces {
+        if ns.name == name {
+            return .Some(ns)
+        }
+    }
+    .None
+}
+
+/// The container called `name` in the namespace called `namespace`, when the tree has both.
+pub fn SchemaTree.find_container(t: SchemaTree, r#namespace: str, name: str) -> Option<view ContainerNode> {
+    if SchemaTree.find_namespace(t, r#namespace) is .Some(ns) {
+        return NamespaceNode.find_container(ns, name)
+    }
+    .None
+}
+
+/// One column of a table, or one field a collection's sampled documents share.
+pub struct FieldInfo {
+    pub name: str
+    pub data_type: str
+    pub nullable: bool
+    /// The default as SQL text, when the column has one.
+    pub default_value: Option<str> = .None
+    pub is_primary_key: bool = false
+    pub comment: Option<str> = .None
+}
+
+/// A foreign key: `column` of the object holds `referenced_column` of `referenced_table`.
+pub struct ForeignKeyInfo {
+    /// The constraint's name.
+    pub name: str
+    pub column: str
+    pub referenced_schema: str
+    pub referenced_table: str
+    pub referenced_column: str
+}
+
+/// One index of a table.
+pub struct IndexInfo {
+    pub name: str
+    /// The indexed columns, in the index's order.
+    pub columns: Vec<str>
+    pub is_unique: bool
+    pub is_primary: bool
+    /// The access method (`btree`, `hash`, `gin`, ...), when the server says.
+    pub index_type: Option<str> = .None
+}
+
+/// The structure of one table, view or collection, as `describe_object` returns it.
+pub struct ObjectSchema {
+    pub r#namespace: str
+    pub name: str
+    pub kind: ContainerKind
+    pub fields: Vec<FieldInfo>
+    /// The primary key's columns, in key order.
+    pub primary_key: Vec<str> = []
+    pub foreign_keys: Vec<ForeignKeyInfo> = []
+    pub indexes: Vec<IndexInfo> = []
+    pub estimated_rows: Option<u64> = .None
+    /// How many documents were read to infer a collection's fields, when any were.
+    pub sampled_docs: Option<u64> = .None
+}
+
+/// One node of an execution plan.
+pub struct ExplainNode {
+    /// What the node does (`Seq Scan`, `Index Scan`, `Hash Join`, `COLLSCAN`).
+    pub operation: str
+    pub relation: Option<str> = .None
+    pub startup_cost: Option<f64> = .None
+    pub total_cost: Option<f64> = .None
+    pub estimated_rows: Option<u64> = .None
+    pub actual_time_ms: Option<f64> = .None
+    pub actual_rows: Option<u64> = .None
+    /// The rest of what the server said about the node (the filter, the sort key, ...).
+    pub detail: Option<str> = .None
+    pub children: Vec<ExplainNode> = []
+}
+
+/// The execution plan of a statement, as `explain_query` returns it.
+pub struct ExplainPlan {
+    pub root: ExplainNode
+    /// The cost of the whole plan, when the server's plan has a single top node.
+    pub total_cost: Option<f64> = .None
+    /// How long running the statement took under `EXPLAIN ANALYZE`.
+    pub execution_time_ms: Option<f64> = .None
+    /// The plan exactly as the server sent it, for a view that wants every field.
+    pub raw_json: std.json.Value
+}
+
+/// What `browse_object` is asked for: the first rows of one object, in an order, with an
+/// optional filter, without writing a query.
+pub struct BrowseRequest {
+    pub r#namespace: str
+    pub container: str
+    /// A `WHERE` predicate or a document filter, without the keyword.
+    pub filter: Option<str> = .None
+    /// A column or field name, with `ASC` or `DESC` where the driver allows it.
+    pub order_by: Option<str> = .None
+    /// The most rows or documents to return.
+    pub limit: u64
+    /// How many matching rows or documents to skip first.
+    pub offset: u64 = 0
+}
+
+/// How big the server says one table or collection is.
+pub struct ObjectStats {
+    pub r#namespace: str
+    pub name: str
+    pub estimated_rows: Option<u64> = .None
+    pub table_size_bytes: Option<u64> = .None
+    pub index_size_bytes: Option<u64> = .None
+    pub total_size_bytes: Option<u64> = .None
+}
+
+/// A join between two objects that a foreign key or a document reference makes possible.
+pub struct JoinSuggestion {
+    pub from_namespace: str
+    pub from_object: str
+    pub from_field: str
+    pub to_namespace: str
+    pub to_object: str
+    pub to_field: str
+    /// The foreign key's name, or how the reference was found.
+    pub constraint_name: str
+    /// The join, as SQL a person can paste into the editor.
+    pub snippet: str
+}

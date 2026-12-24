@@ -1,0 +1,860 @@
+/// Tests for the four foundation modules: the error type, the model, the driver contract with
+/// its registry and pool, and staged edits.
+///
+/// The stub driver is a layer over a plain struct, the way a driver package's layer is over
+/// the connection its `connect` opened, and the stub factories stand for the closed `enum` a
+/// program registers. The tests that reach libcrypto or pool a connection wire
+/// `provide { std.sys.Host, qdx.crypto.Openssl }`, as a program root does.
+namespace qdx.core
+
+/// The JSON value `text` parses to.
+priv fn json(text: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(text)?
+}
+
+/// `text` as it is, pretty-printed the way `StagedEditBatch.preview_mql` prints.
+priv fn indented(text: str) -> str fails { std.json.Bad } {
+    std.json.format_pretty(text)?
+}
+
+/// The one-column layout of the tests: an `id` primary key.
+priv fn id_column() -> ColumnMeta {
+    ColumnMeta { name: "id", data_type: "int8", nullable: false, is_primary_key: true }
+}
+
+/// `cells` as one row.
+priv fn row(cells: [DataValue]) -> Vec<DataValue> {
+    std.slice.to_vec(cells)
+}
+
+/// True when `r` holds `count` rows or documents, and `truncated` says whether that is all.
+priv fn holds(r: QueryResult, count: u64, truncated: bool) -> bool {
+    if r.row_count_and_truncated() is .Some(found) {
+        return found.0 == count && found.1 == truncated
+    }
+    false
+}
+
+/// True when `columns` is exactly one column, and it is called `name`.
+priv fn single_column(columns: Option<Vec<ColumnMeta>>, name: str) -> bool {
+    if columns is .Some(list) {
+        return list.len() == 1 && list[0].name == name
+    }
+    false
+}
+
+/// The edit a test stages: the `plan` of user 7 in `public.users`, set to `new_value`.
+priv fn staged(id: u64, new_value: str) -> StagedEdit {
+    StagedEdit {
+        id: std.Uuid.v7_from(id, 0, 0),
+        r#namespace: "public",
+        container: "users",
+        primary_key: [("id", .Int(7))],
+        column: "plan",
+        old_value: .String("free"),
+        new_value: .String(new_value.clone()),
+    }
+}
+
+/// The connection a stub driver is given: a version string and the kind it reports.
+struct StubConn {
+    version: str
+    kind: DriverKind
+}
+
+/// A driver that answers from its connection and reaches no server, the way a driver
+/// package's layer answers from the connection its `connect` opened.
+layer DatabaseDriver.Stub(conn: StubConn): DatabaseDriver {
+    fn kind() -> DriverKind {
+        conn.kind
+    }
+
+    fn capabilities() -> DriverCapabilities {
+        DriverCapabilities.of(.SQL).with(.EXPLAIN)
+    }
+
+    fn health_check() -> ConnectionHealth fails { QdxError } {
+        ConnectionHealth { driver_version: conn.version.clone(), latency_ms: 1 }
+    }
+
+    fn list_databases() -> Vec<str> fails { QdxError } {
+        ["main_db", "analytics"]
+    }
+
+    fn introspect_schema() -> SchemaTree fails { QdxError } {
+        SchemaTree {
+            namespaces: [
+                NamespaceNode { name: "public", kind: .Schema, containers: [ContainerNode { name: "users", kind: .Table }] },
+            ],
+        }
+    }
+
+    fn describe_object(r#namespace: str, name: str) -> ObjectSchema fails { QdxError } {
+        fail .NotFound("${r#namespace}.$name")
+    }
+
+    fn object_stats(r#namespace: str, name: str) -> ObjectStats fails { QdxError } {
+        fail .NotFound("${r#namespace}.$name")
+    }
+
+    fn count_rows(r#namespace: str, name: str, _filter: Option<str>, _policy: ExecutionPolicy) -> u64 fails { QdxError } {
+        fail .NotFound("${r#namespace}.$name")
+    }
+
+    fn suggest_joins(_ns: Option<str>, _object: Option<str>) -> Vec<JoinSuggestion> fails { QdxError } {
+        []
+    }
+
+    fn execute_query(query: str, policy: ExecutionPolicy) -> Vec<QueryResult> fails { QdxError } {
+        if policy.readonly {
+            fail .PolicyBlocked("the stub runs no statement under a readonly policy")
+        }
+        [QueryResult { elapsed_ms: 1, result: .Tabular(TabularResult { columns: [ColumnMeta { name: "query", data_type: "text", nullable: false, is_primary_key: false }], rows: [row([.String(query.clone())])] }) }]
+    }
+
+    fn browse_object(request: BrowseRequest, _policy: ExecutionPolicy) -> QueryResult fails { QdxError } {
+        QueryResult {
+            result: .Tabular(TabularResult {
+                columns: [id_column()],
+                rows: [row([.Int(request.limit.to_i64())])],
+                truncated: request.offset > 0,
+            }),
+        }
+    }
+
+    fn explain_query(_query: str, analyze: bool, _policy: ExecutionPolicy) -> ExplainPlan fails { QdxError } {
+        let actual: Option<u64> = if analyze {
+            .Some(1)
+        } else {
+            .None
+        }
+        ExplainPlan {
+            root: ExplainNode { operation: "Stub", actual_rows: actual },
+            raw_json: std.json.Value.parse("{\"node\": \"Stub\"}") ?? .Null,
+        }
+    }
+
+    fn apply_staged_edits(edits: [StagedEdit], policy: ExecutionPolicy) -> MutationResult fails { QdxError } {
+        if policy.readonly {
+            fail .ReadOnlyViolation("the stub applies no edit under a readonly policy")
+        }
+        MutationResult { affected_rows: edits.len(), summary: "Applied ${edits.len()} edits" }
+    }
+}
+
+/// The closed set of factories a test program links, one variant per driver package.
+@derive(Copy)
+enum StubFactory {
+    Postgres
+    Mongo
+}
+
+impl DriverFactory for StubFactory {
+    fn kind(f: StubFactory) -> DriverKind {
+        match f {
+            .Postgres => .Postgres
+            .Mongo => .Mongo
+        }
+    }
+
+    fn capabilities(f: StubFactory) -> DriverCapabilities {
+        match f {
+            .Postgres => DriverCapabilities.all()
+            .Mongo => DriverCapabilities.of(.DOCUMENT)
+        }
+    }
+}
+
+/// A pooled connection in the tests: the number of the `open` that made it.
+@derive(Copy)
+struct FakeConn {
+    n: u64
+}
+
+/// The connection `open` number `n` made.
+priv fn fake(n: u64) -> FakeConn {
+    FakeConn { n: n }
+}
+
+/// The fingerprint of a profile last changed at `revision`, with the TLS mode and the
+/// credential fixed, so that only what a test varies makes two of them differ.
+priv fn fingerprint(revision: str) -> PoolFingerprint needs { qdx.crypto.Openssl } {
+    PoolFingerprint.for_profile(revision, "require", "postgres://dev:pw@localhost/main_db")
+}
+
+test "QdxError.display names the cause before the message, for every variant" {
+    assert QdxError.display(.Io("disk full")) == "I/O error: disk full"
+    assert QdxError.display(.Config("no default profile")) == "configuration error: no default profile"
+    assert QdxError.display(.Keychain("prompt dismissed")) == "OS keychain error: prompt dismissed"
+    assert QdxError.display(.Connection("refused")) == "connection error: refused"
+    assert QdxError.display(.Query("relation does not exist")) == "query error: relation does not exist"
+    assert QdxError.display(.ReadOnlyViolation("prod is readonly")) == "operation blocked by readonly policy: prod is readonly"
+    assert QdxError.display(.PolicyBlocked("DROP without a confirmation")) == "operation blocked by policy: DROP without a confirmation"
+    assert QdxError.display(.Serialization("row 3 has 2 cells")) == "serialization error: row 3 has 2 cells"
+    assert QdxError.display(.InvalidInput("blank profile name")) == "invalid input: blank profile name"
+    assert QdxError.display(.NotFound("profile 'prod'")) == "not found: profile 'prod'"
+    assert QdxError.display(.Timeout(1500)) == "query timed out after 1500 ms"
+    assert QdxError.display(.Cancelled) == "operation cancelled"
+    assert QdxError.display(.Remote("bastion did not answer")) == "remote host error: bastion did not answer"
+    assert QdxError.display(.Auth("bad API key")) == "unauthorized: bad API key"
+    assert QdxError.display(.Other("something else")) == "error: something else"
+}
+
+test "QdxError.exit_code is 3 for a policy block, 2 for a usage error and 1 for a failure at run time" {
+    let blocked: Vec<QdxError> = [.ReadOnlyViolation("write"), .PolicyBlocked("risk")]
+    for e in blocked {
+        assert QdxError.exit_code(e) == EXIT_BLOCKED
+    }
+    let usage: Vec<QdxError> = [.Config("c"), .InvalidInput("i"), .NotFound("n")]
+    for e in usage {
+        assert QdxError.exit_code(e) == EXIT_USAGE
+    }
+    let runtime: Vec<QdxError> = [.Io("io"), .Keychain("k"), .Connection("c"), .Query("q"), .Serialization("s"), .Timeout(1), .Cancelled, .Remote("r"), .Auth("a"), .Other("o")]
+    for e in runtime {
+        assert QdxError.exit_code(e) == EXIT_RUNTIME
+    }
+    assert EXIT_RUNTIME == 1 && EXIT_USAGE == 2 && EXIT_BLOCKED == 3
+}
+
+test "QdxError compares by variant and message, so two variants never pass for each other" {
+    assert QdxError.NotFound("x") == QdxError.NotFound("x")
+    assert QdxError.NotFound("x") != QdxError.InvalidInput("x")
+    assert QdxError.Timeout(1) != QdxError.Timeout(2)
+    assert QdxError.Cancelled == QdxError.Cancelled
+    assert QdxError.Cancelled != QdxError.Other("")
+}
+
+test "DataValue.type_label, is_null and is_numeric tell the kinds apart" {
+    assert DataValue.type_label(.Null) == "null"
+    assert DataValue.type_label(.Bool(true)) == "bool"
+    assert DataValue.type_label(.Int(1)) == "int"
+    assert DataValue.type_label(.Float(1.0)) == "float"
+    assert DataValue.type_label(.Decimal("1.50")) == "decimal"
+    assert DataValue.type_label(.String("")) == "string"
+    assert DataValue.type_label(.Bytes([])) == "bytes"
+    assert DataValue.type_label(.Timestamp("2026-01-01T00:00:00Z")) == "timestamp"
+    assert DataValue.type_label(.Uuid("00000000-0000-0000-0000-000000000001")) == "uuid"
+    assert DataValue.type_label(.ObjectId("507f1f77bcf86cd799439011")) == "objectId"
+    assert DataValue.type_label(.Json(json("null")?)) == "json"
+    assert DataValue.is_null(.Null) && !DataValue.is_null(.Bool(false))
+    assert DataValue.is_numeric(.Int(1)) && DataValue.is_numeric(.Float(1.5)) && DataValue.is_numeric(.Decimal("1.50"))
+    assert !DataValue.is_numeric(.String("1")) && !DataValue.is_numeric(.Null)
+}
+
+test "DataValue.to_display_string renders NULL, numbers, text, bytes and JSON" {
+    assert DataValue.to_display_string(.Null) == "NULL"
+    assert DataValue.to_display_string(.Bool(true)) == "true"
+    assert DataValue.to_display_string(.Bool(false)) == "false"
+    assert DataValue.to_display_string(.Int(-7)) == "-7"
+    assert DataValue.to_display_string(.Float(1.5)) == "1.5"
+    assert DataValue.to_display_string(.Decimal("1.50")) == "1.50"
+    assert DataValue.to_display_string(.String("O'Reilly")) == "O'Reilly"
+    assert DataValue.to_display_string(.Bytes([0xde, 0xad])) == "<2 bytes>"
+    assert DataValue.to_display_string(.Bytes([])) == "<0 bytes>"
+    assert DataValue.to_display_string(.Timestamp("2026-01-01T00:00:00Z")) == "2026-01-01T00:00:00Z"
+    assert DataValue.to_display_string(.Uuid("00000000-0000-0000-0000-000000000001")) == "00000000-0000-0000-0000-000000000001"
+    assert DataValue.to_display_string(.ObjectId("507f1f77bcf86cd799439011")) == "507f1f77bcf86cd799439011"
+    assert DataValue.to_display_string(.Json(json("{\"a\": [1, null]}")?)) == std.json.Value.encode(json("{\"a\": [1, null]}")?)
+}
+
+test "DataValue.eq holds only for the same kind with the same contents" {
+    assert DataValue.eq(.Null, .Null) && !DataValue.eq(.Null, .Bool(false))
+    assert DataValue.eq(.Bool(true), .Bool(true)) && !DataValue.eq(.Bool(true), .Bool(false))
+    assert DataValue.eq(.Int(7), .Int(7)) && !DataValue.eq(.Int(7), .Int(8))
+    assert !DataValue.eq(.Int(7), .Float(7.0)) && !DataValue.eq(.Int(7), .Decimal("7"))
+    assert DataValue.eq(.Float(1.5), .Float(1.5)) && !DataValue.eq(.Float(1.5), .Float(1.0))
+    assert DataValue.eq(.String("x"), .String("x")) && !DataValue.eq(.String("x"), .Uuid("x"))
+    assert DataValue.eq(.Bytes([1, 2]), .Bytes([1, 2])) && !DataValue.eq(.Bytes([1, 2]), .Bytes([1, 3])) && !DataValue.eq(.Bytes([1]), .Bytes([1, 2]))
+    assert DataValue.eq(.Timestamp("t"), .Timestamp("t")) && !DataValue.eq(.Timestamp("t"), .String("t"))
+    assert DataValue.eq(.Uuid("u"), .Uuid("u")) && !DataValue.eq(.Uuid("u"), .ObjectId("u"))
+    assert DataValue.eq(.ObjectId("o"), .ObjectId("o")) && !DataValue.eq(.ObjectId("o"), .String("o"))
+    assert DataValue.eq(.Json(json("[1, {\"b\": null}]")?), .Json(json("[1, {\"b\": null}]")?))
+    assert !DataValue.eq(.Json(json("[1]")?), .Json(json("[1, 1]")?))
+    assert !DataValue.eq(.Json(json("1")?), .Int(1))
+}
+
+test "DataValue.to_json_value writes what JSON has, and text for what it does not" {
+    assert std.json.Value.encode(DataValue.to_json_value(.Null)) == "null"
+    assert std.json.Value.encode(DataValue.to_json_value(.Bool(true))) == "true"
+    assert std.json.Value.encode(DataValue.to_json_value(.Int(-3))) == "-3"
+    assert std.json.Value.encode(DataValue.to_json_value(.Float(1.5))) == "1.5"
+    assert std.json.Value.encode(DataValue.to_json_value(.Float(std.f64.NAN))) == "\"NaN\""
+    assert std.json.Value.encode(DataValue.to_json_value(.Float(std.f64.INFINITY))) == "\"inf\""
+    assert std.json.Value.encode(DataValue.to_json_value(.Float(std.f64.NEG_INFINITY))) == "\"-inf\""
+    assert std.json.Value.encode(DataValue.to_json_value(.Decimal("1.50"))) == "\"1.50\""
+    assert std.json.Value.encode(DataValue.to_json_value(.String("a\"b"))) == "\"a\\\"b\""
+    assert std.json.Value.encode(DataValue.to_json_value(.Bytes([0xde, 0xad]))) == "\"0xdead\""
+    assert std.json.Value.encode(DataValue.to_json_value(.Bytes([]))) == "\"0x\""
+    assert std.json.Value.encode(DataValue.to_json_value(.Timestamp("t"))) == "\"t\""
+    assert std.json.Value.encode(DataValue.to_json_value(.Uuid("u"))) == "\"u\""
+    assert std.json.Value.encode(DataValue.to_json_value(.ObjectId("o"))) == "\"o\""
+    assert std.json.Value.encode(DataValue.to_json_value(.Json(json("{\"a\": [true]}")?))) == "{\"a\":[true]}"
+}
+
+test "DataValue.from_json_value keeps an exact integer, takes any other number as a float, and nests the rest" {
+    assert DataValue.eq(DataValue.from_json_value(json("42")?), .Int(42))
+    assert DataValue.eq(DataValue.from_json_value(json("-7")?), .Int(-7))
+    assert DataValue.eq(DataValue.from_json_value(json("1.5")?), .Float(1.5))
+    assert DataValue.eq(DataValue.from_json_value(json("\"x\"")?), .String("x"))
+    assert DataValue.eq(DataValue.from_json_value(json("null")?), .Null)
+    assert DataValue.eq(DataValue.from_json_value(json("false")?), .Bool(false))
+    assert DataValue.from_json_value(json("[1, 2]")?) is .Json(_)
+    assert DataValue.from_json_value(json("{\"a\": {\"b\": []}}")?) is .Json(_)
+    assert !DataValue.eq(DataValue.from_json_value(json("1")?), DataValue.from_json_value(json("1.0")?))
+}
+
+test "QueryResult.row_count_and_truncated counts rows and documents, and is None for a mutation" {
+    let tabular = QueryResult {
+        result: .Tabular(TabularResult {
+            columns: [id_column()],
+            rows: [row([.Int(1)]), row([.Int(2)])],
+            total_rows: .Some(10),
+            truncated: true,
+        }),
+    }
+    assert holds(tabular, 2, true)
+    assert single_column(tabular.tabular_columns(), "id")
+    assert tabular.statement_index == 0 && tabular.elapsed_ms == 0 && tabular.warnings.is_empty()
+
+    let docs = QueryResult {
+        result: .Documents(DocumentResult {
+            documents: [json("{\"_id\": 1}")?],
+            inferred_columns: [ColumnMeta { name: "_id", data_type: "int64", nullable: false, is_primary_key: true }],
+            total_docs: .Some(1),
+        }),
+    }
+    assert holds(docs, 1, false)
+    assert single_column(docs.tabular_columns(), "_id")
+
+    let scalars = QueryResult {
+        result: .Documents(DocumentResult { documents: [json("42")?], total_docs: .Some(1) }),
+    }
+    assert holds(scalars, 1, false)
+    assert single_column(scalars.tabular_columns(), "value")
+
+    let mutation = QueryResult {
+        statement_index: 3,
+        elapsed_ms: 2,
+        result: .Mutation(MutationResult { affected_rows: 3, summary: "Updated 3 rows" }),
+        warnings: ["notice"],
+    }
+    assert mutation.row_count_and_truncated() is .None
+    assert mutation.tabular_columns() is .None
+    assert mutation.as_tabular() is .None
+    assert mutation.statement_index == 3 && mutation.elapsed_ms == 2 && mutation.warnings.len() == 1
+}
+
+test "QueryResult.as_tabular projects documents to rows, with Null for a field a document lacks" {
+    let docs = DocumentResult {
+        documents: [json("{\"_id\": 1, \"plan\": \"free\"}")?, json("{\"_id\": 2}")?, json("{\"_id\": 3, \"plan\": null}")?],
+        inferred_columns: [
+            ColumnMeta { name: "_id", data_type: "int64", nullable: false, is_primary_key: true },
+            ColumnMeta { name: "plan", data_type: "string", nullable: true, is_primary_key: false },
+        ],
+        total_docs: .Some(3),
+        truncated: true,
+    }
+    let result = QueryResult { result: .Documents(docs) }
+    if result.as_tabular() is .Some(table) {
+        assert table.columns.len() == 2 && table.columns[1].name == "plan"
+        assert table.rows.len() == 3
+        assert DataValue.eq(table.rows[0][0], .Int(1)) && DataValue.eq(table.rows[0][1], .String("free"))
+        assert DataValue.eq(table.rows[1][0], .Int(2)) && DataValue.eq(table.rows[1][1], .Null)
+        assert DataValue.eq(table.rows[2][1], .Null)
+        assert table.total_rows == .Some(3)
+        assert table.truncated
+    } else {
+        assert false
+    }
+}
+
+test "DocumentResult.to_tabular gives documents with nothing inferred a single value column" {
+    let scalars = DocumentResult { documents: [json("{\"a\": [1]}")?] }
+    let table = DocumentResult.to_tabular(scalars)
+    assert single_column(.Some(table.columns.clone()), "value")
+    assert table.rows.len() == 1 && table.rows[0].len() == 1
+    assert table.rows[0][0] is .Json(_)
+    assert !table.truncated && table.total_rows is .None
+    let empty = DocumentResult.to_tabular(DocumentResult {})
+    assert empty.columns.is_empty() && empty.rows.is_empty()
+}
+
+test "QueryResult.to_json_records writes an object per row, the documents as they came, and one record for a mutation" {
+    let table = QueryResult {
+        result: .Tabular(TabularResult {
+            columns: [id_column(), ColumnMeta { name: "name", data_type: "text", nullable: true, is_primary_key: false }],
+            rows: [row([.Int(1), .String("Ada")]), row([.Int(2)]), row([.Int(3), .Null])],
+        }),
+    }
+    let records = table.to_json_records()
+    assert records.len() == 3
+    assert std.json.Value.encode(records[0]) == "{\"id\":1,\"name\":\"Ada\"}"
+    assert std.json.Value.encode(records[1]) == "{\"id\":2,\"name\":null}"
+    assert std.json.Value.encode(records[2]) == "{\"id\":3,\"name\":null}"
+
+    let docs = QueryResult { result: .Documents(DocumentResult { documents: [json("{\"_id\": 1}")?, json("null")?] }) }
+    let records = docs.to_json_records()
+    assert records.len() == 2
+    assert std.json.Value.encode(records[0]) == "{\"_id\":1}"
+    assert std.json.Value.encode(records[1]) == "null"
+
+    let mutation = QueryResult { result: .Mutation(MutationResult { affected_rows: 3, summary: "Updated 3 rows" }) }
+    let records = mutation.to_json_records()
+    assert records.len() == 1
+    assert std.json.Value.encode(records[0]) == "{\"affected_rows\":3,\"summary\":\"Updated 3 rows\"}"
+}
+
+test "DriverCapabilities.of, with and contains hold exactly the capabilities asked for" {
+    let none = DriverCapabilities.without(DriverCapabilities.of(.SQL), .SQL)
+    assert none.is_empty() && none.count() == 0
+    assert DriverCapabilities.label(none) == "none"
+    let caps = DriverCapabilities.of(.SQL).with(.EXPLAIN)
+    assert caps.contains(.SQL) && caps.contains(.EXPLAIN) && !caps.contains(.DOCUMENT)
+    assert caps.count() == 2
+    assert DriverCapabilities.label(caps) == "SQL | EXPLAIN"
+    assert !caps.intersects(DriverCapabilities.of(.DOCUMENT))
+    assert caps.intersects(DriverCapabilities.of(.EXPLAIN))
+    let merged = DriverCapabilities.union(caps, DriverCapabilities.of(.TRANSACTIONS))
+    assert DriverCapabilities.label(merged) == "SQL | EXPLAIN | TRANSACTIONS"
+    assert DriverCapabilities.label(DriverCapabilities.without(merged, .EXPLAIN)) == "SQL | TRANSACTIONS"
+    assert DriverCapabilities.all().count() == 5
+    assert DriverCapabilities.label(DriverCapabilities.all()) == "SQL | DOCUMENT | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT"
+    assert caps == DriverCapabilities.of(.SQL).with(.EXPLAIN)
+}
+
+test "DriverCapabilities.bits gives each capability its own bit, and from_bits refuses a bit that names none" {
+    assert DriverCapabilities.bits(DriverCapabilities.of(.SQL)) == 1
+    assert DriverCapabilities.bits(DriverCapabilities.of(.DOCUMENT)) == 2
+    assert DriverCapabilities.bits(DriverCapabilities.of(.EXPLAIN)) == 4
+    assert DriverCapabilities.bits(DriverCapabilities.of(.TRANSACTIONS)) == 8
+    assert DriverCapabilities.bits(DriverCapabilities.of(.SCHEMA_STRICT)) == 16
+    assert DriverCapabilities.bits(DriverCapabilities.all()) == 31
+    if DriverCapabilities.from_bits(5) is .Some(caps) {
+        assert DriverCapabilities.label(caps) == "SQL | EXPLAIN"
+    } else {
+        assert false
+    }
+    if DriverCapabilities.from_bits(0) is .Some(empty) {
+        assert empty.is_empty()
+    } else {
+        assert false
+    }
+    assert DriverCapabilities.from_bits(32) is .None
+    assert DriverCapabilities.from_bits(std.u64.MAX) is .None
+}
+
+test "SchemaTree.find_namespace and find_container look a name up over the tree" {
+    let tree = SchemaTree {
+        namespaces: [
+            NamespaceNode {
+                name: "public",
+                kind: .Schema,
+                containers: [
+                    ContainerNode { name: "users", kind: .Table, estimated_rows: .Some(1200) },
+                    ContainerNode { name: "active_users", kind: .View },
+                ],
+            },
+            NamespaceNode { name: "analytics", kind: .Schema },
+        ],
+    }
+    if tree.find_namespace("public") is .Some(ns) {
+        assert ns.kind == .Schema && ns.containers.len() == 2
+    } else {
+        assert false
+    }
+    assert tree.find_namespace("Public") is .None
+    assert tree.find_namespace("missing") is .None
+    if tree.find_container("public", "users") is .Some(users) {
+        assert users.kind == .Table && users.estimated_rows == .Some(1200)
+    } else {
+        assert false
+    }
+    assert tree.find_container("public", "active_users") is .Some(_)
+    assert tree.find_container("public", "user") is .None
+    assert tree.find_container("analytics", "users") is .None
+    assert tree.find_container("missing", "users") is .None
+    assert SchemaTree.find_container(SchemaTree {}, "public", "users") is .None
+    if tree.find_namespace("analytics") is .Some(empty) {
+        assert NamespaceNode.find_container(empty, "users") is .None
+    } else {
+        assert false
+    }
+}
+
+test "ContainerKind.label and DriverKind name themselves" {
+    assert ContainerKind.label(.Table) == "table"
+    assert ContainerKind.label(.View) == "view"
+    assert ContainerKind.label(.MaterializedView) == "matview"
+    assert ContainerKind.label(.Collection) == "collection"
+    assert ContainerKind.label(.KeyPrefix) == "prefix"
+    assert DriverKind.label(.Postgres) == "postgres" && DriverKind.display_name(.Postgres) == "PostgreSQL"
+    assert DriverKind.label(.Mongo) == "mongo" && DriverKind.display_name(.Mongo) == "MongoDB"
+    assert DriverKind.label(.Redis) == "redis" && DriverKind.display_name(.Redis) == "Redis"
+    assert DriverKind.label(.Sqlite) == "sqlite" && DriverKind.display_name(.Sqlite) == "SQLite"
+}
+
+test "StagedEditBatch.stage coalesces the same cell and preview_sql writes one UPDATE per edit" {
+    let batch = StagedEditBatch.new()
+    assert batch.is_empty() && batch.len() == 0
+    assert batch.preview_sql() == ""
+    batch.stage(staged(1, "pro"))
+    batch.stage(staged(2, "enterprise"))
+    assert batch.len() == 1
+    assert batch.preview_sql() == "UPDATE \"public\".\"users\" SET \"plan\" = 'enterprise' WHERE \"id\" = 7;"
+    let other = StagedEdit {
+        id: std.Uuid.v7_from(3, 0, 0),
+        r#namespace: "reporting",
+        container: "users",
+        primary_key: [("tenant", .String("acme")), ("id", .Int(8))],
+        column: "quota",
+        old_value: .Null,
+        new_value: .Int(10),
+    }
+    batch.stage(other)
+    assert batch.len() == 2
+    assert batch.preview_sql() == "UPDATE \"public\".\"users\" SET \"plan\" = 'enterprise' WHERE \"id\" = 7;\nUPDATE \"reporting\".\"users\" SET \"quota\" = 10 WHERE \"tenant\" = 'acme' AND \"id\" = 8;"
+}
+
+test "preview_sql quotes identifiers and literals, so nothing in them is read as SQL" {
+    let batch = StagedEditBatch.new()
+    batch.stage(StagedEdit {
+        id: std.Uuid.v7_from(1, 0, 0),
+        r#namespace: "od\"ds",
+        container: "us\"ers",
+        primary_key: [("na\"me", .String("O'Reilly"))],
+        column: "no\"te",
+        old_value: .Null,
+        new_value: .String("it's \"quoted\""),
+    })
+    assert batch.preview_sql() == "UPDATE \"od\"\"ds\".\"us\"\"ers\" SET \"no\"\"te\" = 'it''s \"quoted\"' WHERE \"na\"\"me\" = 'O''Reilly';"
+}
+
+test "preview_sql writes every kind of value as a literal" {
+    let batch = StagedEditBatch.new()
+    let values: Vec<DataValue> = [.Null, .Bool(true), .Bool(false), .Int(-7), .Float(1.5), .Decimal("1.50"), .String("x"), .Bytes([1, 2, 3]), .Json(json("{\"a\": 1}")?), .Timestamp("2026-01-01T00:00:00Z")]
+    for i in 0..values.len() {
+        batch.stage(StagedEdit {
+            id: std.Uuid.v7_from(i, 0, 0),
+            r#namespace: "public",
+            container: "t",
+            primary_key: [("id", .Int(i.to_i64()))],
+            column: "c",
+            old_value: .Null,
+            new_value: values[i].clone(),
+        })
+    }
+    let expected: Vec<str> = [
+        "UPDATE \"public\".\"t\" SET \"c\" = NULL WHERE \"id\" = 0;",
+        "UPDATE \"public\".\"t\" SET \"c\" = true WHERE \"id\" = 1;",
+        "UPDATE \"public\".\"t\" SET \"c\" = false WHERE \"id\" = 2;",
+        "UPDATE \"public\".\"t\" SET \"c\" = -7 WHERE \"id\" = 3;",
+        "UPDATE \"public\".\"t\" SET \"c\" = 1.5 WHERE \"id\" = 4;",
+        "UPDATE \"public\".\"t\" SET \"c\" = 1.50 WHERE \"id\" = 5;",
+        "UPDATE \"public\".\"t\" SET \"c\" = 'x' WHERE \"id\" = 6;",
+        "UPDATE \"public\".\"t\" SET \"c\" = '<3 bytes>' WHERE \"id\" = 7;",
+        "UPDATE \"public\".\"t\" SET \"c\" = '{\"a\":1}' WHERE \"id\" = 8;",
+        "UPDATE \"public\".\"t\" SET \"c\" = '2026-01-01T00:00:00Z' WHERE \"id\" = 9;",
+    ]
+    assert std.text.join(expected, "\n") == batch.preview_sql()
+    assert batch.len() == 10
+}
+
+test "preview_sql writes text with a backslash as a PostgreSQL escape string and other text in standard quotes" {
+    let batch = StagedEditBatch.new()
+    let texts: Vec<DataValue> = [
+        .String("C:\\dir\\"),
+        .String("\\"),
+        .String("\\'"),
+        .String("a\\b'c\r\nd"),
+        .Json(json("{\"path\": \"C:\\\\tmp\"}")?),
+        .String("O'Reilly"),
+        .String("no backslash"),
+    ]
+    for i in 0..texts.len() {
+        batch.stage(StagedEdit {
+            id: std.Uuid.v7_from(i, 0, 0),
+            r#namespace: "public",
+            container: "t",
+            primary_key: [("id", .Int(i.to_i64()))],
+            column: "c",
+            old_value: .Null,
+            new_value: texts[i].clone(),
+        })
+    }
+    let expected: Vec<str> = [
+        r#"UPDATE "public"."t" SET "c" = E'C:\\dir\\' WHERE "id" = 0;"#,
+        r#"UPDATE "public"."t" SET "c" = E'\\' WHERE "id" = 1;"#,
+        r#"UPDATE "public"."t" SET "c" = E'\\''' WHERE "id" = 2;"#,
+        r#"UPDATE "public"."t" SET "c" = E'a\\b''c\r\nd' WHERE "id" = 3;"#,
+        r#"UPDATE "public"."t" SET "c" = E'{"path":"C:\\\\tmp"}' WHERE "id" = 4;"#,
+        "UPDATE \"public\".\"t\" SET \"c\" = 'O''Reilly' WHERE \"id\" = 5;",
+        "UPDATE \"public\".\"t\" SET \"c\" = 'no backslash' WHERE \"id\" = 6;",
+    ]
+    assert std.text.join(expected, "\n") == batch.preview_sql()
+}
+
+test "StagedEditBatch records and trims its target, and discard_all forgets it" {
+    let batch = StagedEditBatch.new()
+    assert batch.profile_name is .None && batch.database is .None
+    batch.set_target(.Some("  prod-pg "), .Some(""))
+    assert batch.profile_name == .Some("prod-pg")
+    assert batch.database is .None
+    batch.set_target(.Some("prod-pg"), .Some(" analytics "))
+    assert batch.profile_name == .Some("prod-pg") && batch.database == .Some("analytics")
+    batch.set_target(.None, .Some("   "))
+    assert batch.profile_name is .None && batch.database is .None
+    batch.set_target(.Some("prod-pg"), .Some("analytics"))
+    batch.stage(staged(1, "pro"))
+    // Discarding every edit also forgets the target, so a later edit can never inherit it.
+    batch.discard_all()
+    assert batch.is_empty()
+    assert batch.profile_name is .None && batch.database is .None
+    assert batch.preview_sql() == ""
+}
+
+test "StagedEditBatch.remove discards only the edit with that id and keeps the target" {
+    let batch = StagedEditBatch.new()
+    batch.set_target(.Some("prod-pg"), .None)
+    batch.stage(staged(1, "pro"))
+    let quota = StagedEdit { id: std.Uuid.v7_from(2, 0, 0), r#namespace: "public", container: "users", primary_key: [("id", .Int(7))], column: "quota", old_value: .Null, new_value: .Int(10) }
+    batch.stage(quota)
+    let other_row = StagedEdit { id: std.Uuid.v7_from(3, 0, 0), r#namespace: "public", container: "users", primary_key: [("id", .Int(8))], column: "plan", old_value: .Null, new_value: .String("pro") }
+    batch.stage(other_row)
+    assert batch.len() == 3
+    batch.remove(std.Uuid.v7_from(2, 0, 0))
+    assert batch.len() == 2
+    assert batch.preview_sql() == "UPDATE \"public\".\"users\" SET \"plan\" = 'pro' WHERE \"id\" = 7;\nUPDATE \"public\".\"users\" SET \"plan\" = 'pro' WHERE \"id\" = 8;"
+    // An id nothing staged has changes nothing.
+    batch.remove(std.Uuid.v7_from(99, 0, 0))
+    assert batch.len() == 2
+    assert batch.profile_name == .Some("prod-pg")
+}
+
+test "StagedEditBatch.preview_mql writes one updateOne per edit, as the command the server would run" {
+    let batch = StagedEditBatch.new()
+    assert batch.preview_mql() == ""
+    batch.stage(staged(1, "pro"))
+    let printed = batch.preview_mql()
+    let command = std.json.Value.parse(printed)?
+    assert std.json.Value.encode(command) == "{\"updateOne\":\"users\",\"filter\":{\"id\":7},\"update\":{\"$$set\":{\"plan\":\"pro\"}}}"
+    // The preview is indented for reading, where the server takes the compact form.
+    assert printed == indented(std.json.Value.encode(command))?
+    let composite = StagedEdit {
+        id: std.Uuid.v7_from(2, 0, 0),
+        r#namespace: "reports",
+        container: "events",
+        primary_key: [("tenant", .String("acme")), ("seq", .Int(8))],
+        column: "size",
+        old_value: .Null,
+        new_value: .Json(json("[1, 2]")?),
+    }
+    batch.stage(composite)
+    assert batch.len() == 2
+    let second = json("{\"updateOne\": \"events\", \"filter\": {\"tenant\": \"acme\", \"seq\": 8}, \"update\": {\"$$set\": {\"size\": [1, 2]}}}")?
+    let first_printed = indented(std.json.Value.encode(command))?
+    let second_printed = indented(std.json.Value.encode(second))?
+    assert batch.preview_mql() == "$first_printed\n$second_printed"
+}
+
+test "a layer for DatabaseDriver answers the contract from the connection it is given" {
+    let conn = StubConn { version: "stub 1.0", kind: .Postgres }
+    provide { DatabaseDriver.Stub(conn) } {
+        let writable = ExecutionPolicy { readonly: false, max_rows: 100, timeout_ms: 1000 }
+        assert DatabaseDriver.kind() == .Postgres
+        assert DatabaseDriver.capabilities().label() == "SQL | EXPLAIN"
+        assert DatabaseDriver.health_check()?.driver_version == "stub 1.0"
+        let databases = DatabaseDriver.list_databases()?
+        assert databases.len() == 2 && databases[0] == "main_db" && databases[1] == "analytics"
+        let schema = DatabaseDriver.introspect_schema()?
+        assert schema.find_namespace("public") is .Some(_)
+        assert schema.find_container("public", "users") is .Some(_)
+        let results = DatabaseDriver.execute_query("SELECT 1", writable)?
+        assert results.len() == 1 && holds(results[0], 1, false)
+        let browsed = DatabaseDriver.browse_object(BrowseRequest { r#namespace: "public", container: "users", limit: 50 }, writable)?
+        assert holds(browsed, 1, false)
+        let plan = DatabaseDriver.explain_query("SELECT 1", true, writable)?
+        assert plan.root.operation == "Stub" && plan.root.actual_rows == .Some(1)
+        let applied = DatabaseDriver.apply_staged_edits([staged(1, "pro")], writable)?
+        assert applied.affected_rows == 1 && applied.summary == "Applied 1 edits"
+        assert DatabaseDriver.suggest_joins(.None, .None)?.is_empty()
+    }
+}
+
+test "a driver fails through QdxError, and a readonly policy never reaches a write" {
+    let conn = StubConn { version: "stub 1.0", kind: .Mongo }
+    provide { DatabaseDriver.Stub(conn) } {
+        assert DatabaseDriver.kind() == .Mongo
+        let readonly = ExecutionPolicy { readonly: true, max_rows: 100, timeout_ms: 1000 }
+        let missing = try { DatabaseDriver.describe_object("public", "nope")?; "" } catch { e => QdxError.display(e) }
+        assert missing == "not found: public.nope"
+        let no_stats = try { DatabaseDriver.object_stats("public", "nope")?; "" } catch { e => QdxError.display(e) }
+        assert no_stats == "not found: public.nope"
+        let no_count = try { DatabaseDriver.count_rows("public", "nope", .None, readonly)?; 0 } catch { e => QdxError.exit_code(e) }
+        assert no_count == EXIT_USAGE
+        let blocked = try { DatabaseDriver.execute_query("SELECT 1", readonly)?; "" } catch { e => QdxError.display(e) }
+        assert blocked == "operation blocked by policy: the stub runs no statement under a readonly policy"
+        let refused = try DatabaseDriver.apply_staged_edits([staged(1, "pro")], readonly)
+        if refused is .Err(e) {
+            assert e == QdxError.ReadOnlyViolation("the stub applies no edit under a readonly policy")
+            assert QdxError.exit_code(e) == EXIT_BLOCKED
+        } else {
+            assert false
+        }
+    }
+}
+
+test "DriverRegistry.register and get hand back the factory of a kind and refuse a kind that has none" {
+    let empty = DriverRegistry.new<StubFactory>()
+    assert empty.len() == 0 && !empty.has(.Postgres)
+    let refused = try { DriverRegistry.get(empty, .Postgres)?; "" } catch { e => QdxError.display(e) }
+    assert refused == "invalid input: unsupported driver 'postgres'"
+
+    let r = DriverRegistry.new<StubFactory>()
+    r.register(.Postgres)
+    r.register(.Mongo)
+    // Registering a kind again replaces its factory rather than adding a second one.
+    r.register(.Postgres)
+    assert r.len() == 2 && r.has(.Postgres) && r.has(.Mongo) && !r.has(.Sqlite)
+    let pg = DriverRegistry.get(r, .Postgres)?
+    assert pg.kind() == .Postgres
+    assert pg.capabilities().label() == "SQL | DOCUMENT | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT"
+    let mongo = DriverRegistry.get(r, .Mongo)?
+    assert mongo.capabilities().label() == "DOCUMENT"
+    let sqlite = try { DriverRegistry.get(r, .Sqlite)?; "" } catch { e => QdxError.display(e) }
+    assert sqlite == "invalid input: unsupported driver 'sqlite'"
+}
+
+test "PoolFingerprint follows the revision, the TLS mode and the credential, and never another kind of inputs" {
+    provide { qdx.crypto.Openssl } {
+        let base = PoolFingerprint.for_profile("2026-01-01T00:00:00Z", "require", "postgres://dev:pw@localhost/main")
+        assert base == PoolFingerprint.for_profile("2026-01-01T00:00:00Z", "require", "postgres://dev:pw@localhost/main")
+        assert base != PoolFingerprint.for_profile("2026-01-02T00:00:00Z", "require", "postgres://dev:pw@localhost/main")
+        assert base != PoolFingerprint.for_profile("2026-01-01T00:00:00Z", "verify-full", "postgres://dev:pw@localhost/main")
+        assert base != PoolFingerprint.for_profile("2026-01-01T00:00:00Z", "require", "postgres://dev:rotated@localhost/main")
+        let remote = PoolFingerprint.for_remote("2026-01-01T00:00:00Z", "https://bastion.internal")
+        assert remote == PoolFingerprint.for_remote("2026-01-01T00:00:00Z", "https://bastion.internal")
+        assert remote != PoolFingerprint.for_remote("2026-01-01T00:00:00Z", "https://other.internal")
+        // A field boundary cannot be moved from one input into the next one.
+        assert PoolFingerprint.for_profile("ab", "c", "d") != PoolFingerprint.for_profile("a", "bc", "d")
+    }
+}
+
+test "ConnectionManager.cached reuses only a connection built from the same inputs, and pool hands back what it replaces" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        assert ConnectionManager.key("local-pg", .None) == "local-pg\x00"
+        assert ConnectionManager.key("local-pg", .Some("analytics")) == "local-pg\x00analytics"
+        assert ConnectionManager.key("ab", .Some("x")) != ConnectionManager.key("a", .Some("bx"))
+
+        let m = ConnectionManager.new<FakeConn>()?
+        let key = ConnectionManager.key("local-pg", .None)
+        let first = fingerprint("v1")
+        assert m.len() == 0
+        assert m.cached(key, first) is .None
+        assert m.pool(key, move fake(1), first) is .None
+        if m.cached(key, first) is .Some(conn) {
+            assert conn.n == 1
+        } else {
+            assert false
+        }
+        assert m.len() == 1
+
+        // A rotated credential is other inputs, so the connection opened with the old one is not reused.
+        let rotated = fingerprint("v2")
+        assert m.cached(key, rotated) is .None
+        if m.pool(key, move fake(2), rotated) is .Some(stale) {
+            assert stale.n == 1
+        } else {
+            assert false
+        }
+        if m.cached(key, rotated) is .Some(conn) {
+            assert conn.n == 2
+        } else {
+            assert false
+        }
+        assert m.cached(key, first) is .None
+        assert m.len() == 1
+
+        // Another database of the same profile is another connection.
+        let analytics = ConnectionManager.key("local-pg", .Some("analytics"))
+        assert m.cached(analytics, rotated) is .None
+        m.pool(analytics, move fake(3), rotated)
+        assert m.len() == 2
+        if m.cached(analytics, rotated) is .Some(conn) {
+            assert conn.n == 3
+        } else {
+            assert false
+        }
+    }
+}
+
+test "ConnectionManager.pool keeps at most MAX_CACHED_POOLS connections and hands back the earliest one when full" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let m = ConnectionManager.new<FakeConn>()?
+        let fp = fingerprint("v1")
+        for i in 0..=MAX_CACHED_POOLS {
+            let dropped = m.pool(ConnectionManager.key("local-pg", .Some("db$i")), move fake(i), fp)
+            if i < MAX_CACHED_POOLS {
+                assert dropped is .None
+            } else if dropped is .Some(conn) {
+                assert conn.n == 0
+            } else {
+                assert false
+            }
+        }
+        assert m.len() == MAX_CACHED_POOLS
+        assert m.cached(ConnectionManager.key("local-pg", .Some("db$MAX_CACHED_POOLS")), fp) is .Some(_)
+        assert m.cached(ConnectionManager.key("local-pg", .Some("db0")), fp) is .None
+
+        // A key that is already pooled is replaced in place, and nothing else is evicted for it.
+        if m.pool(ConnectionManager.key("local-pg", .Some("db1")), move fake(100), fp) is .Some(conn) {
+            assert conn.n == 1
+        } else {
+            assert false
+        }
+        assert m.len() == MAX_CACHED_POOLS
+        if m.cached(ConnectionManager.key("local-pg", .Some("db1")), fp) is .Some(conn) {
+            assert conn.n == 100
+        } else {
+            assert false
+        }
+        assert m.cached(ConnectionManager.key("local-pg", .Some("db2")), fp) is .Some(_)
+    }
+}
+
+test "ConnectionManager.invalidate, disconnect, disconnect_remote and clear hand back exactly what they take out" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let m = ConnectionManager.new<FakeConn>()?
+        let fp = fingerprint("v1")
+        m.pool(ConnectionManager.key("local-pg", .None), move fake(1), fp)
+        m.pool(ConnectionManager.key("local-pg", .Some("analytics")), move fake(2), fp)
+        m.pool(ConnectionManager.key("bastion/orders", .None), move fake(3), fp)
+        m.pool(ConnectionManager.key("bastion/orders", .Some("analytics")), move fake(4), fp)
+        m.pool(ConnectionManager.key("bastion2/users", .None), move fake(5), fp)
+        assert m.len() == 5
+
+        if m.invalidate(ConnectionManager.key("local-pg", .Some("analytics"))) is .Some(conn) {
+            assert conn.n == 2
+        } else {
+            assert false
+        }
+        assert m.invalidate(ConnectionManager.key("local-pg", .Some("analytics"))) is .None
+        assert m.len() == 4
+
+        let local = m.disconnect("local-pg")
+        assert local.len() == 1 && local[0].n == 1
+        // A remote host's name on its own is another profile: `bastion` is not `bastion/orders`.
+        assert m.disconnect("bastion").is_empty()
+        assert m.len() == 3
+
+        let remote = m.disconnect_remote("bastion")
+        assert remote.len() == 2
+        assert remote[0].n + remote[1].n == 7
+        assert m.len() == 1
+        assert m.cached(ConnectionManager.key("bastion2/users", .None), fp) is .Some(_)
+
+        let rest = m.clear()
+        assert rest.len() == 1 && rest[0].n == 5
+        assert m.len() == 0
+        assert m.cached(ConnectionManager.key("bastion2/users", .None), fp) is .None
+    }
+}

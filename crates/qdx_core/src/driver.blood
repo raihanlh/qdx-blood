@@ -1,0 +1,360 @@
+/// The boundary between `qdx` and its databases: what a driver can be asked to do, what a
+/// driver package offers before a connection is open, and the pool that keeps live
+/// connections around.
+///
+/// Blood has no trait objects and its traits are pure, so the contract is a `service`: each
+/// driver package gives one `layer` for `DatabaseDriver` over its own connection type, and a
+/// program provides the layer of the driver it is talking to. What a driver package offers
+/// before that is a `DriverFactory`, and a program keeps one per `DriverKind` in a
+/// `DriverRegistry`. The `ConnectionManager` is the only holder of live connections: one is
+/// opened through the registry, then pooled and lent for as long as the profile, its TLS mode
+/// and its credential stay what they were.
+namespace qdx.core
+
+/// The database a profile connects to.
+@derive(Copy, Eq, Show, Hash)
+pub enum DriverKind {
+    Postgres
+    Mongo
+    /// Redis, and the Valkey and Dragonfly servers that speak its protocol.
+    Redis
+    /// SQLite: one database in a single local file.
+    Sqlite
+}
+
+/// The lower-case name of `k`, as a profile file and a URI scheme spell it.
+pub fn DriverKind.label(k: DriverKind) -> str {
+    match k {
+        .Postgres => "postgres"
+        .Mongo => "mongo"
+        .Redis => "redis"
+        .Sqlite => "sqlite"
+    }
+}
+
+/// The name of `k` for a person.
+pub fn DriverKind.display_name(k: DriverKind) -> str {
+    match k {
+        .Postgres => "PostgreSQL"
+        .Mongo => "MongoDB"
+        .Redis => "Redis"
+        .Sqlite => "SQLite"
+    }
+}
+
+/// The guardrails around every statement a driver runs.
+@derive(Copy, Eq, Show)
+pub struct ExecutionPolicy {
+    /// True when nothing may change: a write, a DDL statement or a data-changing command is
+    /// refused before it is sent.
+    pub readonly: bool
+    /// The most rows or documents one statement returns. What is over it is cut off, and the
+    /// result says it was truncated.
+    pub max_rows: u64
+    /// How long one statement may run, in milliseconds, before it is cancelled.
+    pub timeout_ms: u64
+}
+
+/// Everything a driver package needs to open one connection: the profile it is for, the
+/// database to use and the credential to connect with.
+pub struct ConnectRequest {
+    pub profile_name: str
+    /// The database the connection is for, when it is not the profile's own.
+    pub database: Option<str> = .None
+    /// The connection URI with its credential, already rewritten for `database`.
+    pub secret_uri: qdx.crypto.SecretString
+}
+
+/// A live connection to one database: the boundary every driver implements.
+///
+/// A driver package gives one `layer` for this service over its own connection type, and
+/// nothing past the service knows which driver it is talking to. Every operation that
+/// reaches the server takes the `policy` it runs under and fails through `QdxError`. A driver
+/// enforces the policy itself (`readonly`, `max_rows`, `timeout_ms`), so no caller can get
+/// past it, and turns what the server sends into the shapes of `model.blood`.
+///
+/// A layer names in its own `needs` the host services its driver uses (sockets, the clock,
+/// entropy, the filesystem) and the SHA-256 of `qdx.crypto` that PostgreSQL and MongoDB
+/// authenticate with. A root provides them beside the layer, as in
+/// `provide { std.sys.Host, qdx.crypto.Openssl, DatabaseDriver.Pg(conn) }`.
+pub service DatabaseDriver {
+    /// The kind of database behind the connection.
+    fn kind() -> DriverKind
+    /// What the driver can do.
+    fn capabilities() -> DriverCapabilities
+    /// Makes one round trip to the server and says how long it took.
+    fn health_check() -> ConnectionHealth fails { QdxError }
+    /// The databases the login can see, and an empty list for a driver with a single one.
+    fn list_databases() -> Vec<str> fails { QdxError }
+    /// Every namespace of the connection with the objects it holds.
+    fn introspect_schema() -> SchemaTree fails { QdxError }
+    /// The columns, keys and indexes of one object.
+    fn describe_object(r#namespace: str, name: str) -> ObjectSchema fails { QdxError }
+    /// How big the server says one object is.
+    fn object_stats(r#namespace: str, name: str) -> ObjectStats fails { QdxError }
+    /// How many rows or documents of one object match `filter`, a `WHERE` predicate or a
+    /// document filter without its keyword.
+    fn count_rows(r#namespace: str, name: str, filter: Option<str>, policy: ExecutionPolicy) -> u64 fails { QdxError }
+    /// The joins a foreign key or a document reference makes possible from one object, or
+    /// from every object when none is named.
+    fn suggest_joins(r#namespace: Option<str>, object: Option<str>) -> Vec<JoinSuggestion> fails { QdxError }
+    /// Runs a query of one or more statements under `policy` and returns one result per
+    /// statement, in order.
+    fn execute_query(query: str, policy: ExecutionPolicy) -> Vec<QueryResult> fails { QdxError }
+    /// The first rows or documents of one object that match the filter of `request`.
+    fn browse_object(request: BrowseRequest, policy: ExecutionPolicy) -> QueryResult fails { QdxError }
+    /// The execution plan of one statement, from running it when `analyze` is true.
+    fn explain_query(query: str, analyze: bool, policy: ExecutionPolicy) -> ExplainPlan fails { QdxError }
+    /// Applies staged cell edits in one transaction when the driver can, and fails
+    /// `ReadOnlyViolation` under a readonly `policy`.
+    fn apply_staged_edits(edits: [StagedEdit], policy: ExecutionPolicy) -> MutationResult fails { QdxError }
+}
+
+/// What a driver package offers before any connection is open: the kind it opens and what a
+/// driver of that kind can do.
+///
+/// A Blood trait is pure, so opening a connection is not part of this. Each driver package
+/// has its own `connect` function, which takes a `ConnectRequest` and needs the host services
+/// to do so, and its own layer for `DatabaseDriver`. A program brings the two together: it
+/// implements this trait for a closed `enum` with one variant per driver package it links, and
+/// registers one value of it per `DriverKind`. The program's opener then matches on the
+/// factory a `DriverRegistry` hands back.
+pub trait DriverFactory {
+    /// The kind of database every connection of this factory opens.
+    fn kind(f: Self) -> DriverKind
+    /// What a driver opened by this factory can do.
+    fn capabilities(f: Self) -> DriverCapabilities
+}
+
+/// One factory of type `F` per `DriverKind`: what a program keeps for the drivers it links.
+///
+/// `F` is the program's closed `enum` of its driver packages. `get` is the one place that
+/// answers whether a kind can be opened at all, so an unsupported driver is refused there and
+/// nowhere else.
+pub struct DriverRegistry<F> {
+    priv factories: Map<DriverKind, F>
+}
+
+/// A registry with no factory.
+pub fn DriverRegistry.new<F>() -> DriverRegistry<F> {
+    DriverRegistry { factories: [] }
+}
+
+/// Adds `factory`, replacing the one registered for its kind before.
+pub fn DriverRegistry.register<F: DriverFactory>(mut r: DriverRegistry<F>, move factory: F) {
+    let kind = factory.kind()
+    r.factories.insert(kind, factory)
+}
+
+/// True when a factory is registered for `kind`.
+pub fn DriverRegistry.has<F>(r: DriverRegistry<F>, kind: DriverKind) -> bool {
+    r.factories.contains(kind)
+}
+
+/// How many kinds have a factory.
+pub fn DriverRegistry.len<F>(r: DriverRegistry<F>) -> u64 {
+    r.factories.len()
+}
+
+/// The factory registered for `kind`, lent. Fails `InvalidInput` when there is none, which is
+/// how an unsupported driver is reported.
+pub fn DriverRegistry.get<F: DriverFactory>(r: DriverRegistry<F>, kind: DriverKind) -> view F fails { QdxError } {
+    if r.factories.get_view(kind) is .Some(factory) {
+        return factory
+    }
+    fail .InvalidInput("unsupported driver '${DriverKind.label(kind)}'")
+}
+
+/// The SHA-256 of the exact inputs a pooled connection was built from: the profile's
+/// revision, its TLS mode and the resolved credential. Two fingerprints are equal only when a
+/// connection built from one would have been built from the other.
+///
+/// It has no `Show` on purpose: a credential digest must never reach a log or a disk.
+@derive(Copy, Eq)
+pub struct PoolFingerprint {
+    priv digest: [u8; 32]
+}
+
+/// The fingerprint of a local profile: `revision` is when it was last changed, `tls_mode` the
+/// TLS it asks for and `secret_uri` the credential its connection was opened with. The
+/// profile's name is not part of it: the pool is keyed by that already. A NUL separates the
+/// inputs, and neither a revision nor a TLS mode can hold one, so a boundary cannot be moved
+/// from one input into the next: two sets of inputs never share a fingerprint.
+pub fn PoolFingerprint.for_profile(revision: str, tls_mode: str, secret_uri: str) -> PoolFingerprint needs { qdx.crypto.Openssl } {
+    let input = std.bytes.Bytes.new()
+    input.push_str("profile\x00")
+    input.push_str(revision)
+    input.push_str("\x00")
+    input.push_str(tls_mode)
+    input.push_str("\x00")
+    input.push_str(secret_uri)
+    PoolFingerprint { digest: qdx.crypto.sha256(input.view_of()) }
+}
+
+/// The fingerprint of a federated remote host: `revision` is when its configuration was last
+/// changed and `url` the address its connections come from, separated the same way.
+pub fn PoolFingerprint.for_remote(revision: str, url: str) -> PoolFingerprint needs { qdx.crypto.Openssl } {
+    let input = std.bytes.Bytes.new()
+    input.push_str("remote\x00")
+    input.push_str(revision)
+    input.push_str("\x00")
+    input.push_str(url)
+    PoolFingerprint { digest: qdx.crypto.sha256(input.view_of()) }
+}
+
+/// The most connections one manager pools. Once that many are live, the one pooled earliest
+/// is dropped before another is added.
+pub const MAX_CACHED_POOLS: u64 = 64
+
+/// A connection pooled under a key, with the fingerprint of what it was built from.
+priv struct PooledDriver<T> {
+    driver: T
+    fingerprint: PoolFingerprint
+    /// Rises with every insertion; the lowest is dropped when the pool is full.
+    inserted_seq: u64
+}
+
+/// The connection of `taken`, without its bookkeeping.
+priv fn driver_of<T>(move taken: Option<PooledDriver<T>>) -> Option<T> {
+    match move taken {
+        .Some(pooled) => .Some(pooled.driver),
+        .None => .None,
+    }
+}
+
+/// The live connections of one program, at most one per profile and database.
+///
+/// `T` is the program's closed `enum` of its connection types. A connection is reused only
+/// while the fingerprint of the inputs it was built from is the one asked for: a rotated
+/// credential or a tightened profile reconnects the next time, without a restart. Opening a
+/// connection is the caller's work, since it needs the driver package of its kind; the manager
+/// only says whether there is one to reuse (`cached`), takes a fresh one (`pool`), and hands
+/// back what it drops (`invalidate`, `disconnect`, `clear`).
+///
+/// Blood has no destructors, so every connection the manager drops is returned for the caller
+/// to close.
+///
+/// The keys hold a profile name and a database name, which a caller or a remote host chooses,
+/// so the pool is a `std.SecureMap`: its hash key is random, and no key can steer a lookup.
+pub struct ConnectionManager<T> {
+    priv pools: std.SecureMap<str, PooledDriver<T>>
+    priv next_seq: u64 = 0
+}
+
+/// An empty pool.
+pub fn ConnectionManager.new<T>() -> ConnectionManager<T> needs { std.sys.Random } fails { std.sys.IoError } {
+    ConnectionManager { pools: std.SecureMap.new<str, PooledDriver<T>>()? }
+}
+
+/// The key a connection for `profile_name` and `database` is pooled under. `database` is
+/// `.None` for the profile's own database: a caller treats an override that names that same
+/// database as no override, so the two share one pooled connection.
+pub fn ConnectionManager.key(profile_name: str, database: Option<str>) -> str {
+    if database is .Some(name) {
+        return "$profile_name\x00$name"
+    }
+    "$profile_name\x00"
+}
+
+/// The connection pooled under `key`, lent, when it was built from the very `fingerprint`.
+/// `.None` when nothing is pooled there or what is was built from other inputs: the caller
+/// then opens a new connection and hands it to `pool`, which replaces the old one.
+pub fn ConnectionManager.cached<T>(m: ConnectionManager<T>, key: str, fingerprint: PoolFingerprint) -> Option<view T> {
+    if m.pools.get_view_str(key) is .Some(pooled) {
+        if pooled.fingerprint == fingerprint {
+            return .Some(pooled.driver)
+        }
+    }
+    .None
+}
+
+/// Pools a freshly opened `driver` under `key`, as built from `fingerprint`, replacing
+/// whatever was pooled there. When `MAX_CACHED_POOLS` connections are already live and `key`
+/// is new, the one pooled earliest is dropped to make room.
+///
+/// Returns the connection that was dropped, for the caller to close: the stale one that was
+/// pooled under `key`, or the earliest one when the pool was full.
+pub fn ConnectionManager.pool<T>(mut m: ConnectionManager<T>, key: str, move driver: T, fingerprint: PoolFingerprint) -> Option<T> {
+    let dropped = m.pools.remove(key.clone())
+    if dropped is .None && m.pools.len() >= MAX_CACHED_POOLS {
+        dropped = take_oldest(mut m)
+    }
+    m.next_seq += 1
+    m.pools.insert(key.clone(), PooledDriver { driver, fingerprint: fingerprint, inserted_seq: m.next_seq })
+    driver_of(move dropped)
+}
+
+/// Takes out the connection that was pooled earliest.
+priv fn take_oldest<T>(mut m: ConnectionManager<T>) -> Option<PooledDriver<T>> {
+    let oldest: Option<str> = .None
+    let oldest_seq: u64 = 0
+    for key in m.pools.keys_view() {
+        if m.pools.get_view_str(key) is .Some(pooled) {
+            if oldest is .None || pooled.inserted_seq < oldest_seq {
+                oldest = .Some(key.clone())
+                oldest_seq = pooled.inserted_seq
+            }
+        }
+    }
+    match move oldest {
+        .Some(key) => m.pools.remove(key),
+        .None => .None,
+    }
+}
+
+/// Takes out every connection whose key `matches`, and returns them.
+priv fn take_where<T>(mut m: ConnectionManager<T>, matches: (str) -> bool) -> Vec<T> {
+    let doomed: Vec<str> = []
+    for key in m.pools.keys_view() {
+        if matches(key) {
+            doomed.push(key.clone())
+        }
+    }
+    let taken: Vec<T> = []
+    for key in move doomed {
+        if m.pools.remove(key) is .Some(pooled) {
+            taken.push(move pooled.driver)
+        }
+    }
+    taken
+}
+
+/// True when `key` pools a connection of `profile_name`, over any database. A profile name
+/// cannot hold the separator, so a longer name that starts the same way is another profile.
+priv fn of_profile(key: str, profile_name: str) -> bool {
+    key == profile_name || key.starts_with("$profile_name\x00")
+}
+
+/// True when `key` pools a connection of one of the profiles of the remote host
+/// `remote_name`, which are named `remote_name/connection`.
+priv fn of_remote(key: str, remote_name: str) -> bool {
+    let cut = key.find("\x00") ?? key.len()
+    key[..cut].starts_with("$remote_name/")
+}
+
+/// Takes out the connection pooled under exactly `key`, for the caller to close.
+pub fn ConnectionManager.invalidate<T>(mut m: ConnectionManager<T>, key: str) -> Option<T> {
+    driver_of(m.pools.remove(key))
+}
+
+/// Takes out every connection of `profile_name`, over every database, so that the next lookup
+/// reconnects.
+pub fn ConnectionManager.disconnect<T>(mut m: ConnectionManager<T>, profile_name: str) -> Vec<T> {
+    take_where(mut m) { key => of_profile(key, profile_name) }
+}
+
+/// Takes out every federated connection of the remote host `remote_name`, whose profiles are
+/// named `remote_name/connection`.
+pub fn ConnectionManager.disconnect_remote<T>(mut m: ConnectionManager<T>, remote_name: str) -> Vec<T> {
+    take_where(mut m) { key => of_remote(key, remote_name) }
+}
+
+/// Takes out every pooled connection.
+pub fn ConnectionManager.clear<T>(mut m: ConnectionManager<T>) -> Vec<T> {
+    take_where(mut m) { _ => true }
+}
+
+/// How many connections are pooled.
+pub fn ConnectionManager.len<T>(m: ConnectionManager<T>) -> u64 {
+    m.pools.len()
+}

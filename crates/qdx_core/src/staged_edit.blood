@@ -1,0 +1,219 @@
+/// The cell edits a user stages in a grid before confirming them, and the SQL or the MongoDB
+/// commands they would run.
+///
+/// An edit is only ever staged here: nothing in this file talks to a database. Nothing is
+/// applied until a driver's `apply_staged_edits` runs the batch, and only against the profile
+/// and database the batch is bound to.
+namespace qdx.core
+
+/// One staged cell-level edit, waiting to be confirmed.
+pub struct StagedEdit {
+    pub id: std.Uuid
+    pub r#namespace: str
+    pub container: str
+    /// The row or the document the edit targets, as `(column, value)` pairs.
+    pub primary_key: Vec<(str, DataValue)>
+    /// The column or the field being changed.
+    pub column: str
+    pub old_value: DataValue
+    pub new_value: DataValue
+}
+
+/// The staged edits of one grid, bound to the profile and database they were staged for.
+///
+/// A `StagedEdit` names no connection on purpose. The batch records the target instead, so a
+/// caller can check that edits are only ever applied where they were made, and the target is
+/// forgotten as soon as the last edit is discarded.
+pub struct StagedEditBatch {
+    pub edits: Vec<StagedEdit> = []
+    /// The profile the edits belong to; `.None` until a target is set.
+    pub profile_name: Option<str> = .None
+    /// The database the edits belong to; `.None` is the profile's own.
+    pub database: Option<str> = .None
+}
+
+/// An empty batch that belongs to no profile.
+pub fn StagedEditBatch.new() -> StagedEditBatch {
+    StagedEditBatch {}
+}
+
+/// Binds the batch to `profile_name` and `database`. Each is trimmed, and a blank one is
+/// stored as `.None`.
+pub fn StagedEditBatch.set_target(mut b: StagedEditBatch, profile_name: Option<str>, database: Option<str>) {
+    b.profile_name = trimmed_or_none(profile_name)
+    b.database = trimmed_or_none(database)
+}
+
+/// `value` trimmed, or `.None` when it is `.None` or nothing is left after trimming.
+priv fn trimmed_or_none(value: Option<str>) -> Option<str> {
+    if value is .Some(text) {
+        let trimmed = text.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    .None
+}
+
+/// True when `a` and `b` change the same column of the same row of the same object.
+priv fn same_cell(a: StagedEdit, b: StagedEdit) -> bool {
+    if a.namespace != b.namespace || a.container != b.container || a.column != b.column {
+        return false
+    }
+    if a.primary_key.len() != b.primary_key.len() {
+        return false
+    }
+    for i in 0..a.primary_key.len() {
+        if a.primary_key[i].0 != b.primary_key[i].0 {
+            return false
+        }
+        if !DataValue.eq(a.primary_key[i].1, b.primary_key[i].1) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when two edits carry the same id.
+priv fn same_id(a: std.Uuid, b: std.Uuid) -> bool {
+    a.text() == b.text()
+}
+
+/// Stages `edit`. When the same cell already has a staged edit, that one keeps its place and
+/// takes the new value of `edit`, so a cell is only ever changed once.
+pub fn StagedEditBatch.stage(mut b: StagedEditBatch, move edit: StagedEdit) {
+    for i in 0..b.edits.len() {
+        if same_cell(b.edits[i], edit) {
+            b.edits[i].new_value = edit.new_value
+            return
+        }
+    }
+    b.edits.push(edit)
+}
+
+/// Discards every staged edit and forgets the target they were staged for, so a later edit
+/// can never inherit it.
+pub fn StagedEditBatch.discard_all(mut b: StagedEditBatch) {
+    b.edits.clear()
+    b.profile_name = .None
+    b.database = .None
+}
+
+/// Discards the edit whose id is `id`. An id no staged edit has changes nothing; the target
+/// stays as it was.
+pub fn StagedEditBatch.remove(mut b: StagedEditBatch, id: std.Uuid) {
+    b.edits.retain { e => !same_id(e.id, id) }
+}
+
+/// How many edits are staged.
+pub fn StagedEditBatch.len(b: StagedEditBatch) -> u64 {
+    b.edits.len()
+}
+
+/// True when nothing is staged.
+pub fn StagedEditBatch.is_empty(b: StagedEditBatch) -> bool {
+    b.edits.is_empty()
+}
+
+/// The SQL the batch would run: one `UPDATE` per edit and one statement per line, for a
+/// person to read before confirming. Every identifier is quoted and every value written as a
+/// literal. Text with a backslash is a PostgreSQL escape string (`E'...'`), so the statement
+/// reads the same whatever the server's `standard_conforming_strings` is.
+pub fn StagedEditBatch.preview_sql(b: StagedEditBatch) -> str {
+    let statements: Vec<str> = []
+    for e in b.edits {
+        let predicates: Vec<str> = []
+        for key in e.primary_key {
+            predicates.push("\"${quote_ident(key.0)}\" = ${sql_literal(key.1)}")
+        }
+        statements.push("UPDATE \"${quote_ident(e.namespace)}\".\"${quote_ident(e.container)}\" SET \"${quote_ident(e.column)}\" = ${sql_literal(e.new_value)} WHERE ${std.text.join(predicates, " AND ")};")
+    }
+    std.text.join(statements, "\n")
+}
+
+/// The MongoDB commands the batch would run: one `updateOne` per edit, each pretty-printed
+/// and one per paragraph, for a person to read before confirming.
+pub fn StagedEditBatch.preview_mql(b: StagedEditBatch) -> str {
+    let commands: Vec<str> = []
+    for e in b.edits {
+        let filter = std.json.object()
+        for key in e.primary_key {
+            filter.push(key.0, DataValue.to_json_value(key.1))
+        }
+        let set = std.json.object()
+        set.push(e.column, DataValue.to_json_value(e.new_value))
+        let update = std.json.object()
+        update.push(r"$set", set.finish())
+        let command = std.json.object()
+        command.push("updateOne", .Str { value: e.container.clone() })
+        command.push("filter", filter.finish())
+        command.push("update", update.finish())
+        commands.push(pretty(command.finish()))
+    }
+    std.text.join(commands, "\n")
+}
+
+/// `value` indented for reading. A value that was just built always re-reads, so the compact
+/// form is only the fallback that keeps a preview from going missing.
+priv fn pretty(value: std.json.Value) -> str {
+    let compact = std.json.Value.encode(value)
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact
+    }
+}
+
+/// `text` as a PostgreSQL string literal that parses to the same value whether the server's
+/// `standard_conforming_strings` is on or off.
+///
+/// Text without a backslash is the standard `'...'` with its quotes doubled, which reads the
+/// same in both modes. Text with one is the escape-string form `E'...'`, in which a backslash
+/// is always an escape whatever the server's setting: each is doubled, quotes are doubled,
+/// and a line break is written as the `\r` or `\n` escape, so the literal stays on one line.
+priv fn sql_string(text: str) -> str {
+    if !text.contains("\\") {
+        return "'${text.replace("'", "''")}'"
+    }
+    let out = ""
+    out.push("E'")
+    for c in text.chars() {
+        if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\'' {
+            out.push("''")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.push("'")
+    out
+}
+
+/// `ident` with every quote in it doubled, ready to go between quotes: a doubled quote can
+/// never end the identifier and let the rest of the text be read as SQL.
+priv fn quote_ident(ident: str) -> str {
+    ident.replace("\"", "\"\"")
+}
+
+/// `v` as a SQL literal: `NULL`, a number, a boolean, or its text as a string literal. Bytes
+/// and JSON are written as the text `DataValue.to_display_string` gives them.
+priv fn sql_literal(v: DataValue) -> str {
+    match v {
+        .Null => "NULL"
+        .Bool(b) => "$b"
+        .Int(i) => "$i"
+        .Float(f) => "$f"
+        .Decimal(d) => d.clone()
+        .String(s) => sql_string(s)
+        .Timestamp(s) => sql_string(s)
+        .Uuid(s) => sql_string(s)
+        .ObjectId(s) => sql_string(s)
+        .Bytes(_) => sql_string(DataValue.to_display_string(v))
+        .Json(_) => sql_string(DataValue.to_display_string(v))
+    }
+}
