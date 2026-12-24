@@ -84,13 +84,13 @@ pub struct QueryClassification {
 
 /// What a query may do to the database, judged before anything is stored or run.
 ///
-/// `policy` is not part of this package yet, so the judgement is a service rather than a
-/// function: a store that keeps a query asks the classifier a program provides, and an agent
-/// never gets to pick the risk of its own draft. A layer answers for every driver and fails
-/// closed, as `classify_query` always has: SQL that does not parse or calls a function outside
-/// the allow-list, a MongoDB command that is not a recognised read, and a Redis batch holding
-/// anything but a read command are never `SafeRead`, so history redacts them. A root wires
-/// the layer, as in `provide { QueryClassifier.Policy }`.
+/// The judgement is a service rather than a function: a store that keeps a query asks the
+/// classifier a program provides, and an agent never gets to pick the risk of its own draft.
+/// `policy.blood` gives the layer, `QueryClassifier.Policy`, over `classify_query`. A layer
+/// answers for every driver and fails closed: SQL that does not scan or calls a function
+/// outside the allow-list, a MongoDB command that is not a recognised read, and any text for a
+/// driver the policy has no rules for are never `SafeRead`, so history redacts them. A root
+/// wires the layer, as in `provide { QueryClassifier.Policy }`.
 pub service QueryClassifier {
     /// Classifies a SQL, MongoDB or Redis query into `SafeRead`, `Mutating` or `Destructive`
     /// and lists every hazard found in it. A production environment adds a hazard to

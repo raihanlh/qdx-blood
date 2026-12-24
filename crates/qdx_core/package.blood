@@ -1,8 +1,8 @@
 /// `qdx.core`: the foundation `qdx` is built on. Its one error type, the model every driver
 /// hands back, the driver contract with its registry and connection pool, the edits a user
-/// stages before confirming them, and where a credential, a profile, a setting, an API
-/// key, a saved query, a draft, the query history, an MCP activity entry and a remote
-/// host are kept.
+/// stages before confirming them, the policy that judges every statement before it runs, and
+/// where a credential, a profile, a setting, an API key, a saved query, a draft, the query
+/// history, an MCP activity entry and a remote host are kept.
 ///
 /// `qdx.crypto` and `qdx.keychain` link C through their shims, and `qdx.mongo_wire` is built
 /// on `qdx.crypto`, so all three reach FFI, directly or indirectly. Each is therefore opted

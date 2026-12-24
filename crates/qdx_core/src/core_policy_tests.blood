@@ -1,0 +1,894 @@
+/// Tests for the policy: the SQL rules a driver enforces through `qdx.sql_parser`, the browse
+/// query builder, the MongoDB command and pipeline validator, and the classifier the stores
+/// and the MCP server ask for the risk of a query.
+///
+/// A refusal is compared with the text the CLI prints for it (`QdxError.display`), so a test
+/// says both which rule refused and how the person reads it. JSON holding a `$` is written as a
+/// raw string, where a dollar is a dollar.
+namespace qdx.core
+
+/// A policy that may only read.
+priv fn readonly_policy() -> ExecutionPolicy {
+    ExecutionPolicy { readonly: true, max_rows: 100, timeout_ms: 1000 }
+}
+
+/// A policy that may write.
+priv fn write_policy() -> ExecutionPolicy {
+    ExecutionPolicy { readonly: false, max_rows: 100, timeout_ms: 1000 }
+}
+
+/// `unit` written `times` over.
+priv fn policy_times(unit: str, times: u64) -> str {
+    unit.repeat(times)
+}
+
+/// A directory of this test run's own, under the system temp directory.
+priv fn policy_dir() -> std.test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.test.TempDir.with_prefix("qdx-core-policy")?
+}
+
+/// A profile for `driver` in `env`; a production profile may only read.
+priv fn policy_profile(driver: DriverKind, env: EnvironmentTag) -> ConnectionProfile {
+    ConnectionProfile {
+        name: "policy-${DriverKind.label(driver)}-${EnvironmentTag.label(env)}",
+        driver: driver,
+        env: env,
+        readonly: env == .Prod,
+        host: "db.example.com",
+        port: .Some(5432),
+        database: .Some("app"),
+        username: .Some("ro"),
+        tls_mode: .Require,
+        secret_key: "profile:policy:key",
+        created_at: "2025-01-01T00:00:00Z",
+        updated_at: "2025-01-01T00:00:00Z",
+    }
+}
+
+/// The number in `v`, or `std.u64.MAX` when there is none: a value no command names.
+priv fn policy_u64(v: Option<u64>) -> u64 {
+    if v is .Some(n) {
+        return n
+    }
+    std.u64.MAX
+}
+
+/// The codes of `hazards`, in order and separated by `|`.
+priv fn policy_hazard_text(hazards: Vec<QueryHazard>) -> str {
+    let codes: Vec<str> = []
+    for h in hazards {
+        codes.push(h.code.clone())
+    }
+    std.text.join(codes, "|")
+}
+
+/// What `validate_sql_statements` refuses `sql` with under `policy`, as the CLI prints it, or
+/// `accepted`.
+priv fn sql_verdict(sql: str, policy: ExecutionPolicy) -> str {
+    let r = try validate_sql_statements(sql, policy)
+    match move r {
+        .Err(e) => QdxError.display(e),
+        .Ok(_) => "accepted",
+    }
+}
+
+/// What `validate_sql_where_clause` refuses `clause` with, or `accepted`.
+priv fn where_verdict(clause: str) -> str {
+    let r = try validate_sql_where_clause(clause)
+    match move r {
+        .Err(e) => QdxError.display(e),
+        .Ok(_) => "accepted",
+    }
+}
+
+/// What `normalize_sql_where_clause` refuses `clause` with, or `accepted`.
+priv fn normalize_verdict(clause: str) -> str {
+    let r = try normalize_sql_where_clause(clause)
+    match move r {
+        .Err(e) => QdxError.display(e),
+        .Ok(_) => "accepted",
+    }
+}
+
+/// What `build_sql_browse_query` refuses the `filter` over `users` with, or `accepted`.
+priv fn browse_verdict(users: str, filter: str) -> str {
+    let r = try build_sql_browse_query(users, .Some(filter.clone()), .None, 50, 0)
+    match move r {
+        .Err(e) => QdxError.display(e),
+        .Ok(_) => "accepted",
+    }
+}
+
+/// What `build_sql_browse_query` refuses the `order_by` over `users` with, or `accepted`.
+priv fn browse_order_verdict(users: str, order_by: str) -> str {
+    let r = try build_sql_browse_query(users, .None, .Some(order_by.clone()), 50, 0)
+    match move r {
+        .Err(e) => QdxError.display(e),
+        .Ok(_) => "accepted",
+    }
+}
+
+/// What `parse_and_validate_mongo_command` refuses `input` with under `policy`, or `accepted`.
+priv fn mongo_verdict(input: str, policy: ExecutionPolicy) -> str {
+    let r = try parse_and_validate_mongo_command(input, policy)
+    match move r {
+        .Err(e) => QdxError.display(e),
+        .Ok(_) => "accepted",
+    }
+}
+
+/// What `parse_mongo_browse_filter` refuses `raw` with, or `accepted`.
+priv fn filter_verdict(raw: str, readonly: bool) -> str {
+    let r = try parse_mongo_browse_filter(raw, readonly)
+    match move r {
+        .Err(e) => QdxError.display(e),
+        .Ok(_) => "accepted",
+    }
+}
+
+/// What `ensure_pipeline_supported` refuses `pipeline` with under `policy`, or `accepted`.
+priv fn pipeline_verdict(pipeline: Vec<std.json.Value>, policy: ExecutionPolicy) -> str {
+    let r = try ensure_pipeline_supported(pipeline, policy)
+    match move r {
+        .Err(e) => QdxError.display(e),
+        .Ok(_) => "accepted",
+    }
+}
+
+/// The string at `key` of the JSON object `v`, or "" when there is none.
+priv fn policy_json_str(v: std.json.Value, key: str) -> str {
+    if json_str_field(v, key) is .Some(text) {
+        return text
+    }
+    ""
+}
+
+/// `{"aggregate":"orders","pipeline":[STAGE]}` with `body` in place of `STAGE`.
+priv fn aggregate_with(body: str) -> str {
+    r#"{"aggregate":"orders","pipeline":[STAGE]}"#.replace("STAGE", body)
+}
+
+/// A pipeline nested `levels` deep, a `$lookup` inside a `$lookup`, built without the JSON
+/// parser so it can be deeper than the parser reads.
+priv fn nested_pipeline(levels: u64) -> Vec<std.json.Value> {
+    let stages: Vec<std.json.Value> = []
+    let i: u64 = 0
+    loop {
+        if i >= levels {
+            break
+        }
+        let body = std.json.object()
+        body.push("from", json_str("x"))
+        body.push("pipeline", json_array(stages))
+        let stage = std.json.object()
+        stage.push(r#"$lookup"#, body.finish())
+        stages = [stage.finish()]
+        i += 1
+    }
+    stages
+}
+
+test "the policy constants bound a query the way qdx always has" {
+    assert MCP_DEFAULT_MAX_ROWS == 100 && MCP_HARD_MAX_ROWS == 1000 && MCP_SAMPLE_HARD_MAX_ROWS == 50
+    assert DEFAULT_TIMEOUT_MS == 10_000 && DEFAULT_MAX_ROWS == 1000 && MAX_READONLY_STATEMENTS == 10
+    assert MAX_SQL_INPUT_BYTES == 131072 && MAX_MONGO_INPUT_BYTES == 131072 && MAX_MONGO_WALK_DEPTH == 64
+    // The bounds of the core are the ones the SQL validator checks, so the two cannot drift.
+    assert MAX_SQL_INPUT_BYTES == qdx.sql_parser.MAX_SQL_INPUT_BYTES
+    assert MAX_READONLY_STATEMENTS == qdx.sql_parser.MAX_READONLY_STATEMENTS
+}
+
+test "ExecutionPolicy.for_profile and for_mcp bound what they are asked for" {
+    let prod = policy_profile(.Postgres, .Prod)
+    let local = policy_profile(.Postgres, .Local)
+    // A profile that may only read stays readonly however much the caller allows.
+    let strict = ExecutionPolicy.for_profile(prod.clone(), true, .None, .None)
+    assert strict.readonly && strict.max_rows == DEFAULT_MAX_ROWS && strict.timeout_ms == DEFAULT_TIMEOUT_MS
+    let open = ExecutionPolicy.for_profile(local.clone(), true, .Some(5000), .Some(5000))
+    assert !open.readonly && open.max_rows == 5000 && open.timeout_ms == 5000
+    // Writes not allowed make a writable profile readonly; a zero cap or timeout is raised.
+    let denied = ExecutionPolicy.for_profile(local.clone(), false, .Some(0), .Some(1))
+    assert denied.readonly && denied.max_rows == 1 && denied.timeout_ms == 100
+    // MCP is always readonly, its rows clamped to the hard ceiling and its timeout to a minute.
+    let mcp = ExecutionPolicy.for_mcp(local.clone(), .None, .None)
+    assert mcp.readonly && mcp.max_rows == MCP_DEFAULT_MAX_ROWS && mcp.timeout_ms == DEFAULT_TIMEOUT_MS
+    let asked = ExecutionPolicy.for_mcp(local.clone(), .Some(5000), .Some(120_000))
+    assert asked.readonly && asked.max_rows == MCP_HARD_MAX_ROWS && asked.timeout_ms == 60_000
+    let low = ExecutionPolicy.for_mcp(prod.clone(), .Some(0), .Some(1))
+    assert low.max_rows == 1 && low.timeout_ms == 100
+}
+
+test "validate_sql_statements under a readonly policy hands back only what the SQL validator proves is a read" {
+    let policy = readonly_policy()
+    let plain = validate_sql_statements("SELECT 1 ;  select 2  ", policy)?
+    assert plain.len() == 2 && plain[0] == "SELECT 1" && plain[1] == "select 2"
+    let mixed = validate_sql_statements("  WITH a AS (SELECT 1) SELECT * FROM a; SHOW ALL; EXPLAIN SELECT pg_catalog.lower('A')", policy)?
+    assert mixed.len() == 3 && mixed[0] == "WITH a AS (SELECT 1) SELECT * FROM a" && mixed[1] == "SHOW ALL"
+    assert mixed[2] == "EXPLAIN SELECT pg_catalog.lower('A')"
+    // A statement that writes is refused, and the statement is named.
+    assert sql_verdict("INSERT INTO t VALUES (1)", policy) == "operation blocked by readonly policy: statement 'INSERT' is not permitted in readonly mode"
+    assert sql_verdict("UPDATE t SET a = 1 WHERE id = 2", policy) == "operation blocked by readonly policy: statement 'UPDATE' is not permitted in readonly mode"
+    assert sql_verdict("DELETE FROM t WHERE id = 1", policy) == "operation blocked by readonly policy: statement 'DELETE' is not permitted in readonly mode"
+    assert sql_verdict("DROP TABLE t", policy) == "operation blocked by readonly policy: statement 'DROP' is not permitted in readonly mode"
+    // The statement after the read is checked as well.
+    assert sql_verdict("SELECT 1; DELETE FROM t", policy) == "operation blocked by readonly policy: statement 'DELETE' is not permitted in readonly mode"
+    assert sql_verdict("EXPLAIN ANALYZE INSERT INTO t VALUES (1)", policy) == "operation blocked by readonly policy: statement 'INSERT' is not permitted in readonly mode"
+    // A write below the top is found: a data-modifying CTE, a nested statement, a SELECT ... INTO.
+    assert sql_verdict("WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d", policy) == "operation blocked by readonly policy: data-modifying CTEs (INSERT/UPDATE/DELETE/MERGE) are not permitted in readonly mode: found DELETE"
+    assert sql_verdict("SELECT * INTO t2 FROM t", policy) == "operation blocked by readonly policy: SELECT ... INTO creates a table and is not permitted in readonly mode"
+    assert sql_verdict("SELECT * FROM (SELECT 1 INTO t) x", policy) == "operation blocked by readonly policy: SELECT ... INTO creates a table and is not permitted in readonly mode"
+    assert sql_verdict("WITH x AS (DROP TABLE t) SELECT 1", policy) == "operation blocked by readonly policy: statement 'DROP' is not permitted in readonly mode: it is nested where only a query may appear"
+    assert sql_verdict("SELECT 1 FOR UPDATE", policy) == "operation blocked by readonly policy: row-locking clauses (FOR UPDATE / FOR SHARE / FOR NO KEY UPDATE / FOR KEY SHARE) are not permitted in readonly mode"
+    // A function outside the allow-list, and one called through any schema but pg_catalog.
+    assert sql_verdict("SELECT evil.func(1)", policy) == "operation blocked by readonly policy: function 'evil.func' is not on the readonly allow-list and is not permitted in readonly mode"
+    assert sql_verdict("SELECT pg_sleep(1)", policy) == "operation blocked by readonly policy: function 'pg_sleep' is not on the readonly allow-list and is not permitted in readonly mode"
+    assert sql_verdict("SELECT evil.count(*) FROM t", policy) == "operation blocked by readonly policy: function 'evil.count' is schema-qualified; readonly mode permits only unqualified calls or calls qualified through pg_catalog"
+    // A name that is too long, or not plain ASCII, is never repeated in a refusal: it could
+    // carry terminal control sequences.
+    let long_name = policy_times("f", 65)
+    assert sql_verdict("SELECT $long_name(1)", policy) == "operation blocked by readonly policy: function '<name>' is not on the readonly allow-list and is not permitted in readonly mode"
+    assert sql_verdict("SELECT évil.func(1)", policy) == "operation blocked by readonly policy: function '<name>' is not on the readonly allow-list and is not permitted in readonly mode"
+    // A literal the two backslash readings lex differently is refused before anything is walked.
+    let differential = sql_verdict(r"SELECT 'a\' OR pg_sleep(1) --'", policy)
+    assert differential == r#"operation blocked by policy: SQL contains a backslash-quote sequence (\') inside a quoted literal that the SQL parser and PostgreSQL (standard_conforming_strings = on) could lex differently; escape the quote by doubling it ('') instead"#
+    // Bounds: the statement count, the size, the nesting and the operators.
+    let tail = policy_times("; SELECT 1", MAX_READONLY_STATEMENTS - 1)
+    let ten = "SELECT 1$tail"
+    assert validate_sql_statements(ten, policy)?.len() == MAX_READONLY_STATEMENTS
+    assert sql_verdict("$ten; SELECT 1", policy) == "operation blocked by readonly policy: readonly mode permits at most 10 statements per query (found 11)"
+    // Counted before any statement is walked: the refusal is the count, not the DROP.
+    assert sql_verdict("$ten; DROP TABLE users", policy) == "operation blocked by readonly policy: readonly mode permits at most 10 statements per query (found 11)"
+    let huge = policy_times("x", MAX_SQL_INPUT_BYTES)
+    assert sql_verdict("SELECT '$huge'", policy) == "query error: SQL query exceeds the input limit of 131072 bytes (found 131081)"
+    let deep_open = policy_times("(", 65)
+    let deep_close = policy_times(")", 65)
+    assert sql_verdict("SELECT $deep_open 1 $deep_close", policy) == "query error: SQL query nesting exceeds the limit of 64 levels (found 65)"
+    let plus = policy_times(" + 1", 129)
+    assert sql_verdict("SELECT 1$plus", policy) == "query error: SQL query exceeds the operator limit of 128 tokens (found 129)"
+    // Nothing at all is not a query either.
+    assert sql_verdict("   ", policy) == "query error: SQL query must not be empty"
+    assert sql_verdict(";", policy) == "query error: SQL query contains no statements"
+    assert sql_verdict("/* only */ ;", policy) == "query error: SQL query contains no statements"
+    assert sql_verdict("SELECT 'unterminated", policy) == "query error: SQL query contains a string literal or a quoted name that never ends"
+    assert sql_verdict(r"SELECT $a$b$ $a$ , pg_sleep(1), $a$ $a$b$", policy).contains(r#"could lex differently ('a$b')"#)
+}
+
+test "validate_sql_statements under a write policy hands back every statement and keeps the bounds" {
+    let policy = write_policy()
+    let three = validate_sql_statements("  INSERT INTO t VALUES (1); UPDATE t SET a = 1 WHERE id = 2 ; DROP TABLE u  ", policy)?
+    assert three.len() == 3 && three[0] == "INSERT INTO t VALUES (1)" && three[1] == "UPDATE t SET a = 1 WHERE id = 2"
+    assert three[2] == "DROP TABLE u"
+    // No readonly rule applies: not the statement count, a row lock, a function or a write in a CTE.
+    let tail = policy_times("; SELECT 1", MAX_READONLY_STATEMENTS)
+    assert validate_sql_statements("SELECT 1$tail", policy)?.len() == MAX_READONLY_STATEMENTS + 1
+    assert sql_verdict("SELECT pg_sleep(1) FOR UPDATE", policy) == "accepted"
+    assert sql_verdict("WITH d AS (DELETE FROM t RETURNING *) INSERT INTO u SELECT * FROM d", policy) == "accepted"
+    // The bounds and the two lexing checks hold under every policy.
+    assert sql_verdict(r"SELECT 'a\' ; DROP TABLE users; --'", policy).contains("backslash-quote sequence")
+    assert sql_verdict(r"SELECT $a$b$ $a$ , pg_sleep(1), $a$ $a$b$", policy).contains(r#"could lex differently ('a$b')"#)
+    assert sql_verdict("SELECT (1", policy) == "query error: SQL query contains ( that is never closed"
+    assert sql_verdict("SELECT 1)", policy) == "query error: SQL query contains ) that closes nothing"
+    assert sql_verdict("", policy) == "query error: SQL query must not be empty"
+    assert sql_verdict(";;", policy) == "query error: SQL query contains no statements"
+    assert sql_verdict("SELECT 1\x00", policy) == "query error: SQL query contains a NUL byte, which PostgreSQL cannot parse"
+    assert sql_verdict("SELECT /* open", policy) == "query error: SQL query contains a block comment that never ends"
+}
+
+test "validate_sql_where_clause and normalize_sql_where_clause return the predicate without its keyword" {
+    assert validate_sql_where_clause("WHERE status = 'active'")? == "status = 'active'"
+    assert validate_sql_where_clause("AND x > 1")? == "x > 1"
+    assert validate_sql_where_clause("OR x < 1")? == "x < 1"
+    assert validate_sql_where_clause("  ")? == ""
+    assert validate_sql_where_clause("id IN (SELECT id FROM other WHERE other.x = 1)")? == "id IN (SELECT id FROM other WHERE other.x = 1)"
+    // A stacked statement, a comment that would swallow the LIMIT, hidden code, a lock and a refused call.
+    assert where_verdict("; DROP TABLE users") == "query error: filter expression must contain a single SQL predicate: a ; stacks a statement"
+    assert where_verdict("x = 1; DROP TABLE users") == "query error: filter expression must contain a single SQL predicate: a ; stacks a statement"
+    assert where_verdict("x = 1 --") == "operation blocked by policy: SQL comments are not permitted in the filter clause (found '--')"
+    assert where_verdict("/* leading */ x = 1") == "operation blocked by policy: SQL comments are not permitted in the filter clause (found '/*')"
+    assert where_verdict(r"x = 'a\' OR 1=1 --'").contains("backslash-quote sequence")
+    assert where_verdict(r"x = $a$b$ $a$ OR 1=1").contains(r#"could lex differently ('a$b')"#)
+    assert where_verdict("x = 1 FOR UPDATE").contains("row-locking clauses")
+    assert where_verdict("x = pg_sleep(1)").contains("function 'pg_sleep' is not on the readonly allow-list")
+    assert where_verdict("x IN (WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d)").contains("data-modifying CTEs")
+    assert where_verdict("x = (SELECT 1 INTO t)").contains("SELECT ... INTO creates a table")
+    assert where_verdict("SELECT 1") == "query error: filter expression must be a predicate, not a statement: 'SELECT' heads a statement or a query"
+    assert where_verdict("DROP TABLE users") == "query error: filter expression must be a predicate, not a statement: 'DROP' heads a statement or a query"
+    // normalize_sql_where_clause strips the same keywords, after the bounds and the backslash-quote check.
+    assert normalize_sql_where_clause("WHERE a = 1;")? == "a = 1"
+    assert normalize_sql_where_clause("OR b = 2 ; ;")? == "b = 2"
+    assert normalize_sql_where_clause("AND c = 3  ")? == "c = 3"
+    assert normalize_sql_where_clause("WHERE (a) = 1")? == "(a) = 1"
+    // A word that merely starts like a keyword is not one, and a lone keyword is left alone.
+    assert normalize_sql_where_clause("WHEREAS = 1")? == "WHEREAS = 1"
+    assert normalize_sql_where_clause("android = 1")? == "android = 1"
+    assert normalize_sql_where_clause("WHERE")? == "WHERE"
+    assert normalize_sql_where_clause("x = '; DROP TABLE users'")? == "x = '; DROP TABLE users'"
+    assert normalize_verdict(r"x = 'it\'s'").contains("backslash-quote sequence")
+    let oversized = policy_times("x", MAX_SQL_INPUT_BYTES + 1)
+    assert normalize_verdict(oversized) == "query error: SQL query exceeds the input limit of 131072 bytes (found 131073)"
+}
+
+test "build_sql_browse_query builds one bounded read and re-validates what it assembles" {
+    let users = "\"public\".\"users\""
+    let plain = build_sql_browse_query(users, .None, .None, 50, 0)?
+    assert plain == BuiltSqlBrowseQuery { sql: "SELECT * FROM \"public\".\"users\" LIMIT 51 OFFSET 0", has_user_limit: false }
+    let ordered = build_sql_browse_query(users, .None, .Some("id DESC"), 50, 10)?
+    assert ordered.sql == "SELECT * FROM \"public\".\"users\" ORDER BY id DESC LIMIT 51 OFFSET 10" && !ordered.has_user_limit
+    // A leading ORDER BY in the order box is dropped; an empty one is nothing.
+    assert build_sql_browse_query(users, .None, .Some("ORDER BY id"), 50, 0)?.sql == "SELECT * FROM \"public\".\"users\" ORDER BY id LIMIT 51 OFFSET 0"
+    assert build_sql_browse_query(users, .None, .Some("  "), 50, 0)?.sql == "SELECT * FROM \"public\".\"users\" LIMIT 51 OFFSET 0"
+    // A predicate, with or without its keyword and its trailing semicolon.
+    let predicate = build_sql_browse_query(users, .Some("WHERE status = 'active';"), .Some("created_at"), 50, 0)?
+    assert predicate.sql == "SELECT * FROM \"public\".\"users\" WHERE status = 'active' ORDER BY created_at LIMIT 51 OFFSET 0"
+    assert build_sql_browse_query(users, .Some("AND id > 3"), .None, 50, 0)?.sql == "SELECT * FROM \"public\".\"users\" WHERE id > 3 LIMIT 51 OFFSET 0"
+    assert build_sql_browse_query(users, .Some("id IN (SELECT id FROM other)"), .None, 50, 0)?.sql == "SELECT * FROM \"public\".\"users\" WHERE id IN (SELECT id FROM other) LIMIT 51 OFFSET 0"
+    // A clause of its own is spliced in as it is, and the order is not appended over one.
+    let by_clause = build_sql_browse_query(users, .Some("ORDER BY id DESC"), .Some("name"), 50, 0)?
+    assert by_clause.sql == "SELECT * FROM \"public\".\"users\" ORDER BY id DESC LIMIT 51 OFFSET 0"
+    let grouped = build_sql_browse_query(users, .Some("GROUP BY status HAVING count(*) > 1"), .None, 50, 0)?
+    assert grouped.sql == "SELECT * FROM \"public\".\"users\" GROUP BY status HAVING count(*) > 1 LIMIT 51 OFFSET 0"
+    // The caller's own LIMIT or FETCH stands, and nothing is appended after it.
+    let limited = build_sql_browse_query(users, .Some("LIMIT 5"), .None, 50, 0)?
+    assert limited.sql == "SELECT * FROM \"public\".\"users\" LIMIT 5" && limited.has_user_limit
+    let whole = build_sql_browse_query(users, .Some("SELECT id FROM users WHERE id > 3 ORDER BY id FETCH FIRST 2 ROWS ONLY"), .None, 50, 0)?
+    assert whole.sql == "SELECT id FROM users WHERE id > 3 ORDER BY id FETCH FIRST 2 ROWS ONLY" && whole.has_user_limit
+    // A whole query without a limit gets the bounds appended after its own clauses.
+    let cte = build_sql_browse_query(users, .Some("WITH x AS (SELECT 1) SELECT * FROM x"), .None, 5, 2)?
+    assert cte.sql == "WITH x AS (SELECT 1) SELECT * FROM x LIMIT 6 OFFSET 2" && !cte.has_user_limit
+    let sorted = build_sql_browse_query(users, .Some("SELECT id FROM users ORDER BY id LIMIT 3"), .Some("name"), 50, 0)?
+    assert sorted.sql == "SELECT id FROM users ORDER BY id LIMIT 3" && sorted.has_user_limit
+    // A word that merely starts like a clause keyword is a predicate, as in qdx, and so is a
+    // parenthesised query in the filter box.
+    assert build_sql_browse_query(users, .Some("LIMIT_VALUE > 5"), .None, 50, 0)?.sql == "SELECT * FROM \"public\".\"users\" WHERE LIMIT_VALUE > 5 LIMIT 51 OFFSET 0"
+    assert build_sql_browse_query(users, .Some("(SELECT 1) UNION (SELECT 2)"), .None, 5, 0)?.sql == "SELECT * FROM \"public\".\"users\" WHERE (SELECT 1) UNION (SELECT 2) LIMIT 6 OFFSET 0"
+}
+
+test "build_sql_browse_query refuses what it cannot prove is one read" {
+    let users = "\"public\".\"users\""
+    // A stacked statement in the filter is caught by the re-validation of the assembled SQL.
+    assert browse_verdict(users, "; DROP TABLE users") == "operation blocked by readonly policy: statement 'DROP' is not permitted in readonly mode"
+    assert browse_verdict(users, "x = 1; DROP TABLE users") == "operation blocked by readonly policy: statement 'DROP' is not permitted in readonly mode"
+    assert browse_verdict(users, "x = 1; DROP TABLE users;") == "operation blocked by readonly policy: statement 'DROP' is not permitted in readonly mode"
+    assert browse_verdict(users, "x = 1; SELECT 1") == "operation blocked by readonly policy: browse query must contain a single SQL statement"
+    assert browse_verdict(users, "x = 1; SELECT pg_sleep(1)").contains("function 'pg_sleep' is not on the readonly allow-list")
+    // A comment would swallow the LIMIT appended after the clause.
+    assert browse_verdict(users, "x = 1 --") == "operation blocked by policy: SQL comments are not permitted in the filter clause (found '--')"
+    assert browse_verdict(users, "x = 1 /* and no limit */").contains("SQL comments are not permitted in the filter clause")
+    // Hidden code: a literal two lexers read differently, and a dollar-quote tag split two ways.
+    assert browse_verdict(users, r"x = 'a\' OR 1=1 --'").contains("operation blocked by policy:")
+    assert browse_verdict(users, r"x = 'a\'").contains("backslash-quote sequence")
+    assert browse_verdict(users, r"x = $a$b$ $a$ OR 1=1").contains(r#"could lex differently ('a$b')"#)
+    // A write, a lock and a refused call.
+    assert browse_verdict(users, "SELECT * INTO t2 FROM users").contains("SELECT ... INTO creates a table")
+    assert browse_verdict(users, "x = 1 FOR UPDATE").contains("row-locking clauses")
+    assert browse_verdict(users, "x = evil.func(1)").contains("function 'evil.func' is not on the readonly allow-list")
+    assert browse_verdict(users, "x = public.lower(y)").contains("is schema-qualified")
+    // In the order box, which is appended after the assembled statement.
+    assert browse_order_verdict(users, "id; DROP TABLE users") == "operation blocked by readonly policy: statement 'DROP' is not permitted in readonly mode"
+    assert browse_order_verdict(users, "id --").contains("SQL comments are not permitted in the order-by clause")
+    // Clauses the appends would put out of order are refused rather than sent to the server.
+    assert browse_order_verdict(users, "id LIMIT 5").contains("invalid SQL browse query")
+    assert browse_order_verdict(users, "ORDER BY").contains("invalid SQL browse query")
+    assert browse_verdict(users, "1 = 1 OFFSET 5").contains("invalid SQL browse query")
+    assert browse_verdict(users, "SELECT id FROM users OFFSET 5").contains("invalid SQL browse query")
+    // Bounds hold for a clause too, before any of it is spliced in.
+    let oversized = policy_times("x", MAX_SQL_INPUT_BYTES + 1)
+    assert browse_verdict(users, oversized).contains("exceeds the input limit of 131072 bytes")
+}
+
+test "build_sql_browse_query_for_driver quotes the object, clamps the rows and stays readonly" {
+    let request = BrowseRequest { r#namespace: "public", container: "weird\"name", limit: 5000, offset: 3 }
+    let built = build_sql_browse_query_for_driver(.Postgres, request, readonly_policy())?
+    assert built.sql == "SELECT * FROM \"public\".\"weird\"\"name\" LIMIT 101 OFFSET 3"
+    let filtered = BrowseRequest { r#namespace: "app", container: "orders", filter: .Some("amount > 100"), order_by: .Some("id DESC"), limit: 0 }
+    let bounded = build_sql_browse_query_for_driver(.Postgres, filtered, readonly_policy())?
+    assert bounded.sql == "SELECT * FROM \"app\".\"orders\" WHERE amount > 100 ORDER BY id DESC LIMIT 1 OFFSET 0"
+    // Whatever the policy says, the browse bar only reads.
+    let stacked = BrowseRequest { r#namespace: "public", container: "users", filter: .Some("id = 1; DROP TABLE users"), limit: 10 }
+    let refused = try build_sql_browse_query_for_driver(.Postgres, stacked, write_policy())
+    let shown = match move refused {
+        .Err(e) => QdxError.display(e),
+        .Ok(_) => "accepted",
+    }
+    assert shown == "operation blocked by readonly policy: statement 'DROP' is not permitted in readonly mode"
+    // A driver without a dialect is refused, not read with the PostgreSQL grammar.
+    let plain = BrowseRequest { r#namespace: "db", container: "users", limit: 10 }
+    let others: Vec<DriverKind> = [.Mongo, .Sqlite, .Redis]
+    for driver in others {
+        let refused = try build_sql_browse_query_for_driver(driver, plain.clone(), write_policy())
+        let shown = match move refused {
+            .Err(e) => QdxError.display(e),
+            .Ok(_) => "accepted",
+        }
+        assert shown == "invalid input: ${DriverKind.display_name(driver)} is not a SQL driver the browse query is built for"
+    }
+}
+
+test "parse_and_validate_mongo_command caps the input before the JSON parser sees it" {
+    let wrapper = "{\"find\":\"users\",\"filter\":{\"note\":\"\"}}"
+    let note = policy_times("x", MAX_MONGO_INPUT_BYTES - wrapper.len())
+    let fits = "{\"find\":\"users\",\"filter\":{\"note\":\"$note\"}}"
+    assert fits.len() == MAX_MONGO_INPUT_BYTES
+    let command = parse_and_validate_mongo_command(fits.clone(), readonly_policy())?
+    assert command is .Find { .. }
+    assert MongoCommand.collection(command) == "users"
+    // The whitespace around a command is trimmed before the cap is measured.
+    assert mongo_verdict(" $fits ", readonly_policy()) == "accepted"
+    // One byte over is refused, under either policy, before anything is parsed.
+    let over = policy_times("x", MAX_MONGO_INPUT_BYTES - wrapper.len() + 1)
+    let too_big = "{\"find\":\"users\",\"filter\":{\"note\":\"$over\"}}"
+    assert mongo_verdict(too_big, readonly_policy()) == "query error: MongoDB command exceeds the input limit of 131072 bytes (found 131073)"
+    assert mongo_verdict(too_big, write_policy()) == "query error: MongoDB command exceeds the input limit of 131072 bytes (found 131073)"
+    // Nothing at all, text that is not JSON, JSON that is not an object, a command the validator
+    // does not know and a field of the wrong shape are refused, never waved through.
+    assert mongo_verdict("", readonly_policy()) == "query error: MongoDB command must not be empty"
+    assert mongo_verdict("   ", readonly_policy()) == "query error: MongoDB command must not be empty"
+    assert mongo_verdict("not json", readonly_policy()).starts_with("query error: invalid MongoDB JSON command: ")
+    assert mongo_verdict(r#"{"find":"users","#, readonly_policy()).starts_with("query error: invalid MongoDB JSON command: ")
+    assert mongo_verdict(r#"[{"find":"users"}]"#, readonly_policy()) == "query error: MongoDB command must be a JSON object"
+    for not_object in ["null", "42", r#""users""#] {
+        assert mongo_verdict(not_object, readonly_policy()) == "query error: MongoDB command must be a JSON object"
+    }
+    let unknown = "query error: unsupported MongoDB command; expected one of: find, aggregate, count, distinct, insertOne, updateOne, updateMany, deleteOne, deleteMany"
+    assert mongo_verdict(r#"{"frobnicate":"users"}"#, readonly_policy()) == unknown
+    // The same refusals under a write policy: they are not about reading.
+    assert mongo_verdict(r#"{"frobnicate":"users"}"#, write_policy()) == unknown
+    assert mongo_verdict(r#"{"bulkWrite":1}"#, write_policy()) == unknown
+    assert mongo_verdict(r#"{"find":""}"#, readonly_policy()) == "query error: collection name must not be empty"
+    assert mongo_verdict(r#"{"find":"users","filter":[1]}"#, readonly_policy()) == "query error: 'filter' must be a JSON object"
+    assert mongo_verdict(r#"{"insertOne":"users","document":[1]}"#, write_policy()) == "query error: 'document' is required and must be a JSON object"
+    assert mongo_verdict(r#"{"updateMany":"users","filter":{}}"#, write_policy()) == "query error: 'update' is required and must be a JSON object"
+    assert mongo_verdict(r#"{"distinct":"users"}"#, readonly_policy()) == "query error: 'distinct' requires a non-empty 'field'"
+    assert mongo_verdict(r#"{"distinct":"users","field":" "}"#, readonly_policy()) == "query error: 'distinct' requires a non-empty 'field'"
+}
+
+test "parse_and_validate_mongo_command accepts the four reads under a readonly policy" {
+    let policy = readonly_policy()
+    let found = parse_and_validate_mongo_command(r#"{"find":" users ","filter":{"status":"active"},"sort":{"id":-1},"projection":{"name":1},"limit":10,"skip":5}"#, policy)?
+    assert MongoCommand.collection(found) == "users" && MongoCommand.is_readonly(found)
+    if found is .Find { filter, projection, sort, limit, skip, .. } {
+        assert policy_json_str(filter, "status") == "active" && policy_u64(limit) == 10 && policy_u64(skip) == 5
+        assert projection is .Some(.Object { .. }) && sort is .Some(.Object { .. })
+    } else {
+        assert false
+    }
+    // What is absent is empty or none; a number that is not whole and positive is none.
+    let bare = parse_and_validate_mongo_command(r#"{"find":"users","filter":null}"#, policy)?
+    if bare is .Find { filter, projection, sort, limit, skip, .. } {
+        assert filter.is_object() && filter.len() == 0
+        assert projection is .None && sort is .None && limit is .None && skip is .None
+    } else {
+        assert false
+    }
+    let odd = parse_and_validate_mongo_command(r#"{"find":"users","limit":-1,"skip":1.5}"#, policy)?
+    if odd is .Find { limit, skip, .. } {
+        assert limit is .None && skip is .None
+    } else {
+        assert false
+    }
+    let counted = parse_and_validate_mongo_command(r#"{"count":"users","filter":{"a":1}}"#, policy)?
+    assert MongoCommand.collection(counted) == "users" && MongoCommand.is_readonly(counted)
+    if counted is .Count { filter, .. } {
+        assert filter.get_view("a") is .Some(.Number { .. })
+    } else {
+        assert false
+    }
+    let distinct = parse_and_validate_mongo_command(r#"{"distinct":"users","field":" email ","filter":{}}"#, policy)?
+    if distinct is .Distinct { field, .. } {
+        assert field == "email" && MongoCommand.collection(distinct) == "users"
+    } else {
+        assert false
+    }
+    // A pipeline of reads, with the sub-pipelines the walk goes into.
+    let stages = r#"{"aggregate":"orders","pipeline":[{"$match":{"a":1}},{"$lookup":{"from":"users","localField":"u","foreignField":"_id","as":"u","pipeline":[{"$limit":1}]}},{"$unionWith":{"coll":"archive","pipeline":[]}},{"$graphLookup":{"from":"users","startWith":"$u","connectFromField":"_id","connectToField":"_id","as":"u"}},{"$facet":{"one":[{"$limit":1}],"two":[]}}]}"#
+    let aggregated = parse_and_validate_mongo_command(stages, policy)?
+    assert aggregated is .Aggregate { .. } && MongoCommand.is_readonly(aggregated)
+    if aggregated is .Aggregate { pipeline, .. } {
+        assert pipeline.len() == 5 && pipeline[0].is_object()
+    } else {
+        assert false
+    }
+    let no_pipeline = parse_and_validate_mongo_command(r#"{"aggregate":"orders"}"#, policy)?
+    if no_pipeline is .Aggregate { pipeline, .. } {
+        assert pipeline.is_empty()
+    } else {
+        assert false
+    }
+    assert MongoCommand.collection(no_pipeline) == "orders"
+}
+
+test "parse_and_validate_mongo_command refuses writes and JavaScript in readonly mode" {
+    let policy = readonly_policy()
+    // JavaScript, wherever it hides: a $where, a $function, an $accumulator.
+    assert mongo_verdict(r#"{"find":"users","filter":{"$where":"this.a > 1"}}"#, policy) == r#"operation blocked by readonly policy: MongoDB '$where' executes server-side JavaScript and is not permitted in readonly mode"#
+    assert mongo_verdict(r#"{"find":"users","filter":{"a":{"$function":{"body":"function(){return true}","args":[],"lang":"js"}}}}"#, policy) == r#"operation blocked by readonly policy: MongoDB '$function' executes server-side JavaScript and is not permitted in readonly mode"#
+    let accumulator = r#"{"aggregate":"orders","pipeline":[{"$group":{"_id":null,"r":{"$accumulator":{"init":"function(){return 0}","accumulate":"function(s,v){return s+v}","accumulateArgs":["$a"],"merge":"function(a,b){return a+b}","finalize":"function(s){return s}","lang":"js"}}}}]}"#
+    assert mongo_verdict(accumulator, policy) == r#"operation blocked by readonly policy: MongoDB '$accumulator' executes server-side JavaScript and is not permitted in readonly mode"#
+    // Inside a sub-pipeline too, and by its language switch alone.
+    let nested_js = r#"{"aggregate":"orders","pipeline":[{"$lookup":{"from":"users","pipeline":[{"$match":{"$where":"true"}}]}}]}"#
+    assert mongo_verdict(nested_js, policy).contains(r#"MongoDB '$where' executes server-side JavaScript"#)
+    assert mongo_verdict(r#"{"count":"users","filter":{"lang":"js"}}"#, policy) == "operation blocked by readonly policy: MongoDB JavaScript payloads (\"lang\": \"js\") are not permitted in readonly mode"
+    // A write command, and a stage that writes.
+    let write_refused = "operation blocked by readonly policy: MongoDB write operations are not permitted in readonly mode"
+    for write in [
+        r#"{"insertOne":"users","document":{"name":"alice"}}"#,
+        r#"{"updateOne":"users","filter":{"a":1},"update":{"$set":{"a":2}}}"#,
+        r#"{"updateMany":"users","filter":{"a":1},"update":{"$set":{"a":2}}}"#,
+        r#"{"deleteOne":"users","filter":{"a":1}}"#,
+        r#"{"deleteMany":"users","filter":{"a":1}}"#,
+    ] {
+        assert mongo_verdict(write, policy) == write_refused
+    }
+    assert mongo_verdict(r#"{"aggregate":"orders","pipeline":[{"$out":"archive"}]}"#, policy) == r#"operation blocked by readonly policy: aggregation stage '$out' writes data and is not permitted in readonly mode"#
+    assert mongo_verdict(r#"{"aggregate":"orders","pipeline":[{"$merge":{"into":"archive"}}]}"#, policy).contains("writes data and is not permitted in readonly mode")
+    // A stage that writes below the top is found as well.
+    let nested_write = r#"{"aggregate":"orders","pipeline":[{"$lookup":{"from":"users","pipeline":[{"$facet":{"a":[{"$merge":{"into":"archive"}}]}}]}}]}"#
+    assert mongo_verdict(nested_write, policy).contains("writes data and is not permitted in readonly mode")
+    // The same commands go through a write policy: everything above is a readonly rule.
+    let inserted = parse_and_validate_mongo_command(r#"{"insertOne":"users","document":{"name":"alice"}}"#, write_policy())?
+    assert inserted is .InsertOne { .. } && !MongoCommand.is_readonly(inserted) && MongoCommand.collection(inserted) == "users"
+    if inserted is .InsertOne { document, .. } {
+        assert policy_json_str(document, "name") == "alice"
+    } else {
+        assert false
+    }
+    for written in [
+        r#"{"updateOne":"users","filter":{"a":1},"update":{"$set":{"a":2}}}"#,
+        r#"{"updateMany":"users","filter":{"a":1},"update":{"$set":{"a":2}}}"#,
+        r#"{"deleteOne":"users","filter":{"a":1}}"#,
+        r#"{"deleteMany":"users","filter":{"a":1}}"#,
+    ] {
+        let command = parse_and_validate_mongo_command(written, write_policy())?
+        assert !MongoCommand.is_readonly(command) && MongoCommand.collection(command) == "users"
+    }
+    assert mongo_verdict(r#"{"find":"users","filter":{"$where":"this.a > 1"}}"#, write_policy()) == "accepted"
+    assert mongo_verdict(r#"{"aggregate":"orders","pipeline":[{"$out":"archive"}]}"#, write_policy()) == "accepted"
+}
+
+test "a tailable find is refused under every policy" {
+    for policy in [readonly_policy(), write_policy()] {
+        assert mongo_verdict(r#"{"find":"users","tailable":true}"#, policy) == "operation blocked by policy: find option 'tailable' is not supported: tailable cursors never terminate"
+        assert mongo_verdict(r#"{"find":"users","awaitData":true}"#, policy) == "operation blocked by policy: find option 'awaitData' is not supported: tailable cursors never terminate"
+        // Anything but an explicit false or a null turns the option on.
+        assert mongo_verdict(r#"{"find":"users","tailable":1}"#, policy).contains("tailable cursors never terminate")
+        assert mongo_verdict(r#"{"find":"users","awaitData":"yes"}"#, policy).contains("tailable cursors never terminate")
+        assert mongo_verdict(r#"{"find":"users","tailable":false,"awaitData":null}"#, policy) == "accepted"
+    }
+}
+
+test "ensure_pipeline_supported refuses a stage that targets another database under every policy" {
+    let elsewhere: Vec<str> = [
+        r#"{"$out":{"db":"other","coll":"archive"}}"#,
+        r#"{"$out":{"db":"other"}}"#,
+        r#"{"$merge":{"into":{"db":"other","coll":"archive"}}}"#,
+        r#"{"$merge":{"into":"archive","db":"other"}}"#,
+        r#"{"$lookup":{"from":{"db":"other","coll":"users"},"as":"u"}}"#,
+        r#"{"$lookup":{"from":"users","db":"other","as":"u"}}"#,
+        r#"{"$graphLookup":{"from":{"db":"other","coll":"users"},"startWith":"$u","connectFromField":"_id","connectToField":"_id","as":"u"}}"#,
+        r#"{"$graphLookup":{"from":"users","db":"other","as":"u"}}"#,
+        r#"{"$unionWith":{"coll":{"db":"other","coll":"archive"}}}"#,
+        r#"{"$unionWith":{"coll":"archive","db":"other"}}"#,
+        r#"{"$bulkWrite":{"db":"other"}}"#,
+        r#"{"$bulkWrite":{"ns":"other.orders"}}"#,
+        r#"{"$bulkWrite":{"nsInfo":[{"ns":"other.orders"}]}}"#,
+    ]
+    for policy in [readonly_policy(), write_policy()] {
+        for body in elsewhere {
+            let verdict = mongo_verdict(aggregate_with(body), policy)
+            assert verdict.starts_with(r#"operation blocked by policy: aggregation stage '$"#) && verdict.contains("may not target another database")
+        }
+    }
+    // The same rule on a pipeline handed to it directly, whichever policy it is shown.
+    let foreign = json_items(std.json.Value.parse(r#"[{"$lookup":{"from":{"db":"other","coll":"users"},"as":"u"}}]"#)?)
+    assert pipeline_verdict(foreign.clone(), write_policy()).contains("may not target another database")
+    assert pipeline_verdict(foreign.clone(), readonly_policy()).contains("may not target another database")
+    // A bare collection name, and a document without "db", stay in the connection's database.
+    let home: Vec<str> = [
+        r#"{"$out":"archive"}"#,
+        r#"{"$merge":{"into":"archive"}}"#,
+        r#"{"$merge":{"into":{"coll":"archive"}}}"#,
+        r#"{"$lookup":{"from":"users","pipeline":[]}}"#,
+        r#"{"$unionWith":{"coll":"archive","pipeline":[]}}"#,
+        r#"{"$unionWith":"archive"}"#,
+        r#"{"$graphLookup":{"from":"users","as":"u"}}"#,
+    ]
+    for body in home {
+        assert mongo_verdict(aggregate_with(body), write_policy()) == "accepted"
+    }
+    // Under a readonly policy the two that write are still refused, as writes.
+    assert mongo_verdict(aggregate_with(r#"{"$out":"archive"}"#), readonly_policy()).contains("writes data and is not permitted in readonly mode")
+    assert mongo_verdict(aggregate_with(r#"{"$merge":{"into":"archive"}}"#), readonly_policy()).contains("writes data and is not permitted in readonly mode")
+}
+
+test "a stage nested inside $facet, $lookup or $unionWith is judged under every policy" {
+    let nested: Vec<str> = [
+        r#"{"$facet":{"a":[{"$match":{"x":1}}],"b":[{"$out":{"db":"other","coll":"x"}}]}}"#,
+        r#"{"$facet":{"a":[{"$facet":{"b":[{"$unionWith":{"coll":{"db":"other","coll":"y"}}}]}}]}}"#,
+        r#"{"$lookup":{"from":"users","pipeline":[{"$merge":{"into":{"db":"other","coll":"z"}}}]}}"#,
+        r#"{"$unionWith":{"coll":"archive","pipeline":[{"$graphLookup":{"from":{"db":"other","coll":"users"},"as":"u"}}]}}"#,
+        r#"{"$unionWith":{"pipeline":[{"$facet":{"a":[{"$lookup":{"from":"users","pipeline":[{"$bulkWrite":{"nsInfo":[{"ns":"other.orders"}]}}]}}]}}]}}"#,
+        r#"{"$facet":{"a":[{"$changeStream":{}}]}}"#,
+        r#"{"$lookup":{"from":"users","pipeline":[{"$listLocalSessions":{}}]}}"#,
+        r#"{"$unionWith":{"pipeline":[{"$unionWith":{"pipeline":[{"$currentOp":{}}]}}]}}"#,
+        r#"{"$facet":{"a":[{"$facet":{"b":[{"$unionWith":{"pipeline":[{"$out":{"db":"other","coll":"deep"}}]}}]}}]}}"#,
+    ]
+    for policy in [readonly_policy(), write_policy()] {
+        for body in nested {
+            let verdict = mongo_verdict(aggregate_with(body), policy)
+            assert verdict.starts_with(r#"operation blocked by policy: aggregation stage '$"#)
+        }
+    }
+    // Nesting is bounded twice. Text meets the JSON parser first, which reads at most 128
+    // levels and needs three per nested pipeline: a document this deep is refused before any
+    // walk, as invalid JSON, under either policy.
+    let open = r#"{"$lookup":{"from":"x","pipeline":["#
+    let close = "]}}"
+    let shallow = "${policy_times(open, 20)}${policy_times(close, 20)}"
+    assert mongo_verdict("{\"aggregate\":\"orders\",\"pipeline\":[$shallow]}", write_policy()) == "accepted"
+    assert mongo_verdict("{\"aggregate\":\"orders\",\"pipeline\":[$shallow]}", readonly_policy()) == "accepted"
+    let deeper = "${policy_times(open, MAX_MONGO_WALK_DEPTH + 1)}${policy_times(close, MAX_MONGO_WALK_DEPTH + 1)}"
+    let unreadable = mongo_verdict("{\"aggregate\":\"orders\",\"pipeline\":[$deeper]}", write_policy())
+    assert unreadable.starts_with("query error: invalid MongoDB JSON command: ") || unreadable.contains("nesting exceeds the limit of 64 levels")
+    // The walk itself is bounded the same way, whichever way a pipeline reaches it: one built
+    // without the JSON parser is walked to the limit and refused one level beyond it.
+    assert pipeline_verdict(nested_pipeline(MAX_MONGO_WALK_DEPTH), write_policy()) == "accepted"
+    assert pipeline_verdict(nested_pipeline(MAX_MONGO_WALK_DEPTH + 1), write_policy()) == "operation blocked by policy: aggregation pipeline nesting exceeds the limit of 64 levels"
+    // In readonly mode the JavaScript walk counts three levels per nested pipeline, so
+    // twenty-one are walked and twenty-two are too deep.
+    assert pipeline_verdict(nested_pipeline(21), readonly_policy()) == "accepted"
+    assert pipeline_verdict(nested_pipeline(22), readonly_policy()) == "operation blocked by readonly policy: MongoDB document nesting exceeds the readonly validation depth limit"
+}
+
+test "$bulkWrite is refused in readonly mode, and naming a namespace under every policy" {
+    let same = r#"{"aggregate":"orders","pipeline":[{"$bulkWrite":[{"insert":0,"document":{"a":1}}]}]}"#
+    assert mongo_verdict(same, readonly_policy()) == r#"operation blocked by readonly policy: aggregation stage '$bulkWrite' writes data and is not permitted in readonly mode"#
+    // Under a write policy it is a write like any other, as long as it names no other database.
+    assert mongo_verdict(same, write_policy()) == "accepted"
+    for named in [r#"{"$bulkWrite":{"ns":"other.orders"}}"#, r#"{"$bulkWrite":{"nsInfo":[{"ns":"orders"}]}}"#, r#"{"$bulkWrite":{"db":"orders"}}"#] {
+        for policy in [readonly_policy(), write_policy()] {
+            assert mongo_verdict(aggregate_with(named), policy).contains("may not target another database")
+        }
+    }
+}
+
+test "a stage that never ends, exposes server state or cannot be walked is refused under every policy" {
+    for policy in [readonly_policy(), write_policy()] {
+        assert mongo_verdict(r#"{"aggregate":"orders","pipeline":[{"$changeStream":{}}]}"#, policy) == r#"operation blocked by policy: aggregation stage '$changeStream' is not supported: it never terminates or exposes server-wide state"#
+        assert mongo_verdict(r#"{"aggregate":"orders","pipeline":[{"$currentOp":{}}]}"#, policy).contains(r#"'$currentOp' is not supported"#)
+        assert mongo_verdict(r#"{"aggregate":"orders","pipeline":[{"$listLocalSessions":{}}]}"#, policy).contains(r#"'$listLocalSessions' is not supported"#)
+        // A pipeline that is not an array, and a stage that is not an object.
+        assert mongo_verdict(r#"{"aggregate":"orders","pipeline":{}}"#, policy) == "query error: 'pipeline' must be an array of stages"
+        assert mongo_verdict(r#"{"aggregate":"orders","pipeline":"$match"}"#, policy) == "query error: 'pipeline' must be an array of stages"
+        assert mongo_verdict(r#"{"aggregate":"orders","pipeline":["$match"]}"#, policy) == "query error: each aggregation pipeline stage must be a JSON object"
+        assert mongo_verdict(r#"{"aggregate":"orders","pipeline":[{"$match":{"a":1}},"$out"]}"#, policy) == "query error: each aggregation pipeline stage must be a JSON object"
+        // A sub-pipeline that is not an array is refused, not skipped: a stage could hide in it.
+        assert mongo_verdict(r#"{"aggregate":"orders","pipeline":[{"$lookup":{"from":"users","pipeline":"$$stages"}}]}"#, policy) == r#"query error: aggregation stage '$lookup' names a 'pipeline' that is not an array of stages"#
+        assert mongo_verdict(r#"{"aggregate":"orders","pipeline":[{"$unionWith":{"coll":"a","pipeline":{"$out":"x"}}}]}"#, policy) == r#"query error: aggregation stage '$unionWith' names a 'pipeline' that is not an array of stages"#
+        assert mongo_verdict(r#"{"aggregate":"orders","pipeline":[{"$facet":"x"}]}"#, policy) == r#"query error: aggregation stage '$facet' must be an object of pipelines"#
+        assert mongo_verdict(r#"{"aggregate":"orders","pipeline":[{"$facet":{"a":"$out"}}]}"#, policy) == r#"query error: each pipeline of a '$facet' stage must be an array of stages"#
+        assert mongo_verdict(r#"{"aggregate":"orders","pipeline":[{"$facet":{"a":[{"$out":{"db":"other","coll":"x"}}]}}]}"#, policy).starts_with("operation blocked by policy: ")
+    }
+}
+
+test "parse_mongo_browse_filter reads strict and relaxed filters and refuses JavaScript in readonly mode" {
+    for raw in [
+        r#"{"status":"active"}"#,
+        "{ status: 'active' }",
+        "status: 'active'",
+        "status = 'active'",
+        "status='active'",
+        " { \"status\": \"active\", } ",
+    ] {
+        let filter = parse_mongo_browse_filter(raw, true)?
+        assert filter.is_object() && filter.len() == 1 && policy_json_str(filter, "status") == "active"
+    }
+    // Operators and dotted keys are quoted, a trailing comma in an array is dropped, and a
+    // number stays a number.
+    let either = parse_mongo_browse_filter(r#"{ $or: [ { a: 1 }, { b: 2 }, ] }"#, true)?
+    assert either.len() == 1
+    if either.get_view(r#"$or"#) is .Some(branches) {
+        assert branches.is_array() && branches.len() == 2
+    } else {
+        assert false
+    }
+    let dotted = parse_mongo_browse_filter("{ user.name: 'alice' }", true)?
+    assert policy_json_str(dotted, "user.name") == "alice"
+    let age = parse_mongo_browse_filter("age = 42", true)?
+    assert age.get_view("age") is .Some(.Number { .. })
+    // An empty text is an empty filter; nothing else is read into one.
+    let empty = parse_mongo_browse_filter("   ", true)?
+    assert empty.is_object() && empty.len() == 0
+    // Not a filter at all.
+    assert filter_verdict("[1]", true) == "query error: MongoDB filter must be a JSON object (e.g. { \"status\": \"active\" })"
+    assert filter_verdict("42", true) == "query error: MongoDB filter must be a JSON object (e.g. { \"status\": \"active\" })"
+    assert filter_verdict("{ status: active }", true).starts_with("query error: invalid MongoDB filter JSON: ")
+    assert filter_verdict("{ status: 'active'", true).starts_with("query error: invalid MongoDB filter JSON: ")
+    assert filter_verdict("status = 'a' OR 1=1", true).starts_with("query error: invalid MongoDB filter JSON: ")
+    // JavaScript is refused for a readonly policy, and read as any other filter otherwise.
+    let where_filter = r#"{ $where: 'this.a > 1' }"#
+    assert filter_verdict(where_filter, true) == r#"operation blocked by readonly policy: MongoDB '$where' executes server-side JavaScript and is not permitted in readonly mode"#
+    assert filter_verdict(where_filter, false) == "accepted"
+    // The cap runs before anything reads the text.
+    let oversized = policy_times("x", MAX_MONGO_INPUT_BYTES + 1)
+    assert filter_verdict(oversized, false) == "query error: MongoDB filter exceeds the input limit of 131072 bytes (found 131073)"
+    // The same rule for a filter that is already parsed.
+    let parsed = std.json.Value.parse(r#"{"$where":"this.a > 1"}"#)?
+    let refused = try validate_mongo_filter_readonly(parsed.clone(), readonly_policy())
+    let shown = match move refused {
+        .Err(e) => QdxError.display(e),
+        .Ok(_) => "accepted",
+    }
+    assert shown == r#"operation blocked by readonly policy: MongoDB '$where' executes server-side JavaScript and is not permitted in readonly mode"#
+    let _ = try validate_mongo_filter_readonly(parsed, write_policy())
+    let not_object = try validate_mongo_filter_readonly(std.json.Value.parse("[1]")?, write_policy())
+    let shown = match move not_object {
+        .Err(e) => QdxError.display(e),
+        .Ok(_) => "accepted",
+    }
+    assert shown == "query error: MongoDB filter must be a JSON object (e.g. { \"status\": \"active\" })"
+}
+
+test "classify_query fails closed for SQL it cannot verify as a read" {
+    let safe = classify_query(.Postgres, "SELECT * FROM t WHERE a = 1 LIMIT 10", .Local)
+    assert safe == QueryClassification { risk: .SafeRead, verb: "SELECT", hazards: [], requires_typed_confirmation: false }
+    assert classify_query(.Postgres, "   ", .Local).risk == .SafeRead
+    // A function outside the allow-list, or through another schema: never a safe read.
+    let unverified = classify_query(.Postgres, "SELECT pg_sleep(1)", .Local)
+    assert unverified.risk == .Mutating && unverified.verb == "SELECT (UNVERIFIED)" && policy_hazard_text(unverified.hazards) == "unverified_read"
+    let qualified = classify_query(.Postgres, "SELECT public.lower('A')", .Local)
+    assert qualified.risk == .Mutating && policy_hazard_text(qualified.hazards) == "unverified_read"
+    let into = classify_query(.Postgres, "SELECT * INTO t2 FROM t", .Local)
+    assert into.risk == .Mutating && into.verb == "QUERY (WRITE)" && policy_hazard_text(into.hazards) == "mutating_query_clause"
+    let locked = classify_query(.Postgres, "SELECT 1 FOR UPDATE", .Local)
+    assert locked.risk == .Mutating && locked.verb == "QUERY (WRITE)"
+    // Text that does not scan has no keyword evidence of a write: Mutating and no more.
+    for bad in ["foo bar", "SELECT 'unterminated", "SELECT (1"] {
+        let c = classify_query(.Postgres, bad, .Local)
+        assert c.risk == .Mutating && c.verb == "SQL" && policy_hazard_text(c.hazards) == "unparsable_sql"
+    }
+    // Too large to read, and a literal two lexers read differently: never a safe read.
+    let huge = policy_times("x", MAX_SQL_INPUT_BYTES)
+    assert classify_query(.Postgres, "SELECT '$huge'", .Local).risk == .Mutating
+    let hidden = classify_query(.Postgres, r"SELECT 'a\' ; DROP TABLE users; --'", .Local)
+    assert hidden.risk == .Destructive && hidden.verb == "DROP"
+    // A driver without rules is never a safe read, whatever the text says.
+    let sqlite = classify_query(.Sqlite, "SELECT 1", .Local)
+    assert sqlite.risk == .Mutating && sqlite.verb == "sqlite" && policy_hazard_text(sqlite.hazards) == "unverified_driver"
+    let redis = classify_query(.Redis, "GET key", .Local)
+    assert redis.risk == .Mutating && redis.verb == "redis" && policy_hazard_text(redis.hazards) == "unverified_driver"
+}
+
+test "classify_query reports the risk of a statement, takes the highest over a batch and adds the hazard of production" {
+    let drop = classify_query(.Postgres, "DROP TABLE t", .Local)
+    assert drop.risk == .Destructive && drop.verb == "DROP" && drop.requires_typed_confirmation
+    assert policy_hazard_text(drop.hazards) == "drop"
+    let delete = classify_query(.Postgres, "DELETE FROM t WHERE id = 1", .Local)
+    assert delete.risk == .Mutating && delete.verb == "DELETE" && !delete.requires_typed_confirmation
+    assert policy_hazard_text(delete.hazards) == "delete"
+    let delete_all = classify_query(.Postgres, "DELETE FROM t", .Local)
+    assert delete_all.risk == .Destructive && delete_all.requires_typed_confirmation && policy_hazard_text(delete_all.hazards) == "delete_without_where"
+    let mixed = classify_query(.Postgres, "SELECT 1; DROP TABLE t", .Local)
+    assert mixed.risk == .Destructive && mixed.verb == "DROP"
+    let beside = classify_query(.Postgres, "SELECT pg_sleep(1); SELECT 1", .Local)
+    assert beside.risk == .Mutating && beside.verb == "SELECT (UNVERIFIED)"
+    // A production environment adds its hazard to everything that is not a safe read, and
+    // asks for the typed confirmation of a mutation.
+    let prod_delete = classify_query(.Postgres, "DELETE FROM t WHERE id = 1", .Prod)
+    assert prod_delete.risk == .Mutating && prod_delete.requires_typed_confirmation
+    assert policy_hazard_text(prod_delete.hazards) == "delete|prod_mutation"
+    let prod_drop = classify_query(.Postgres, "DELETE FROM t", .Prod)
+    assert prod_drop.risk == .Destructive && prod_drop.requires_typed_confirmation
+    assert policy_hazard_text(prod_drop.hazards) == "delete_without_where|prod_mutation"
+    assert policy_hazard_text(classify_query(.Postgres, "DROP TABLE t", .Staging).hazards) == "drop"
+    assert policy_hazard_text(classify_query(.Postgres, "SELECT 1", .Prod).hazards) == ""
+}
+
+test "classify_query fails closed for a MongoDB command that is not a recognised read" {
+    let empty = classify_query(.Mongo, "   ", .Local)
+    assert empty == QueryClassification { risk: .SafeRead, verb: "find", hazards: [], requires_typed_confirmation: false }
+    let read = classify_query(.Mongo, r#"{"find":"orders","filter":{"a":1},"limit":5}"#, .Local)
+    assert read.risk == .SafeRead && read.verb == "find" && read.hazards.is_empty() && !read.requires_typed_confirmation
+    assert classify_query(.Mongo, r#"{"aggregate":"orders","pipeline":[{"$match":{"a":1}}]}"#, .Local).verb == "aggregate"
+    assert classify_query(.Mongo, r#"{"count":"orders"}"#, .Local).verb == "count"
+    assert classify_query(.Mongo, r#"{"distinct":"orders","field":"a"}"#, .Local).verb == "distinct"
+    // Not JSON: shell syntax, truncated input, stray text.
+    for bad in ["db.orders.find()", "not json", r#"{"find":"#, "{"] {
+        let c = classify_query(.Mongo, bad, .Local)
+        assert c.risk == .Mutating && c.verb == "mongo" && policy_hazard_text(c.hazards) == "unparsable_mongo"
+    }
+    // Valid JSON that is not a command object.
+    for not_object in [r#"[{"find":"orders"}]"#, "null", "42", r#""text""#] {
+        let c = classify_query(.Mongo, not_object, .Local)
+        assert c.risk == .Mutating && c.verb == "mongo" && policy_hazard_text(c.hazards) == "unparsable_mongo"
+    }
+    // An unknown command, a read that names no collection, a pipeline that is no pipeline.
+    for bad in [r#"{"frobnicate":"orders"}"#, r#"{"find":""}"#, r#"{"find":5}"#, r#"{"aggregate":"orders","pipeline":"x"}"#] {
+        let c = classify_query(.Mongo, bad, .Local)
+        assert c.risk == .Mutating && c.verb == "mongo" && policy_hazard_text(c.hazards) == "mongo_unknown_command"
+    }
+    // Too large to read.
+    assert classify_query(.Mongo, policy_times("x", MAX_MONGO_INPUT_BYTES + 1), .Local).risk == .Mutating
+}
+
+test "classify_query reports the risk of a MongoDB command that drops, writes or runs JavaScript" {
+    let drop = classify_query(.Mongo, r#"{"dropDatabase":1}"#, .Local)
+    assert drop.risk == .Destructive && drop.verb == "dropDatabase" && drop.requires_typed_confirmation
+    assert policy_hazard_text(drop.hazards) == "mongo_drop_or_admin"
+    for key in ["drop", "dropCollection", "dropIndex", "dropIndexes", "renameCollection", "runCommand"] {
+        let c = classify_query(.Mongo, "{\"$key\":1}", .Local)
+        assert c.risk == .Destructive && c.verb == key && policy_hazard_text(c.hazards) == "mongo_drop_or_admin"
+    }
+    // Shell syntax that is not JSON still shows what it would do.
+    let shell = classify_query(.Mongo, "db.orders.drop()", .Local)
+    assert shell.risk == .Destructive && shell.verb == "mongo" && policy_hazard_text(shell.hazards) == "mongo_destructive"
+    let js = classify_query(.Mongo, r#"{"find":"users","filter":{"$where":"this.a > 1"}}"#, .Local)
+    assert js.risk == .Destructive && js.verb == r#"JS/$where"# && js.requires_typed_confirmation
+    assert policy_hazard_text(js.hazards) == "mongo_js_execution"
+    let out = classify_query(.Mongo, r#"{"aggregate":"orders","pipeline":[{"$out":"archive"}]}"#, .Local)
+    assert out.risk == .Destructive && out.verb == "aggregate" && policy_hazard_text(out.hazards) == "mongo_pipeline_write"
+    let hidden = classify_query(.Mongo, r#"{"aggregate":"orders","pipeline":[{"$lookup":{"from":"users","pipeline":[{"$merge":{"into":"archive"}}]}}]}"#, .Local)
+    assert hidden.risk == .Destructive && policy_hazard_text(hidden.hazards) == "mongo_pipeline_write"
+    // A write is a mutation; one that touches every document is destructive.
+    let insert = classify_query(.Mongo, r#"{"insertOne":"users","document":{"name":"alice"}}"#, .Local)
+    assert insert.risk == .Mutating && insert.verb == "insertOne" && !insert.requires_typed_confirmation
+    assert policy_hazard_text(insert.hazards) == "mongo_write"
+    let update = classify_query(.Mongo, r#"{"updateMany":"users","filter":{"a":1},"update":{"$set":{"b":2}}}"#, .Local)
+    assert update.risk == .Mutating && policy_hazard_text(update.hazards) == "mongo_update"
+    let update_all = classify_query(.Mongo, r#"{"updateMany":"users","update":{"$set":{"b":2}}}"#, .Local)
+    assert update_all.risk == .Destructive && update_all.verb == "updateMany" && policy_hazard_text(update_all.hazards) == "mongo_update_all"
+    let delete_all = classify_query(.Mongo, r#"{"deleteMany":"users","filter":{}}"#, .Local)
+    assert delete_all.risk == .Destructive && delete_all.verb == "deleteMany" && policy_hazard_text(delete_all.hazards) == "mongo_delete_all"
+    // Production adds its hazard here too.
+    let prod = classify_query(.Mongo, r#"{"insertOne":"users","document":{}}"#, .Prod)
+    assert prod.risk == .Mutating && prod.requires_typed_confirmation && policy_hazard_text(prod.hazards) == "mongo_write|prod_mutation"
+}
+
+test "QueryClassifier.Policy files drafts and history by the policy itself" {
+    provide { std.sys.Host, QueryClassifier.Policy } {
+        let dir = policy_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let store = DraftStore.with_dir(root)
+        let prod_pg = policy_profile(.Postgres, .Prod)
+        // A destructive draft on production: both hazards, and the typed confirmation.
+        let purge = store.create(prod_pg.clone(), CreateDraftRequest { title: "Purge old logs", query: "DELETE FROM logs" })?
+        assert purge.risk == .Destructive && purge.requires_typed_confirmation && purge.status == .Pending
+        assert policy_hazard_text(purge.hazards) == "delete_without_where|prod_mutation"
+        // A mutation on production asks for the typed confirmation the policy adds.
+        let cleanup = store.create(prod_pg.clone(), CreateDraftRequest { title: "Purge old logs", query: "DELETE FROM logs WHERE created_at < now() - interval '30 days'" })?
+        assert cleanup.risk == .Mutating && cleanup.requires_typed_confirmation
+        assert policy_hazard_text(cleanup.hazards) == "delete|prod_mutation"
+        // A MongoDB write and an unverified read are never safe reads.
+        let prod_mongo = policy_profile(.Mongo, .Prod)
+        let insert = store.create(prod_mongo.clone(), CreateDraftRequest { title: "Add user", query: r#"{"insertOne":"users","document":{"name":"alice"}}"# })?
+        assert insert.risk == .Mutating && policy_hazard_text(insert.hazards) == "mongo_write|prod_mutation"
+        let local_pg = policy_profile(.Postgres, .Local)
+        let unverified = store.create(local_pg.clone(), CreateDraftRequest { title: "Wait", query: "SELECT pg_sleep(1)" })?
+        assert unverified.risk == .Mutating && policy_hazard_text(unverified.hazards) == "unverified_read"
+        // A plain read, for either driver, is a safe read.
+        let safe = store.create(local_pg.clone(), CreateDraftRequest { title: "Look up orders", query: "SELECT * FROM orders WHERE id = 7" })?
+        assert safe.risk == .SafeRead && safe.hazards.is_empty() && !safe.requires_typed_confirmation
+        let mongo_read = store.create(policy_profile(.Mongo, .Local), CreateDraftRequest { title: "Orders", query: r#"{"find":"orders","filter":{"a":1}}"# })?
+        assert mongo_read.risk == .SafeRead && mongo_read.hazards.is_empty()
+        assert store.list(false)?.len() == 6 && store.list(true)?.len() == 6
+        // The history keeps a statement as written only for a safe read that names no secret.
+        let history = HistoryStore.with_dir(root)
+        history.record("local-pg", .Postgres, "SELECT * FROM users WHERE status = 'active'", 2, 3)?
+        history.record("local-pg", .Postgres, "SELECT pg_sleep(1)", 0, 1)?
+        history.record("local-pg", .Postgres, "CREATE ROLE app WITH LOGIN PASSWORD 's3cret'", 0, 5)?
+        history.record("local-mongo", .Mongo, r#"{"find":"orders"}"#, 3, 7)?
+        history.record("local-mongo", .Mongo, r#"{"insertOne":"users","document":{"name":"alice","password":"pw"}}"#, 1, 4)?
+        history.record("local-mongo", .Mongo, "db.orders.drop()", 0, 1)?
+        history.record("local-redis", .Redis, "GET theme", 1, 1)?
+        let all = history.list(.None, 10)?
+        assert all.len() == 7
+        // Newest first.
+        assert all[0].driver == .Redis && all[0].is_safe_read == .Some(false)
+        assert all[1].driver == .Mongo && all[1].query == "db.orders.drop()" && all[1].is_safe_read == .Some(false)
+        assert all[2].is_safe_read == .Some(false) && all[2].query.contains("\"name\":\"alice\"") && all[2].query.contains("\"password\":\"<redacted>\"")
+        assert all[3].query == r#"{"find":"orders"}"# && all[3].is_safe_read == .Some(true) && all[3].row_count == 3
+        assert all[4].is_safe_read == .Some(false) && !all[4].query.contains("s3cret")
+        assert all[5].query == "SELECT pg_sleep(1)" && all[5].is_safe_read == .Some(false)
+        assert all[6].query == "SELECT * FROM users WHERE status = 'active'" && all[6].is_safe_read == .Some(true)
+        assert history.search(.Some("local-mongo"), "find", 10)?.len() == 1
+    }
+}

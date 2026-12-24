@@ -1,0 +1,1459 @@
+/// The policy that guards every statement before anything runs: the bounds of a query, the SQL
+/// rules a driver enforces through `qdx.sql_parser`, the MongoDB command and pipeline
+/// validator, the browse query builder, and the classifier that files a query as a safe read,
+/// a mutation or a destructive statement.
+///
+/// Everything here fails closed. SQL is judged by `qdx.sql_parser`, which refuses a construct
+/// it does not recognise as a plain read, so text that does not scan, a call outside the
+/// allow-list and a statement that writes are all refused. A MongoDB command is refused unless
+/// it is one the validator knows, and its pipeline is walked under every policy, so no stage
+/// reaches the server that never ends, exposes server-wide state, or leaves the database the
+/// connection is bound to. Only PostgreSQL and MongoDB have rules: text meant for any other
+/// driver is never a safe read.
+namespace qdx.core
+
+/// Default row cap for MCP `run_query`.
+pub const MCP_DEFAULT_MAX_ROWS: u64 = 100
+
+/// Hard ceiling on row count for MCP `run_query`.
+pub const MCP_HARD_MAX_ROWS: u64 = 1000
+
+/// Hard ceiling on row count for MCP `sample_rows`.
+pub const MCP_SAMPLE_HARD_MAX_ROWS: u64 = 50
+
+/// Default query timeout in milliseconds (10 seconds).
+pub const DEFAULT_TIMEOUT_MS: u64 = 10_000
+
+/// Default row cap for interactive CLI / GUI queries.
+pub const DEFAULT_MAX_ROWS: u64 = 1000
+
+/// Hard ceiling on statements per query under a readonly policy. `timeout_ms` bounds each
+/// statement individually, so an unbounded batch would outlive the policy timeout.
+pub const MAX_READONLY_STATEMENTS: u64 = 10
+
+/// Hard ceiling on the size of SQL text handed to the lexer, in bytes. It bounds the scan
+/// before any rule runs, and it is the bound `qdx.sql_parser` checks.
+pub const MAX_SQL_INPUT_BYTES: u64 = 131072
+
+/// Hard ceiling on the size of a MongoDB command handed to the JSON parser, in bytes: the
+/// parse, the policy walk and the pipeline all scale with the document.
+pub const MAX_MONGO_INPUT_BYTES: u64 = 131072
+
+/// Hard ceiling on the nesting accepted while walking a MongoDB document or pipeline, so a
+/// document nested deeper is refused rather than walked.
+///
+/// Text is bounded once more before that by the JSON parser, which reads at most 128 levels of
+/// nesting; a pipeline nested through `$lookup`, `$unionWith` or `$facet` costs three per level.
+pub const MAX_MONGO_WALK_DEPTH: u64 = 64
+
+/// The most a refusal repeats of a name taken from untrusted text.
+priv const MAX_ECHOED_NAME_BYTES: u64 = 64
+
+/// The policy for CLI and desktop workbench executions of `profile`: readonly whenever the
+/// profile may only read or writes are not allowed. A row cap of at least one row and a
+/// timeout of at least 100 ms, each defaulted when not given.
+pub fn ExecutionPolicy.for_profile(profile: ConnectionProfile, allow_write: bool, max_rows: Option<u64>, timeout_ms: Option<u64>) -> ExecutionPolicy {
+    ExecutionPolicy {
+        readonly: profile.readonly || !allow_write,
+        max_rows: std.num.max(max_rows ?? DEFAULT_MAX_ROWS, 1),
+        timeout_ms: std.num.max(timeout_ms ?? DEFAULT_TIMEOUT_MS, 100),
+    }
+}
+
+/// The strict policy for an MCP tool invocation: always readonly, since MCP structurally
+/// excludes mutating and destructive operations. A requested row count is clamped to
+/// `1..=MCP_HARD_MAX_ROWS` (default `MCP_DEFAULT_MAX_ROWS`) and a requested timeout to
+/// `100..=60_000` ms (default `DEFAULT_TIMEOUT_MS`).
+pub fn ExecutionPolicy.for_mcp(_profile: ConnectionProfile, requested_rows: Option<u64>, requested_timeout_ms: Option<u64>) -> ExecutionPolicy {
+    ExecutionPolicy {
+        readonly: true,
+        max_rows: std.num.clamp(requested_rows ?? MCP_DEFAULT_MAX_ROWS, 1, MCP_HARD_MAX_ROWS),
+        timeout_ms: std.num.clamp(requested_timeout_ms ?? DEFAULT_TIMEOUT_MS, 100, 60_000),
+    }
+}
+
+/// A name from untrusted text as a refusal may repeat it: at most `MAX_ECHOED_NAME_BYTES`
+/// bytes of printable ASCII, and `<name>` for anything else. A longer name, or one holding a
+/// control character or a byte outside ASCII, could carry terminal control sequences.
+priv fn echoed(name: str) -> str {
+    if name.is_empty() || name.len() > MAX_ECHOED_NAME_BYTES {
+        return "<name>"
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 0x20 || b > 0x7e {
+            return "<name>"
+        }
+    }
+    name.clone()
+}
+
+/// `e`, the refusal of the SQL validator, in the one error type of `qdx`: malformed text and
+/// a text over its bounds are a query error, a readonly rule a readonly violation, and a
+/// construct refused under every policy a policy block.
+priv fn sql_refusal(e: qdx.sql_parser.Error) -> QdxError {
+    match e {
+        .TooLarge { len } => .Query("SQL query exceeds the input limit of $MAX_SQL_INPUT_BYTES bytes (found $len)")
+        .TooDeep { depth } => .Query("SQL query nesting exceeds the limit of ${qdx.sql_parser.MAX_SQL_NESTING_DEPTH} levels (found $depth)")
+        .TooManyOperators { count } => .Query("SQL query exceeds the operator limit of ${qdx.sql_parser.MAX_SQL_OPERATORS} tokens (found $count)")
+        .TooManyStatements { count } => .ReadOnlyViolation("readonly mode permits at most $MAX_READONLY_STATEMENTS statements per query (found $count)")
+        .WalkTooDeep => .ReadOnlyViolation("query nesting exceeds the readonly limit of ${qdx.sql_parser.MAX_READONLY_WALK_DEPTH} levels")
+        .NulByte => .Query("SQL query contains a NUL byte, which PostgreSQL cannot parse")
+        .UnclosedQuote => .Query("SQL query contains a string literal or a quoted name that never ends")
+        .UnclosedDollarQuote => .Query("SQL query contains a dollar-quoted string that never ends")
+        .UnclosedBlockComment => .Query("SQL query contains a block comment that never ends")
+        .UnexpectedCommentEnd => .Query("SQL query contains */ that closes no comment")
+        .InvalidDollarTag { tag } => .Query("SQL query contains a dollar-quoted string whose tag PostgreSQL could lex differently ('${echoed(tag)}'): the tag must be empty or contain only letters, digits, and underscores, with no `$$` in it")
+        .BackslashQuoteDifferential => .PolicyBlocked("SQL contains a backslash-quote sequence (\\') inside a quoted literal that the SQL parser and PostgreSQL (standard_conforming_strings = on) could lex differently; escape the quote by doubling it ('') instead")
+        .UnbalancedParen => .Query("SQL query contains ) that closes nothing")
+        .UnclosedParen => .Query("SQL query contains ( that is never closed")
+        .Empty => .Query("SQL query must not be empty")
+        .NoStatements => .Query("SQL query contains no statements")
+        .SemicolonNotAllowed => .Query("filter expression must contain a single SQL predicate: a ; stacks a statement")
+        .CommentsNotAllowed { token } => .PolicyBlocked("SQL comments are not permitted in the filter clause (found '$token')")
+        .StatementInPredicate { keyword } => .Query("filter expression must be a predicate, not a statement: '${echoed(keyword)}' heads a statement or a query")
+        .Invalid { message } => .Query("invalid SQL: $message")
+        .NotPermitted { verb } => .ReadOnlyViolation("statement '${echoed(verb)}' is not permitted in readonly mode")
+        .SelectInto => .ReadOnlyViolation("SELECT ... INTO creates a table and is not permitted in readonly mode")
+        .DataModifyingCte { verb } => .ReadOnlyViolation("data-modifying CTEs (INSERT/UPDATE/DELETE/MERGE) are not permitted in readonly mode: found ${echoed(verb)}")
+        .RowLocking => .ReadOnlyViolation("row-locking clauses (FOR UPDATE / FOR SHARE / FOR NO KEY UPDATE / FOR KEY SHARE) are not permitted in readonly mode")
+        .NestedStatement { verb } => .ReadOnlyViolation("statement '${echoed(verb)}' is not permitted in readonly mode: it is nested where only a query may appear")
+        .FunctionDenied { name } => .ReadOnlyViolation("function '${echoed(name)}' is not on the readonly allow-list and is not permitted in readonly mode")
+        .FunctionSchemaQualified { name } => .ReadOnlyViolation("function '${echoed(name)}' is schema-qualified; readonly mode permits only unqualified calls or calls qualified through pg_catalog")
+        .RenderMismatch => .PolicyBlocked("rendered SQL cannot be re-verified as the validated statement")
+    }
+}
+
+/// True when `sql` holds only the whitespace PostgreSQL skips.
+priv fn sql_is_blank(sql: str) -> bool {
+    for i in 0..sql.len() {
+        if !is_ascii_whitespace(sql.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// The statements of `sql` under a write policy: the bounds, the backslash-quote check, the
+/// lexer and the split on `;`, and nothing else.
+priv fn split_sql(sql: str) -> Vec<str> fails { qdx.sql_parser.Error } {
+    let statements = qdx.sql_parser.split_statements(sql)?
+    if statements.is_empty() {
+        if sql_is_blank(sql) {
+            fail .Empty
+        }
+        fail .NoStatements
+    }
+    statements
+}
+
+/// Parses `sql` into statements and enforces `policy.readonly`, handing back the statement
+/// texts ready to be run.
+///
+/// Each text is a slice of the very input (from its first token to its last, so without the
+/// `;`, the whitespace around it and the comments before and after it) that was checked, and
+/// under a readonly policy it is lexed once more to prove it is still that statement. The
+/// bounds run first on the raw input, so padding cannot keep an oversized query under the byte
+/// cap, and a literal the two backslash readings lex differently is refused under every
+/// policy.
+///
+/// Readonly, only a query, `SHOW` or `EXPLAIN` of one is a statement, at most
+/// `MAX_READONLY_STATEMENTS` of them, and nothing in them may write, take a row lock or call a
+/// function outside the allow-list, at any depth. A write policy applies no rule but the
+/// bounds: whatever scans is handed back, for a caller that has confirmed the risk with
+/// `classify_query`.
+pub fn validate_sql_statements(sql: str, policy: ExecutionPolicy) -> Vec<str> fails { QdxError } {
+    if policy.readonly {
+        try { qdx.sql_parser.validate_sql_readonly(sql)? } catch { e => fail sql_refusal(e) }
+    } else {
+        try { split_sql(sql)? } catch { e => fail sql_refusal(e) }
+    }
+}
+
+/// Validates a `WHERE` predicate for the browse and count filters, with or without a leading
+/// `WHERE`, `AND` or `OR`, and returns the predicate without them; empty when there is none.
+///
+/// The predicate is only ever vetted as a fragment, on the exact text that is returned: a `;`
+/// stacks a statement, a comment would swallow the `LIMIT` appended after it, a backslash
+/// before a quote hides code from one reading, and a statement keyword at the top turns the
+/// clause into something else. Inside, it meets the readonly rules of a statement, so a
+/// subquery in it cannot select into a table, modify data, take a row lock or call a refused
+/// function.
+pub fn validate_sql_where_clause(clause: str) -> str fails { QdxError } {
+    try { qdx.sql_parser.validate_sql_where_clause(clause)? } catch { e => fail sql_refusal(e) }
+}
+
+/// `clause` without its trailing semicolons and a leading `WHERE`, `AND` or `OR`: what is
+/// spliced in after a `WHERE`.
+///
+/// The bounds and the backslash-quote check run on the raw clause first, so an oversized text
+/// or a literal two lexers read differently is refused before any of it is normalised. Nothing
+/// else is judged here: the statement the predicate is spliced into is validated as a whole.
+pub fn normalize_sql_where_clause(clause: str) -> str fails { QdxError } {
+    try { qdx.sql_parser.check_sql_input_limits(clause)? } catch { e => fail sql_refusal(e) }
+    try { qdx.sql_parser.ensure_no_backslash_quote_differential(clause)? } catch { e => fail sql_refusal(e) }
+    let s = strip_trailing_semicolons(clause)
+    if strip_leading_keyword(s, "WHERE") is .Some(rest) {
+        s = rest
+    }
+    if strip_leading_keyword(s, "AND") is .Some(rest) {
+        s = rest
+    } else if strip_leading_keyword(s, "OR") is .Some(rest) {
+        s = rest
+    }
+    s.trim()
+}
+
+/// Result of building a validated read-only SQL browse query.
+@derive(Eq)
+pub struct BuiltSqlBrowseQuery {
+    /// The one statement that passed the readonly rules, exactly as the validator checked it.
+    pub sql: str
+    /// True when the caller's own text already bounded the rows with `LIMIT` or `FETCH`, so
+    /// no `LIMIT` / `OFFSET` was appended to it.
+    pub has_user_limit: bool
+}
+
+/// The whitespace that ends a keyword, as PostgreSQL skips it.
+priv fn is_ascii_whitespace(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0c
+}
+
+/// `s` without the whitespace and the semicolons that end it.
+priv fn strip_trailing_semicolons(s: str) -> str {
+    let t = s.trim()
+    loop {
+        if t.ends_with(";") {
+            t = t[..t.len() - 1].trim()
+        } else {
+            break
+        }
+    }
+    t
+}
+
+/// True when `s` starts with the keyword `kw`, whatever its case, and nothing or a whitespace
+/// or `(` follows it.
+priv fn starts_with_keyword(s: str, kw: str) -> bool {
+    if s.len() < kw.len() || !std.text.is_char_boundary(s, kw.len()) {
+        return false
+    }
+    if !std.text.eq_ignore_ascii_case(s[..kw.len()], kw) {
+        return false
+    }
+    if s.len() == kw.len() {
+        return true
+    }
+    let next = s.byte(kw.len())
+    is_ascii_whitespace(next) || next == '('
+}
+
+/// `s` without a leading keyword `kw` and the whitespace after it, when it starts with one
+/// that a whitespace or `(` follows.
+priv fn strip_leading_keyword(s: str, kw: str) -> Option<str> {
+    if !starts_with_keyword(s, kw) {
+        return .None
+    }
+    let rest: view str = s[kw.len()..]
+    if rest.is_empty() {
+        return .None
+    }
+    .Some(rest.trim_start())
+}
+
+/// True when `s` starts with the two-word clause `first second`.
+priv fn starts_with_two_word_clause(s: str, first: str, second: str) -> bool {
+    if strip_leading_keyword(s, first) is .Some(rest) {
+        return starts_with_keyword(rest, second)
+    }
+    false
+}
+
+/// True when `s` starts with a clause keyword: `WHERE`, `ORDER BY`, `GROUP BY`, `HAVING`,
+/// `LIMIT`, `OFFSET` or `FETCH`.
+priv fn starts_with_clause_keyword(s: str) -> bool {
+    starts_with_keyword(s, "WHERE")
+        || starts_with_two_word_clause(s, "ORDER", "BY")
+        || starts_with_two_word_clause(s, "GROUP", "BY")
+        || starts_with_keyword(s, "HAVING")
+        || starts_with_keyword(s, "LIMIT")
+        || starts_with_keyword(s, "OFFSET")
+        || starts_with_keyword(s, "FETCH")
+}
+
+/// True when `s` starts with a whole query: `SELECT`, `WITH`, `TABLE` or `VALUES`.
+priv fn starts_with_full_query_keyword(s: str) -> bool {
+    starts_with_keyword(s, "SELECT")
+        || starts_with_keyword(s, "WITH")
+        || starts_with_keyword(s, "TABLE")
+        || starts_with_keyword(s, "VALUES")
+}
+
+/// Quotes an SQL identifier with double quotes, doubling any embedded quote, so a crafted
+/// name stays one identifier.
+priv fn quote_sql_ident(ident: str) -> str {
+    "\"${ident.replace("\"", "\"\"")}\""
+}
+
+/// Rejects an oversized, deeply nested or comment-bearing `clause` before it is spliced into
+/// a statement.
+///
+/// Comments are refused because the browse builder appends `LIMIT` / `OFFSET` as raw text: a
+/// trailing `--` or `/*` would otherwise comment the appended clause out and run the query
+/// unbounded. A literal the two backslash readings lex differently and a dollar-quote tag two
+/// lexers could split differently are refused here too, on the raw caller text.
+priv fn ensure_clause_safe(label: str, clause: str) fails { QdxError } {
+    try { qdx.sql_parser.check_sql_input_limits(clause)? } catch { e => fail sql_refusal(e) }
+    try { qdx.sql_parser.ensure_no_backslash_quote_differential(clause)? } catch { e => fail sql_refusal(e) }
+    let toks = try { qdx.sql_parser.lex(clause)? } catch { e => fail sql_refusal(e) }
+    for t in toks {
+        if t.kind == .Comment {
+            fail .PolicyBlocked("SQL comments are not permitted in the $label clause (found '${clause[t.start..t.start + 2]}')")
+        }
+    }
+}
+
+/// The clauses at the top of a statement that order or bound its rows.
+priv struct TopClauses {
+    /// An `ORDER BY` outside every parenthesis.
+    order_by: bool
+    /// A `LIMIT` outside every parenthesis.
+    limit: bool
+    /// A `FETCH` outside every parenthesis.
+    fetch: bool
+    /// An `OFFSET` outside every parenthesis.
+    offset: bool
+}
+
+/// Where a keyword sits in the order PostgreSQL accepts the clauses that bound a query: 0 for
+/// any other word.
+priv fn clause_rank(word: str) -> u64 {
+    if std.text.eq_ignore_ascii_case(word, "ORDER") {
+        return 1
+    }
+    if std.text.eq_ignore_ascii_case(word, "LIMIT") || std.text.eq_ignore_ascii_case(word, "FETCH") {
+        return 2
+    }
+    if std.text.eq_ignore_ascii_case(word, "OFFSET") {
+        return 3
+    }
+    0
+}
+
+/// The `ORDER BY`, `LIMIT`, `FETCH` and `OFFSET` clauses at the top of `sql`, refusing any
+/// that sits out of order: `ORDER BY` after `LIMIT` or `OFFSET`, `LIMIT` after `OFFSET`, or
+/// the same clause twice.
+///
+/// The browse builder appends these clauses as text, and the SQL validator here reads a
+/// statement by its keyword structure, not by a grammar that would reject what is assembled
+/// wrongly; this refuses it instead of sending the server a statement it cannot run. The four
+/// words are reserved in PostgreSQL, so outside a parenthesis and a literal each is the clause.
+priv fn browse_clauses(sql: str) -> TopClauses fails { QdxError } {
+    let toks = try { qdx.sql_parser.lex(sql)? } catch { e => fail sql_refusal(e) }
+    let clauses = TopClauses { order_by: false, limit: false, fetch: false, offset: false }
+    let depth: u64 = 0
+    let last_rank: u64 = 0
+    for t in toks {
+        if t.kind == .LParen {
+            depth += 1
+        } else if t.kind == .RParen {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth == 0 && t.kind == .Keyword {
+            let word: view str = sql[t.start..t.end]
+            let rank = clause_rank(word)
+            if rank > 0 {
+                if rank <= last_rank {
+                    fail .Query("invalid SQL browse query: ORDER BY must come before LIMIT and OFFSET, and LIMIT before OFFSET")
+                }
+                last_rank = rank
+                if rank == 1 {
+                    clauses.order_by = true
+                } else if rank == 2 {
+                    if std.text.eq_ignore_ascii_case(word, "LIMIT") {
+                        clauses.limit = true
+                    } else {
+                        clauses.fetch = true
+                    }
+                } else {
+                    clauses.offset = true
+                }
+            }
+        }
+    }
+    clauses
+}
+
+/// `sql` as the one statement it must be: validated through `validate_sql_statements` under
+/// the readonly `policy`, with the clauses at its top in order. The text handed back is the
+/// one the validator checked.
+priv fn browse_single(sql: str, policy: ExecutionPolicy) -> (str, TopClauses) fails { QdxError } {
+    let statements = validate_sql_statements(sql, policy)?
+    if statements.len() != 1 {
+        fail .ReadOnlyViolation("browse query must contain a single SQL statement")
+    }
+    let statement = statements[0].clone()
+    let clauses = browse_clauses(statement.clone())?
+    (statement, clauses)
+}
+
+/// `order_by` without a leading `ORDER BY` and its trailing semicolons; `.None` when nothing
+/// is left.
+priv fn stripped_order_by(order_by: Option<str>) -> Option<str> {
+    if order_by is .Some(raw) {
+        let s = strip_trailing_semicolons(raw)
+        let cut = if strip_leading_keyword(s, "ORDER") is .Some(rest) {
+            if strip_leading_keyword(rest, "BY") is .Some(after_by) {
+                after_by
+            } else {
+                s
+            }
+        } else {
+            s
+        }
+        if cut.is_empty() {
+            return .None
+        }
+        return .Some(cut)
+    }
+    .None
+}
+
+/// Builds a validated, single-statement, read-only SQL query for the browse bar over
+/// `target_sql`, under `policy` made readonly: the browse bar never writes, whatever the
+/// profile.
+///
+/// `filter` may be a bare predicate (`status = 'active'`), one with a leading `WHERE` / `AND`
+/// / `OR`, standalone clauses (`ORDER BY id DESC`, `LIMIT 10`, `OFFSET 5`, `GROUP BY ...`),
+/// combined clauses, with trailing semicolons, or a whole read-only `SELECT` / `WITH` /
+/// `TABLE` / `VALUES` query. `order_by` is a column list with or without `ORDER BY`.
+///
+/// Every statement assembled on the way, and the one returned, goes through
+/// `validate_sql_statements` under the readonly policy, so the caller runs exactly the text
+/// that passed the rules: a `;` in a clause, a comment, a function outside the allow-list or
+/// a stacked `DROP` is refused before anything reaches the server. The result is bounded by
+/// `LIMIT limit + 1 OFFSET offset` unless the caller's own query already has a `LIMIT` or
+/// `FETCH` clause.
+priv fn build_sql_browse_query_under(target_sql: str, filter: Option<str>, order_by: Option<str>, limit: u64, offset: u64, policy: ExecutionPolicy) -> BuiltSqlBrowseQuery fails { QdxError } {
+    let readonly = ExecutionPolicy { readonly: true, ..policy }
+    if filter is .Some(clause) {
+        ensure_clause_safe("filter", clause)?
+    }
+    if order_by is .Some(clause) {
+        ensure_clause_safe("order-by", clause)?
+    }
+    let fetch_limit = if limit == std.u64.MAX { limit } else { limit + 1 }
+    let cleaned = strip_trailing_semicolons(filter ?? "")
+    let cleaned_order = stripped_order_by(order_by)
+
+    if cleaned.is_empty() {
+        let sql = "SELECT * FROM $target_sql"
+        if cleaned_order is .Some(ord) {
+            sql.push(" ORDER BY $ord")
+        }
+        sql.push(" LIMIT $fetch_limit OFFSET $offset")
+        let (statement, _) = browse_single(sql, readonly)?
+        return BuiltSqlBrowseQuery { sql: statement, has_user_limit: false }
+    }
+
+    let (first, clauses) = if starts_with_full_query_keyword(cleaned) {
+        browse_single(cleaned, readonly)?
+    } else if starts_with_clause_keyword(cleaned) {
+        let attempted = try browse_single("SELECT * FROM $target_sql $cleaned", readonly)
+        match move attempted {
+            .Ok(checked) => checked,
+            .Err(e) => {
+                // A refusal of the readonly rules stands: the clause is a write or a lock.
+                // Anything else is not a clause after all, but a predicate.
+                if e is .ReadOnlyViolation(_) || e is .PolicyBlocked(_) {
+                    fail e
+                }
+                let predicate = normalize_sql_where_clause(cleaned)?
+                if predicate.is_empty() {
+                    browse_single("SELECT * FROM $target_sql", readonly)?
+                } else {
+                    browse_single("SELECT * FROM $target_sql WHERE $predicate", readonly)?
+                }
+            }
+        }
+    } else {
+        let predicate = normalize_sql_where_clause(cleaned)?
+        browse_single("SELECT * FROM $target_sql WHERE $predicate", readonly)?
+    }
+
+    let has_user_limit = clauses.limit || clauses.fetch
+    let sql = first
+    let appended = false
+    if !clauses.order_by && cleaned_order is .Some(ord) {
+        sql.push(" ORDER BY $ord")
+        appended = true
+    }
+    if !has_user_limit {
+        sql.push(" LIMIT $fetch_limit OFFSET $offset")
+        appended = true
+    }
+    // Appended clauses are raw caller text, so the assembled statement is validated again and
+    // its text replaces the first one.
+    if appended {
+        let (checked, _) = browse_single(sql, readonly)?
+        sql = checked
+    }
+
+    BuiltSqlBrowseQuery { sql, has_user_limit }
+}
+
+/// Builds a validated, single-statement, read-only SQL browse query for PostgreSQL over
+/// `target_sql`, an already quoted table name, bounded by `limit + 1` rows from `offset`.
+/// See `build_sql_browse_query_under` for what a clause may be.
+pub fn build_sql_browse_query(target_sql: str, filter: Option<str>, order_by: Option<str>, limit: u64, offset: u64) -> BuiltSqlBrowseQuery fails { QdxError } {
+    let policy = ExecutionPolicy { readonly: true, max_rows: DEFAULT_MAX_ROWS, timeout_ms: DEFAULT_TIMEOUT_MS }
+    build_sql_browse_query_under(target_sql, filter, order_by, limit, offset, policy)?
+}
+
+/// Builds the validated, single-statement, read-only query that browses
+/// `request.container` of `request.namespace` under the SQL dialect `driver` speaks, bounded
+/// by `policy` (the row cap at most) and readonly whatever the policy says.
+///
+/// The object is named `"namespace"."container"` with every embedded quote doubled, so a
+/// crafted name stays one identifier. Only PostgreSQL has a dialect here: any other driver is
+/// refused rather than read with somebody else's grammar.
+pub fn build_sql_browse_query_for_driver(driver: DriverKind, request: BrowseRequest, policy: ExecutionPolicy) -> BuiltSqlBrowseQuery fails { QdxError } {
+    if driver != .Postgres {
+        fail .InvalidInput("${DriverKind.display_name(driver)} is not a SQL driver the browse query is built for")
+    }
+    let target = "${quote_sql_ident(request.r#namespace)}.${quote_sql_ident(request.container)}"
+    build_sql_browse_query_under(target, request.filter, request.order_by, std.num.min(request.limit, policy.max_rows), request.offset, policy)?
+}
+
+/// MongoDB query and aggregation operators that execute server-side JavaScript.
+const MONGO_JS_OPERATORS: [str; 3] = [r#"$where"#, r#"$function"#, r#"$accumulator"#]
+
+/// Aggregation stages refused under every policy: `$changeStream` yields a tailable cursor
+/// that never ends (the per-command `maxTimeMS` cannot stop the `getMore` loop, so the request
+/// and its pooled connection hang), while `$currentOp` / `$listLocalSessions` expose
+/// server-wide administrative state.
+const MONGO_FORBIDDEN_STAGES: [str; 3] = [r#"$changeStream"#, r#"$currentOp"#, r#"$listLocalSessions"#]
+
+/// Aggregation stages that write data: refused in readonly mode.
+const MONGO_WRITE_STAGES: [str; 3] = [r#"$out"#, r#"$merge"#, r#"$bulkWrite"#]
+
+/// `find` options that turn the cursor into a never-ending tailable one.
+const MONGO_FIND_FORBIDDEN_OPTIONS: [str; 2] = ["tailable", "awaitData"]
+
+/// MongoDB commands that only read, in the order the executor resolves them. The classifier
+/// labels no other command a safe read.
+const MONGO_READ_COMMANDS: [str; 4] = ["aggregate", "count", "distinct", "find"]
+
+/// The keys that mark a MongoDB command as one that drops or alters collections or admin
+/// state.
+const MONGO_DESTRUCTIVE_COMMANDS: [str; 7] = ["drop", "dropCollection", "dropDatabase", "dropIndex", "dropIndexes", "renameCollection", "runCommand"]
+
+/// The keys that mark a MongoDB command as one that writes collection data.
+const MONGO_WRITE_COMMANDS: [str; 5] = ["insertOne", "insertMany", "updateOne", "deleteOne", "createIndex"]
+
+/// Key that selects the JavaScript engine for `$function` / `$accumulator` style payloads.
+const MONGO_JS_LANG_KEY: str = "lang"
+
+/// True when `word` is one of `words`, exactly: an operator is case-sensitive.
+priv fn is_one_of(word: str, words: [str]) -> bool {
+    for w in words {
+        if word == w {
+            return true
+        }
+    }
+    false
+}
+
+/// True when the JSON object `doc` has a field named `key`, whatever its value.
+priv fn has_key(doc: std.json.Value, key: str) -> bool {
+    if doc is .Object { keys } {
+        for i in 0..std.buf.len(keys) {
+            if std.buf.get(keys, i) == key {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Parsed and policy-validated MongoDB command.
+///
+/// Every document of it is a JSON object, as the validator has checked: an absent `filter`
+/// is an empty one, and `projection`, `sort`, `limit` and `skip` are `.None` when the command
+/// does not name them. A driver rebuilds its own command from these parts, so nothing else of
+/// the caller's text reaches the server.
+pub enum MongoCommand {
+    Find {
+        collection: str
+        /// The `filter` document; empty when the command has none.
+        filter: std.json.Value
+        projection: Option<std.json.Value>
+        sort: Option<std.json.Value>
+        limit: Option<u64>
+        skip: Option<u64>
+    }
+    Aggregate {
+        collection: str
+        /// The stages of the `pipeline`, each a JSON object; empty when there is none.
+        pipeline: Vec<std.json.Value>
+    }
+    Count {
+        collection: str
+        filter: std.json.Value
+    }
+    Distinct {
+        collection: str
+        field: str
+        filter: std.json.Value
+    }
+    InsertOne {
+        collection: str
+        document: std.json.Value
+    }
+    UpdateOne {
+        collection: str
+        filter: std.json.Value
+        update: std.json.Value
+    }
+    UpdateMany {
+        collection: str
+        filter: std.json.Value
+        update: std.json.Value
+    }
+    DeleteOne {
+        collection: str
+        filter: std.json.Value
+    }
+    DeleteMany {
+        collection: str
+        filter: std.json.Value
+    }
+}
+
+/// The collection the command runs against.
+pub fn MongoCommand.collection(c: MongoCommand) -> view str from { c } {
+    match c {
+        .Find { collection, .. } => collection
+        .Aggregate { collection, .. } => collection
+        .Count { collection, .. } => collection
+        .Distinct { collection, .. } => collection
+        .InsertOne { collection, .. } => collection
+        .UpdateOne { collection, .. } => collection
+        .UpdateMany { collection, .. } => collection
+        .DeleteOne { collection, .. } => collection
+        .DeleteMany { collection, .. } => collection
+    }
+}
+
+/// True for the four commands that only read.
+pub fn MongoCommand.is_readonly(c: MongoCommand) -> bool {
+    c is .Find { .. } | .Aggregate { .. } | .Count { .. } | .Distinct { .. }
+}
+
+/// `input` trimmed, refused when it is over `MAX_MONGO_INPUT_BYTES`: the cap runs before the
+/// JSON parser, the policy walk or a clone sees the text.
+priv fn mongo_input(input: str, what: str) -> str fails { QdxError } {
+    let trimmed = input.trim()
+    if trimmed.len() > MAX_MONGO_INPUT_BYTES {
+        fail .Query("$what exceeds the input limit of $MAX_MONGO_INPUT_BYTES bytes (found ${trimmed.len()})")
+    }
+    trimmed
+}
+
+/// An empty JSON object.
+priv fn empty_object() -> std.json.Value {
+    std.json.object().finish()
+}
+
+/// The object at `key` of `doc`, or an empty one when the field is absent or `null`.
+priv fn optional_object(doc: std.json.Value, key: str) -> std.json.Value fails { QdxError } {
+    if doc.get_view(key) is .Some(value) {
+        if value is .Object { .. } {
+            return value.to_owned()
+        }
+        if !(value is .Null) {
+            fail .Query("'$key' must be a JSON object")
+        }
+    }
+    empty_object()
+}
+
+/// The object at `key` of `doc`, or `.None` when the field is absent or `null`.
+priv fn optional_object_opt(doc: std.json.Value, key: str) -> Option<std.json.Value> fails { QdxError } {
+    if doc.get_view(key) is .Some(value) {
+        if value is .Object { .. } {
+            return .Some(value.to_owned())
+        }
+        if !(value is .Null) {
+            fail .Query("'$key' must be a JSON object")
+        }
+    }
+    .None
+}
+
+/// The object at `key` of `doc`, which has to be there.
+priv fn required_object(doc: std.json.Value, key: str) -> std.json.Value fails { QdxError } {
+    if doc.get_view(key) is .Some(value) {
+        if value is .Object { .. } {
+            return value.to_owned()
+        }
+    }
+    fail .Query("'$key' is required and must be a JSON object")
+}
+
+/// The stages of the `pipeline` field of `doc`: none when the command has no such field.
+/// A field that is there and is no array is refused rather than read as an empty pipeline.
+priv fn mongo_pipeline(doc: std.json.Value) -> Vec<std.json.Value> fails { QdxError } {
+    if doc.get_view("pipeline") is .Some(stages) {
+        if !stages.is_array() {
+            fail .Query("'pipeline' must be an array of stages")
+        }
+        return json_items(stages)
+    }
+    []
+}
+
+/// The collection `name` names, trimmed; a blank one names nothing.
+priv fn require_collection_name(name: str) -> str fails { QdxError } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        fail .Query("collection name must not be empty")
+    }
+    trimmed
+}
+
+/// Refuses, whatever the policy, a `find` whose `tailable` or `awaitData` option is on: the
+/// cursor it opens never terminates, so the request and its pooled connection hang.
+priv fn ensure_find_not_tailable(root: std.json.Value) fails { QdxError } {
+    for option in MONGO_FIND_FORBIDDEN_OPTIONS {
+        if root.get_view(option) is .Some(value) {
+            // `false` and `null` leave the option off; anything else turns it on.
+            let off = if value is .Bool { value: on } { !on } else { value is .Null }
+            if !off {
+                fail .PolicyBlocked("find option '$option' is not supported: tailable cursors never terminate")
+            }
+        }
+    }
+}
+
+/// Server-side JavaScript construct found inside a MongoDB document.
+priv enum MongoJsHazard {
+    /// A `$where` / `$function` / `$accumulator` operator key.
+    Operator(str)
+    /// A `"lang": "js"` payload: the language switch used by `$function` / `$accumulator`.
+    JavaScript
+    /// Nesting exceeded `MAX_MONGO_WALK_DEPTH`; rejected rather than risk the stack.
+    TooDeep
+}
+
+/// The refusal of `h`.
+priv fn MongoJsHazard.message(h: MongoJsHazard) -> str {
+    match h {
+        .Operator(op) => "MongoDB '$op' executes server-side JavaScript and is not permitted in readonly mode",
+        .JavaScript => "MongoDB JavaScript payloads (\"lang\": \"js\") are not permitted in readonly mode",
+        .TooDeep => "MongoDB document nesting exceeds the readonly validation depth limit",
+    }
+}
+
+/// Scans every object key and array element below `value` for a JavaScript operator or a
+/// `"lang": "js"` switch.
+priv fn find_mongo_js(value: std.json.Value, depth: u64) -> Option<MongoJsHazard> {
+    if depth > MAX_MONGO_WALK_DEPTH {
+        return .Some(.TooDeep)
+    }
+    match value {
+        .Object { keys: keys, values: values } => {
+            for i in 0..std.buf.len(keys) {
+                let key = std.buf.get(keys, i)
+                let item = std.buf.get(values, i)
+                if is_one_of(key, MONGO_JS_OPERATORS) {
+                    return .Some(.Operator(key.clone()))
+                }
+                if key == MONGO_JS_LANG_KEY {
+                    if item is .Str { value: lang } {
+                        if std.text.eq_ignore_ascii_case(lang, "js") {
+                            return .Some(.JavaScript)
+                        }
+                    }
+                }
+                if find_mongo_js(item, depth + 1) is .Some(hazard) {
+                    return .Some(hazard)
+                }
+            }
+            .None
+        }
+        .List { items } => {
+            for i in 0..std.buf.len(items) {
+                let item = std.buf.get(items, i)
+                if find_mongo_js(item, depth + 1) is .Some(hazard) {
+                    return .Some(hazard)
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Rejects a MongoDB document that carries server-side JavaScript at any depth.
+priv fn ensure_mongo_js_free(value: std.json.Value) fails { QdxError } {
+    if find_mongo_js(value, 0) is .Some(hazard) {
+        fail .ReadOnlyViolation(MongoJsHazard.message(hazard))
+    }
+}
+
+/// What a walk of a pipeline refuses besides its shape.
+@derive(Copy, Eq)
+priv enum PipelineRule {
+    /// The rules of every policy: a stage that never ends or exposes server-wide state, and a
+    /// stage that leaves the database the connection is bound to.
+    Structural
+    /// The rules of a readonly policy: server-side JavaScript, and a stage that writes.
+    Readonly
+}
+
+/// True when the target of `op`, spelled as a document `{ "db": ..., "coll": ... }` under
+/// `key` of `body`, names a database.
+priv fn target_names_database(body: std.json.Value, key: str) -> bool {
+    if body.get_view(key) is .Some(target) {
+        return has_key(target, "db")
+    }
+    false
+}
+
+/// True when `body` makes `op` reach outside the database the connection is bound to. Only
+/// the document forms can carry a database: a `$out` document with a `"db"` key, a `$merge`
+/// whose `"into"` document has one, and a `$lookup` / `$unionWith` / `$graphLookup` whose
+/// `"from"` / `"coll"` document has one. The three reading stages know no `"db"` option of
+/// their own, so a top-level `"db"` in their body counts as well. A bare collection name
+/// (`{"$out": "x"}`, `{"$merge": {"into": "x"}}`, `{"$lookup": {"from": "x"}}`) and a
+/// document without `"db"` target the database the aggregate runs against.
+priv fn targets_another_database(op: str, body: std.json.Value) -> bool {
+    if !body.is_object() {
+        return false
+    }
+    if op == r#"$out"# {
+        return has_key(body, "db")
+    }
+    if op == r#"$merge"# {
+        return target_names_database(body, "into") || has_key(body, "db")
+    }
+    if op == r#"$lookup"# || op == r#"$graphLookup"# {
+        return target_names_database(body, "from") || has_key(body, "db")
+    }
+    if op == r#"$unionWith"# {
+        return target_names_database(body, "coll") || has_key(body, "db")
+    }
+    if op == r#"$bulkWrite"# {
+        return has_key(body, "db") || has_key(body, "ns") || has_key(body, "nsInfo")
+    }
+    false
+}
+
+/// Walks `stages` one level at a time. Every stage must be a JSON object, and each of its
+/// operators is judged by `rule` together with its body. The sub-pipelines inside `$lookup`,
+/// `$unionWith` and `$facet` are walked the same way, down at most `MAX_MONGO_WALK_DEPTH`
+/// levels. A body that names a sub-pipeline and gives something else is refused rather than
+/// skipped, since what it hides cannot be checked.
+priv fn walk_pipeline(stages: [std.json.Value], depth: u64, rule: PipelineRule) fails { QdxError } {
+    if depth > MAX_MONGO_WALK_DEPTH {
+        if rule == .Readonly {
+            fail .ReadOnlyViolation("aggregation pipeline nesting exceeds the readonly validation depth limit")
+        }
+        fail .PolicyBlocked("aggregation pipeline nesting exceeds the limit of $MAX_MONGO_WALK_DEPTH levels")
+    }
+    for stage in stages {
+        if rule == .Readonly && depth == 0 {
+            // Covers every nested object and array of the stage, sub-pipelines included, so
+            // JavaScript cannot hide behind an operator the walk below does not model.
+            ensure_mongo_js_free(stage)?
+        }
+        if !stage.is_object() {
+            fail .Query("each aggregation pipeline stage must be a JSON object")
+        }
+        match stage {
+            .Object { keys: keys, values: values } => {
+                for i in 0..std.buf.len(keys) {
+                    let op = std.buf.get(keys, i)
+                    let body = std.buf.get(values, i)
+                    if rule == .Structural {
+                        if is_one_of(op, MONGO_FORBIDDEN_STAGES) {
+                            fail .PolicyBlocked("aggregation stage '$op' is not supported: it never terminates or exposes server-wide state")
+                        }
+                        if targets_another_database(op, body) {
+                            fail .PolicyBlocked("aggregation stage '$op' may not target another database: remove the 'db' field from its target")
+                        }
+                    } else if is_one_of(op, MONGO_WRITE_STAGES) {
+                        fail .ReadOnlyViolation("aggregation stage '$op' writes data and is not permitted in readonly mode")
+                    }
+                    if op == r#"$lookup"# || op == r#"$unionWith"# {
+                        if body.get_view("pipeline") is .Some(sub) {
+                            if !sub.is_array() {
+                                fail .Query("aggregation stage '$op' names a 'pipeline' that is not an array of stages")
+                            }
+                            match sub {
+                                .List { items } => walk_pipeline(items.view_of(), depth + 1, rule)?,
+                                _ => {}
+                            }
+                        }
+                    } else if op == r#"$facet"# {
+                        if !body.is_object() {
+                            fail .Query("aggregation stage '$$facet' must be an object of pipelines")
+                        }
+                        match body {
+                            .Object { values: values, .. } => {
+                                for j in 0..std.buf.len(values) {
+                                    let facet = std.buf.get(values, j)
+                                    if !facet.is_array() {
+                                        fail .Query("each pipeline of a '$$facet' stage must be an array of stages")
+                                    }
+                                    match facet {
+                                        .List { items } => walk_pipeline(items.view_of(), depth + 1, rule)?,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Rejects, whatever the policy, the stages no profile may run: the stages in
+/// `MONGO_FORBIDDEN_STAGES` (a `$changeStream` cursor is tailable, so draining it never
+/// returns and the pooled connection stays pinned), and any stage that targets another
+/// database: a `$out` / `$merge` writing there, or a `$lookup` / `$unionWith` /
+/// `$graphLookup` / `$bulkWrite` reading or writing there. Cross-database stages are refused
+/// even where writes are allowed, because the policy only ever governs the connection's own
+/// database.
+///
+/// Under a readonly `policy` the readonly rules of a pipeline run on top: no server-side
+/// JavaScript anywhere, and no `$out`, `$merge` or `$bulkWrite`, at any depth.
+pub fn ensure_pipeline_supported(pipeline: Vec<std.json.Value>, policy: ExecutionPolicy) fails { QdxError } {
+    walk_pipeline(pipeline.view_of(), 0, .Structural)?
+    if policy.readonly {
+        validate_pipeline_readonly(pipeline)?
+    }
+}
+
+/// The readonly rules of a pipeline, at every depth: no server-side JavaScript in a stage,
+/// and no stage that writes.
+priv fn validate_pipeline_readonly(pipeline: Vec<std.json.Value>) fails { QdxError } {
+    walk_pipeline(pipeline.view_of(), 0, .Readonly)?
+}
+
+/// Parses a JSON-encoded MongoDB command (`{"find": "users", "filter": {...}}`,
+/// `{"aggregate": "orders", "pipeline": [...]}`, ...) and enforces `policy.readonly`. Text
+/// longer than `MAX_MONGO_INPUT_BYTES` is refused before the JSON parser sees it.
+///
+/// Fails closed: text that is not JSON, JSON that is not an object, a command the validator
+/// does not know and a field of the wrong shape are refused, never waved through. Under every
+/// policy a `find` may not open a tailable cursor and a pipeline may hold no stage that never
+/// ends or leaves the connection's database; under a readonly policy nothing may carry
+/// server-side JavaScript, no stage may write, and only `find`, `aggregate`, `count` and
+/// `distinct` are commands at all.
+pub fn parse_and_validate_mongo_command(input: str, policy: ExecutionPolicy) -> MongoCommand fails { QdxError } {
+    let trimmed = mongo_input(input, "MongoDB command")?
+    if trimmed.is_empty() {
+        fail .Query("MongoDB command must not be empty")
+    }
+    let root = try { std.json.Value.parse(trimmed)? } catch { e => fail .Query("invalid MongoDB JSON command: ${e.format()}") }
+    if !root.is_object() {
+        fail .Query("MongoDB command must be a JSON object")
+    }
+    // Under a readonly policy no part of the command may carry server-side JavaScript.
+    if policy.readonly {
+        ensure_mongo_js_free(root)?
+    }
+    let command = if root.get_view("find") is .Some(.Str { value: coll }) {
+        // Never-terminating cursors hang the request under any policy.
+        ensure_find_not_tailable(root)?
+        .Find {
+            collection: require_collection_name(coll)?,
+            filter: optional_object(root, "filter")?,
+            projection: optional_object_opt(root, "projection")?,
+            sort: optional_object_opt(root, "sort")?,
+            limit: json_u64_field(root, "limit"),
+            skip: json_u64_field(root, "skip"),
+        }
+    } else if root.get_view("aggregate") is .Some(.Str { value: coll }) {
+        let pipeline = mongo_pipeline(root)?
+        ensure_pipeline_supported(pipeline, policy)?
+        .Aggregate { collection: require_collection_name(coll)?, pipeline: pipeline }
+    } else if root.get_view("count") is .Some(.Str { value: coll }) {
+        .Count { collection: require_collection_name(coll)?, filter: optional_object(root, "filter")? }
+    } else if root.get_view("distinct") is .Some(.Str { value: coll }) {
+        let field = if json_str_field(root, "field") is .Some(text) { text.trim() } else { "" }
+        if field.is_empty() {
+            fail .Query("'distinct' requires a non-empty 'field'")
+        }
+        .Distinct { collection: require_collection_name(coll)?, field: field, filter: optional_object(root, "filter")? }
+    } else if root.get_view("insertOne") is .Some(.Str { value: coll }) {
+        .InsertOne { collection: require_collection_name(coll)?, document: required_object(root, "document")? }
+    } else if root.get_view("updateOne") is .Some(.Str { value: coll }) {
+        .UpdateOne { collection: require_collection_name(coll)?, filter: optional_object(root, "filter")?, update: required_object(root, "update")? }
+    } else if root.get_view("updateMany") is .Some(.Str { value: coll }) {
+        .UpdateMany { collection: require_collection_name(coll)?, filter: optional_object(root, "filter")?, update: required_object(root, "update")? }
+    } else if root.get_view("deleteOne") is .Some(.Str { value: coll }) {
+        .DeleteOne { collection: require_collection_name(coll)?, filter: optional_object(root, "filter")? }
+    } else if root.get_view("deleteMany") is .Some(.Str { value: coll }) {
+        .DeleteMany { collection: require_collection_name(coll)?, filter: optional_object(root, "filter")? }
+    } else {
+        fail .Query("unsupported MongoDB command; expected one of: find, aggregate, count, distinct, insertOne, updateOne, updateMany, deleteOne, deleteMany")
+    }
+
+    if policy.readonly && !MongoCommand.is_readonly(command) {
+        fail .ReadOnlyViolation("MongoDB write operations are not permitted in readonly mode")
+    }
+
+    command
+}
+
+/// Validates a MongoDB filter document so `count_rows` and `find` reject JavaScript execution
+/// in readonly mode. A filter that is not a JSON object is refused under every policy.
+pub fn validate_mongo_filter_readonly(filter: std.json.Value, policy: ExecutionPolicy) fails { QdxError } {
+    if !filter.is_object() {
+        fail .Query("MongoDB filter must be a JSON object (e.g. { \"status\": \"active\" })")
+    }
+    if policy.readonly {
+        ensure_mongo_js_free(filter)?
+    }
+}
+
+/// Offsets of `target` in `s` outside quotes and brackets. A backslash escapes the next byte
+/// inside a quote; a quote inside a bracket is still a quote.
+priv fn top_level_char_positions(s: str, target: u8) -> Vec<u64> {
+    let positions: Vec<u64> = []
+    let in_single = false
+    let in_double = false
+    let escape = false
+    let depth: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.len() {
+            break
+        }
+        let b = s.byte(i)
+        i += 1
+        if escape {
+            escape = false
+        } else if in_single {
+            if b == '\\' {
+                escape = true
+            } else if b == '\'' {
+                in_single = false
+            }
+        } else if in_double {
+            if b == '\\' {
+                escape = true
+            } else if b == '"' {
+                in_double = false
+            }
+        } else if b == '\'' {
+            in_single = true
+        } else if b == '"' {
+            in_double = true
+        } else if b == '{' || b == '[' || b == '(' {
+            depth += 1
+        } else if b == '}' || b == ']' || b == ')' {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if b == target && depth == 0 {
+            positions.push(i - 1)
+        }
+    }
+    positions
+}
+
+/// `input` as strict JSON: single-quoted strings become double-quoted ones (a backslash
+/// escape kept, a `"` inside escaped), an unquoted key before a `:` is quoted, and a comma
+/// before a `}` or `]` is dropped. Whatever else the text says stays as it is, for the JSON
+/// parser to accept or refuse.
+priv fn normalize_relaxed_json(input: str) -> str fails { QdxError } {
+    let out = std.bytes.Bytes.with_capacity(input.len() + 16)
+    let n = input.len()
+    let i: u64 = 0
+    // True right after a `{` or a `,` inside one: a word there and before a `:` is a key.
+    let expect_key = false
+    let stack: Vec<u8> = []
+    loop {
+        if i >= n {
+            break
+        }
+        let b = input.byte(i)
+        if b == '"' {
+            expect_key = false
+            out.push_byte(b)
+            i += 1
+            let esc = false
+            loop {
+                if i >= n {
+                    break
+                }
+                let c = input.byte(i)
+                out.push_byte(c)
+                i += 1
+                if esc {
+                    esc = false
+                } else if c == '\\' {
+                    esc = true
+                } else if c == '"' {
+                    break
+                }
+            }
+        } else if b == '\'' {
+            expect_key = false
+            out.push_byte('"')
+            i += 1
+            let esc = false
+            loop {
+                if i >= n {
+                    break
+                }
+                let c = input.byte(i)
+                i += 1
+                if esc {
+                    esc = false
+                    if c == '\'' {
+                        out.push_byte('\'')
+                    } else if c == '"' {
+                        out.push_str("\\\"")
+                    } else {
+                        out.push_byte('\\')
+                        out.push_byte(c)
+                    }
+                } else if c == '\\' {
+                    esc = true
+                } else if c == '\'' {
+                    // The closing quote; a string that never closes runs to the end.
+                    break
+                } else if c == '"' {
+                    out.push_str("\\\"")
+                } else {
+                    out.push_byte(c)
+                }
+            }
+            out.push_byte('"')
+        } else if b == '{' {
+            out.push_byte(b)
+            stack.push(b)
+            expect_key = true
+            i += 1
+        } else if b == '[' {
+            out.push_byte(b)
+            stack.push(b)
+            expect_key = false
+            i += 1
+        } else if b == '}' || b == ']' {
+            out.push_byte(b)
+            if !stack.is_empty() {
+                let _ = try { stack.pop()? } catch { std.NotFound { .. } => 0u8 }
+            }
+            expect_key = false
+            i += 1
+        } else if b == ',' {
+            let j = i + 1
+            loop {
+                if j >= n || !is_ascii_whitespace(input.byte(j)) {
+                    break
+                }
+                j += 1
+            }
+            if j < n && (input.byte(j) == '}' || input.byte(j) == ']') {
+                // A trailing comma before a closing bracket: dropped.
+                i += 1
+            } else {
+                out.push_byte(b)
+                expect_key = !stack.is_empty() && stack[stack.len() - 1] == '{'
+                i += 1
+            }
+        } else if is_ascii_whitespace(b) {
+            out.push_byte(b)
+            i += 1
+        } else if expect_key && relaxed_key_byte(b) {
+            let start = i
+            loop {
+                if i >= n || !relaxed_key_byte(input.byte(i)) {
+                    break
+                }
+                i += 1
+            }
+            let j = i
+            loop {
+                if j >= n || !is_ascii_whitespace(input.byte(j)) {
+                    break
+                }
+                j += 1
+            }
+            if j < n && input.byte(j) == ':' {
+                out.push_byte('"')
+                out.push_str(input[start..i])
+                out.push_byte('"')
+                expect_key = false
+            } else {
+                out.push_str(input[start..i])
+            }
+        } else {
+            if b == ':' {
+                expect_key = false
+            }
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => fail .Query("invalid MongoDB filter JSON: the relaxed syntax produced text that is not UTF-8") }
+}
+
+/// Byte that may make up an unquoted key of the relaxed syntax: a letter, a digit, `_`, `$`,
+/// `.` or `-`.
+priv fn relaxed_key_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '$' || b == '.' || b == '-'
+}
+
+/// Parses a MongoDB browse filter or sort document from strict JSON or the relaxed syntax of
+/// the browse bar, such as `{ status: 'active' }`, `status: 'active'`, or
+/// `status = 'active'`. An empty text is an empty filter.
+///
+/// The text is capped at `MAX_MONGO_INPUT_BYTES` before anything reads it, what comes back is
+/// always a JSON object, and under `readonly` it may carry no server-side JavaScript.
+pub fn parse_mongo_browse_filter(raw: str, readonly: bool) -> std.json.Value fails { QdxError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return empty_object()
+    }
+    if trimmed.len() > MAX_MONGO_INPUT_BYTES {
+        fail .Query("MongoDB filter exceeds the input limit of $MAX_MONGO_INPUT_BYTES bytes (found ${trimmed.len()})")
+    }
+    let strict: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(trimmed)?) } catch { std.json.Bad { .. } => Option.None }
+    let value = if strict is .Some(parsed) {
+        parsed.clone()
+    } else {
+        let wrapped = if trimmed.starts_with("{") {
+            trimmed.clone()
+        } else if !top_level_char_positions(trimmed, ':').is_empty() {
+            "{$trimmed}"
+        } else {
+            let equals = top_level_char_positions(trimmed, '=')
+            if equals.len() == 1 {
+                let at = equals[0]
+                let lhs = trimmed[..at].trim().trim_matches("\"").trim_matches("'")
+                let rhs = trimmed[at + 1..].clone().trim()
+                "{\"$lhs\": $rhs}"
+            } else {
+                trimmed.clone()
+            }
+        }
+        let normalized = normalize_relaxed_json(wrapped)?
+        try { std.json.Value.parse(normalized)? } catch { e => fail .Query("invalid MongoDB filter JSON: ${e.format()}") }
+    }
+    if !value.is_object() {
+        fail .Query("MongoDB filter must be a JSON object (e.g. { \"status\": \"active\" })")
+    }
+    if readonly {
+        ensure_mongo_js_free(value)?
+    }
+    value
+}
+
+/// Records one hazard of `severity`.
+priv fn push_hazard(mut hazards: Vec<QueryHazard>, move code: str, move message: str, severity: QueryRiskLevel) {
+    hazards.push(QueryHazard { code, message, severity })
+}
+
+/// The risk level of the SQL validator in the vocabulary of the core.
+priv fn core_risk(r: qdx.sql_parser.RiskLevel) -> QueryRiskLevel {
+    match r {
+        .SafeRead => .SafeRead
+        .Mutating => .Mutating
+        .Destructive => .Destructive
+    }
+}
+
+/// SQL as `qdx.sql_parser` classifies it: a query is a safe read only when it passes every
+/// readonly rule, and text that does not scan is never one.
+priv fn classify_sql(query: str, mut hazards: Vec<QueryHazard>) -> (QueryRiskLevel, str) {
+    let found = qdx.sql_parser.classify_sql(query)
+    for h in found.hazards {
+        hazards.push(QueryHazard { code: h.code.clone(), message: h.message.clone(), severity: core_risk(h.severity) })
+    }
+    (core_risk(found.risk), found.verb.clone())
+}
+
+/// Classifies a JSON-encoded MongoDB command. Fails closed: only a recognised read command
+/// (`MONGO_READ_COMMANDS`) naming a collection is a `SafeRead`. Text that is not JSON, JSON
+/// that is not an object, and every other command name are `Mutating` at least, because none
+/// of them can be verified as a read.
+priv fn classify_mongo(query: str, mut hazards: Vec<QueryHazard>) -> (QueryRiskLevel, str) {
+    let trimmed = query.trim()
+    // An empty editor is no command at all (the validator refuses it), as for SQL.
+    if trimmed.is_empty() {
+        return (.SafeRead, "find".clone())
+    }
+    // Too large to read, or not JSON: shell syntax such as `db.orders.drop()`, truncated
+    // input, stray text. Keyword evidence of a destructive operation still raises the risk;
+    // everything else fails closed as a command that cannot be verified.
+    let parsed: Option<std.json.Value> = if trimmed.len() > MAX_MONGO_INPUT_BYTES {
+        Option.None
+    } else {
+        try { Option.Some(std.json.Value.parse(trimmed)?) } catch { std.json.Bad { .. } => Option.None }
+    }
+    if parsed is .None {
+        let lower = std.text.ascii_lower_str(trimmed)
+        if lower.contains("drop") || lower.contains(r#"$out"#) || lower.contains(r#"$merge"#) || lower.contains(r#"$bulkwrite"#) {
+            push_hazard(mut hazards, "mongo_destructive", "Contains potentially destructive MongoDB operation", .Destructive)
+            return (.Destructive, "mongo".clone())
+        }
+        push_hazard(mut hazards, "unparsable_mongo", "Text is not a valid MongoDB JSON command, so it cannot be verified as a safe read", .Mutating)
+        return (.Mutating, "mongo".clone())
+    }
+    let root = if parsed is .Some(doc) { doc.clone() } else { empty_object() }
+    if !root.is_object() {
+        // Valid JSON that is not a command object: an array, a string, a number, or `null`.
+        push_hazard(mut hazards, "unparsable_mongo", "MongoDB command must be a JSON object, so it cannot be verified as a safe read", .Mutating)
+        return (.Mutating, "mongo".clone())
+    }
+    if find_mongo_js(root, 0) is .Some(_) {
+        push_hazard(mut hazards, "mongo_js_execution", "Contains server-side JavaScript operator ($$where / $$function / $$accumulator)", .Destructive)
+        return (.Destructive, "JS/$$where".clone())
+    }
+    for key in MONGO_DESTRUCTIVE_COMMANDS {
+        if has_key(root, key) {
+            push_hazard(mut hazards, "mongo_drop_or_admin", "MongoDB command '$key' drops or alters collections/admin state", .Destructive)
+            return (.Destructive, key.clone())
+        }
+    }
+    if has_key(root, "deleteMany") {
+        if filter_is_empty_or_missing(root) {
+            push_hazard(mut hazards, "mongo_delete_all", "deleteMany with empty filter {} deletes every document in the collection", .Destructive)
+            return (.Destructive, "deleteMany".clone())
+        }
+        push_hazard(mut hazards, "mongo_delete", "deleteMany removes matching documents", .Mutating)
+        return (.Mutating, "deleteMany".clone())
+    }
+    if has_key(root, "updateMany") {
+        if filter_is_empty_or_missing(root) {
+            push_hazard(mut hazards, "mongo_update_all", "updateMany with empty filter {} updates every document in the collection", .Destructive)
+            return (.Destructive, "updateMany".clone())
+        }
+        push_hazard(mut hazards, "mongo_update", "updateMany modifies matching documents", .Mutating)
+        return (.Mutating, "updateMany".clone())
+    }
+    for key in MONGO_WRITE_COMMANDS {
+        if has_key(root, key) {
+            push_hazard(mut hazards, "mongo_write", "MongoDB write command '$key' modifies collection data", .Mutating)
+            return (.Mutating, key.clone())
+        }
+    }
+    if has_key(root, "aggregate") {
+        // A pipeline the readonly rules refuse writes or runs JavaScript. One that is not an
+        // array is no pipeline the validator can read, so it is no verified read either.
+        if root.get_view("pipeline") is .Some(stages) {
+            if !stages.is_array() {
+                push_hazard(mut hazards, "mongo_unknown_command", "Unrecognised or malformed MongoDB command: it cannot be verified as a safe read", .Mutating)
+                return (.Mutating, "mongo".clone())
+            }
+            let refused = try { validate_pipeline_readonly(json_items(stages))?; false } catch { _ => true }
+            if refused {
+                push_hazard(mut hazards, "mongo_pipeline_write", "Aggregation pipeline contains $$out, $$merge, $$bulkWrite, $$where, $$function, or $$accumulator", .Destructive)
+                return (.Destructive, "aggregate".clone())
+            }
+        }
+    }
+    // Only a recognised read command naming a collection is a verified read, whichever other
+    // keys ride along: the validator dispatches on the same keys. Anything else is an
+    // unrecognised or malformed command and fails closed.
+    for verb in MONGO_READ_COMMANDS {
+        if names_collection(root, verb) {
+            return (.SafeRead, verb.clone())
+        }
+    }
+    push_hazard(mut hazards, "mongo_unknown_command", "Unrecognised or malformed MongoDB command: it cannot be verified as a safe read", .Mutating)
+    (.Mutating, "mongo".clone())
+}
+
+/// True when `doc` runs the read command `verb` against a named collection, which is what
+/// `parse_and_validate_mongo_command` dispatches on.
+priv fn names_collection(doc: std.json.Value, verb: str) -> bool {
+    if json_str_field(doc, verb) is .Some(collection) {
+        return !collection.trim().is_empty()
+    }
+    false
+}
+
+/// True when the `filter` of `doc` is missing, is not an object, or is an empty one: the
+/// write it bounds then touches every document.
+priv fn filter_is_empty_or_missing(doc: std.json.Value) -> bool {
+    if doc.get_view("filter") is .Some(filter) {
+        if filter.is_object() {
+            return filter.len() == 0
+        }
+        return true
+    }
+    true
+}
+
+/// A driver the policy has no rules for: its text can never be verified as a read.
+priv fn classify_unsupported(driver: DriverKind, mut hazards: Vec<QueryHazard>) -> (QueryRiskLevel, str) {
+    push_hazard(mut hazards, "unverified_driver", "The policy has no rules for ${DriverKind.display_name(driver)}, so the command cannot be verified as a safe read", .Mutating)
+    (.Mutating, DriverKind.label(driver).clone())
+}
+
+/// The rules every driver shares: a production environment adds a hazard to everything that is
+/// not a safe read, and asks for a typed confirmation of a mutation; anywhere, a `Destructive`
+/// hazard raises the risk and asks for the typed confirmation.
+priv fn classified(risk: QueryRiskLevel, move verb: str, move hazards: Vec<QueryHazard>, env: EnvironmentTag) -> QueryClassification {
+    let risk = if env == .Prod && risk != .SafeRead {
+        hazards.push(QueryHazard { code: "prod_mutation", message: "Targets a production (prod) connection profile", severity: risk })
+        if risk == .Mutating {
+            // Prod mutations require explicit typed confirmation per DESIGN.md.
+            return QueryClassification { risk, verb, hazards, requires_typed_confirmation: true }
+        }
+        risk
+    } else {
+        risk
+    }
+    let requires_typed_confirmation = risk == .Destructive
+    let risk = if has_destructive(hazards) { QueryRiskLevel.Destructive } else { risk }
+    QueryClassification { risk, verb, hazards, requires_typed_confirmation }
+}
+
+/// True when at least one hazard is `Destructive`.
+priv fn has_destructive(hazards: Vec<QueryHazard>) -> bool {
+    for h in hazards {
+        if h.severity == .Destructive {
+            return true
+        }
+    }
+    false
+}
+
+/// Classifies a SQL or MongoDB query into `SafeRead`, `Mutating` or `Destructive` and lists
+/// every hazard found in it, for the badges and the confirmation dialogs.
+///
+/// Fails closed: SQL that does not scan or whose `SELECT` calls a function outside the
+/// allow-list, a MongoDB command that is not a recognised read (`find` / `aggregate` /
+/// `count` / `distinct`), and any text at all meant for a driver without rules (Redis,
+/// SQLite) are never `SafeRead`, so history redacts them and MCP excludes them.
+pub fn classify_query(driver: DriverKind, query: str, env: EnvironmentTag) -> QueryClassification {
+    let hazards: Vec<QueryHazard> = []
+    let (risk, verb) = match driver {
+        .Postgres => classify_sql(query, mut hazards)
+        .Mongo => classify_mongo(query, mut hazards)
+        .Redis | .Sqlite => classify_unsupported(driver, mut hazards)
+    }
+    classified(risk, move verb, move hazards, env)
+}
+
+/// The classifier `policy` gives the stores and the MCP server: the risk `classify_query`
+/// finds, for every driver. A root wires it as in `provide { QueryClassifier.Policy }`.
+pub layer QueryClassifier.Policy: QueryClassifier {
+    fn classify(driver: DriverKind, query: str, env: EnvironmentTag) -> QueryClassification {
+        classify_query(driver, query, env)
+    }
+}

@@ -4,9 +4,10 @@
 /// A store that writes a file runs on a temporary directory of its own, removed on every exit,
 /// and reaches the vault through `SecretStore.Memory`, the way a program root provides it. The
 /// files are also read back as `qdx` has always written them, since both share one config
-/// directory. The classifier `policy` has not given the stores yet is a stand-in layer: SQL
-/// goes through `qdx.sql_parser`, which fails closed on its own, and a MongoDB or a Redis text
-/// is judged by the first rules `classify_mongo` and `classify_redis` apply.
+/// directory. The classifier is a stand-in layer here, so these tests rest on the stores and
+/// not on `policy.blood`: SQL goes through `qdx.sql_parser`, which fails closed on its own, and
+/// a MongoDB or a Redis text is judged by the first rules `classify_mongo` and `classify_redis`
+/// apply.
 namespace qdx.core
 
 /// A directory of this test run's own, under the system temp directory.
