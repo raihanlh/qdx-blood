@@ -1,0 +1,2118 @@
+/// Tests for the PostgreSQL driver: the cell decoders and their limits, the bounded error
+/// text, the batch a query becomes, the catalog row parsers, the EXPLAIN parser, the
+/// connection and TLS configuration, and the protocol a scripted server makes the session
+/// speak.
+///
+/// A session is driven over the in-memory transport with a scripted server, so the tests
+/// reach no database; the ones that authenticate wire `provide { qdx.crypto.Openssl }`, as a
+/// program root does.
+namespace qdx.pg
+
+/// The bytes of `text`.
+priv fn sb(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out
+}
+
+/// The bytes of the hex digits in `text`.
+priv fn hx(text: str) -> Vec<u8> {
+    let decoded = try std.enc.hex_decode_vec(text)
+    match move decoded {
+        .Ok(bytes) => bytes
+        .Err(_) => []
+    }
+}
+
+/// A present wire value.
+priv fn some(move bytes: Vec<u8>) -> Option<Vec<u8>> {
+    .Some(bytes)
+}
+
+/// `count` bytes of `byte`.
+priv fn filled(byte: u8, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < count {
+        out.push_byte(byte)
+        i += 1
+    }
+    out
+}
+
+/// `text` repeated `count` times.
+priv fn repeated(text: str, count: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < count {
+        out.push(text)
+        i += 1
+    }
+    out
+}
+
+/// The cell of a present value decoded whole, as `DataValue`, with the wire bytes it was cut
+/// from reported by `decode_cell` itself where a test needs it.
+priv fn cell(type_oid: u32, wire_format: u16, bytes: [u8]) -> qdx.core.DataValue fails { DecodeError } {
+    decode_cell(type_oid, wire_format, some(std.slice.to_vec(bytes)))?.value.clone()
+}
+
+/// `v` as the JSON text it encodes to.
+priv fn json_text(v: std.json.Value) -> str {
+    std.json.Value.encode(v)
+}
+
+/// The JSON value `text` parses to.
+priv fn json(text: str) -> std.json.Value {
+    let parsed = try std.json.Value.parse(text)
+    if parsed is .Ok(v) {
+        return v.clone()
+    }
+    .Null
+}
+
+/// True when `decode_cell` refuses `bytes` with exactly `want`.
+priv fn refuses(type_oid: u32, wire_format: u16, bytes: [u8], want: DecodeError) -> bool {
+    let outcome = try decode_cell(type_oid, wire_format, some(std.slice.to_vec(bytes)))
+    match move outcome {
+        .Err(e) => e == want
+        .Ok(_) => false
+    }
+}
+
+test "decodes every scalar type from the text format" {
+    assert qdx.core.DataValue.eq(cell(OID_BOOL, FORMAT_TEXT, sb("t"))?, .Bool(true))
+    assert qdx.core.DataValue.eq(cell(OID_BOOL, FORMAT_TEXT, sb("f"))?, .Bool(false))
+    assert qdx.core.DataValue.eq(cell(OID_INT2, FORMAT_TEXT, sb("-32768"))?, .Int(-32768))
+    assert qdx.core.DataValue.eq(cell(OID_INT4, FORMAT_TEXT, sb("42"))?, .Int(42))
+    assert qdx.core.DataValue.eq(cell(OID_INT8, FORMAT_TEXT, sb("9223372036854775807"))?, .Int(9223372036854775807))
+    assert qdx.core.DataValue.eq(cell(OID_OID, FORMAT_TEXT, sb("16384"))?, .Int(16384))
+    assert qdx.core.DataValue.eq(cell(OID_FLOAT4, FORMAT_TEXT, sb("1.5"))?, .Float(1.5))
+    assert qdx.core.DataValue.eq(cell(OID_FLOAT8, FORMAT_TEXT, sb("-0.25"))?, .Float(-0.25))
+    let nan = cell(OID_FLOAT8, FORMAT_TEXT, sb("NaN"))?
+    if nan is .Float(f) {
+        assert f.is_nan()
+    } else {
+        assert false
+    }
+    assert qdx.core.DataValue.eq(cell(OID_FLOAT8, FORMAT_TEXT, sb("Infinity"))?, .Float(std.f64.INFINITY))
+    assert qdx.core.DataValue.eq(cell(OID_FLOAT8, FORMAT_TEXT, sb("-Infinity"))?, .Float(std.f64.NEG_INFINITY))
+    // A numeric is kept exactly as the server wrote it, never rounded through a double.
+    assert qdx.core.DataValue.eq(cell(OID_NUMERIC, FORMAT_TEXT, sb("12345678901234567890.123400"))?, .Decimal("12345678901234567890.123400"))
+    assert qdx.core.DataValue.eq(cell(OID_UUID, FORMAT_TEXT, sb("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"))?, .Uuid("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"))
+    assert qdx.core.DataValue.eq(cell(OID_TEXT, FORMAT_TEXT, sb("héllo"))?, .String("héllo"))
+    assert qdx.core.DataValue.eq(cell(OID_VARCHAR, FORMAT_TEXT, sb("v"))?, .String("v"))
+    assert qdx.core.DataValue.eq(cell(OID_BPCHAR, FORMAT_TEXT, sb("c"))?, .String("c"))
+    assert qdx.core.DataValue.eq(cell(OID_NAME, FORMAT_TEXT, sb("n"))?, .String("n"))
+    assert qdx.core.DataValue.eq(cell(OID_UNKNOWN, FORMAT_TEXT, sb("u"))?, .String("u"))
+    // A point in time is kept in the form the server sent it.
+    assert qdx.core.DataValue.eq(cell(OID_TIMESTAMP, FORMAT_TEXT, sb("2024-03-01 12:34:56.789"))?, .Timestamp("2024-03-01 12:34:56.789"))
+    assert qdx.core.DataValue.eq(cell(OID_TIMESTAMPTZ, FORMAT_TEXT, sb("2024-03-01 12:34:56.789+00"))?, .Timestamp("2024-03-01 12:34:56.789+00"))
+    assert qdx.core.DataValue.eq(cell(OID_DATE, FORMAT_TEXT, sb("2024-03-01"))?, .Timestamp("2024-03-01"))
+    assert qdx.core.DataValue.eq(cell(OID_TIME, FORMAT_TEXT, sb("12:34:56.789"))?, .Timestamp("12:34:56.789"))
+    assert qdx.core.DataValue.eq(cell(OID_BYTEA, FORMAT_TEXT, sb("\\x00ff10"))?, .Bytes(hx("00ff10")))
+    assert qdx.core.DataValue.eq(cell(OID_BYTEA, FORMAT_TEXT, sb("\\x"))?, .Bytes(sb("")))
+    // The older escape syntax: a doubled backslash, and octal for the rest.
+    assert qdx.core.DataValue.eq(cell(OID_BYTEA, FORMAT_TEXT, sb("a\\\\b\\000\\377"))?, .Bytes(hx("615c6200ff")))
+    assert qdx.core.DataValue.eq(cell(OID_JSON, FORMAT_TEXT, sb("{\"ok\": [1, null]}"))?, .Json(json("{\"ok\": [1, null]}")))
+    assert qdx.core.DataValue.eq(cell(OID_JSONB, FORMAT_TEXT, sb("true"))?, .Json(json("true")))
+    assert decode_cell(OID_INT4, FORMAT_TEXT, .None)?.value is .Null
+}
+
+test "decodes every scalar type from the binary format" {
+    assert qdx.core.DataValue.eq(cell(OID_BOOL, FORMAT_BINARY, hx("01"))?, .Bool(true))
+    assert qdx.core.DataValue.eq(cell(OID_BOOL, FORMAT_BINARY, hx("00"))?, .Bool(false))
+    assert qdx.core.DataValue.eq(cell(OID_INT2, FORMAT_BINARY, hx("ffff"))?, .Int(-1))
+    assert qdx.core.DataValue.eq(cell(OID_INT4, FORMAT_BINARY, hx("0000002a"))?, .Int(42))
+    assert qdx.core.DataValue.eq(cell(OID_INT4, FORMAT_BINARY, hx("ffffffff"))?, .Int(-1))
+    assert qdx.core.DataValue.eq(cell(OID_INT8, FORMAT_BINARY, hx("7fffffffffffffff"))?, .Int(9223372036854775807))
+    assert qdx.core.DataValue.eq(cell(OID_INT8, FORMAT_BINARY, hx("8000000000000000"))?, .Int(-9223372036854775808))
+    assert qdx.core.DataValue.eq(cell(OID_OID, FORMAT_BINARY, hx("ffffffff"))?, .Int(4294967295))
+    assert qdx.core.DataValue.eq(cell(OID_FLOAT4, FORMAT_BINARY, hx("3fc00000"))?, .Float(1.5))
+    assert qdx.core.DataValue.eq(cell(OID_FLOAT4, FORMAT_BINARY, hx("bf800000"))?, .Float(-1.0))
+    assert qdx.core.DataValue.eq(cell(OID_FLOAT8, FORMAT_BINARY, hx("bfe0000000000000"))?, .Float(-0.5))
+    let quiet_nan = cell(OID_FLOAT8, FORMAT_BINARY, hx("7ff8000000000000"))?
+    if quiet_nan is .Float(not_a_number) {
+        assert not_a_number.is_nan()
+    } else {
+        assert false
+    }
+    assert qdx.core.DataValue.eq(cell(OID_UUID, FORMAT_BINARY, hx("000102030405060708090a0b0c0d0e0f"))?, .Uuid("00010203-0405-0607-0809-0a0b0c0d0e0f"))
+    assert qdx.core.DataValue.eq(cell(OID_BYTEA, FORMAT_BINARY, hx("00ff10"))?, .Bytes(hx("00ff10")))
+    assert qdx.core.DataValue.eq(cell(OID_TEXT, FORMAT_BINARY, sb("héllo"))?, .String("héllo"))
+    assert qdx.core.DataValue.eq(cell(OID_JSON, FORMAT_BINARY, sb("{\"ok\": true}"))?, .Json(json("{\"ok\": true}")))
+    // `jsonb` prefixes its text with a version byte that is not part of the JSON.
+    let jsonb = sb("x")
+    jsonb[0] = 1
+    jsonb.append_move(sb("{\"ok\": true}"))
+    assert qdx.core.DataValue.eq(cell(OID_JSONB, FORMAT_BINARY, jsonb.view_of())?, .Json(json("{\"ok\": true}")))
+    assert decode_cell(OID_INT8, FORMAT_BINARY, .None)?.value is .Null
+    // A type with no decoder of its own is text when it reads as text, bytes otherwise.
+    assert qdx.core.DataValue.eq(cell(142, FORMAT_BINARY, sb("<a/>"))?, .String("<a/>"))
+    assert qdx.core.DataValue.eq(cell(142, FORMAT_BINARY, sb("<a>\n</a>"))?, .String("<a>\n</a>"))
+    assert qdx.core.DataValue.eq(cell(142, FORMAT_BINARY, hx("3c613e013c2f613e"))?, .Bytes(hx("3c613e013c2f613e")))
+    assert qdx.core.DataValue.eq(cell(142, FORMAT_BINARY, hx("00ff"))?, .Bytes(hx("00ff")))
+    assert qdx.core.DataValue.eq(cell(142, FORMAT_TEXT, hx("fffe"))?, .Bytes(hx("fffe")))
+}
+
+test "decodes positive, negative and fractional binary numerics exactly" {
+    // 123.45: two digit groups [123, 4500], weight 0, dscale 2.
+    assert qdx.core.DataValue.eq(cell(OID_NUMERIC, FORMAT_BINARY, hx("0002000000000002007b1194"))?, .Decimal("123.45"))
+    // -0.0050: one group [50], weight -1, negative, dscale 4.
+    assert qdx.core.DataValue.eq(cell(OID_NUMERIC, FORMAT_BINARY, hx("0001ffff400000040032"))?, .Decimal("-0.0050"))
+    assert qdx.core.DataValue.eq(cell(OID_NUMERIC, FORMAT_BINARY, hx("00000000c0000000"))?, .Decimal("NaN"))
+    assert qdx.core.DataValue.eq(cell(OID_NUMERIC, FORMAT_BINARY, hx("00000000d0000000"))?, .Decimal("Infinity"))
+    assert qdx.core.DataValue.eq(cell(OID_NUMERIC, FORMAT_BINARY, hx("00000000f0000000"))?, .Decimal("-Infinity"))
+    // A leading group is written as it is, every later one as four digits.
+    assert qdx.core.DataValue.eq(cell(OID_NUMERIC, FORMAT_BINARY, hx("000100000000000003e8"))?, .Decimal("1000"))
+    assert qdx.core.DataValue.eq(cell(OID_NUMERIC, FORMAT_BINARY, hx("000200010000000000010929"))?, .Decimal("12345"))
+    assert qdx.core.DataValue.eq(cell(OID_NUMERIC, FORMAT_BINARY, hx("000200010000000000010000"))?, .Decimal("10000"))
+    assert qdx.core.DataValue.eq(cell(OID_NUMERIC, FORMAT_BINARY, hx("0000000000000000"))?, .Decimal("0"))
+    assert qdx.core.DataValue.eq(cell(OID_NUMERIC, FORMAT_BINARY, hx("0000000000000002"))?, .Decimal("0.00"))
+    assert qdx.core.DataValue.eq(cell(OID_NUMERIC, FORMAT_BINARY, hx("0002000040000002007b1194"))?, .Decimal("-123.45"))
+    // A group two places before the point: 1230 x 10^-8, shown to five places.
+    assert qdx.core.DataValue.eq(cell(OID_NUMERIC, FORMAT_BINARY, hx("0001fffe0000000504ce"))?, .Decimal("0.00001"))
+    // 45.678: groups [45, 6780], weight 0, dscale 4, shown with the scale the column declared.
+    assert qdx.core.DataValue.eq(cell(OID_NUMERIC, FORMAT_BINARY, hx("0002000000000004002d1a7c"))?, .Decimal("45.6780"))
+    // The smallest weight a server can name is read without an overflow on the way to `-1`.
+    assert qdx.core.DataValue.eq(cell(OID_NUMERIC, FORMAT_BINARY, hx("00018000000000000001"))?, .Decimal("0"))
+}
+
+test "refuses values that do not have the wire format of their type" {
+    assert refuses(OID_BOOL, FORMAT_BINARY, hx("0100"), .WrongWidth { type_oid: OID_BOOL, wire_format: FORMAT_BINARY, len: 2 })
+    assert refuses(OID_UUID, FORMAT_BINARY, hx("0001"), .WrongWidth { type_oid: OID_UUID, wire_format: FORMAT_BINARY, len: 2 })
+    assert refuses(OID_INT8, FORMAT_BINARY, hx("01"), .WrongWidth { type_oid: OID_INT8, wire_format: FORMAT_BINARY, len: 1 })
+    assert refuses(OID_BOOL, FORMAT_BINARY, hx("02"), .Malformed { type_oid: OID_BOOL, wire_format: FORMAT_BINARY, detail: "is neither 0 nor 1" })
+    assert refuses(OID_INT4, FORMAT_TEXT, sb("twelve"), .Malformed { type_oid: OID_INT4, wire_format: FORMAT_TEXT, detail: "'twelve' is not an integer" })
+    assert refuses(OID_FLOAT8, FORMAT_TEXT, sb("1,5"), .Malformed { type_oid: OID_FLOAT8, wire_format: FORMAT_TEXT, detail: "'1,5' is not a number" })
+    assert refuses(OID_BOOL, FORMAT_TEXT, sb("maybe"), .Malformed { type_oid: OID_BOOL, wire_format: FORMAT_TEXT, detail: "'maybe' is not a boolean" })
+    assert refuses(OID_JSON, FORMAT_TEXT, sb("{\"a\": "), .Malformed { type_oid: OID_JSON, wire_format: FORMAT_TEXT, detail: "is not valid JSON" })
+    assert refuses(OID_JSONB, FORMAT_BINARY, hx("02"), .Malformed { type_oid: OID_JSONB, wire_format: FORMAT_BINARY, detail: "does not start with the jsonb version byte" })
+    assert refuses(OID_INT4, FORMAT_TEXT, hx("ff"), .Malformed { type_oid: OID_INT4, wire_format: FORMAT_TEXT, detail: "is not valid UTF-8" })
+    assert refuses(OID_BYTEA, FORMAT_TEXT, sb("\\xabc"), .Malformed { type_oid: OID_BYTEA, wire_format: FORMAT_TEXT, detail: "hex string has an odd number of digits" })
+    assert refuses(OID_BYTEA, FORMAT_TEXT, sb("\\xzz"), .Malformed { type_oid: OID_BYTEA, wire_format: FORMAT_TEXT, detail: "hex string holds a character that is not a hex digit" })
+    assert refuses(OID_BYTEA, FORMAT_TEXT, sb("a\\"), .Malformed { type_oid: OID_BYTEA, wire_format: FORMAT_TEXT, detail: "a backslash ends the value" })
+    assert refuses(OID_BYTEA, FORMAT_TEXT, sb("a\\b"), .Malformed { type_oid: OID_BYTEA, wire_format: FORMAT_TEXT, detail: "a backslash escapes neither a backslash nor an octal byte" })
+    // A numeric buffer shorter than its digit count says, or with a sign it cannot have.
+    assert refuses(OID_NUMERIC, FORMAT_BINARY, hx("00020000"), .Malformed { type_oid: OID_NUMERIC, wire_format: FORMAT_BINARY, detail: "truncated PostgreSQL numeric buffer" })
+    assert refuses(OID_NUMERIC, FORMAT_BINARY, hx("0002000000000002007b"), .Malformed { type_oid: OID_NUMERIC, wire_format: FORMAT_BINARY, detail: "truncated PostgreSQL numeric digits" })
+    assert refuses(OID_NUMERIC, FORMAT_BINARY, hx("0000000012340000"), .Malformed { type_oid: OID_NUMERIC, wire_format: FORMAT_BINARY, detail: "invalid PostgreSQL numeric sign 0x1234" })
+}
+test "lays out binary timestamps, dates and times as the server writes them" {
+    // PostgreSQL counts from 2000-01-01.
+    assert qdx.core.DataValue.eq(cell(OID_TIMESTAMP, FORMAT_BINARY, hx("0000000000000000"))?, .Timestamp("2000-01-01 00:00:00"))
+    assert qdx.core.DataValue.eq(cell(OID_TIMESTAMP, FORMAT_BINARY, hx("ffffffffffffffff"))?, .Timestamp("1999-12-31 23:59:59.999999"))
+    assert qdx.core.DataValue.eq(cell(OID_TIMESTAMP, FORMAT_BINARY, hx("000000141dd76000"))?, .Timestamp("2000-01-02 00:00:00"))
+    // 2000 is a leap year, and 2024 is the next one that lands on the calendar.
+    assert qdx.core.DataValue.eq(cell(OID_TIMESTAMP, FORMAT_BINARY, hx("000004a2e0a32000"))?, .Timestamp("2000-02-29 00:00:00"))
+    assert qdx.core.DataValue.eq(cell(OID_TIMESTAMP, FORMAT_BINARY, hx("000004b6fe7a8000"))?, .Timestamp("2000-03-01 00:00:00"))
+    assert qdx.core.DataValue.eq(cell(OID_TIMESTAMP, FORMAT_BINARY, hx("00001cae8c13e000"))?, .Timestamp("2000-12-31 00:00:00"))
+    assert qdx.core.DataValue.eq(cell(OID_TIMESTAMP, FORMAT_BINARY, hx("00001cc2a9eb4000"))?, .Timestamp("2001-01-01 00:00:00"))
+    assert qdx.core.DataValue.eq(cell(OID_TIMESTAMP, FORMAT_BINARY, hx("0002b58341728608"))?, .Timestamp("2024-02-29 12:34:56.789"))
+    assert qdx.core.DataValue.eq(cell(OID_TIMESTAMP, FORMAT_BINARY, hx("7fffffffffffffff"))?, .Timestamp("infinity"))
+    assert qdx.core.DataValue.eq(cell(OID_TIMESTAMP, FORMAT_BINARY, hx("8000000000000001"))?, .Timestamp("-infinity"))
+    // A value too far from the epoch to lay out is shown as its distance, never trapped on.
+    assert format_timestamp(9_223_372_036_854_775_806).starts_with("<")
+    // A `timestamptz` is stored in UTC and written in RFC 3339 form.
+    assert format_timestamptz(0) == "2000-01-01T00:00:00+00:00"
+    assert format_timestamptz(500_000) == "2000-01-01T00:00:00.5+00:00"
+    assert format_timestamptz(500_010) == "2000-01-01T00:00:00.50001+00:00"
+    assert format_timestamptz(9_223_372_036_854_775_807) == "infinity"
+    // A `date` is the days since the same epoch.
+    assert qdx.core.DataValue.eq(cell(OID_DATE, FORMAT_BINARY, hx("00000000"))?, .Timestamp("2000-01-01"))
+    assert qdx.core.DataValue.eq(cell(OID_DATE, FORMAT_BINARY, hx("0000003b"))?, .Timestamp("2000-02-29"))
+    assert qdx.core.DataValue.eq(cell(OID_DATE, FORMAT_BINARY, hx("ffffffff"))?, .Timestamp("1999-12-31"))
+    // 10957 days separate 1970-01-01 from 2000-01-01, and as many land on 2029-12-31.
+    assert qdx.core.DataValue.eq(cell(OID_DATE, FORMAT_BINARY, hx("ffffd533"))?, .Timestamp("1970-01-01"))
+    assert qdx.core.DataValue.eq(cell(OID_DATE, FORMAT_BINARY, hx("00002acd"))?, .Timestamp("2029-12-31"))
+    assert qdx.core.DataValue.eq(cell(OID_DATE, FORMAT_BINARY, hx("00002279"))?, .Timestamp("2024-02-29"))
+    assert qdx.core.DataValue.eq(cell(OID_DATE, FORMAT_BINARY, hx("7fffffff"))?, .Timestamp("infinity"))
+    assert qdx.core.DataValue.eq(cell(OID_DATE, FORMAT_BINARY, hx("80000001"))?, .Timestamp("-infinity"))
+    // A `time` is the microseconds past midnight.
+    assert qdx.core.DataValue.eq(cell(OID_TIME, FORMAT_BINARY, hx("0000000000000000"))?, .Timestamp("00:00:00"))
+    assert qdx.core.DataValue.eq(cell(OID_TIME, FORMAT_BINARY, hx("000000141dd75fff"))?, .Timestamp("23:59:59.999999"))
+    assert qdx.core.DataValue.eq(cell(OID_TIME, FORMAT_BINARY, hx("0000000a8be62608"))?, .Timestamp("12:34:56.789"))
+}
+
+test "decodes arrays as JSON lists of their elements" {
+    assert qdx.core.DataValue.eq(cell(1007, FORMAT_TEXT, sb("{1,2,NULL}"))?, .Json(json("[1,2,null]")))
+    assert qdx.core.DataValue.eq(cell(1007, FORMAT_TEXT, sb("{{1,2},{3,4}}"))?, .Json(json("[[1,2],[3,4]]")))
+    assert qdx.core.DataValue.eq(cell(1007, FORMAT_TEXT, sb("{ 1 , 2 }"))?, .Json(json("[1,2]")))
+    assert qdx.core.DataValue.eq(cell(1007, FORMAT_TEXT, sb("{}"))?, .Json(json("[]")))
+    assert qdx.core.DataValue.eq(cell(1000, FORMAT_TEXT, sb("{t,f,NULL}"))?, .Json(json("[true,false,null]")))
+    assert qdx.core.DataValue.eq(cell(1231, FORMAT_TEXT, sb("{1.50,-2}"))?, .Json(json("[1.50,-2]")))
+    assert qdx.core.DataValue.eq(cell(1022, FORMAT_TEXT, sb("{1.5,NaN}"))?, .Json(json("[1.5,\"NaN\"]")))
+    assert qdx.core.DataValue.eq(cell(1001, FORMAT_TEXT, sb(r#"{"\x00ff","\x"}"#))?, .Json(json(r#"["0x00ff","0x"]"#)))
+    // A quoted `NULL` is the four letters, and only a quote or a backslash is escaped.
+    let texts = r#"{"a b","c\"d","e\\f",NULL,"NULL"}"#
+    assert qdx.core.DataValue.eq(cell(1009, FORMAT_TEXT, sb(texts))?, .Json(json(r#"["a b","c\"d","e\\f",null,"NULL"]"#)))
+    // The binary format: a header naming the element type and the dimension lengths, then
+    // each element as its length and its bytes, with -1 for a null.
+    let ints = "00000001000000010000001700000003000000010000000400000001ffffffff0000000400000003"
+    assert qdx.core.DataValue.eq(cell(1007, FORMAT_BINARY, hx(ints))?, .Json(json("[1,null,3]")))
+    let grid = "00000002000000000000001500000002000000010000000200000001000000020001000000020002000000020003000000020004"
+    assert qdx.core.DataValue.eq(cell(1005, FORMAT_BINARY, hx(grid))?, .Json(json("[[1,2],[3,4]]")))
+    let words = "00000001000000010000001900000002000000010000000161ffffffff"
+    assert qdx.core.DataValue.eq(cell(1009, FORMAT_BINARY, hx(words))?, .Json(json("[\"a\",null]")))
+    assert qdx.core.DataValue.eq(cell(1007, FORMAT_BINARY, hx("000000000000000000000017"))?, .Json(json("[]")))
+    // What is not an array is refused, and so is one too large or too deep to walk.
+    assert refuses(1007, FORMAT_TEXT, sb("{1,x}"), .Malformed { type_oid: OID_INT4, wire_format: FORMAT_TEXT, detail: "'x' is not an integer" })
+    assert refuses(1007, FORMAT_TEXT, sb("{1,2"), .Malformed { type_oid: 1007, wire_format: FORMAT_TEXT, detail: "'{1,2': ends before the array is closed" })
+    assert refuses(1007, FORMAT_TEXT, sb("{1} x"), .Malformed { type_oid: 1007, wire_format: FORMAT_TEXT, detail: "'{1} x': has text after its closing '}'" })
+    assert refuses(1007, FORMAT_TEXT, sb("1,2"), .Malformed { type_oid: 1007, wire_format: FORMAT_TEXT, detail: "'1,2': does not start with '{'" })
+    assert refuses(1007, FORMAT_TEXT, sb("{1,,2}"), .Malformed { type_oid: OID_INT4, wire_format: FORMAT_TEXT, detail: "'' is not an integer" })
+    let opens = repeated("{", MAX_ARRAY_DIMENSIONS + 1)
+    let closes = repeated("}", MAX_ARRAY_DIMENSIONS + 1)
+    let deep = "${opens}1${closes}"
+    assert refuses(1007, FORMAT_TEXT, sb(deep), .Malformed { type_oid: 1007, wire_format: FORMAT_TEXT, detail: "'$deep': is nested deeper than $MAX_ARRAY_DIMENSIONS levels" })
+    let ones = repeated("1,", MAX_ARRAY_ELEMENTS + 1)
+    let many = "{$ones}"
+    let wide = echoed_for_test(many)
+    assert refuses(1007, FORMAT_TEXT, sb(many), .Malformed { type_oid: 1007, wire_format: FORMAT_TEXT, detail: "'$wide': holds more than $MAX_ARRAY_ELEMENTS elements" })
+    assert refuses(1007, FORMAT_BINARY, hx("00000001"), .Malformed { type_oid: 1007, wire_format: FORMAT_BINARY, detail: "array header is truncated" })
+    assert refuses(1007, FORMAT_BINARY, hx("000000010000000000000017ffffffff00000001"), .Malformed { type_oid: 1007, wire_format: FORMAT_BINARY, detail: "an array dimension is negative" })
+    assert refuses(1007, FORMAT_BINARY, hx("0000000100000000000000170000000200000001000000040000000100000004"), .Malformed { type_oid: 1007, wire_format: FORMAT_BINARY, detail: "an array element is truncated" })
+}
+
+test "cuts an oversized wire cell before anything copies or parses it whole" {
+    let raw: Vec<u8> = []
+    let i: u64 = 0
+    while raw.len() < MAX_CELL_BYTES + 4096 {
+        raw.push_byte('a' + (i % 26).to_u8())
+        i += 1
+    }
+    let total = raw.len()
+    let text = decode_cell(OID_TEXT, FORMAT_TEXT, some(move raw))?
+    assert text.truncated
+    if text.value is .String(kept) {
+        assert kept.starts_with("abcdefghijklmnopqrstuvwxyz")
+        assert kept.ends_with("…[truncated from $total bytes]")
+        assert kept.len() <= MAX_CELL_BYTES
+    } else {
+        assert false
+    }
+
+    // A multi-byte character straddling the cut is dropped whole, never split.
+    let wide = decode_cell(OID_VARCHAR, FORMAT_TEXT, some(sb(repeated("é", MAX_CELL_BYTES / 2 + 100))))?
+    assert wide.truncated
+    if wide.value is .String(kept) {
+        assert kept.len() <= MAX_CELL_BYTES
+        assert kept.starts_with("éé")
+        assert kept.ends_with("…[truncated from ${MAX_CELL_BYTES + 200} bytes]")
+    } else {
+        assert false
+    }
+
+    // Raw binary keeps a prefix of exactly the limit.
+    let blob = decode_cell(OID_BYTEA, FORMAT_TEXT, some(filled(9, MAX_CELL_BYTES + 1)))?
+    assert blob.truncated
+    assert qdx.core.DataValue.eq(blob.value, .Bytes(filled(9, MAX_CELL_BYTES)))
+
+    // An oversized JSON cell is never parsed: `json` and `jsonb` both come back as the start
+    // of their text and a marker, and the version byte of a `jsonb` is left out of it.
+    let piece = "\"0123456789\","
+    let body = "[${repeated(piece, MAX_CELL_BYTES / 12 + 2)}]"
+    let oversized_json = decode_cell(OID_JSON, FORMAT_TEXT, some(sb(body)))?
+    assert oversized_json.truncated
+    if oversized_json.value is .String(kept) {
+        assert kept.starts_with("[\"0123456789\"")
+        assert kept.ends_with("…[truncated from ${body.len()} bytes]")
+        assert kept.len() <= MAX_CELL_BYTES
+    } else {
+        assert false
+    }
+    let mut_jsonb = filled(1, 1)
+    mut_jsonb.append_move(sb(body))
+    let oversized_jsonb = decode_cell(OID_JSONB, FORMAT_BINARY, some(move mut_jsonb))?
+    assert oversized_jsonb.truncated
+    if oversized_jsonb.value is .String(kept) {
+        assert kept.starts_with("[\"0123456789\"")
+        assert kept.ends_with("…[truncated from ${body.len() + 1} bytes]")
+    } else {
+        assert false
+    }
+
+    // A type with no decoder of its own follows the rule of a fitting one.
+    let readable = decode_cell(142, FORMAT_TEXT, some(filled('<', MAX_CELL_BYTES + 1)))?
+    assert readable.truncated
+    if readable.value is .String(kept) {
+        assert kept.ends_with("…[truncated from ${MAX_CELL_BYTES + 1} bytes]")
+    } else {
+        assert false
+    }
+    let binary = decode_cell(142, FORMAT_BINARY, some(filled(0xFF, MAX_CELL_BYTES + 1)))?
+    assert binary.truncated
+    assert qdx.core.DataValue.eq(binary.value, .Bytes(filled(0xFF, MAX_CELL_BYTES)))
+
+    // A value exactly at the cell limit is still decoded whole.
+    let exact = decode_cell(OID_TEXT, FORMAT_TEXT, some(filled('x', MAX_CELL_BYTES)))?
+    assert !exact.truncated
+    if exact.value is .String(kept) {
+        assert kept.len() == MAX_CELL_BYTES
+    } else {
+        assert false
+    }
+    let exact_blob = decode_cell(OID_BYTEA, FORMAT_BINARY, some(filled('x', MAX_CELL_BYTES)))?
+    assert !exact_blob.truncated
+    assert qdx.core.DataValue.eq(exact_blob.value, .Bytes(filled('x', MAX_CELL_BYTES)))
+}
+
+test "caps a decoded cell on a character boundary and measures what it keeps" {
+    let (small, capped) = cap_cell_bytes(.String("small"), 16)
+    assert !capped && qdx.core.DataValue.eq(small, .String("small"))
+    let (cut, capped) = cap_cell_bytes(.Bytes(filled(7, 40)), 16)
+    assert capped && qdx.core.DataValue.eq(cut, .Bytes(filled(7, 16)))
+    let (whole, capped) = cap_cell_bytes(.Bytes(filled(7, 4)), 16)
+    assert !capped && qdx.core.DataValue.eq(whole, .Bytes(filled(7, 4)))
+    let fits: qdx.core.DataValue = .Json(json("{\"ok\": true}"))
+    let (kept_json, capped) = cap_cell_bytes(fits, 1024)
+    assert !capped && qdx.core.DataValue.eq(kept_json, fits)
+
+    // "é" is two bytes, so an odd cap would otherwise land mid-character.
+    let original = repeated("é", 10_000)
+    let (cut, capped) = cap_cell_bytes(.String(original.clone()), 4_096)
+    if cut is .String(kept) {
+        assert capped && kept.len() <= 4_096
+        assert kept.starts_with("éé")
+        assert kept.ends_with("…[truncated from ${original.len()} bytes]")
+    } else {
+        assert false
+    }
+
+    // A JSON value over the cap is replaced by a marker carrying its original footprint.
+    let huge: qdx.core.DataValue = .Json(.Str { value: repeated("x", 5000) })
+    let footprint = cell_bytes(huge)
+    let (marker, capped) = cap_cell_bytes(huge, 1024)
+    assert capped
+    assert qdx.core.DataValue.eq(marker, .Json(json("{\"$$qdxTruncated\": true, \"originalBytes\": $footprint}")))
+    assert cell_bytes(marker) <= 1024
+
+    // The fixed-size variants pass through untouched.
+    let (fixed, capped) = cap_cell_bytes(.Int(9223372036854775807), 1)
+    assert !capped && qdx.core.DataValue.eq(fixed, .Int(9223372036854775807))
+
+    // Content bytes measure payloads, not scalars.
+    assert cell_bytes(.Null) == 0
+    assert cell_bytes(.Int(42)) == 0
+    assert cell_bytes(.String("héllo")) == 6
+    assert cell_bytes(.Bytes(filled(0, 9))) == 9
+    assert cell_bytes(.Decimal("1.5")) == 3
+    assert cell_bytes(.Json(json("{\"k\": \"abcd\"}"))) > 4
+    assert json_value_bytes(.Null) == JSON_NODE_BYTES
+    assert json_value_bytes(json("true")) == JSON_NODE_BYTES
+    assert json_value_bytes(.Str { value: "abcd" }) == JSON_NODE_BYTES + 4
+    assert json_value_bytes(json("{\"a\": [\"xy\", 1]}")) == 4 * JSON_NODE_BYTES + 1 + 2
+
+    assert truncate_utf8("short", 32, "…") == "short"
+    assert truncate_utf8("éééé", 7, "…") == "éé…"
+    // A marker wider than the whole budget cannot be avoided; nothing panics and no content
+    // is kept.
+    assert truncate_utf8("abcdef", 2, "…[truncated]") == "…[truncated]"
+    assert truncate_utf8(repeated("é", 10), 0, "…") == "…"
+}
+
+/// The start of a long test value as a refusal repeats it.
+priv fn echoed_for_test(text: str) -> str {
+    if text.len() <= 32 {
+        return text.clone()
+    }
+    let end = std.text.floor_char_boundary(text, 32)
+    "${text[..end]}…"
+}
+
+/// A row of one text cell of `bytes` bytes.
+priv fn text_row(bytes: u64) -> Vec<qdx.core.DataValue> {
+    std.slice.to_vec([.String(repeated("x", bytes))])
+}
+
+/// `cells` as one row.
+priv fn row(cells: [qdx.core.DataValue]) -> Vec<qdx.core.DataValue> {
+    std.slice.to_vec(cells)
+}
+
+/// What `outcome` came to: its text, or the error a caller would read.
+priv fn text_of(move outcome: Result<str, qdx.core.QdxError>) -> str {
+    match move outcome {
+        .Ok(text) => text,
+        .Err(e) => "ERR ${qdx.core.QdxError.display(e)}"
+    }
+}
+
+/// How many times `needle` occurs in `text`.
+priv fn occurrences(text: str, needle: str) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    loop {
+        let found = try text.find_from(needle, at)
+        match move found {
+            .Ok(at_found) => {
+                count += 1
+                at = at_found + needle.len()
+            }
+            .Err(_) => break
+        }
+    }
+    count
+}
+
+/// The text a parameter carries, or `<NULL>` for a missing value.
+priv fn param_text(p: PgParam) -> str {
+    if p.bytes is .Some(bytes) {
+        return lossy_text(bytes)
+    }
+    "<NULL>"
+}
+
+/// Replays `rows` through the accounting of the drain: each row that fits the shared `budget`
+/// is kept, and the first that does not, or the row cap, ends the replay.
+priv fn drained(mut budget: ByteBudget, move rows: Vec<Vec<qdx.core.DataValue>>, max_rows: u64) -> FetchedRows {
+    let fetched = FetchedRows.empty(max_rows)
+    for cells in move rows {
+        if !FetchedRows.keep_row(mut fetched, cells, mut budget) || FetchedRows.row_cap_reached(fetched) {
+            break
+        }
+    }
+    fetched
+}
+
+test "a server error is formatted with its fields, each bounded on a character boundary" {
+    let err = PgDbError {
+        severity: "ERROR",
+        code: "23505",
+        message: "duplicate key value violates unique constraint \"users_pkey\"",
+        detail: "Key (id)=(1) already exists.",
+        hint: "Pick another id.",
+    }
+    assert format_pg_error(err) == "ERROR (23505): duplicate key value violates unique constraint \"users_pkey\" — Key (id)=(1) already exists. (hint: Pick another id.)"
+    let bare = PgDbError { severity: "ERROR", code: "42P01", message: "relation \"nope\" does not exist" }
+    assert format_pg_error(bare) == "ERROR (42P01): relation \"nope\" does not exist"
+
+    // An oversized message, detail and hint are each cut to their own bound, and the whole
+    // to its: a server that sends megabytes of error text never becomes an unbounded string.
+    let marker = "… [truncated]"
+    let huge = format_pg_error(PgDbError { severity: "FATAL", code: "57P01", message: repeated("x", 2 * 1024 * 1024), detail: repeated("é", 2_000), hint: repeated("h", 5_000) })
+    // The three bounded fields together still fit the bound of the whole, so the whole is
+    // cut nowhere else: it ends with the hint's closing parenthesis.
+    assert huge.len() <= MAX_PG_ERROR_TOTAL_BYTES
+    assert huge.ends_with("$marker)")
+    let kept_message = MAX_PG_ERROR_MESSAGE_BYTES - marker.len()
+    let kept_field = MAX_PG_ERROR_FIELD_BYTES - marker.len()
+    assert huge.contains("${repeated("x", kept_message)}$marker")
+    // A two-byte character straddling the cut is dropped whole, never split.
+    assert huge.contains("— ${repeated("é", kept_field / 2)}$marker")
+    assert huge.contains("(hint: ${repeated("h", kept_field)}$marker)")
+
+    // The bound of the whole holds whatever comes its way.
+    let whole = truncate_error_text(repeated("m", MAX_PG_ERROR_TOTAL_BYTES + 5_000), MAX_PG_ERROR_TOTAL_BYTES)
+    assert whole.len() == MAX_PG_ERROR_TOTAL_BYTES && whole.ends_with(marker)
+    let wide = truncate_error_text(repeated("é", MAX_PG_ERROR_TOTAL_BYTES), MAX_PG_ERROR_TOTAL_BYTES)
+    assert wide.len() <= MAX_PG_ERROR_TOTAL_BYTES && wide.ends_with(marker)
+
+    assert format_pg_fault("error communicating with database", .Some("Connection refused (os error 61)")) == "error communicating with database: Connection refused (os error 61)"
+    // A cause the first line already says is not repeated.
+    assert format_pg_fault("error communicating with database: timed out", .Some("timed out")) == "error communicating with database: timed out"
+    assert format_pg_fault("error connecting to database", .None) == "error connecting to database"
+    let bounded = format_pg_fault(repeated("é", MAX_PG_ERROR_MESSAGE_BYTES), .None)
+    assert bounded.len() <= MAX_PG_ERROR_MESSAGE_BYTES && bounded.ends_with(marker)
+
+    // Whatever the server quotes of the credential is redacted before a caller reads it.
+    let scrubbed = scrub("could not connect to postgres://app:s3cr3t@db.internal:5432/app", "s3cr3t")
+    if scrubbed is .Query(text) {
+        assert !text.contains("s3cr3t") && text.contains("[REDACTED]")
+    } else {
+        assert false
+    }
+}
+
+test "the byte budget stops at the first row that does not fit and charges nothing for it" {
+    let slot = DATA_VALUE_SLOT_BYTES
+    let budget = ByteBudget.new(1_000)
+    assert ByteBudget.charge(mut budget, decoded_row_bytes(text_row(400)))
+    assert ByteBudget.charge(mut budget, decoded_row_bytes(text_row(400)))
+    assert budget.remaining == 1_000 - 2 * (400 + slot)
+    // The row that would cross the limit is not kept, is never charged, and never makes the
+    // budget negative.
+    assert !ByteBudget.charge(mut budget, decoded_row_bytes(text_row(400)))
+    assert budget.remaining == 1_000 - 2 * (400 + slot)
+
+    // A row that exactly fills the budget is kept, and leaves room for nothing.
+    let row_bytes = decoded_row_bytes(text_row(64))
+    let exact = ByteBudget.new(row_bytes)
+    assert ByteBudget.charge(mut exact, row_bytes)
+    assert exact.remaining == 0
+    assert !ByteBudget.charge(mut exact, 1)
+
+    // A row costs the content of its cells and one slot per cell.
+    assert decoded_row_bytes(row([.Null, .Int(7), .String("abcd"), .Bytes(filled(0, 10))])) == 4 * slot + 14
+    assert decoded_row_bytes([]) == 0
+    assert MAX_RESULT_BYTES == 16 * 1024 * 1024 && MAX_CELL_BYTES == 1024 * 1024 && MAX_STAGED_EDITS == 500
+}
+
+test "a result reports the row cap, the byte limit and the capped cells, each by name" {
+    let budget = ByteBudget.new(1_000)
+    let (result, warnings) = FetchedRows.into_result(drained(mut budget, [text_row(1), text_row(1)], 1), 1)
+    assert result.truncated && result.total_rows is .None && result.rows.len() == 1
+    assert std.text.join(warnings, "|") == "Result truncated at 1 row limit"
+
+    let budget = ByteBudget.new(decoded_row_bytes(text_row(1)))
+    let (result, warnings) = FetchedRows.into_result(drained(mut budget, [text_row(1), text_row(1)], 100), 100)
+    assert result.truncated && result.total_rows is .None && result.rows.len() == 1
+    assert std.text.join(warnings, "|") == "Result truncated at the 16 MiB result-size limit for the batch; narrow the queries"
+
+    // A statement keeps one row more than the cap, to prove the cap was hit.
+    let budget = ByteBudget.new(1_000)
+    let kept = drained(mut budget, [text_row(1), text_row(1), text_row(1)], 1)
+    assert kept.cap == 2 && kept.rows.len() == 2 && FetchedRows.row_cap_reached(kept) && !kept.exhausted
+
+    let budget = ByteBudget.new(1_000)
+    let (result, warnings) = FetchedRows.into_result(drained(mut budget, [text_row(1), text_row(1)], 10), 10)
+    assert !result.truncated && result.total_rows == .Some(2) && warnings.is_empty()
+
+    // Every reason the result is incomplete is spelled out, in the same order.
+    let fetched = FetchedRows.empty(1)
+    fetched.rows = [text_row(1), text_row(1)]
+    fetched.exhausted = true
+    fetched.capped_cells = 3
+    let (result, warnings) = FetchedRows.into_result(fetched, 1)
+    assert result.truncated && warnings.len() == 3
+    assert warnings[0].contains("3 cell(s) exceeded the 1 MiB per-cell limit")
+    assert warnings[1].contains("16 MiB result-size limit")
+    assert warnings[2].contains("1 row limit")
+}
+
+test "every statement of a batch draws on one shared budget, so the batch keeps at most MAX_RESULT_BYTES" {
+    let slot = DATA_VALUE_SLOT_BYTES
+    let budget_total = 2 * (400 + slot) + (10 + slot) + 50
+    let batch = ByteBudget.new(budget_total)
+    let first = drained(mut batch, [text_row(400), text_row(400), text_row(400)], 100)
+    assert first.rows.len() == 2 && first.exhausted
+    // The second statement does not start over with a fresh budget...
+    let second = drained(mut batch, [text_row(400)], 100)
+    assert second.rows.is_empty() && second.exhausted
+    // ...but whatever is left is still there for a row that fits.
+    let third = drained(mut batch, [text_row(10)], 100)
+    assert third.rows.len() == 1 && !third.exhausted
+    assert batch.remaining == budget_total - 2 * (400 + slot) - (10 + slot)
+
+    // Twenty statements that each want to keep four 1 MiB rows: sixteen such rows no longer
+    // fit in 16 MiB once their slots are counted, let alone eighty.
+    let whole = ByteBudget.new(MAX_RESULT_BYTES)
+    let kept: u64 = 0
+    let exhausted: u64 = 0
+    let big: Vec<Vec<qdx.core.DataValue>> = [text_row(MAX_CELL_BYTES), text_row(MAX_CELL_BYTES), text_row(MAX_CELL_BYTES), text_row(MAX_CELL_BYTES)]
+    for _ in 0..20 {
+        let part = drained(mut whole, big.clone(), 1_000)
+        kept += part.rows.len()
+        if part.exhausted {
+            exhausted += 1
+        }
+    }
+    assert kept == 15
+    assert exhausted == 17
+    assert kept * (MAX_CELL_BYTES + slot) + whole.remaining == MAX_RESULT_BYTES
+}
+
+test "a batch is wrapped in a transaction with the timeout re-asserted before every statement" {
+    let readonly = qdx.core.ExecutionPolicy { readonly: true, max_rows: 10, timeout_ms: 5_000 }
+    let batch = PreparedBatch.prepare("SELECT 1; -- two\nSELECT 2", readonly)?
+    assert batch.statements.len() == 2 && batch.statements[0] == "SELECT 1" && batch.statements[1] == "SELECT 2"
+    let script = batch_script(batch, readonly, 5_000)
+    assert std.text.join(script, " | ") == "BEGIN | SET TRANSACTION READ ONLY | SET LOCAL statement_timeout = '5000ms' | SELECT 1 | SET LOCAL statement_timeout = '5000ms' | SELECT 2 | ROLLBACK"
+
+    // Under a write policy the changes are kept, and the timeout is re-asserted just the same,
+    // which also undoes a `SET statement_timeout = 0` an earlier statement ran.
+    let write = qdx.core.ExecutionPolicy { readonly: false, max_rows: 10, timeout_ms: 7_500 }
+    let batch = PreparedBatch.prepare("INSERT INTO t (a) VALUES (1);\nDELETE FROM t WHERE a = 2;", write)?
+    assert std.text.join(batch_script(batch, write, 7_500), " | ") == "BEGIN | SET LOCAL statement_timeout = '7500ms' | INSERT INTO t (a) VALUES (1) | SET LOCAL statement_timeout = '7500ms' | DELETE FROM t WHERE a = 2 | COMMIT"
+    let steps = batch_steps(batch, write, 7_500)
+    assert steps.len() == 6
+    // Every statement is bounded immediately before it runs, and nothing else is ever sent.
+    let bounded: u64 = 0
+    for i in 0..steps.len() {
+        if steps[i] is .RunStatement { .. } {
+            assert steps[i - 1] is .BoundStatement { .. }
+            bounded += 1
+        }
+    }
+    assert bounded == 2
+    assert steps[0] is .Begin && steps[steps.len() - 1] is .Finish { commit: true }
+
+    // The validated text is what runs: passed through untouched, never rendered again.
+    let spaced = PreparedBatch.prepare("  SELECT  'a  b'  AS x  ;", readonly)?
+    assert spaced.statements[0] == "SELECT  'a  b'  AS x"
+    assert batch_step_sql(spaced, .RunStatement { index: 0 }) == "SELECT  'a  b'  AS x"
+    assert batch_step_sql(spaced, .RunStatement { index: 9 }) == ""
+
+    // A batch the policy refuses is refused before there is anything to wrap.
+    let refused = try PreparedBatch.prepare("DELETE FROM t", readonly)
+    assert refused is .Err(_)
+    assert std.text.join(batch_script(PreparedBatch.within_budget([], 5_000), readonly, 5_000), " | ") == "BEGIN | SET TRANSACTION READ ONLY | ROLLBACK"
+}
+
+test "each statement is given what is left of the batch's one time budget" {
+    let budget = TimeBudget.start(7_500)
+    assert TimeBudget.remaining_ms(budget, 0) == 7_500
+    assert statement_timeout_sql(TimeBudget.remaining_ms(budget, 2_500)) == "SET LOCAL statement_timeout = '5000ms'"
+    // A spent budget still yields one millisecond: `0` would switch the timeout off.
+    assert TimeBudget.remaining_ms(budget, 7_499) == 1
+    assert TimeBudget.remaining_ms(budget, 7_500) == 1
+    assert TimeBudget.remaining_ms(budget, 60_000) == 1
+    assert TimeBudget.remaining_ms(TimeBudget.start(0), 0) == 1
+    assert statement_timeout_sql(5_000) == "SET LOCAL statement_timeout = '5000ms'" && statement_timeout_sql(1) == "SET LOCAL statement_timeout = '1ms'"
+
+    // However many statements it holds, a batch is given `timeout_ms` once, not each.
+    let statements: Vec<str> = []
+    for _ in 0..50 {
+        statements.push("SELECT 1")
+    }
+    let batch = PreparedBatch.within_budget(move statements, 7_500)
+    assert batch.statements.len() == 50 && batch.total_budget_ms == 7_500 && PreparedBatch.timeout(batch) == 7_500
+    assert qdx.core.QdxError.display(PreparedBatch.timeout_error(batch)) == "query error: query batch exceeded total timeout of 7500ms"
+    let none = PreparedBatch.within_budget([], 7_500)
+    assert none.total_budget_ms == 7_500 && none.statements.is_empty()
+    let unbudgeted = PreparedBatch.within_budget(["SELECT 1"], 0)
+    assert PreparedBatch.timeout(unbudgeted) == 1
+    assert qdx.core.QdxError.display(PreparedBatch.timeout_error(unbudgeted)) == "query error: query batch exceeded total timeout of 0ms"
+
+    // The deadline the session waits on is the same budget, counted in nanoseconds.
+    let d = Deadline.after(1_000_000_000, 30)
+    assert !Deadline.passed(d, 1_000_000_000)
+    assert Deadline.remaining_ns(d, 1_000_000_000) == 30_000_000
+    assert Deadline.remaining_ms(d, 1_000_000_000) == 30
+    assert Deadline.remaining_ms(d, 1_029_000_001) == 1
+    assert Deadline.remaining_ms(d, 1_030_000_000) == 0
+    assert Deadline.passed(d, 1_030_000_000)
+    assert Deadline.after(18_446_744_073_709_551_600, 1_000) == NO_DEADLINE
+    assert Deadline.passed(NO_DEADLINE, 18_446_744_073_709_551_615) && !Deadline.passed(NO_DEADLINE, 0)
+
+    // The transaction that applies staged edits bounds every lock wait by the same timeout.
+    assert std.text.join(staged_edits_timeout_sql(250), " | ") == "SET LOCAL statement_timeout = '250ms' | SET LOCAL lock_timeout = '250ms'"
+}
+
+test "classifies statements by what they return and whether a cursor can read them" {
+    assert looks_like_row_returning("-- comment\nSELECT 1")
+    assert looks_like_row_returning("/* hdr */ INSERT INTO t VALUES (1) RETURNING id")
+    assert !looks_like_row_returning("UPDATE t SET x = 1")
+    assert can_use_server_cursor("SELECT * FROM big_table;", true)
+    assert can_use_server_cursor("-- lead\nWITH cte AS (SELECT 1) SELECT * FROM cte", true)
+    assert !can_use_server_cursor("WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d", false)
+    assert can_use_server_cursor("WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d", true)
+    assert !can_use_server_cursor("SHOW server_version", true)
+    assert !can_use_server_cursor("EXPLAIN SELECT 1", true)
+    assert !can_use_server_cursor("INSERT INTO t VALUES (1) RETURNING id", false)
+    // `SELECT ... INTO` creates a table and cannot be wrapped in DECLARE CURSOR.
+    assert !can_use_server_cursor("SELECT * INTO new_t FROM t", false)
+
+    assert strip_leading_sql_comments("-- a\n-- b\n  /* c */ SELECT 1") == "SELECT 1"
+    assert strip_leading_sql_comments("-- never ends") == ""
+    assert strip_leading_sql_comments("/* never ends") == ""
+    assert strip_leading_sql_comments("SELECT 1") == "SELECT 1"
+    assert cursor_body("  SELECT 1 ; ;  ") == "SELECT 1"
+    assert cursor_fetch_limit(1_000) == 1_001 && cursor_fetch_limit(0) == 1
+    assert declare_cursor_sql("SELECT 1") == "DECLARE _qdx_cur NO SCROLL CURSOR FOR SELECT 1"
+    assert fetch_cursor_sql(11) == "FETCH FORWARD 11 FROM _qdx_cur"
+    assert CLOSE_CURSOR_SQL == "CLOSE _qdx_cur"
+}
+
+test "the row count quotes the target, splices the filter and is validated as a whole" {
+    let policy = qdx.core.ExecutionPolicy { readonly: false, max_rows: 100, timeout_ms: 1_000 }
+    let plain = "SELECT COUNT(*)::bigint FROM \"public\".\"users\""
+    assert count_rows_sql("public", "users", .None)? == plain
+    // A hostile name can only ever name an identifier.
+    assert count_rows_sql("od\"d", "users\"; DROP TABLE t; --", .None)? == "SELECT COUNT(*)::bigint FROM \"od\"\"d\".\"users\"\"; DROP TABLE t; --\""
+    assert count_rows_sql("public", "users", .Some(""))? == plain
+    assert count_rows_sql("public", "users", .Some("   "))? == plain
+    let filtered = count_rows_sql("public", "users", .Some(" WHERE id = 7; "))?
+    assert filtered == "$plain WHERE id = 7"
+    // The spliced statement is what gets validated, and that validated text is what runs.
+    assert count_rows_statement("public", "users", .Some("id = 7"), policy)? == "$plain WHERE id = 7"
+    // A filter that stacks a second statement is refused by the readonly rules the whole
+    // statement is validated under, before anything is sent.
+    assert text_of(try count_rows_statement("public", "users", .Some("id = 1; DROP TABLE t"), policy)) == "ERR operation blocked by readonly policy: statement 'DROP' is not permitted in readonly mode"
+    assert quoted_object("public", "users") == "\"public\".\"users\""
+}
+
+test "a staged edit is one UPDATE with its values bound, never spliced into the text" {
+    assert quote_ident("users") == "\"users\"" && quote_ident("bad\"name") == "\"bad\"\"name\""
+    let edit = qdx.core.StagedEdit {
+        id: std.Uuid.nil(),
+        r#namespace: "public",
+        container: "users",
+        primary_key: [("id", .Int(1)), ("tenant", .String("acme"))],
+        column: "name",
+        old_value: .Null,
+        new_value: .String("Ada"),
+    }
+    let (sql, params) = staged_edit_sql(edit)
+    assert sql == "UPDATE \"public\".\"users\" SET \"name\" = $1 WHERE \"id\" = $2 AND \"tenant\" = $3"
+    assert params.len() == 3
+    let none = PgParam { oid: 0, bytes: .None }
+    assert param_text(params.get(0) ?? none) == "Ada"
+    assert param_text(params.get(1) ?? none) == "1"
+    assert param_text(params.get(2) ?? none) == "acme"
+    // Bytes go as the hex a `bytea` takes, a null as a missing value, a float as it is written.
+    assert param_text(text_param(.Bytes(hx("00ff")))) == "\\x00ff"
+    assert text_param(.Null).bytes is .None
+    assert param_text(text_param(.Int(-3))) == "-3"
+    assert param_text(text_param(.Bool(true))) == "true"
+    assert param_text(text_param(.Float(1.5))) == "1.5"
+    assert param_text(text_param(.String("it's"))) == "it's"
+    assert param_text(text_param_or(.Some("x"))) == "x" && text_param_or(.None).bytes is .None
+
+    // At most MAX_STAGED_EDITS per transaction, checked before any transaction is opened.
+    let edits: Vec<qdx.core.StagedEdit> = []
+    for _ in 0..MAX_STAGED_EDITS {
+        edits.push(edit.clone())
+    }
+    check_edit_count(edits.view_of())?
+    edits.push(edit.clone())
+    assert text_of(try { check_edit_count(edits.view_of())?; "" }) == "ERR query error: too many staged edits: 501 exceeds the limit of 500 per transaction"
+}
+
+test "a column is named by its type and asked for in the format that type decodes from" {
+    assert type_name(OID_INT4) == "int4" && type_name(OID_TEXT) == "text" && type_name(OID_TIMESTAMPTZ) == "timestamptz"
+    assert type_name(1007) == "_int4" && type_name(999999) == "oid999999"
+    assert decodes_binary(OID_INT8) && decodes_binary(OID_NUMERIC) && !decodes_binary(OID_TEXT) && !decodes_binary(1009)
+    let fields: Vec<PgFieldDesc> = [
+        PgFieldDesc { name: "id", type_oid: OID_INT8, type_mod: -1, format: 0 },
+        PgFieldDesc { name: "name", type_oid: OID_TEXT, type_mod: -1, format: 0 },
+        PgFieldDesc { name: "tags", type_oid: 1009, type_mod: -1, format: 0 },
+    ]
+    assert result_formats(fields) == [FORMAT_BINARY, FORMAT_TEXT, FORMAT_TEXT]
+    let columns = column_metas(fields)
+    assert columns.len() == 3 && columns[0].name == "id" && columns[0].data_type == "int8"
+    assert columns[0].nullable && !columns[0].is_primary_key && columns[2].data_type == "_text"
+    assert tag_count("UPDATE 3") == 3 && tag_count("INSERT 0 1") == 1 && tag_count("COPY 5") == 5
+    assert tag_count("CREATE TABLE") == 0 && tag_count("SELECT 1") == 1 && tag_count("") == 0
+}
+
+test "parses pg explain json tree" {
+    let sample = json(r#"[{"Plan": {"Node Type": "Index Scan", "Relation Name": "users", "Index Name": "users_pkey", "Startup Cost": 0.15, "Total Cost": 8.17, "Plan Rows": 1, "Actual Total Time": 0.042, "Actual Rows": 1}, "Execution Time": 0.085}]"#)
+    let plan = parse_pg_explain(sample)?
+    assert plan.root.operation == "Index Scan"
+    assert (plan.root.relation ?? "") == "users"
+    assert plan.execution_time_ms == .Some(0.085) && plan.total_cost == .Some(8.17)
+    assert plan.root.startup_cost == .Some(0.15) && plan.root.estimated_rows == .Some(1)
+    assert plan.root.actual_time_ms == .Some(0.042) && plan.root.actual_rows == .Some(1)
+    assert (plan.root.detail ?? "") == "Index: users_pkey"
+    assert plan.root.children.is_empty()
+    assert std.json.Value.encode(plan.raw_json) == std.json.Value.encode(sample)
+
+    // Without ANALYZE nothing was run, so no actual figures and no execution time arrive.
+    let plain = parse_pg_explain(json(r#"[{"Plan": {"Node Type": "Seq Scan", "Relation Name": "t", "Startup Cost": 0.0, "Total Cost": 21.5, "Plan Rows": 3}}]"#))?
+    assert plain.execution_time_ms is .None && plain.root.actual_rows is .None && plain.root.detail is .None
+    assert plain.total_cost == .Some(21.5)
+
+    // A nested plan keeps its shape, and every condition a node names joins into its detail.
+    let nested = parse_pg_explain(json(r#"[{"Plan": {"Node Type": "Hash Join", "Hash Cond": "a.id = b.id", "Startup Cost": 1.0, "Total Cost": 9.0, "Plan Rows": 10, "Plans": [{"Node Type": "Seq Scan", "Relation Name": "a", "Filter": "a.x > 1", "Index Cond": "a.y = 2", "Total Cost": 4.0, "Plan Rows": 5}, {"Node Type": "Seq Scan", "Relation Name": "b", "Total Cost": 4.0, "Plan Rows": 5}]}}]"#))?
+    assert nested.root.children.len() == 2
+    assert (nested.root.detail ?? "") == "Hash Cond: a.id = b.id"
+    let left = nested.root.children[0]
+    assert left.operation == "Seq Scan" && (left.relation ?? "") == "a"
+    assert (left.detail ?? "") == "Filter: a.x > 1 · Cond: a.y = 2"
+    assert (nested.root.children[1].relation ?? "") == "b" && nested.root.children[1].detail is .None
+
+    // A node with no type is still a node, and a document without a plan is refused.
+    let unknown = parse_pg_explain(json(r#"[{"Plan": {"Total Cost": 1.0}}]"#))?
+    assert unknown.root.operation == "Unknown" && unknown.root.total_cost == .Some(1.0)
+    assert text_of(try { parse_pg_explain(json("[]"))?; "" }) == "ERR query error: unexpected PostgreSQL EXPLAIN JSON structure"
+    assert text_of(try { parse_pg_explain(json(r#"{"Plan": {}}"#))?; "" }) == "ERR query error: unexpected PostgreSQL EXPLAIN JSON structure"
+    assert text_of(try { parse_pg_explain(json(r#"[{"x": 1}]"#))?; "" }) == "ERR query error: missing 'Plan' key in PostgreSQL EXPLAIN JSON"
+
+    assert explain_sql("SELECT 1", true) == "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT 1"
+    assert explain_sql("SELECT 1", false) == "EXPLAIN (FORMAT JSON) SELECT 1"
+}
+
+/// A text cell.
+priv fn t(text: str) -> qdx.core.DataValue {
+    .String(text.clone())
+}
+
+/// A whole-number cell.
+priv fn i(number: i64) -> qdx.core.DataValue {
+    .Int(number)
+}
+
+/// A boolean cell.
+priv fn bo(flag: bool) -> qdx.core.DataValue {
+    .Bool(flag)
+}
+
+test "the schema tree lists public first and every schema in alphabetical order" {
+    let rows: Vec<Vec<qdx.core.DataValue>> = [
+        row([t("sales"), t("orders"), t("r"), i(1200)]),
+        row([t("public"), t("users"), t("r"), i(42)]),
+        row([t("analytics"), .Null, .Null, .Null]),
+        row([t("public"), t("active_users"), t("v"), i(0)]),
+        row([t("sales"), t("totals"), t("m"), i(-1)]),
+    ]
+    let tree = schema_tree_from_rows(rows)?
+    assert tree.namespaces.len() == 3
+    assert tree.namespaces[0].name == "public" && tree.namespaces[1].name == "analytics" && tree.namespaces[2].name == "sales"
+    let public = tree.namespaces[0]
+    assert public.kind == .Schema && public.containers.len() == 2
+    assert public.containers[0].name == "users" && public.containers[0].kind == .Table && public.containers[0].estimated_rows == .Some(42)
+    assert public.containers[1].name == "active_users" && public.containers[1].kind == .View && public.containers[1].estimated_rows == .Some(0)
+    // A schema with no relation is still listed, with nothing in it.
+    assert tree.namespaces[1].containers.is_empty()
+    let sales = tree.namespaces[2]
+    assert sales.containers[0].name == "orders" && sales.containers[0].kind == .Table
+    assert sales.containers[1].kind == .MaterializedView && sales.containers[1].estimated_rows is .None
+    assert schema_tree_from_rows([])?.namespaces.is_empty()
+    assert container_kind("r") == .Table && container_kind("p") == .Table && container_kind("v") == .View && container_kind("m") == .MaterializedView
+}
+
+test "an object's structure is gathered from the catalog rows that describe it" {
+    let meta: Option<Vec<qdx.core.DataValue>> = .Some(row([i(16384), t("r"), i(100)]))
+    let keys: Vec<Vec<qdx.core.DataValue>> = [row([t("id")])]
+    let columns: Vec<Vec<qdx.core.DataValue>> = [
+        row([t("id"), t("integer"), bo(false), .Null, .Null]),
+        row([t("email"), t("character varying"), bo(true), t("'a'::character varying"), t("the email")]),
+    ]
+    let fks: Vec<Vec<qdx.core.DataValue>> = [row([t("orders_user_id_fkey"), t("user_id"), t("public"), t("users"), t("id")])]
+    let indexes: Vec<Vec<qdx.core.DataValue>> = [
+        row([t("users_pkey"), bo(true), bo(true), t("btree"), t("id")]),
+        row([t("users_email_idx"), bo(true), bo(false), t("btree"), t("email")]),
+        row([t("users_email_idx"), bo(true), bo(false), t("btree"), t("id")]),
+    ]
+    let schema = object_schema_from_rows("public", "users", meta, keys, columns, fks, indexes)?
+    assert schema.r#namespace == "public" && schema.name == "users" && schema.kind == .Table
+    assert schema.estimated_rows == .Some(100) && schema.sampled_docs is .None
+    assert std.text.join(schema.primary_key, ",") == "id"
+    assert schema.fields.len() == 2
+    assert schema.fields[0].name == "id" && schema.fields[0].data_type == "integer" && !schema.fields[0].nullable && schema.fields[0].is_primary_key
+    assert schema.fields[0].default_value is .None && schema.fields[0].comment is .None
+    assert schema.fields[1].name == "email" && schema.fields[1].nullable && !schema.fields[1].is_primary_key
+    assert (schema.fields[1].default_value ?? "") == "'a'::character varying" && (schema.fields[1].comment ?? "") == "the email"
+    assert schema.foreign_keys.len() == 1
+    let fk = schema.foreign_keys[0]
+    assert fk.name == "orders_user_id_fkey" && fk.column == "user_id" && fk.referenced_schema == "public" && fk.referenced_table == "users" && fk.referenced_column == "id"
+    // An index with several columns has several rows, gathered under the first of them.
+    assert schema.indexes.len() == 2
+    assert schema.indexes[0].name == "users_pkey" && schema.indexes[0].is_unique && schema.indexes[0].is_primary
+    assert std.text.join(schema.indexes[0].columns, ",") == "id" && (schema.indexes[0].index_type ?? "") == "btree"
+    assert !schema.indexes[1].is_primary && std.text.join(schema.indexes[1].columns, ",") == "email,id"
+    // Without the relation's own row there is no such object.
+    let none: Option<Vec<qdx.core.DataValue>> = .None
+    assert text_of(try { object_schema_from_rows("public", "nope", none, [], [], [], [])?; "" }) == "ERR query error: object 'public.nope' not found"
+    assert object_schema_from_rows("public", "v", .Some(row([i(1), t("v"), .Null])), [], [], [], [])?.kind == .View
+}
+
+test "object statistics, databases and join suggestions come out of their rows" {
+    let stats = object_stats_from_rows("public", "users", .Some(row([i(1200), i(8192), i(4096), i(16384)])))?
+    assert stats.r#namespace == "public" && stats.name == "users"
+    assert stats.estimated_rows == .Some(1200) && stats.table_size_bytes == .Some(8192)
+    assert stats.index_size_bytes == .Some(4096) && stats.total_size_bytes == .Some(16384)
+    let empty = object_stats_from_rows("public", "users", .Some(row([.Null, .Null, .Null, .Null])))?
+    assert empty.estimated_rows is .None && empty.total_size_bytes is .None
+    assert text_of(try { object_stats_from_rows("public", "users", .None)?; "" }) == "ERR query error: object 'public.users' not found"
+
+    assert std.text.join(list_databases_from_rows([row([t("app")]), row([t("analytics")])])?, ",") == "app,analytics"
+    assert server_version_from_row(row([t("16.3")]))? == "16.3"
+
+    let joins = join_suggestions_from_rows([row([t("fk"), t("public"), t("orders"), t("user_id"), t("public"), t("users"), t("id")])])?
+    assert joins.len() == 1
+    let join = joins[0]
+    assert join.from_namespace == "public" && join.from_object == "orders" && join.from_field == "user_id"
+    assert join.to_namespace == "public" && join.to_object == "users" && join.to_field == "id" && join.constraint_name == "fk"
+    assert join.snippet == r#"JOIN "public"."users" ON "public"."orders"."user_id" = "public"."users"."id""#
+    // Every name comes from the catalog and is quoted, so a hostile one stays one identifier.
+    let hostile = "evil\".\"users\" ON \"1\"=\"1\"; SELECT pg_sleep(10); --"
+    assert join_snippet("public", "orders", "user_id", hostile, "users", "id") == "JOIN \"evil\"\".\"\"users\"\" ON \"\"1\"\"=\"\"1\"\"; SELECT pg_sleep(10); --\".\"users\" ON \"public\".\"orders\".\"user_id\" = \"evil\"\".\"\"users\"\" ON \"\"1\"\"=\"\"1\"\"; SELECT pg_sleep(10); --\".\"users\".\"id\""
+    assert join_suggestions_from_rows([])?.is_empty()
+}
+
+test "a catalog text is capped on a character boundary" {
+    assert catalog_text(.None) is .None
+    assert catalog_text(.Some("primary key")) == .Some("primary key")
+    // A planted 1 MiB `COMMENT ON COLUMN` / `DEFAULT` literal.
+    let kept = catalog_text(.Some(repeated("x", 1024 * 1024))) ?? ""
+    assert kept.len() <= MAX_CATALOG_TEXT_BYTES && kept == "${repeated("x", MAX_CATALOG_TEXT_BYTES - 3)}…"
+    let multibyte = catalog_text(.Some(repeated("é", 3_000))) ?? ""
+    assert multibyte.len() <= MAX_CATALOG_TEXT_BYTES && multibyte.ends_with("…")
+    let exact = repeated("y", MAX_CATALOG_TEXT_BYTES)
+    assert catalog_text(.Some(exact.clone())) == .Some(exact)
+    assert catalog_timeout_sql() == "SET LOCAL statement_timeout = '15000ms'" && CATALOG_TIMEOUT_MS == 15_000
+    assert qdx.core.QdxError.display(catalog_timeout_error()) == "query timed out after 15000 ms"
+    // Every catalog statement binds what a caller names instead of splicing it in.
+    assert occurrences(OBJECT_META_SQL, "$1") == 1 && occurrences(OBJECT_META_SQL, "$2") == 1
+    assert occurrences(SUGGEST_JOINS_SQL, "$1") == 3 && occurrences(SUGGEST_JOINS_SQL, "$2") == 3
+    assert COLUMNS_SQL.contains("pg_catalog.pg_attribute") && INDEXES_SQL.contains("pg_catalog.pg_index")
+    assert SCHEMA_TREE_SQL.contains("n.nspname <> 'information_schema'") && !SERVER_VERSION_SQL.contains("$")
+}
+
+test "the profile's TLS mode is forced over whatever sslmode the stored URI asks for" {
+    let cases: Vec<(qdx.core.TlsMode, PgSslMode, str)> = [
+        (.Disable, .Disable, "require"),
+        (.Prefer, .Prefer, "disable"),
+        (.Require, .Require, "disable"),
+        (.VerifyFull, .Require, "disable"),
+    ]
+    // Each URI asks for the opposite of what the profile mandates.
+    for case in cases {
+        let config = PgConfig.from_uri(case.0, qdx.crypto.SecretString.new("postgres://user:secret@db.internal:5432/app?sslmode=${case.2}"))?
+        assert config.ssl_mode == case.1 && config.tls_mode == case.0
+    }
+    // A URI without any `sslmode` must not fall back to the driver's plaintext-tolerant default either.
+    for case in cases {
+        let config = PgConfig.from_uri(case.0, qdx.crypto.SecretString.new("postgres://user:secret@db.internal:5432/app"))?
+        assert config.ssl_mode == case.1
+        // Connections are reset before they are handed out again, whatever the mode.
+        assert config.pool.recycling == .Clean
+    }
+    let uri = qdx.crypto.SecretString.new("postgres://user:secret@db.internal:5432/app")
+    let config = PgConfig.from_uri(.Require, uri)?
+    assert config.host == "db.internal" && config.port == 5432 && config.user == "user" && config.database == "app"
+    assert qdx.crypto.SecretString.expose(config.password) == "secret"
+    assert config.application_name == "qdx" && config.connect_timeout_ms == 10_000
+    assert config.pool.max_size == 8 && config.pool.wait_timeout_ms == 5_000
+    assert config.pool.create_timeout_ms == 10_000 && config.pool.recycle_timeout_ms == 5_000
+    let tuned = parse_connect_uri("postgres://u:p@h:1/d?application_name=qdx%20test&connect_timeout=7")?
+    assert tuned.application_name == .Some("qdx test") && tuned.connect_timeout_ms == .Some(7_000)
+    assert PgConfig.target(config).port == 5432
+
+    // A URI that cannot be read is refused without one byte of its password.
+    let bad = qdx.crypto.SecretString.new("postgres://user:s3cr3t@db.internal:5432/app?sslmode=bogus")
+    match try PgConfig.from_uri(.Require, bad) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            let shown = "$e"
+            assert !shown.contains("s3cr3t")
+            assert qdx.core.QdxError.display(e) == "configuration error: invalid PostgreSQL connection URI: unknown sslmode"
+        },
+    }
+    let no_user = qdx.crypto.SecretString.new("postgres://:s3cr3t@db.internal/app")
+    assert text_of(try { PgConfig.from_uri(.Require, no_user)?; "" }).ends_with("it names no user")
+}
+
+test "the TLS mode decides what a session must prove and when plaintext is allowed" {
+    // Require and VerifyFull verify the server certificate.
+    let verified: Vec<qdx.core.TlsMode> = [.Require, .VerifyFull]
+    for mode in verified {
+        match build_tls_connector(mode) {
+            .Ok(connector) => assert connector.verify_server,
+            .Err(_) => assert false,
+        }
+    }
+    // Prefer is the only mode that skips certificate verification.
+    match build_tls_connector(.Prefer) {
+        .Ok(connector) => assert !connector.verify_server,
+        .Err(_) => assert false,
+    }
+    // Disable refuses to build a TLS connector at all.
+    match build_tls_connector(.Disable) {
+        .Ok(_) => assert false,
+        .Err(e) => assert qdx.core.QdxError.display(e) == "connection error: TLS is disabled for this profile; no TLS connector can be built",
+    }
+    assert tls_policy(.Disable) is .Plaintext && tls_policy(.Prefer) is .Opportunistic
+    assert tls_policy(.Require) is .Mandatory && tls_policy(.VerifyFull) is .Mandatory
+    // This build makes no TLS session, so a profile that needs one fails closed and says why.
+    assert !TLS_TRANSPORT_AVAILABLE
+    assert qdx.core.QdxError.display(tls_unavailable(.Require)) == "connection error: TLS is required by this profile, but this build has no TLS transport"
+    assert qdx.core.QdxError.display(tls_unavailable(.Prefer)).starts_with("connection error: the server accepts TLS, but this build has no TLS transport")
+
+    assert pg_ssl_mode(.Disable) == .Disable && pg_ssl_mode(.Prefer) == .Prefer
+    assert pg_ssl_mode(.Require) == .Require && pg_ssl_mode(.VerifyFull) == .Require
+    assert PgSslMode.label(.Disable) == "disable" && PgSslMode.label(.Prefer) == "prefer" && PgSslMode.label(.Require) == "require"
+    assert PgSslMode.parse("verify-full")? == .Require && PgSslMode.parse("VERIFY_CA")? == .Require
+    assert PgSslMode.parse(" allow ")? == .Prefer && PgSslMode.parse("Prefer")? == .Prefer && PgSslMode.parse("disable")? == .Disable
+    assert text_of(try { PgSslMode.parse("no-verify")?; "" }) == "ERR configuration error: invalid PostgreSQL connection URI: unknown sslmode"
+}
+
+test "prefer downgrades only on a TLS refusal, never on a database, an auth or a network error" {
+    for refused in [
+        "error creating database client: server refused TLS upgrade",
+        "error performing TLS handshake: received fatal alert: HandshakeFailure",
+        "error establishing TLS connection",
+        "SSL is not supported on this server",
+        "error creating database client: io error: the SSLRequest was rejected",
+        "TlsConnector does not support this stream",
+    ] {
+        assert is_tls_refusal(refused)
+    }
+    for kept in [
+        "error creating database client: password authentication failed for user \"app\"",
+        "error creating database client: FATAL:  database \"app\" does not exist",
+        "error creating database client: role \"app\" does not exist",
+        "error communicating with database: Connection refused (os error 61)",
+        "Connection pool timeout",
+        "error connecting to database: timed out",
+        "error creating database client: too many connections for role \"app\"",
+        "error creating database client: the password for user \"app\" has expired",
+        "authentication method 10 not supported",
+    ] {
+        assert !is_tls_refusal(kept)
+    }
+    // With `show_all_databases` an API key picks the database, and PostgreSQL echoes the
+    // name back inside quotes; none of these may trigger a plaintext retry.
+    for planted in [
+        "database \"tls_evil\" does not exist",
+        "database \"ssl\" does not exist",
+        "database \"refused TLS upgrade\" does not exist",
+        "database \"x\"\" SSL not supported \"\"y\" does not exist",
+        "password authentication failed for user \"tls_admin\"",
+        "no pg_hba.conf entry for host \"10.0.0.1\", user \"app\", database \"db\", SSL off",
+        "no pg_hba.conf entry for host \"10.0.0.1\", user \"app\", database \"db\", SSL on",
+    ] {
+        assert !is_tls_refusal(planted)
+    }
+    // An `hba` rejection arrives after the channel was negotiated, whatever it says about SSL.
+    assert !is_tls_refusal("FATAL (28000): no pg_hba.conf entry for host \"h\", SSL off")
+
+    assert strip_quoted("plain text") == "plain text"
+    assert strip_quoted("database \"app\" does not exist") == "database  does not exist"
+    // A doubled quote belongs to the identifier, so the span closes at the last quote.
+    assert strip_quoted("role \"a\"\"b\" is odd") == "role  is odd"
+    // An unterminated quote swallows the remainder rather than leaking it as keywords.
+    assert strip_quoted("x \"unterminated") == "x "
+}
+
+test "a connection URI is read the way libpq reads one, and nothing of it is ignored" {
+    let full = parse_connect_uri("postgresql://app:p%40ss%3Aword@db.internal:6543/analytics%20db?sslmode=verify-full&application_name=qdx%20test&connect_timeout=7")?
+    assert full.host == "db.internal" && full.port == 6543 && full.user == "app"
+    assert full.password == "p@ss:word" && full.database == "analytics db"
+    assert (full.ssl_mode ?? .Disable) == .Require && full.application_name == .Some("qdx test") && full.connect_timeout_ms == .Some(7_000)
+    // Defaults: port 5432, no password, the database named after the user, no parameter set.
+    let plain = parse_connect_uri("  postgres://bob@h  ")?
+    assert plain.host == "h" && plain.port == 5432 && plain.user == "bob" && plain.password == "" && plain.database == "bob"
+    assert plain.ssl_mode is .None && plain.application_name is .None && plain.connect_timeout_ms is .None
+    let v6 = parse_connect_uri("postgres://bob@[2001:db8::1]:5433/x")?
+    assert v6.host == "2001:db8::1" && v6.port == 5433 && v6.database == "x"
+    assert parse_connect_uri("postgres://bob@[::1]")?.host == "::1"
+    assert parse_connect_uri("postgres://u@h/d?connect_timeout=0")?.connect_timeout_ms is .None
+    assert parse_connect_uri("postgres://u@h/d?connect_timeout=7200")?.connect_timeout_ms is .None
+
+    // Whatever is wrong with a URI, the refusal names the fault and never the URI.
+    let prefix = "ERR configuration error: invalid PostgreSQL connection URI: "
+    assert text_of(try { parse_connect_uri("mysql://u@h/d")?; "" }) == "${prefix}it does not start with postgres://"
+    assert text_of(try { parse_connect_uri("postgres://u:s3cr3t@h/d?sslmode=bogus")?; "" }) == "${prefix}unknown sslmode"
+    assert text_of(try { parse_connect_uri("postgres://u:s3cr3t@h:99999/d")?; "" }) == "${prefix}the port is not a number between 0 and 65535"
+    assert text_of(try { parse_connect_uri("postgres://u:s3cr3t@h:port/d")?; "" }) == "${prefix}the port is not a number between 0 and 65535"
+    assert text_of(try { parse_connect_uri("postgres://u:s3cr3t@a,b/d")?; "" }) == "${prefix}a URI with several hosts is not supported"
+    assert text_of(try { parse_connect_uri("postgres://u:s3cr3t@h/d?host=elsewhere")?; "" }) == "${prefix}it holds a parameter this driver does not apply"
+    assert text_of(try { parse_connect_uri("postgres://u:s3cr3t@h/d?password=x")?; "" }) == "${prefix}it holds a parameter this driver does not apply"
+    assert text_of(try { parse_connect_uri("postgres://u:s3cr3t@h/d#frag")?; "" }) == "${prefix}it holds a fragment"
+    assert text_of(try { parse_connect_uri("postgres://u:s3cr3t@2001:db8::1/d")?; "" }) == "${prefix}an IPv6 address goes between brackets"
+    assert text_of(try { parse_connect_uri("postgres://u:s3cr3t@[2001:db8::1/d")?; "" }) == "${prefix}an IPv6 address is not closed with ]"
+    assert text_of(try { parse_connect_uri("postgres://u:p%zz@h/d")?; "" }) == "${prefix}the password holds a malformed percent escape"
+    assert text_of(try { parse_connect_uri("postgres://u:p%4@h/d")?; "" }) == "${prefix}the password holds a malformed percent escape"
+    assert text_of(try { parse_connect_uri("postgres://u@h/d%ff")?; "" }) == "${prefix}the database name is not UTF-8 once decoded"
+    assert text_of(try { parse_connect_uri("postgres:///d")?; "" }) == "${prefix}it names no host"
+    assert text_of(try { parse_connect_uri("postgres://u:s3cr3t@h/d?connect_timeout=soon")?; "" }) == "${prefix}connect_timeout is not a number of seconds"
+    assert text_of(try { parse_connect_uri("postgres://u:s3cr3t@[::1]x/d")?; "" }) == "${prefix}text follows the IPv6 address"
+}
+
+/// A NUL-ended string, the way the protocol writes one.
+priv fn cstr(text: str) -> Vec<u8> {
+    let out = sb(text)
+    out.push_byte(0)
+    out
+}
+
+/// One NUL byte.
+priv fn nul() -> Vec<u8> {
+    [0]
+}
+
+/// A 16-bit number, big-endian.
+priv fn be16(n: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2)
+    out.push_u16_be(n)
+    out.into_vec()
+}
+
+/// A 32-bit number, big-endian.
+priv fn be32(n: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_u32_be(n)
+    out.into_vec()
+}
+
+/// The parts joined into one buffer.
+priv fn joined(move parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in move parts {
+        out.append_move(part)
+    }
+    out
+}
+
+/// `ReadyForQuery` with nothing open.
+priv fn ready() -> Vec<u8> {
+    frame('Z', sb("I"))
+}
+
+/// The answer to one of the driver's control statements.
+priv fn done(tag: str) -> Vec<u8> {
+    joined([frame('C', cstr(tag)), ready()])
+}
+
+/// One column of a `RowDescription`: its name, no table, its type, and the format its rows
+/// come in.
+priv fn field(name: str, type_oid: u32, wire_format: u16) -> Vec<u8> {
+    joined([cstr(name), be32(0), be16(0), be32(type_oid), be16(0xFFFF), be32(0xFFFFFFFF), be16(wire_format)])
+}
+
+priv fn row_description(move fields: Vec<Vec<u8>>) -> Vec<u8> {
+    let body = be16(fields.len().to_u16())
+    for f in move fields {
+        body.append_move(f)
+    }
+    frame('T', body)
+}
+
+/// One row: a length and the bytes per cell, and `-1` for a `NULL`.
+priv fn data_row(cells: Vec<Option<Vec<u8>>>) -> Vec<u8> {
+    let body = be16(cells.len().to_u16())
+    for cell in cells {
+        if cell is .Some(bytes) {
+            body.append_move(be32(bytes.len().to_u32()))
+            body.append_move(bytes.clone())
+        } else {
+            body.append_move(be32(0xFFFFFFFF))
+        }
+    }
+    frame('D', body)
+}
+
+/// The whole answer to one extended query: the statement prepared and described, then bound,
+/// then its rows and its completion tag.
+priv fn query_answer(move fields: Vec<Vec<u8>>, rows: Vec<Vec<Option<Vec<u8>>>>, tag: str) -> Vec<u8> {
+    let described: Vec<u8> = if fields.is_empty() {
+        frame('n', sb(""))
+    } else {
+        row_description(move fields)
+    }
+    let out = joined([frame('1', sb("")), frame('t', be16(0)), described, ready(), frame('2', sb(""))])
+    for r in rows {
+        out.append_move(data_row(r))
+    }
+    out.append_move(done(tag))
+    out
+}
+
+/// An `ErrorResponse` with the fields a caller reads.
+priv fn server_error(code: str, message: str, detail: str, hint: str) -> Vec<u8> {
+    frame('E', joined([sb("S"), cstr("ERROR"), sb("C"), cstr(code), sb("M"), cstr(message), sb("D"), cstr(detail), sb("H"), cstr(hint), nul()]))
+}
+
+test "frontend messages are framed the way protocol version 3 says" {
+    // The startup message: its length, protocol 3.0, and NUL-ended parameters.
+    let startup = encode_startup([StartupParam { name: "user", value: "app" }, StartupParam { name: "client_encoding", value: "UTF8" }])
+    assert startup == joined([hx("0000002700030000"), cstr("user"), cstr("app"), cstr("client_encoding"), cstr("UTF8"), nul()])
+    assert encode_ssl_request() == hx("0000000804d2162f")
+    // A cancel request quotes the backend by its pid and the secret key the server gave it.
+    assert encode_cancel_request(4242, 3735928559) == hx("0000001004d2162e00001092deadbeef")
+    assert encode_terminate() == hx("5800000004")
+    assert encode_query("SELECT 1") == joined([hx("510000000d"), sb("SELECT 1"), nul()])
+    assert encode_password("pencil") == joined([hx("700000000b"), sb("pencil"), nul()])
+    assert encode_sasl_initial("SCRAM-SHA-256", sb("n,,")) == joined([hx("7000000019"), sb("SCRAM-SHA-256"), nul(), hx("00000003"), sb("n,,")])
+    assert encode_sasl_response(sb("c=biws")) == joined([hx("700000000a"), sb("c=biws")])
+
+    // An extended query is two round trips: Parse, Describe and Sync; then Bind, Execute and Sync.
+    let prepare = encode_prepare("SELECT 1")
+    assert prepare == joined([hx("5000000010"), nul(), sb("SELECT 1"), nul(), be16(0), hx("4400000006"), sb("S"), nul(), hx("5300000004")])
+    // Parameters go in the text format, a null as a length of -1, and so do the rows asked for
+    // with one format code for every column.
+    let seven = PgParam { oid: 0, bytes: .Some(sb("7")) }
+    let missing = PgParam { oid: 0, bytes: .None }
+    let execute = encode_execute([seven, missing], [FORMAT_TEXT])
+    let expected = joined([
+        hx("4200000019"),
+        nul(),
+        nul(),
+        be16(2),
+        be16(0),
+        be32(1),
+        sb("7"),
+        be16(0),
+        be32(0xFFFFFFFF),
+        be16(1),
+        be16(0),
+        hx("4500000009"),
+        nul(),
+        be32(0),
+        hx("5300000004"),
+    ])
+    assert execute == expected
+    assert encode_execute([], [FORMAT_BINARY, FORMAT_TEXT]).len() > 0
+    assert str_bytes("é") == hx("c3a9") && lossy_text(hx("c3a9ff")) == "é\u{FFFD}"
+}
+
+test "backend messages are decoded from their frames, and a short one is refused" {
+    match decode_backend('Z', sb("T"))? {
+        .ReadyForQuery { in_transaction, failed } => assert in_transaction && !failed,
+        _ => assert false,
+    }
+    match decode_backend('K', joined([be32(4242), be32(3735928559)]))? {
+        .BackendKeyData { pid, secret_key } => assert pid == 4242 && secret_key == 3735928559,
+        _ => assert false,
+    }
+    match decode_backend('S', joined([cstr("server_version"), cstr("16.3")]))? {
+        .ParameterStatus { name, value } => assert name == "server_version" && value == "16.3",
+        _ => assert false,
+    }
+    match decode_backend('t', joined([be16(2), be32(23), be32(25)]))? {
+        .ParameterDescription { param_oids } => assert param_oids == [23, 25],
+        _ => assert false,
+    }
+    match decode_backend('T', joined([be16(1), field("?column?", OID_INT4, FORMAT_BINARY)]))? {
+        .RowDescription { fields } => {
+            assert fields.len() == 1 && fields[0].name == "?column?" && fields[0].type_oid == OID_INT4
+            assert fields[0].type_mod == -1 && fields[0].format == FORMAT_BINARY
+        }
+        _ => assert false,
+    }
+    match decode_backend('D', joined([be16(2), be32(1), sb("x"), be32(0xFFFFFFFF)]))? {
+        .DataRow { values } => {
+            assert values.len() == 2 && values.get(0)? == .Some(sb("x")) && values.get(1)? == .None
+        }
+        _ => assert false,
+    }
+    match decode_backend('C', cstr("UPDATE 3"))? {
+        .CommandComplete { tag } => assert tag == "UPDATE 3",
+        _ => assert false,
+    }
+    match decode_backend('E', joined([sb("S"), cstr("ERROR"), sb("C"), cstr("23505"), sb("M"), cstr("duplicate key"), sb("D"), cstr("Key (id)=(1)"), sb("H"), cstr("Pick another"), sb("P"), cstr("42"), sb("t"), cstr("users"), nul()]))? {
+        .ServerError(err) => {
+            assert err.severity == "ERROR" && err.code == "23505" && err.message == "duplicate key"
+            assert err.detail == "Key (id)=(1)" && err.hint == "Pick another" && err.position == 42 && err.table == "users"
+            assert format_pg_error(err) == "ERROR (23505): duplicate key — Key (id)=(1) (hint: Pick another)"
+        }
+        _ => assert false,
+    }
+    match decode_backend('N', joined([sb("S"), cstr("WARNING"), sb("M"), cstr("a notice"), nul()]))? {
+        .Notice(notice) => assert notice.severity == "WARNING" && notice.message == "a notice",
+        _ => assert false,
+    }
+    match decode_backend('A', joined([be32(7), cstr("chan"), cstr("payload")]))? {
+        .Notification { pid, channel, payload } => assert pid == 7 && channel == "chan" && payload == "payload",
+        _ => assert false,
+    }
+
+    // The authentication requests, by their codes: none, cleartext, SASL, and the rest.
+    match decode_backend('R', be32(0))? {
+        .AuthenticationOk => ()
+        _ => assert false,
+    }
+    match decode_backend('R', be32(3))? {
+        .AuthenticationCleartextPassword => ()
+        _ => assert false,
+    }
+    match decode_backend('R', joined([be32(10), cstr("SCRAM-SHA-256"), cstr("SCRAM-SHA-256-PLUS"), nul()]))? {
+        .AuthenticationSasl { mechanisms } => assert mechanisms == ["SCRAM-SHA-256", "SCRAM-SHA-256-PLUS"],
+        _ => assert false,
+    }
+    match decode_backend('R', joined([be32(11), sb("r=nonce,s=salt,i=4096")]))? {
+        .AuthenticationSaslContinue { data } => assert data == sb("r=nonce,s=salt,i=4096"),
+        _ => assert false,
+    }
+    match decode_backend('R', joined([be32(12), sb("v=proof")]))? {
+        .AuthenticationSaslFinal { data } => assert data == sb("v=proof"),
+        _ => assert false,
+    }
+    match decode_backend('R', joined([be32(5), filled(1, 4)]))? {
+        .AuthenticationOther { code } => assert code == 5,
+        _ => assert false,
+    }
+    match decode_backend('I', sb(""))? {
+        .EmptyQueryResponse => ()
+        _ => assert false,
+    }
+    match decode_backend('1', sb(""))? {
+        .ParseComplete => ()
+        _ => assert false,
+    }
+    match decode_backend('2', sb(""))? {
+        .BindComplete => ()
+        _ => assert false,
+    }
+    match decode_backend('n', sb(""))? {
+        .NoData => ()
+        _ => assert false,
+    }
+    match decode_backend('s', sb(""))? {
+        .PortalSuspended => ()
+        _ => assert false,
+    }
+    match decode_backend('G', sb(""))? {
+        .CopyOffered => ()
+        _ => assert false,
+    }
+    match decode_backend(0x78, sb("anything"))? {
+        .Unknown { tag } => assert tag == 0x78,
+        _ => assert false,
+    }
+
+    // What runs past the end of its message is refused by name, never read past the buffer.
+    match try decode_backend('T', joined([be16(2), field("a", OID_INT4, 0)])) {
+        .Err(.Truncated { what }) => assert what == "a column name of a RowDescription",
+        other => assert false,
+    }
+    match try decode_backend('D', joined([be16(1), be32(5), sb("ab")])) {
+        .Err(.Truncated { what }) => assert what == "the bytes of a cell of a DataRow",
+        other => assert false,
+    }
+    match try decode_backend('R', be16(0)) {
+        .Err(.Truncated { .. }) => ()
+        other => assert false,
+    }
+    match try decode_backend('S', sb("server_version")) {
+        .Err(.Truncated { .. }) => ()
+        other => assert false,
+    }
+    match try decode_backend('K', be32(1)) {
+        .Err(.Truncated { .. }) => ()
+        other => assert false,
+    }
+    // The body of a message is read as text whatever its bytes, and an error's fields are
+    // every `type=value` pair until the terminating NUL.
+    match decode_backend('E', joined([sb("S"), cstr("FATAL"), sb("C"), cstr("57P01"), sb("Z"), cstr("ignored"), nul()]))? {
+        .ServerError(err) => assert err.severity == "FATAL" && err.code == "57P01" && err.message == "",
+        other => assert false,
+    }
+}
+
+/// One backend message by name, with what it says, for a test to compare.
+priv fn kind_of(move msg: PgBackendMsg) -> str {
+    match msg {
+        .ReadyForQuery { in_transaction, failed } => "ReadyForQuery $in_transaction $failed"
+        .BackendKeyData { pid, secret_key } => "BackendKeyData $pid $secret_key"
+        .ParameterStatus { name, value } => "ParameterStatus $name=$value"
+        .DataRow { values } => "DataRow ${values.len()}"
+        .RowDescription { fields } => "RowDescription ${fields.len()}"
+        .CommandComplete { tag } => "CommandComplete $tag"
+        .ServerError(err) => "ServerError ${format_pg_error(err)}"
+        .Notice(notice) => "Notice ${notice.message}"
+        .Notification { channel, payload, .. } => "Notification $channel $payload"
+        .AuthenticationOk => "AuthenticationOk"
+        .AuthenticationCleartextPassword => "AuthenticationCleartextPassword"
+        .AuthenticationSasl { mechanisms } => "AuthenticationSasl ${std.text.join(mechanisms, "+")}"
+        .AuthenticationSaslContinue { data } => "AuthenticationSaslContinue ${lossy_text(data)}"
+        .AuthenticationSaslFinal { data } => "AuthenticationSaslFinal ${lossy_text(data)}"
+        .AuthenticationOther { code } => "AuthenticationOther $code"
+        .ParameterDescription { param_oids } => "ParameterDescription ${param_oids.len()}"
+        .EmptyQueryResponse => "EmptyQueryResponse"
+        .ParseComplete => "ParseComplete"
+        .BindComplete => "BindComplete"
+        .NoData => "NoData"
+        .CloseComplete => "CloseComplete"
+        .PortalSuspended => "PortalSuspended"
+        .CopyOffered => "CopyOffered"
+        .Unknown { tag } => "Unknown $tag"
+    }
+}
+
+/// What the session's server says next, by name, or the refusal as `ERR ...`. It never leaves
+/// the test early, so a test goes on to close the session it opened.
+priv fn read_next(mut s: PgSession) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let next = try PgSession.next_message(mut s, NO_DEADLINE)
+    match move next {
+        .Ok(msg) => kind_of(move msg),
+        .Err(e) => "ERR $e",
+    }
+}
+
+test "a scripted session reads what its server sends in order and says when that runs out" {
+    provide { std.sys.Host } {
+        let script = joined([
+            ready(),
+            frame('K', joined([be32(4242), be32(3735928559)])),
+            frame('S', joined([cstr("server_version"), cstr("16.3")])),
+            frame('D', joined([be16(2), be32(1), sb("x"), be32(0xFFFFFFFF)])),
+            frame('Z', sb("E")),
+        ])
+        let s = PgSession.scripted(script)
+        assert read_next(mut s) == "ReadyForQuery false false"
+        assert read_next(mut s) == "BackendKeyData 4242 3735928559"
+        assert read_next(mut s) == "ParameterStatus server_version=16.3"
+        assert read_next(mut s) == "DataRow 2"
+        // What the messages said about the session is kept as it arrives.
+        assert s.backend_pid == 4242 && s.secret_key == 3735928559
+        assert s.server_params.len() == 1 && s.server_params[0].0 == "server_version" && s.server_params[0].1 == "16.3"
+        assert !s.in_transaction
+        assert read_next(mut s) == "ReadyForQuery false true"
+        assert s.failed_transaction && PgSession.script_exhausted(s)
+        // The end of the script is the end of the stream.
+        assert read_next(mut s).contains("the server closed the connection")
+        PgSession.discard(move s)
+
+        // A message is never longer than MAX_MESSAGE_BYTES, one that claims more is refused
+        // before a byte of its body is read.
+        let huge = PgSession.scripted(joined([sb("Z"), be32((MAX_MESSAGE_BYTES + 100).to_u32())]))
+        assert read_next(mut huge).contains("TooLarge { len: ${MAX_MESSAGE_BYTES + 96}")
+        PgSession.discard(move huge)
+        // So is one that ends inside its own body, and one whose header makes no sense.
+        let cut = PgSession.scripted(joined([sb("Z"), be32(10), sb("I")]))
+        assert read_next(mut cut).contains("Truncated")
+        PgSession.discard(move cut)
+        let bad = PgSession.scripted(joined([sb("Z"), be32(2)]))
+        assert read_next(mut bad).contains("Protocol")
+        PgSession.discard(move bad)
+        // A script that gives a message in two pieces still has it read whole.
+        let split = PgSession.scripted(joined([frame('R', joined([be32(12), sb("v=a")])), ready()]))
+        assert read_next(mut split) == "AuthenticationSaslFinal v=a"
+        assert read_next(mut split) == "ReadyForQuery false false"
+        PgSession.discard(move split)
+    }
+}
+
+test "a session asks for TLS before anything else and reports what the server answered" {
+    provide { std.sys.Host } {
+        let plain = PgSession.scripted(sb("N"))
+        match try PgSession.request_tls(mut plain, NO_DEADLINE) {
+            .Ok(TlsAnswer.Refused) => ()
+            other => assert false
+        }
+        // Eight bytes, and nothing of a login among them.
+        assert PgSession.sent(plain) == encode_ssl_request()
+        PgSession.discard(move plain)
+
+        let secure = PgSession.scripted(sb("S"))
+        match try PgSession.request_tls(mut secure, NO_DEADLINE) {
+            .Ok(TlsAnswer.Accepted) => ()
+            other => assert false
+        }
+        PgSession.discard(move secure)
+
+        // An error in answer is a refusal, formatted like any server error.
+        let hba = joined([sb("E"), server_error("28000", "no pg_hba.conf entry for host \"h\", user \"app\", database \"db\", SSL off", "", "")])
+        let refused = PgSession.scripted(hba)
+        match try PgSession.request_tls(mut refused, NO_DEADLINE) {
+            .Err(.TlsRefused(text)) => assert text == "ERROR (28000): no pg_hba.conf entry for host \"h\", user \"app\", database \"db\", SSL off",
+            other => assert false,
+        }
+        PgSession.discard(move refused)
+    }
+}
+
+test "the SCRAM primitives match their published test vectors and do bounded work" {
+    provide { qdx.crypto.Openssl } {
+        // HMAC-SHA-256, RFC 4231 cases 2 and 6 (a key longer than the block, hashed first).
+        assert std.bytes.eq(hmac_sha256(sb("Jefe"), sb("what do ya want for nothing?")), hx("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
+        assert std.bytes.eq(hmac_sha256(filled(0xAA, 131), sb("Test Using Larger Than Block-Size Key - Hash Key First")), hx("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"))
+        // PBKDF2-HMAC-SHA-256, RFC 7914 section 11: the first 32 bytes of each 64-byte vector.
+        assert std.bytes.eq(pbkdf2_sha256(sb("passwd"), sb("salt"), 1)?, hx("55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc"))
+        assert std.bytes.eq(pbkdf2_sha256(sb("Password"), sb("NaCl"), 80_000)?, hx("4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56"))
+        // The round count a server may ask for is bounded, so it cannot hold the client at it.
+        match try pbkdf2_sha256(sb("passwd"), sb("salt"), 0) {
+            .Err(.Auth(text)) => assert text == "the server asked for 0 PBKDF2 rounds, which is outside 1..=1000000",
+            other => assert false,
+        }
+        match try pbkdf2_sha256(sb("passwd"), sb("salt"), 1_000_001) {
+            .Err(.Auth(_)) => ()
+            other => assert false,
+        }
+        assert pbkdf2_sha256(sb("passwd"), sb("salt"), 1_000_000)?.len() == 32
+
+        // A nonce is 24 base64 characters of fresh randomness.
+        let first = scram_nonce()?
+        let second = scram_nonce()?
+        assert first.len() == 24 && second.len() == 24 && first != second
+        // A `=` and a `,` in a user name are escaped, so they cannot end an attribute.
+        assert scram_client_first("user=x,y", first) == "n=user=3Dx=2Cy,r=$first"
+        assert scram_client_first("ada", first) == "n=ada,r=$first"
+    }
+}
+
+test "the SCRAM exchange proves the password to the server and demands the server prove it back" {
+    provide { qdx.crypto.Openssl } {
+        let nonce = "rOprNGfwEbeRWgbNEkqO"
+        let first = scram_client_first("app", nonce)
+        let server_first = "r=${nonce}x,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+        let (client_final, server_signature) = scram_client_final("pencil", first, server_first, nonce)?
+        let client_final_bare = "c=biws,r=${nonce}x"
+        assert client_final.starts_with("$client_final_bare,p=")
+
+        // The proof is the client key masked by the client signature over the three messages,
+        // so the server recovers the client key from it and checks its hash.
+        let salt = match try std.enc.base64_decode_vec("W22ZaJ0SNY7soEsUEjb6gQ==", .Standard) {
+            .Ok(salt) => salt,
+            .Err(_) => assert false,
+        }
+        let salted = pbkdf2_sha256(sb("pencil"), salt, 4096)?
+        let client_key = hmac_sha256(salted, "Client Key")
+        let auth_message = "$first,$server_first,$client_final_bare"
+        let client_signature = hmac_sha256(qdx.crypto.sha256(client_key), auth_message)
+        let proof_text = client_final[(client_final_bare.len() + 3)..].clone()
+        let proof = match try std.enc.base64_decode_vec(proof_text, .Standard) {
+            .Ok(proof) => proof,
+            .Err(_) => assert false,
+        }
+        assert proof.len() == 32
+        let recovered: [u8; 32] = [0; 32]
+        for j in 0..32 {
+            recovered[j] = proof[j] ^ client_signature[j]
+        }
+        assert std.bytes.eq(recovered, client_key)
+
+        // The server must send the signature its own key gives; nothing else counts as proof.
+        let v = "v=${std.enc.base64_str(server_signature, .Standard)}"
+        assert scram_server_signature_ok(server_signature, v)
+        assert !scram_server_signature_ok(server_signature, "v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+        assert !scram_server_signature_ok(server_signature, "e=invalid-proof")
+        assert !scram_server_signature_ok(server_signature, "v=?")
+        assert !scram_server_signature_ok(server_signature, "")
+
+        // What a server sends that is not a well-formed first message is refused.
+        match try scram_client_final("pencil", first, "r=x${nonce}x,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", nonce) {
+            .Err(.Auth(text)) => assert text == "the server's SCRAM nonce does not extend the client's",
+            other => assert false,
+        }
+        match try scram_client_final("pencil", first, "r=$nonce,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", nonce) {
+            .Err(.Auth(text)) => assert text == "the server's SCRAM nonce does not extend the client's",
+            other => assert false,
+        }
+        // Mandatory channel binding (`m=`) is refused rather than ignored.
+        match try scram_client_final("pencil", first, "m=mandatory,r=${nonce}x,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", nonce) {
+            .Err(.Auth(text)) => assert text == "the server's first SCRAM message holds an attribute it may not",
+            other => assert false,
+        }
+        match try scram_client_final("pencil", first, "r=${nonce}x,s=W22ZaJ0SNY7soEsUEjb6gQ==", nonce) {
+            .Err(.Auth(text)) => assert text == "the server's first SCRAM message lacks an attribute it must have",
+            other => assert false,
+        }
+        match try scram_client_final("pencil", first, "r=${nonce}x,s=%%%,i=4096", nonce) {
+            .Err(.Auth(text)) => assert text == "the server's SCRAM salt is not base64",
+            other => assert false,
+        }
+        match try scram_client_final("pencil", first, "r=${nonce}x,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=lots", nonce) {
+            .Err(.Auth(text)) => assert text == "the server's SCRAM round count is not a number",
+            other => assert false,
+        }
+        match try scram_client_final("pencil", first, "r=${nonce}x,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=1000001", nonce) {
+            .Err(.Auth(text)) => assert text == "the server asked for 1000001 PBKDF2 rounds, which is outside 1..=1000000",
+            other => assert false,
+        }
+        // The first message must have named the nonce the caller says it did.
+        match try scram_client_final("pencil", "n=app,r=another", server_first, nonce) {
+            .Err(.Auth(text)) => assert text == "the client's first SCRAM message names another nonce",
+            other => assert false,
+        }
+    }
+}
+
+/// The server's side of a SCRAM-SHA-256 login with the nonce `rOprNGfwEbeRWgbNEkqO`, ending
+/// with the `final_text` the server signs.
+priv fn scram_login_script(final_text: str) -> Vec<u8> {
+    joined([
+        frame('R', joined([be32(10), cstr("SCRAM-SHA-256"), nul()])),
+        frame('R', joined([be32(11), sb("r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")])),
+        frame('R', joined([be32(12), sb(final_text)])),
+        frame('R', be32(0)),
+        logged_in_tail(),
+    ])
+}
+
+/// What the server says once a login is accepted, up to `ReadyForQuery`.
+priv fn logged_in_tail() -> Vec<u8> {
+    joined([
+        frame('S', joined([cstr("client_encoding"), cstr("UTF8")])),
+        frame('S', joined([cstr("server_version"), cstr("16.3")])),
+        frame('K', joined([be32(4242), be32(3735928559)])),
+        ready(),
+    ])
+}
+
+/// `login` over a session scripted with `script`: what the server was told, once it is logged in.
+priv fn login_sent(move script: Vec<u8>, login: PgLogin) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } fails { WireError } {
+    let s = PgSession.scripted(move script)
+    let started = try PgSession.startup(mut s, login, NO_DEADLINE)
+    let sent = PgSession.sent(s)
+    match move started {
+        .Err(e) => {
+            PgSession.discard(move s)
+            fail e
+        }
+        .Ok(_) => ()
+    }
+    let logged_in = s.backend_pid == 4242 && s.secret_key == 3735928559 && s.server_params.len() == 2
+    PgSession.discard(move s)
+    assert logged_in
+    lossy_text(sent)
+}
+
+test "a session logs in by SCRAM-SHA-256, and refuses a server that cannot prove the password" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let nonce = "rOprNGfwEbeRWgbNEkqO"
+        let first = scram_client_first("app", nonce)
+        let (_, server_signature) = scram_client_final("pencil", first, "r=${nonce}x,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", nonce)?
+        let login = PgLogin { user: "app", password: "pencil", database: "db", application_name: "qdx", scram_nonce: .Some(nonce.clone()) }
+        let proof = std.enc.base64_str(server_signature, .Standard)
+        let sent = login_sent(scram_login_script("v=$proof"), login)?
+        // The startup message comes first, in protocol 3.0, naming the user, the database and
+        // the UTF-8 text the decoders read.
+        assert sent.contains("user") && sent.contains("database") && sent.contains("client_encoding") && sent.contains("UTF8")
+        assert sent.contains("application_name") && sent.contains("qdx")
+        // Then the SASL exchange: the GS2 header and the first message, and the proof last.
+        assert occurrences(sent, "SCRAM-SHA-256") == 1
+        assert sent.contains("n,,n=app,r=$nonce")
+        assert sent.contains("c=biws,r=${nonce}x,p=")
+        // The password itself is never on the wire.
+        assert !sent.contains("pencil")
+
+        // A server that signs with anything but its own key is refused before it is trusted.
+        match try login_sent(scram_login_script("v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="), login) {
+            .Err(.Auth(text)) => assert text == "the server did not prove it knows the password",
+            other => assert false,
+        }
+        // A server that only offers a mechanism this driver does not speak, or asks for MD5.
+        let plus_only = joined([frame('R', joined([be32(10), cstr("SCRAM-SHA-256-PLUS"), nul()])), ready()])
+        match try login_sent(plus_only, login) {
+            .Err(.Auth(text)) => assert text == "the server offers no SCRAM-SHA-256",
+            other => assert false,
+        }
+        let md5 = joined([frame('R', joined([be32(5), filled(1, 4)])), ready()])
+        match try login_sent(md5, login) {
+            .Err(.AuthUnsupported { method }) => assert method == 5,
+            other => assert false,
+        }
+        // A refused login is the server's error, formatted and passed on.
+        let refused = joined([server_error("28P01", "password authentication failed for user \"app\"", "", "")])
+        match try login_sent(refused, login) {
+            .Err(.Server(err)) => assert err.code == "28P01",
+            other => assert false,
+        }
+        // A server that is ready before it asked anything did not log anybody in.
+        match try login_sent(joined([ready()]), login) {
+            .Err(.Protocol(_)) => ()
+            other => assert false,
+        }
+        // The other two authentications: a cleartext password, and none at all.
+        let cleartext = joined([frame('R', be32(3)), frame('R', be32(0)), logged_in_tail()])
+        assert login_sent(cleartext, login)?.contains("pencil")
+        let trust = joined([frame('R', be32(0)), logged_in_tail()])
+        assert !login_sent(trust, login)?.contains("pencil")
+    }
+}
+
+/// A query read through a cursor: the cursor declared, the rows of one `FETCH`, and the cursor
+/// closed so the server forgets the rest.
+priv fn cursor_answer(rows: Vec<Vec<Option<Vec<u8>>>>) -> Vec<u8> {
+    joined([done("DECLARE CURSOR"), query_answer([field("?column?", OID_INT4, FORMAT_BINARY)], rows, "FETCH ${rows.len()}"), done("CLOSE CURSOR")])
+}
+
+/// Everything one call reads before its own work: the pooled session reset with `DISCARD ALL`.
+priv fn reset_session_answer() -> Vec<u8> {
+    done("DISCARD ALL")
+}
+
+/// Everything one catalog call reads and answers on top of the reset: the read-only transaction
+/// opened and bounded on the server, the statement's `answer`, and the rollback.
+priv fn catalog_call_answer(move answer: Vec<u8>) -> Vec<u8> {
+    joined([reset_session_answer(), done("BEGIN"), done("SET TRANSACTION"), done("SET"), answer, done("ROLLBACK")])
+}
+
+/// The one text cell of a row, as the result shows it.
+priv fn single_cell(result: qdx.core.QueryResult) -> qdx.core.DataValue {
+    if qdx.core.QueryResult.as_tabular(result) is .Some(table) {
+        if table.rows.get_view(0) is .Some(first) {
+            if first.get_view(0) is .Some(cell) {
+                return cell.to_owned()
+            }
+        }
+    }
+    .Null
+}
+
+test "a readonly batch runs in a read-only transaction, reads through a cursor and is rolled back" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let script = joined([
+            reset_session_answer(),
+            done("BEGIN"),
+            done("SET TRANSACTION"),
+            done("SET"),
+            cursor_answer([[.Some(hx("00000001"))]]),
+            done("SET"),
+            cursor_answer([[.Some(hx("00000002"))]]),
+            done("ROLLBACK"),
+        ])
+        let driver = PgDriver.scripted(script)
+        defer PgDriver.close(move driver)
+        let policy = qdx.core.ExecutionPolicy { readonly: true, max_rows: 10, timeout_ms: 5_000 }
+        let results = provide { qdx.core.DatabaseDriver.Pg(driver) } {
+            qdx.core.DatabaseDriver.execute_query("SELECT 1; SELECT 2", policy)?
+        }
+        assert results.len() == 2
+        assert results[0].statement_index == 0 && qdx.core.DataValue.eq(single_cell(results[0]), .Int(1))
+        assert results[1].statement_index == 1 && qdx.core.DataValue.eq(single_cell(results[1]), .Int(2))
+        if qdx.core.QueryResult.as_tabular(results[0]) is .Some(table) {
+            assert table.columns.len() == 1 && table.columns[0].name == "?column?" && table.columns[0].data_type == "int4"
+            assert table.rows.len() == 1 && table.total_rows == .Some(1) && !table.truncated
+        } else {
+            assert false
+        }
+        assert results[0].warnings.is_empty()
+        // The session was reset when it was taken, and went back to the pool afterwards.
+        let sent = lossy_text(PgDriver.sent(driver))
+        assert PgDriver.idle(driver) == 1 && PgDriver.evicted(driver) == 0
+        assert sent.starts_with("Q") && sent.contains("DISCARD ALL")
+        // One transaction, made read-only, with the timeout re-asserted before every statement.
+        assert occurrences(sent, "BEGIN") == 1 && occurrences(sent, "SET TRANSACTION READ ONLY") == 1
+        assert occurrences(sent, "SET LOCAL statement_timeout = '5000ms'") == 2
+        // Each query goes through a cursor, so the server only ever sends the rows that can be kept.
+        assert sent.contains("DECLARE _qdx_cur NO SCROLL CURSOR FOR SELECT 1")
+        assert sent.contains("DECLARE _qdx_cur NO SCROLL CURSOR FOR SELECT 2")
+        assert occurrences(sent, "FETCH FORWARD 11 FROM _qdx_cur") == 2 && occurrences(sent, "CLOSE _qdx_cur") == 2
+        assert occurrences(sent, "SELECT 1") == 1 && occurrences(sent, "SELECT 2") == 1
+        // A readonly policy never keeps what its statements did.
+        assert sent.contains("ROLLBACK") && !sent.contains("COMMIT")
+        // And it all happens in that order.
+        let begin = sent.find("BEGIN")?
+        let readonly = sent.find("SET TRANSACTION READ ONLY")?
+        let first_declare = sent.find("DECLARE _qdx_cur")?
+        let rollback = sent.find("ROLLBACK")?
+        assert begin < readonly && readonly < first_declare && first_declare < rollback
+    }
+}
+
+test "a write batch keeps its changes, and reports a statement that answers with a count" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let script = joined([
+            reset_session_answer(),
+            done("BEGIN"),
+            done("SET"),
+            query_answer([], [], "INSERT 0 1"),
+            done("SET"),
+            query_answer([field("id", OID_INT8, FORMAT_BINARY)], [[.Some(hx("0000000000000002"))]], "UPDATE 1"),
+            done("COMMIT"),
+        ])
+        let driver = PgDriver.scripted(script)
+        defer PgDriver.close(move driver)
+        let policy = qdx.core.ExecutionPolicy { readonly: false, max_rows: 10, timeout_ms: 5_000 }
+        let results = provide { qdx.core.DatabaseDriver.Pg(driver) } {
+            qdx.core.DatabaseDriver.execute_query("INSERT INTO t (a) VALUES (1); UPDATE t SET a = 2 RETURNING id", policy)?
+        }
+        assert results.len() == 2
+        match results[0].result {
+            .Mutation(m) => assert m.affected_rows == 1 && m.summary == "1 row(s) affected",
+            _ => assert false,
+        }
+        assert qdx.core.DataValue.eq(single_cell(results[1]), .Int(2))
+        let sent = lossy_text(PgDriver.sent(driver))
+        assert sent.contains("COMMIT") && !sent.contains("SET TRANSACTION READ ONLY") && !sent.contains("ROLLBACK")
+        // The timeout is re-asserted before every statement of a write batch just the same.
+        assert occurrences(sent, "SET LOCAL statement_timeout = '5000ms'") == 2
+        // A statement with RETURNING is not read through a cursor under a write policy.
+        assert !sent.contains("DECLARE _qdx_cur")
+        assert sent.contains("UPDATE t SET a = 2 RETURNING id")
+        assert PgDriver.idle(driver) == 1 && PgDriver.evicted(driver) == 0
+    }
+}
+
+test "a statement the server refuses rolls the batch back and leaves the session usable" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let script = joined([
+            reset_session_answer(),
+            done("BEGIN"),
+            done("SET TRANSACTION"),
+            done("SET"),
+            cursor_answer([[.Some(hx("00000001"))]]),
+            done("SET"),
+            // The second statement is refused inside the transaction, which the server then
+            // reports as failed until it is rolled back.
+            joined([server_error("42P01", "relation \"nope\" does not exist", "", "Perhaps you meant to reference the table \"notes\"."), frame('Z', sb("E"))]),
+            done("ROLLBACK"),
+        ])
+        let driver = PgDriver.scripted(script)
+        defer PgDriver.close(move driver)
+        let policy = qdx.core.ExecutionPolicy { readonly: true, max_rows: 10, timeout_ms: 5_000 }
+        provide { qdx.core.DatabaseDriver.Pg(driver) } {
+            match try qdx.core.DatabaseDriver.execute_query("SELECT 1; SELECT * FROM nope", policy) {
+                .Err(e) => assert qdx.core.QdxError.display(e) == "query error: ERROR (42P01): relation \"nope\" does not exist (hint: Perhaps you meant to reference the table \"notes\".)",
+                .Ok(_) => assert false,
+            }
+        }
+        // The batch was rolled back, and the session is back in the pool for the next caller.
+        let sent = lossy_text(PgDriver.sent(driver))
+        assert occurrences(sent, "ROLLBACK") == 1 && !sent.contains("COMMIT")
+        assert sent.find("ROLLBACK")? > sent.find("SELECT * FROM nope")?
+        assert PgDriver.idle(driver) == 1 && PgDriver.evicted(driver) == 0
+    }
+}
+
+test "a batch the policy refuses never reaches a session" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let driver = PgDriver.scripted([])
+        defer PgDriver.close(move driver)
+        let policy = qdx.core.ExecutionPolicy { readonly: true, max_rows: 10, timeout_ms: 5_000 }
+        provide { qdx.core.DatabaseDriver.Pg(driver) } {
+            match try qdx.core.DatabaseDriver.execute_query("DELETE FROM t", policy) {
+                .Err(e) => assert qdx.core.QdxError.display(e).starts_with("operation blocked by readonly policy"),
+                .Ok(_) => assert false,
+            }
+            match try qdx.core.DatabaseDriver.execute_query("   ", policy) {
+                .Err(e) => assert qdx.core.QdxError.display(e) == "query error: SQL query must not be empty",
+                .Ok(_) => assert false,
+            }
+        }
+        // Not one byte was written: not even the reset of a pooled session.
+        assert PgDriver.sent(driver).is_empty() && PgDriver.idle(driver) == 1
+    }
+}
+
+/// A server that answers a batch up to the rows of its first statement and then stops
+/// answering, having told the session it is backend 4242 with a secret key.
+priv fn stalled_batch_script() -> Vec<u8> {
+    joined([
+        frame('C', cstr("DISCARD ALL")),
+        frame('K', joined([be32(4242), be32(3735928559)])),
+        ready(),
+        done("BEGIN"),
+        done("SET TRANSACTION"),
+        done("SET"),
+        done("DECLARE CURSOR"),
+        joined([frame('1', sb("")), frame('t', be16(0)), row_description([field("?column?", OID_INT4, FORMAT_BINARY)]), ready(), frame('2', sb(""))]),
+    ])
+}
+
+test "a call that outlives its budget has its session thrown away and its statement cancelled" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        // A port nothing listens on: the cancel request is then one that cannot be delivered.
+        let gone = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})
+        match move gone {
+            .Ok(listener) => {
+                let port = match try std.sys.Net.local_port(listener) {
+                    .Ok(port) => port,
+                    .Err(_) => 0,
+                }
+                std.sys.Net.close_quiet(move listener)
+                let config = PgConfig { host: "127.0.0.1", port: port, user: "app", database: "db", password: qdx.crypto.SecretString.new("") }
+                let driver = PgDriver.over(config, PgSession.stalling(stalled_batch_script()))
+                defer PgDriver.close(move driver)
+                let policy = qdx.core.ExecutionPolicy { readonly: true, max_rows: 10, timeout_ms: 30 }
+                provide { qdx.core.DatabaseDriver.Pg(driver) } {
+                    match try qdx.core.DatabaseDriver.execute_query("SELECT 1", policy) {
+                        .Err(e) => assert qdx.core.QdxError.display(e) == "query error: query batch exceeded total timeout of 30ms",
+                        .Ok(_) => assert false,
+                    }
+                }
+                // The session is gone from the pool for good, and the request to stop what it
+                // was running was tried and could not be delivered.
+                assert PgDriver.evicted(driver) == 1 && PgDriver.is_empty(driver) && PgDriver.cancels_failed(driver) == 1
+                // Nothing of the batch is kept waiting to be handed to the next caller.
+                assert PgDriver.sent(driver).is_empty()
+            }
+            .Err(_) => assert false,
+        }
+    }
+}
+
+/// Reads exactly `count` bytes from `fd`.
+priv fn read_exactly(fd: std.os.Fd, count: u64) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(count)
+    while buf.len() < count {
+        let got = try std.sys.Net.recv(fd, mut buf)
+        match move got {
+            .Ok(n) => {
+                if n == 0 {
+                    break
+                }
+            }
+            .Err(e) => fail e,
+        }
+    }
+    buf.into_vec()
+}
+
+test "the cancel request reaches the server on a connection of its own, naming the backend" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let opened = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})
+        match move opened {
+            .Ok(listener) => {
+                defer std.sys.Net.close_quiet(move listener)
+                let port = match try std.sys.Net.local_port(listener) {
+                    .Ok(port) => port,
+                    .Err(_) => 0,
+                }
+                let config = PgConfig { host: "127.0.0.1", port: port, user: "app", database: "db", password: qdx.crypto.SecretString.new("") }
+                let driver = PgDriver.over(config, PgSession.stalling(stalled_batch_script()))
+                defer PgDriver.close(move driver)
+                let policy = qdx.core.ExecutionPolicy { readonly: true, max_rows: 10, timeout_ms: 30 }
+                provide { qdx.core.DatabaseDriver.Pg(driver) } {
+                    match try qdx.core.DatabaseDriver.execute_query("SELECT 1", policy) {
+                        .Err(e) => assert qdx.core.QdxError.display(e) == "query error: query batch exceeded total timeout of 30ms",
+                        .Ok(_) => assert false,
+                    }
+                }
+                assert PgDriver.evicted(driver) == 1 && PgDriver.is_empty(driver) && PgDriver.cancels_failed(driver) == 0
+                // Sixteen bytes, quoting the pid and the secret key the server itself gave the
+                // session, on a connection the stalled session never used.
+                let peer = try std.sys.Net.accept(listener)
+                let got = match move peer {
+                    .Ok(peer) => {
+                        let read = try read_exactly(peer, 16)
+                        std.sys.Net.close_quiet(move peer)
+                        match move read {
+                            .Ok(bytes) => bytes,
+                            .Err(_) => [],
+                        }
+                    }
+                    .Err(_) => [],
+                }
+                assert got == encode_cancel_request(4242, 3735928559)
+            }
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "the layer answers the catalog questions from the server's rows, each in its own bounded read-only transaction" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let version = catalog_call_answer(query_answer([field("server_version", OID_TEXT, FORMAT_TEXT)], [[.Some(sb("16.3"))]], "SHOW"))
+        let databases = catalog_call_answer(query_answer([field("datname", OID_NAME, FORMAT_TEXT)], [[.Some(sb("app"))], [.Some(sb("analytics"))]], "SELECT 2"))
+        let tree = catalog_call_answer(query_answer(
+            [field("schema_name", OID_NAME, FORMAT_TEXT), field("object_name", OID_NAME, FORMAT_TEXT), field("relkind", OID_TEXT, FORMAT_TEXT), field("est_rows", OID_INT8, FORMAT_BINARY)],
+            [[.Some(sb("public")), .Some(sb("users")), .Some(sb("r")), .Some(hx("000000000000002a"))]],
+            "SELECT 1",
+        ))
+        let stats = catalog_call_answer(query_answer(
+            [field("est_rows", OID_INT8, FORMAT_BINARY), field("table_bytes", OID_INT8, FORMAT_BINARY), field("index_bytes", OID_INT8, FORMAT_BINARY), field("total_bytes", OID_INT8, FORMAT_BINARY)],
+            [[.Some(hx("00000000000004b0")), .Some(hx("0000000000002000")), .Some(hx("0000000000001000")), .Some(hx("0000000000003000"))]],
+            "SELECT 1",
+        ))
+        let driver = PgDriver.scripted(joined([version, databases, tree, stats]))
+        defer PgDriver.close(move driver)
+        provide { qdx.core.DatabaseDriver.Pg(driver) } {
+            assert qdx.core.DatabaseDriver.kind() == .Postgres
+            assert qdx.core.DriverCapabilities.label(qdx.core.DatabaseDriver.capabilities()) == "SQL | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT"
+            let health = qdx.core.DatabaseDriver.health_check()?
+            assert health.driver_version == "PostgreSQL 16.3"
+            assert std.text.join(qdx.core.DatabaseDriver.list_databases()?, ",") == "app,analytics"
+            let schema = qdx.core.DatabaseDriver.introspect_schema()?
+            assert schema.namespaces.len() == 1 && schema.namespaces[0].name == "public"
+            assert schema.namespaces[0].containers[0].name == "users" && schema.namespaces[0].containers[0].estimated_rows == .Some(42)
+            let size = qdx.core.DatabaseDriver.object_stats("public", "users")?
+            assert size.estimated_rows == .Some(1200) && size.table_size_bytes == .Some(8192) && size.total_size_bytes == .Some(12288)
+            // What a factory says about the package before any connection is open.
+            assert qdx.core.DriverFactory.kind(qdx.pg.PgDriverFactory {}) == .Postgres
+            assert qdx.core.DriverCapabilities.label(qdx.core.DriverFactory.capabilities(qdx.pg.PgDriverFactory {})) == "SQL | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT"
+        }
+        // Four calls, so four times over: the session is reset when taken, the transaction is
+        // opened read-only and bounded on the server, and rolled back at the end.
+        let sent = lossy_text(PgDriver.sent(driver))
+        assert occurrences(sent, "DISCARD ALL") == 4
+        assert occurrences(sent, "SET TRANSACTION READ ONLY") == 4
+        assert occurrences(sent, "SET LOCAL statement_timeout = '15000ms'") == 4
+        assert occurrences(sent, "ROLLBACK") == 4 && !sent.contains("COMMIT")
+        assert sent.contains("SHOW server_version") && sent.contains("pg_catalog.pg_database") && sent.contains("n.nspname NOT LIKE")
+        assert PgDriver.idle(driver) == 1 && PgDriver.evicted(driver) == 0
+    }
+}
+
+/// A row of text cells.
+priv fn texts(cells: [str]) -> Vec<Option<Vec<u8>>> {
+    let out: Vec<Option<Vec<u8>>> = []
+    for cell in cells {
+        out.push(.Some(sb(cell)))
+    }
+    out
+}
+
+test "describe, count, joins, browse, explain and staged edits each run as one bounded call" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let binary = FORMAT_BINARY
+        let text = FORMAT_TEXT
+        let meta = catalog_call_answer(query_answer(
+            [field("oid", OID_OID, binary), field("relkind", OID_TEXT, text), field("est_rows", OID_INT8, binary)],
+            [[.Some(hx("00004000")), .Some(sb("r")), .Some(hx("0000000000000064"))]],
+            "SELECT 1",
+        ))
+        let keys = catalog_call_answer(query_answer([field("attname", OID_NAME, text)], [texts(["id"])], "SELECT 1"))
+        let columns = catalog_call_answer(query_answer(
+            [field("attname", OID_NAME, text), field("data_type", OID_TEXT, text), field("nullable", OID_BOOL, binary), field("default_expr", OID_TEXT, text), field("comment", OID_TEXT, text)],
+            [
+                [.Some(sb("id")), .Some(sb("integer")), .Some(hx("00")), .None, .None],
+                [.Some(sb("email")), .Some(sb("character varying")), .Some(hx("01")), .Some(sb("'a'::character varying")), .Some(sb("the email"))],
+            ],
+            "SELECT 2",
+        ))
+        let names: Vec<Vec<u8>> = [field("conname", OID_NAME, text), field("local_col", OID_NAME, text), field("ref_schema", OID_NAME, text), field("ref_table", OID_NAME, text), field("ref_col", OID_NAME, text)]
+        let fks = catalog_call_answer(query_answer(names, [texts(["orders_email_fkey", "email", "public", "users", "email"])], "SELECT 1"))
+        let index_fields: Vec<Vec<u8>> = [field("index_name", OID_NAME, text), field("indisunique", OID_BOOL, binary), field("indisprimary", OID_BOOL, binary), field("amname", OID_NAME, text), field("attname", OID_NAME, text)]
+        let indexes = catalog_call_answer(query_answer(index_fields, [
+            [.Some(sb("users_pkey")), .Some(hx("01")), .Some(hx("01")), .Some(sb("btree")), .Some(sb("id"))],
+            [.Some(sb("users_email_key")), .Some(hx("01")), .Some(hx("00")), .Some(sb("btree")), .Some(sb("email"))],
+        ], "SELECT 2"))
+        let count = catalog_call_answer(query_answer([field("count", OID_INT8, binary)], [[.Some(hx("0000000000000007"))]], "SELECT 1"))
+        let joins = catalog_call_answer(query_answer(
+            [field("conname", OID_NAME, text), field("from_schema", OID_NAME, text), field("from_table", OID_NAME, text), field("from_col", OID_NAME, text), field("to_schema", OID_NAME, text), field("to_table", OID_NAME, text), field("to_col", OID_NAME, text)],
+            [texts(["orders_user_id_fkey", "public", "orders", "user_id", "public", "users", "id"])],
+            "SELECT 1",
+        ))
+        let browse = joined([reset_session_answer(), done("BEGIN"), done("SET TRANSACTION"), done("SET"), query_answer(
+            [field("id", OID_INT8, binary)],
+            [
+                [.Some(hx("0000000000000001"))],
+                [.Some(hx("0000000000000002"))],
+                [.Some(hx("0000000000000003"))],
+                [.Some(hx("0000000000000004"))],
+                [.Some(hx("0000000000000005"))],
+                [.Some(hx("0000000000000006"))],
+            ],
+            "SELECT 6",
+        ), done("ROLLBACK")])
+        let explain = joined([reset_session_answer(), done("BEGIN"), done("SET TRANSACTION"), done("SET"), query_answer(
+            [field("QUERY PLAN", OID_JSON, text)],
+            [[.Some(sb(r#"[{"Plan": {"Node Type": "Seq Scan", "Relation Name": "t", "Total Cost": 21.5, "Plan Rows": 3}}]"#))]],
+            "EXPLAIN",
+        ), done("ROLLBACK")])
+        let edits = joined([reset_session_answer(), done("BEGIN"), done("SET"), done("SET"), query_answer([], [], "UPDATE 1"), done("COMMIT")])
+        let driver = PgDriver.scripted(joined([meta, keys, columns, fks, indexes, count, joins, browse, explain, edits]))
+        defer PgDriver.close(move driver)
+        let policy = qdx.core.ExecutionPolicy { readonly: true, max_rows: 1_000, timeout_ms: 2_500 }
+        provide { qdx.core.DatabaseDriver.Pg(driver) } {
+            let schema = qdx.core.DatabaseDriver.describe_object("public", "users")?
+            assert schema.name == "users" && schema.estimated_rows == .Some(100) && std.text.join(schema.primary_key, ",") == "id"
+            assert schema.fields.len() == 2 && schema.fields[1].name == "email" && (schema.fields[1].comment ?? "") == "the email"
+            assert schema.foreign_keys[0].name == "orders_email_fkey" && schema.foreign_keys[0].referenced_table == "users"
+            assert schema.indexes.len() == 2 && schema.indexes[1].is_unique && !schema.indexes[1].is_primary
+            let counted = qdx.core.DatabaseDriver.count_rows("public", "users", .Some("id = 7"), policy)?
+            assert counted == 7
+            let joins = qdx.core.DatabaseDriver.suggest_joins(.Some("public"), .None)?
+            assert joins.len() == 1 && joins[0].from_object == "orders" && joins[0].snippet == r#"JOIN "public"."users" ON "public"."orders"."user_id" = "public"."users"."id""#
+            // A browse asks for one row more than it may keep, to know whether it was cut off.
+            let page = qdx.core.DatabaseDriver.browse_object(qdx.core.BrowseRequest { r#namespace: "public", container: "users", limit: 5 }, policy)?
+            if qdx.core.QueryResult.as_tabular(page) is .Some(table) {
+                assert table.rows.len() == 5 && table.truncated && table.total_rows is .None
+                assert qdx.core.DataValue.eq(table.rows[0][0], .Int(1)) && qdx.core.DataValue.eq(table.rows[4][0], .Int(5))
+            } else {
+                assert false
+            }
+            let plan = qdx.core.DatabaseDriver.explain_query("SELECT * FROM t", false, policy)?
+            assert plan.root.operation == "Seq Scan" && plan.total_cost == .Some(21.5) && plan.execution_time_ms is .None
+            // Staged edits are refused under a readonly policy, before a session is taken.
+            let edit = qdx.core.StagedEdit { id: std.Uuid.nil(), r#namespace: "public", container: "users", primary_key: [("id", .Int(7))], column: "plan", old_value: .Null, new_value: .String("pro") }
+            match try qdx.core.DatabaseDriver.apply_staged_edits([edit.clone()], policy) {
+                .Err(e) => assert qdx.core.QdxError.display(e) == "operation blocked by readonly policy: cannot apply staged edits while connection is readonly",
+                .Ok(_) => assert false,
+            }
+            // A readonly policy refuses even an empty batch: the refusal comes before anything else.
+            match try qdx.core.DatabaseDriver.apply_staged_edits([], policy) {
+                .Err(e) => assert qdx.core.QdxError.display(e).starts_with("operation blocked by readonly policy"),
+                .Ok(_) => assert false,
+            }
+            let write = qdx.core.ExecutionPolicy { readonly: false, max_rows: 1_000, timeout_ms: 2_500 }
+            let nothing = qdx.core.DatabaseDriver.apply_staged_edits([], write)?
+            assert nothing.affected_rows == 0 && nothing.summary == "No staged edits to apply"
+            let applied = qdx.core.DatabaseDriver.apply_staged_edits([edit], write)?
+            assert applied.affected_rows == 1 && applied.summary == "Applied 1 staged edit(s); 1 row(s) updated"
+        }
+        let sent = lossy_text(PgDriver.sent(driver))
+        // The caller's names went as bound parameters: the statements themselves are the catalog constants.
+        assert sent.contains(OBJECT_META_SQL) && sent.contains(PRIMARY_KEY_SQL) && sent.contains(COLUMNS_SQL)
+        assert sent.contains(FOREIGN_KEYS_SQL) && sent.contains(INDEXES_SQL) && sent.contains(SUGGEST_JOINS_SQL)
+        assert sent.contains("SELECT COUNT(*)::bigint FROM \"public\".\"users\" WHERE id = 7")
+        assert sent.contains(r#"SELECT * FROM "public"."users" LIMIT 6 OFFSET 0"#)
+        assert sent.contains("EXPLAIN (FORMAT JSON) SELECT * FROM t")
+        assert sent.contains(r#"UPDATE "public"."users" SET "plan" = $1 WHERE "id" = $2"#)
+        // Every read was rolled back; only the staged edits were kept.
+        assert occurrences(sent, "ROLLBACK") == 9 && occurrences(sent, "COMMIT") == 1
+        assert occurrences(sent, "SET LOCAL statement_timeout = '2500ms'") == 4 && occurrences(sent, "SET LOCAL lock_timeout = '2500ms'") == 1
+        assert PgDriver.idle(driver) == 1 && PgDriver.evicted(driver) == 0
+    }
+}

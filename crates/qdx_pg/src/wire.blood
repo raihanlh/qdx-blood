@@ -1,0 +1,1400 @@
+/// The frontend half of PostgreSQL's protocol version 3: the messages a session exchanges
+/// with its server, the authentication that needs nothing but the password, and the session
+/// that keeps one connection's state.
+///
+/// A session speaks to a transport: a TCP socket in non-blocking mode, or the in-memory pipe
+/// a test scripts a server through. Every read and write of a socket is bounded by a
+/// deadline, a message is never longer than `MAX_MESSAGE_BYTES`, and nothing here decides
+/// what a caller may run (that is `query.blood`) or shows a caller a cell (that is
+/// `decode.blood`). No TLS handshake is made here: the server is asked whether it takes TLS
+/// so a profile's policy can be applied, and a session that would need it fails closed.
+namespace qdx.pg
+
+/// Longest backend message read, header included. A row the server sends in one message
+/// larger than this is refused and the connection dropped, so one message never becomes an
+/// unbounded allocation.
+pub const MAX_MESSAGE_BYTES: u64 = 64 * 1024 * 1024
+
+/// Longest message of the authentication exchange.
+const MAX_AUTH_MESSAGE_BYTES: u64 = 4096
+
+/// The protocol number of version 3.0, `3 << 16`.
+const PROTOCOL_3: u32 = 196_608
+/// The code of an `SSLRequest`, in place of the protocol number.
+const SSL_REQUEST_CODE: u32 = 80_877_103
+/// The code of a `CancelRequest`, in place of the protocol number.
+const CANCEL_REQUEST_CODE: u32 = 80_877_102
+
+/// Why a session gave up, on what the server sent or on the connection.
+@derive(Eq, Show)
+pub enum WireError {
+    /// The connection could not be made, broke, or was closed by the other side.
+    Io(str)
+    /// The server sent what protocol version 3 does not say.
+    Protocol(str)
+    /// A backend message longer than `MAX_MESSAGE_BYTES`.
+    TooLarge { len: u64 }
+    /// A message shorter than its own fields say it must be.
+    Truncated { what: str }
+    /// The server answered the `SSLRequest` with an error.
+    TlsRefused(str)
+    /// The wall-clock deadline passed while the session waited on the server.
+    TimedOut
+    /// A session that was closed was asked for more.
+    Closed
+    /// The server asked for an authentication method this driver does not speak, by its code.
+    AuthUnsupported { method: u32 }
+    /// The login was refused, by the server or by this driver.
+    Auth(str)
+    /// An `ErrorResponse` the server sent.
+    Server(PgDbError)
+}
+
+/// One column as the server announced it in a `RowDescription`.
+pub struct PgFieldDesc {
+    pub name: str
+    pub type_oid: u32
+    pub type_mod: i32
+    /// `FORMAT_TEXT` or `FORMAT_BINARY`, whichever the rows of the column come in.
+    pub format: u16
+}
+
+/// One bound parameter in the text format: `bytes` is `.None` for a null. An `oid` of
+/// `OID_UNSPECIFIED` lets the server take the type from the statement.
+pub struct PgParam {
+    pub oid: u32
+    pub bytes: Option<Vec<u8>>
+}
+
+/// The bytes of `text`.
+pub fn str_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out
+}
+
+/// The text of `bytes`, with a byte that is not UTF-8 read as U+FFFD rather than refused:
+/// the server's own strings are what these are.
+pub fn lossy_text(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// An I/O failure of the host, as the session reports it.
+priv fn wire_io(e: std.sys.IoError) -> WireError {
+    .Io(std.text.show(e))
+}
+
+/// A wall-clock instant on the monotonic clock of `std.sys.Clock`, which counts nanoseconds.
+/// A session never waits on its socket past a deadline.
+@derive(Copy, Eq, Show)
+pub struct Deadline {
+    pub at_ns: u64
+}
+
+/// A deadline that never passes, for a session that is driven by a script and never waits.
+pub const NO_DEADLINE: Deadline = Deadline { at_ns: 18_446_744_073_709_551_615 }
+
+/// The deadline `ms` milliseconds after `now_ns`, or the end of time were that to overflow.
+pub fn Deadline.after(now_ns: u64, ms: u64) -> Deadline {
+    let budget = ms * 1_000_000
+    if budget > 18_446_744_073_709_551_615 - now_ns {
+        return NO_DEADLINE
+    }
+    Deadline { at_ns: now_ns + budget }
+}
+
+/// True when the clock has reached or passed `d`.
+pub fn Deadline.passed(d: Deadline, now_ns: u64) -> bool {
+    now_ns >= d.at_ns
+}
+
+/// The nanoseconds until `d`, and `0` once it has passed.
+pub fn Deadline.remaining_ns(d: Deadline, now_ns: u64) -> u64 {
+    if now_ns >= d.at_ns {
+        return 0
+    }
+    d.at_ns - now_ns
+}
+
+/// The milliseconds until `d`, rounded up so a deadline that has not passed always leaves
+/// at least one: `statement_timeout = 0` would switch the server-side timeout off.
+pub fn Deadline.remaining_ms(d: Deadline, now_ns: u64) -> u64 {
+    let left = Deadline.remaining_ns(d, now_ns)
+    (left + 999_999) / 1_000_000
+}
+
+/// One frontend message: its type byte, its length and its body.
+pub fn frame(tag: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 5)
+    out.push_byte(tag)
+    // The length counts itself and the body, never the type byte in front of it.
+    out.push_u32_be((body.len() + 4).to_u32())
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+/// A parameter of a `StartupMessage`: its name and its value.
+pub struct StartupParam {
+    pub name: str
+    pub value: str
+}
+
+/// The `StartupMessage` of a session with `params`, in protocol version 3.0.
+pub fn encode_startup(params: Vec<StartupParam>) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(128)
+    for p in params {
+        body.push_str(p.name)
+        body.push_byte(0)
+        body.push_str(p.value)
+        body.push_byte(0)
+    }
+    body.push_byte(0)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 8)
+    out.push_u32_be((body.len() + 8).to_u32())
+    out.push_u32_be(PROTOCOL_3)
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+/// The `SSLRequest`: asks whether the server takes TLS, before anything else is sent.
+pub fn encode_ssl_request() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_u32_be(8)
+    out.push_u32_be(SSL_REQUEST_CODE)
+    out.into_vec()
+}
+
+/// The `CancelRequest` for the backend `pid` with its `secret_key`, sent on a connection of
+/// its own: the server closes that connection once it has read it.
+pub fn encode_cancel_request(pid: u32, secret_key: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u32_be(16)
+    out.push_u32_be(CANCEL_REQUEST_CODE)
+    out.push_u32_be(pid)
+    out.push_u32_be(secret_key)
+    out.into_vec()
+}
+
+/// The `TerminateMessage`: what a session sends before it closes politely.
+pub fn encode_terminate() -> Vec<u8> {
+    frame('X', [])
+}
+
+/// A `PasswordMessage`: the password, or the client's half of a SASL exchange.
+pub fn encode_password(text: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(text.len() + 1)
+    body.push_str(text)
+    body.push_byte(0)
+    frame('p', body.view_of())
+}
+
+/// A `SASLInitialResponse` for `mechanism`, whose first client message is `data`.
+pub fn encode_sasl_initial(mechanism: str, data: [u8]) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(mechanism.len() + data.len() + 5)
+    body.push_str(mechanism)
+    body.push_byte(0)
+    body.push_u32_be(data.len().to_u32())
+    body.push_bytes(data)
+    frame('p', body.view_of())
+}
+
+/// A `SASLResponse`: the client's last message of the exchange.
+pub fn encode_sasl_response(data: [u8]) -> Vec<u8> {
+    frame('p', data)
+}
+
+/// A `Query` of the simple query protocol: every statement of `sql`, answered in the text
+/// format. The driver sends only its own control SQL through it.
+pub fn encode_query(sql: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(sql.len() + 1)
+    body.push_str(sql)
+    body.push_byte(0)
+    frame('Q', body.view_of())
+}
+
+/// The first half of an extended query: asks the server to prepare `sql` as the unnamed
+/// statement and to describe it, then to answer at once (`Sync`).
+pub fn encode_prepare(sql: str) -> Vec<u8> {
+    let parse = std.bytes.Bytes.with_capacity(sql.len() + 3)
+    parse.push_byte(0)
+    parse.push_str(sql)
+    parse.push_byte(0)
+    parse.push_u16_be(0)
+    let out: Vec<u8> = []
+    out.append_move(frame('P', parse.view_of()))
+    out.append_move(frame('D', tag_and_nul('S')))
+    out.append_move(frame('S', []))
+    out
+}
+
+/// The second half of an extended query: binds `params` to the unnamed statement, asks for
+/// the portal's rows in `result_formats` (one code per column, or one for all of them),
+/// executes it without a row limit, and waits for `Sync`.
+pub fn encode_execute(params: Vec<PgParam>, result_formats: Vec<u16>) -> Vec<u8> {
+    let bind = std.bytes.Bytes.with_capacity(64)
+    bind.push_byte(0)
+    bind.push_byte(0)
+    bind.push_u16_be(params.len().to_u16())
+    for p in params {
+        bind.push_u16_be(0)
+        if p.bytes is .Some(bytes) {
+            bind.push_u32_be(bytes.len().to_u32())
+            bind.push_bytes(bytes)
+        } else {
+            bind.push_u32_be(0xFFFFFFFF)
+        }
+    }
+    bind.push_u16_be(result_formats.len().to_u16())
+    for code in result_formats {
+        bind.push_u16_be(code)
+    }
+    let execute = std.bytes.Bytes.with_capacity(5)
+    execute.push_byte(0)
+    execute.push_u32_be(0)
+    let out: Vec<u8> = []
+    out.append_move(frame('B', bind.view_of()))
+    out.append_move(frame('E', execute.view_of()))
+    out.append_move(frame('S', []))
+    out
+}
+
+/// The one-byte type `code` a `Describe` names, and the NUL that ends the empty name after it.
+priv fn tag_and_nul(code: u8) -> Vec<u8> {
+    [code, 0]
+}
+
+/// One message of the server, once its header was read.
+pub enum PgBackendMsg {
+    AuthenticationOk
+    AuthenticationCleartextPassword
+    /// The SASL mechanisms the server offers, by name.
+    AuthenticationSasl { mechanisms: Vec<str> }
+    AuthenticationSaslContinue { data: Vec<u8> }
+    AuthenticationSaslFinal { data: Vec<u8> }
+    /// Any other authentication request (`MD5`, GSS, SSPI, ...), which this driver refuses by
+    /// its code rather than answer with the password.
+    AuthenticationOther { code: u32 }
+    /// The types of a prepared statement's parameters, by OID.
+    ParameterDescription { param_oids: Vec<u32> }
+    ParameterStatus { name: str, value: str }
+    /// How the server names this session's backend, which a cancel request must quote.
+    BackendKeyData { pid: u32, secret_key: u32 }
+    ReadyForQuery { in_transaction: bool, failed: bool }
+    RowDescription { fields: Vec<PgFieldDesc> }
+    /// One row: a cell per column, `.None` for a `NULL`.
+    DataRow { values: Vec<Option<Vec<u8>>> }
+    CommandComplete { tag: str }
+    EmptyQueryResponse
+    ParseComplete
+    BindComplete
+    NoData
+    CloseComplete
+    PortalSuspended
+    /// A `CopyInResponse`, `CopyOutResponse` or `CopyBothResponse`: this driver never asks
+    /// for a copy and refuses one the server offers.
+    CopyOffered
+    ServerError(PgDbError)
+    Notice(PgDbError)
+    Notification { pid: u32, channel: str, payload: str }
+    /// A message type this driver does not read, by its type byte; it is skipped.
+    Unknown { tag: u8 }
+}
+
+/// A cursor over the body of one message: it hands out owned values and refuses whatever
+/// runs past the end.
+priv struct MsgReader {
+    priv src: [u8]
+    priv at: u64
+}
+
+priv fn MsgReader.new(src: [u8]) -> MsgReader {
+    MsgReader { src, at: 0 }
+}
+
+/// The bytes not read yet.
+priv fn MsgReader.left(r: MsgReader) -> u64 {
+    r.src.len() - r.at
+}
+
+priv fn MsgReader.take(mut r: MsgReader, n: u64, what: str) -> Vec<u8> fails { WireError } {
+    if n > r.src.len() - r.at {
+        fail .Truncated { what: what.clone() }
+    }
+    let out = r.src[r.at..r.at + n].to_vec()
+    r.at += n
+    out
+}
+
+priv fn MsgReader.u8(mut r: MsgReader, what: str) -> u8 fails { WireError } {
+    let b = MsgReader.take(mut r, 1, what)?
+    b[0]
+}
+
+priv fn MsgReader.u16(mut r: MsgReader, what: str) -> u16 fails { WireError } {
+    std.bytes.load_u16_be(MsgReader.take(mut r, 2, what)?.view_of(), 0)
+}
+
+priv fn MsgReader.i16_signed(mut r: MsgReader, what: str) -> i16 fails { WireError } {
+    std.bytes.load_i16_be(MsgReader.take(mut r, 2, what)?.view_of(), 0)
+}
+
+priv fn MsgReader.i32(mut r: MsgReader, what: str) -> i32 fails { WireError } {
+    std.bytes.load_i32_be(MsgReader.take(mut r, 4, what)?.view_of(), 0)
+}
+
+priv fn MsgReader.u32(mut r: MsgReader, what: str) -> u32 fails { WireError } {
+    std.bytes.load_u32_be(MsgReader.take(mut r, 4, what)?.view_of(), 0)
+}
+
+/// The text up to the next NUL, which is skipped.
+priv fn MsgReader.cstr(mut r: MsgReader, what: str) -> str fails { WireError } {
+    let end = r.at
+    while end < r.src.len() && r.src[end] != 0 {
+        end += 1
+    }
+    if end >= r.src.len() {
+        fail .Truncated { what: what.clone() }
+    }
+    let out = lossy_text(r.src[r.at..end])
+    r.at = end + 1
+    out
+}
+
+/// The rest of the message.
+priv fn MsgReader.rest(mut r: MsgReader) -> Vec<u8> {
+    let out = r.src[r.at..].to_vec()
+    r.at = r.src.len()
+    out
+}
+
+/// The fields of an `ErrorResponse` or a `NoticeResponse`: a type byte and a NUL-ended text
+/// each, until a lone NUL. A field the message does not carry stays empty.
+pub fn decode_error_fields(body: [u8]) -> PgDbError fails { WireError } {
+    let r = MsgReader.new(body)
+    let err = PgDbError {}
+    while MsgReader.left(r) > 0 {
+        let code = MsgReader.u8(mut r, "the type of an error field")?
+        if code == 0 {
+            break
+        }
+        let value = MsgReader.cstr(mut r, "the text of an error field")?
+        if code == 'S' {
+            err.severity = value
+        } else if code == 'C' {
+            err.code = value
+        } else if code == 'M' {
+            err.message = value
+        } else if code == 'D' {
+            err.detail = value
+        } else if code == 'H' {
+            err.hint = value
+        } else if code == 'P' {
+            let position: Option<u32> = try std.num.parse_u32(value.trim())
+            if position is .Some(at) {
+                err.position = at
+            }
+        } else if code == 's' {
+            err.schema = value
+        } else if code == 't' {
+            err.table = value
+        } else if code == 'c' {
+            err.column = value
+        } else if code == 'd' {
+            err.constraint = value
+        }
+    }
+    err
+}
+
+/// The message of type `tag` whose body is `body`.
+pub fn decode_backend(tag: u8, body: [u8]) -> PgBackendMsg fails { WireError } {
+    let r = MsgReader.new(body)
+    let what = "a backend message"
+    if tag == 'R' {
+        let code = MsgReader.u32(mut r, "the code of an authentication request")?
+        if code == 0 {
+            return .AuthenticationOk
+        }
+        if code == 3 {
+            return .AuthenticationCleartextPassword
+        }
+        if code == 10 {
+            let mechanisms: Vec<str> = []
+            while MsgReader.left(r) > 0 {
+                let name = MsgReader.cstr(mut r, "the name of a SASL mechanism")?
+                if name.is_empty() {
+                    break
+                }
+                mechanisms.push(name)
+            }
+            return .AuthenticationSasl { mechanisms }
+        }
+        if code == 11 {
+            return .AuthenticationSaslContinue { data: MsgReader.rest(mut r) }
+        }
+        if code == 12 {
+            return .AuthenticationSaslFinal { data: MsgReader.rest(mut r) }
+        }
+        return .AuthenticationOther { code }
+    }
+    if tag == 't' {
+        let param_oids: Vec<u32> = []
+        let count = MsgReader.u16(mut r, "the parameter count of a ParameterDescription")?
+        for _ in 0..count.to_u64() {
+            param_oids.push(MsgReader.u32(mut r, "a parameter type of a ParameterDescription")?)
+        }
+        return .ParameterDescription { param_oids }
+    }
+    if tag == 'S' {
+        let name = MsgReader.cstr(mut r, "the name of a parameter status")?
+        return .ParameterStatus { name, value: MsgReader.cstr(mut r, "the value of a parameter status")? }
+    }
+    if tag == 'K' {
+        let pid = MsgReader.u32(mut r, "the backend pid of a BackendKeyData")?
+        return .BackendKeyData { pid, secret_key: MsgReader.u32(mut r, "the secret key of a BackendKeyData")? }
+    }
+    if tag == 'Z' {
+        let status = MsgReader.u8(mut r, "the transaction status of a ReadyForQuery")?
+        return .ReadyForQuery { in_transaction: status == 'T', failed: status == 'E' }
+    }
+    if tag == 'T' {
+        let fields: Vec<PgFieldDesc> = []
+        let count = MsgReader.u16(mut r, "the column count of a RowDescription")?
+        for _ in 0..count.to_u64() {
+            let name = MsgReader.cstr(mut r, "a column name of a RowDescription")?
+            let _ = MsgReader.u32(mut r, "the table of a column of a RowDescription")?
+            let _ = MsgReader.u16(mut r, "the column attribute of a RowDescription")?
+            let type_oid = MsgReader.u32(mut r, "the type of a column of a RowDescription")?
+            let _ = MsgReader.i16_signed(mut r, "the type size of a column of a RowDescription")?
+            let type_mod = MsgReader.i32(mut r, "the type modifier of a column of a RowDescription")?
+            fields.push(PgFieldDesc { name, type_oid, type_mod, format: MsgReader.u16(mut r, "the format of a column of a RowDescription")? })
+        }
+        return .RowDescription { fields }
+    }
+    if tag == 'D' {
+        let values: Vec<Option<Vec<u8>>> = []
+        let count = MsgReader.u16(mut r, "the cell count of a DataRow")?
+        for _ in 0..count.to_u64() {
+            let len = MsgReader.i32(mut r, "the length of a cell of a DataRow")?
+            if len < 0 {
+                values.push(.None)
+            } else {
+                values.push(.Some(MsgReader.take(mut r, len.to_u64(), "the bytes of a cell of a DataRow")?))
+            }
+        }
+        return .DataRow { values }
+    }
+    if tag == 'C' {
+        return .CommandComplete { tag: MsgReader.cstr(mut r, "the tag of a CommandComplete")? }
+    }
+    if tag == 'I' {
+        return .EmptyQueryResponse
+    }
+    if tag == '1' {
+        return .ParseComplete
+    }
+    if tag == '2' {
+        return .BindComplete
+    }
+    if tag == '3' {
+        return .CloseComplete
+    }
+    if tag == 'n' {
+        return .NoData
+    }
+    if tag == 's' {
+        return .PortalSuspended
+    }
+    if tag == 'G' || tag == 'H' || tag == 'W' {
+        return .CopyOffered
+    }
+    if tag == 'E' {
+        return .ServerError(decode_error_fields(body)?)
+    }
+    if tag == 'N' {
+        return .Notice(decode_error_fields(body)?)
+    }
+    if tag == 'A' {
+        let pid = MsgReader.u32(mut r, "the pid of a NotificationResponse")?
+        let channel = MsgReader.cstr(mut r, "the channel of a NotificationResponse")?
+        return .Notification { pid, channel, payload: MsgReader.cstr(mut r, "the payload of a NotificationResponse")? }
+    }
+    .Unknown { tag }
+}
+
+/// Where a server listens.
+pub struct PgTarget {
+    pub host: str
+    pub port: u16
+}
+
+/// True when the host reported that the operation would block on a non-blocking socket.
+priv fn would_block(e: std.sys.IoError) -> bool {
+    e.kind is std.sys.IoKind.WouldBlock
+}
+
+/// The addresses of `target`: the host itself when it is an address, and what DNS says
+/// otherwise.
+pub fn resolve_target(target: PgTarget) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { WireError } {
+    let literal = try std.sys.SocketAddr.parse_ip(target.host, target.port)
+    if literal is .Ok(addr) {
+        return [addr.clone()]
+    }
+    let resolved = try std.sys.Dns.resolve(target.host)
+    let hosts = match move resolved {
+        .Ok(hosts) => hosts,
+        .Err(_) => fail .Io("could not resolve '${target.host}'"),
+    }
+    let addresses = try std.sys.SocketAddr.from_dns(hosts, target.port)
+    match move addresses {
+        .Ok(list) => list,
+        .Err(_) => fail .Io("could not resolve '${target.host}'"),
+    }
+}
+
+/// Opens a TCP connection to `target` before `deadline`, from the first address that takes
+/// one, and leaves the socket in non-blocking mode.
+pub fn tcp_connect(target: PgTarget, deadline: Deadline) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { WireError } {
+    let addresses = resolve_target(target)?
+    for addr in addresses {
+        let left = Deadline.remaining_ns(deadline, std.sys.Clock.now())
+        let timeout = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+        let opened = try std.sys.Net.connect(addr, .Some(timeout))
+        match move opened {
+            .Ok(fd) => {
+                let _ = try std.sys.Net.set_nonblocking(fd, true)
+                return fd
+            }
+            .Err(_) => ()
+        }
+    }
+    fail .Io("could not connect to '${target.host}':${target.port}")
+}
+
+/// Waits until `fd` can be written to or read from, or `d` passes. Returns `false` at the
+/// deadline. A socket the peer hung up on is reported ready: the read or the write that
+/// follows is what says so.
+pub fn wait_ready(fd: std.os.Fd, write: bool, d: Deadline) -> bool needs { std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let opened = try std.sys.Poll.open()
+    let poller = match move opened {
+        .Err(e) => fail wire_io(e),
+        .Ok(poller) => poller,
+    }
+    let interest = if write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let registered = try std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, interest)
+    match move registered {
+        .Err(e) => {
+            let _ = try std.sys.Poll.close(mut poller)
+            fail wire_io(e)
+        }
+        .Ok(_) => ()
+    }
+    let ready = false
+    loop {
+        let now = std.sys.Clock.now()
+        if Deadline.passed(d, now) {
+            break
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let waited = try std.sys.Poll.wait(mut poller, mut events, .Some(Deadline.remaining_ns(d, now)))
+        match move waited {
+            .Err(e) => {
+                if std.sys.IoError.is_interrupted(e) {
+                    continue
+                }
+                let _ = try std.sys.Poll.close(mut poller)
+                fail wire_io(e)
+            }
+            .Ok(_) => ()
+        }
+        for event in events {
+            if event.error || event.hangup {
+                ready = true
+            }
+            if event.writable && write {
+                ready = true
+            }
+            if event.readable && !write {
+                ready = true
+            }
+        }
+        if ready {
+            break
+        }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    ready
+}
+
+/// One connection to a PostgreSQL server: what it reaches the server through, the bytes
+/// received and not yet parsed, and what the server said about itself.
+///
+/// A session over a socket is `linear` in spirit: call `close` on it once, or `discard` when
+/// it timed out. A scripted session reads its server's answer from a script and writes into
+/// a buffer its test reads.
+pub struct PgSession {
+    /// The socket of a session over TCP, in non-blocking mode.
+    priv fd: Option<std.os.Fd> = .None
+    /// What the "server" of a scripted session sends, read up to `read`.
+    priv inbound: Vec<u8> = []
+    priv read: u64 = 0
+    /// What a scripted session wrote, for its test to read.
+    priv outbound: Vec<u8> = []
+    /// True when a scripted session, once its script is used up, waits like a server that
+    /// stopped answering instead of closing the connection: it lets the clock run to the
+    /// deadline and then reports the timeout.
+    priv stall_at_end: bool = false
+    priv rx: std.bytes.Bytes
+    priv rx_pos: u64 = 0
+    /// What the server said about itself in its `ParameterStatus` messages.
+    pub server_params: Vec<(str, str)> = []
+    /// Notices the server sent beside its answers and no caller has read yet.
+    pub notices: Vec<PgDbError> = []
+    /// How the server names this session's backend, which a cancel request must quote.
+    pub backend_pid: u32 = 0
+    pub secret_key: u32 = 0
+    pub in_transaction: bool = false
+    pub failed_transaction: bool = false
+    pub closed: bool = false
+    pub tls: bool = false
+}
+
+/// A session over the connected socket `fd`, which must be in non-blocking mode.
+pub fn PgSession.over_socket(move fd: std.os.Fd) -> PgSession {
+    PgSession { fd: .Some(fd), rx: std.bytes.Bytes.with_capacity(8192) }
+}
+
+/// A session a test drives: the "server" answers with `script`, in the order it is written,
+/// and the end of `script` is the end of the stream.
+pub fn PgSession.scripted(move script: Vec<u8>) -> PgSession {
+    PgSession { inbound: script, rx: std.bytes.Bytes.with_capacity(8192) }
+}
+
+/// A scripted session whose "server" stops answering once `script` is used up: the next
+/// read waits for its deadline, like a read on a socket nobody writes to, and then times out.
+pub fn PgSession.stalling(move script: Vec<u8>) -> PgSession {
+    PgSession { inbound: script, rx: std.bytes.Bytes.with_capacity(8192), stall_at_end: true }
+}
+
+/// Everything a scripted session wrote so far.
+pub fn PgSession.sent(s: PgSession) -> Vec<u8> {
+    s.outbound.clone()
+}
+
+/// True when a scripted session has no more bytes to give.
+pub fn PgSession.script_exhausted(s: PgSession) -> bool {
+    s.read >= s.inbound.len()
+}
+
+/// Moves the bytes not yet parsed to the front of the buffer.
+priv fn PgSession.compact(mut s: PgSession) {
+    if s.rx_pos == 0 {
+        return
+    }
+    let left = s.rx.len() - s.rx_pos
+    if left == 0 {
+        s.rx.clear()
+    } else {
+        s.rx.copy_within(0, s.rx_pos, left)
+        s.rx.truncate(left)
+    }
+    s.rx_pos = 0
+}
+
+/// The bytes received and not yet parsed.
+priv fn PgSession.buffered(s: PgSession) -> u64 {
+    s.rx.len() - s.rx_pos
+}
+
+/// Writes every byte of `data`, waiting on the socket as long as the deadline allows.
+fn session_write(mut s: PgSession, data: [u8], d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    if s.fd is .None {
+        s.outbound.append_move(data.to_vec())
+        return
+    }
+    if s.fd is .Some(fd) {
+        let tx = std.bytes.Bytes.from_vec(data.to_vec())
+        let sent: u64 = 0
+        while sent < tx.len() {
+            let n = try std.sys.Net.send_from(fd, tx, sent)
+            match move n {
+                .Ok(count) => sent += count,
+                .Err(e) => {
+                    if !(would_block(e) || std.sys.IoError.is_interrupted(e)) {
+                        fail wire_io(e)
+                    }
+                }
+            }
+            if sent < tx.len() && !wait_ready(fd, true, d)? {
+                fail .TimedOut
+            }
+        }
+    }
+}
+
+/// Reads more of what the server sent into the buffer. Returns `false` at the end of the
+/// stream.
+fn session_fill(mut s: PgSession, d: Deadline) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    if s.fd is .None {
+        let left = s.inbound.len() - s.read
+        if left == 0 {
+            if s.stall_at_end {
+                stall_until(d)?
+                return false
+            }
+            return false
+        }
+        let take = std.num.min(left, 65_536)
+        s.rx.push_bytes(s.inbound.view_of()[s.read..s.read + take])
+        s.read += take
+        return true
+    }
+    if s.fd is .Some(fd) {
+        loop {
+            s.rx.reserve(65_536)
+            let n = try std.sys.Net.recv(fd, mut s.rx)
+            match move n {
+                .Ok(count) => return count > 0,
+                .Err(e) => {
+                    if !(would_block(e) || std.sys.IoError.is_interrupted(e)) {
+                        fail wire_io(e)
+                    }
+                }
+            }
+            if !wait_ready(fd, false, d)? {
+                fail .TimedOut
+            }
+        }
+    }
+    false
+}
+
+/// Lets the clock run to `d` for a scripted session that stalls, then reports the timeout a
+/// socket read would report at the same point.
+fn stall_until(d: Deadline) needs { std.sys.Clock } fails { WireError } {
+    let now = std.sys.Clock.now()
+    if Deadline.passed(d, now) {
+        fail .TimedOut
+    }
+    std.sys.Clock.sleep(std.time.Duration { ns: (Deadline.remaining_ns(d, now) + 1_000_000).to_i64() })
+    fail .TimedOut
+}
+
+/// Keeps what a message says about the session.
+fn remember(mut s: PgSession, msg: PgBackendMsg) {
+    if msg is .ParameterStatus { name, value } {
+        s.server_params.push((name.clone(), value.clone()))
+    }
+    if msg is .BackendKeyData { pid, secret_key } {
+        s.backend_pid = pid
+        s.secret_key = secret_key
+    }
+    if msg is .ReadyForQuery { in_transaction, failed } {
+        s.in_transaction = in_transaction
+        s.failed_transaction = failed
+    }
+}
+
+/// The next message of the server, read until it is whole. A message is never longer than
+/// `MAX_MESSAGE_BYTES`, and a read never waits on the socket past `d`.
+pub fn PgSession.next_message(mut s: PgSession, d: Deadline) -> PgBackendMsg needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    if s.closed {
+        fail .Closed
+    }
+    PgSession.compact(mut s)
+    while PgSession.buffered(s) < 5 {
+        if !session_fill(mut s, d)? {
+            fail .Io("the server closed the connection")
+        }
+    }
+    let tag = s.rx.byte(s.rx_pos)
+    let len = std.bytes.load_u32_be(s.rx.view_of(), s.rx_pos + 1)
+    if len < 4 {
+        fail .Protocol("a backend message shorter than its own header")
+    }
+    let body_len = len.to_u64() - 4
+    if body_len > MAX_MESSAGE_BYTES {
+        fail .TooLarge { len: body_len }
+    }
+    while PgSession.buffered(s) < 5 + body_len {
+        if !session_fill(mut s, d)? {
+            fail .Truncated { what: "the server closed the connection inside a message" }
+        }
+    }
+    let decoded = try decode_backend(tag, s.rx.view_range(s.rx_pos + 5, s.rx_pos + 5 + body_len))
+    s.rx_pos += 5 + body_len
+    let msg = match move decoded {
+        .Ok(msg) => msg,
+        .Err(e) => fail e,
+    }
+    remember(mut s, msg)
+    msg
+}
+
+/// Reads until the server is ready for the next command. Every message of the answer is
+/// returned except notices (kept in `PgSession.notices`) and what only says something about
+/// the session. A server error is raised once the answer is drained, so the session is left
+/// ready for what comes next.
+fn drain_until_ready(mut s: PgSession, d: Deadline) -> Vec<PgBackendMsg> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let out: Vec<PgBackendMsg> = []
+    let failure: Option<PgDbError> = .None
+    loop {
+        let msg = PgSession.next_message(mut s, d)?
+        match move msg {
+            .ServerError(err) => failure = .Some(err),
+            .Notice(notice) => s.notices.push(notice),
+            .ReadyForQuery { .. } => break,
+            .ParameterStatus { .. } | .BackendKeyData { .. } => (),
+            other => out.push(other),
+        }
+    }
+    match move failure {
+        .Some(err) => fail .Server(err),
+        .None => out,
+    }
+}
+
+/// Runs `sql` through the simple query protocol and reads the whole answer: what the driver's
+/// own control SQL goes through, which answers with a handful of messages.
+pub fn PgSession.simple_query(mut s: PgSession, sql: str, d: Deadline) -> Vec<PgBackendMsg> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let query = encode_query(sql)
+    session_write(mut s, query.view_of(), d)?
+    return drain_until_ready(mut s, d)?
+}
+
+/// What the server said about a statement it prepared.
+pub struct PgStatementInfo {
+    /// The types of its parameters, by OID.
+    pub param_oids: Vec<u32> = []
+    /// Its columns, when it answers with rows.
+    pub fields: Vec<PgFieldDesc> = []
+}
+
+/// Prepares `sql` as the unnamed statement and asks the server to describe it, so its
+/// columns and their types are known before anything is bound to it.
+pub fn PgSession.prepare(mut s: PgSession, sql: str, d: Deadline) -> PgStatementInfo needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let ask = encode_prepare(sql)
+    session_write(mut s, ask.view_of(), d)?
+    let info = PgStatementInfo {}
+    for msg in drain_until_ready(mut s, d)? {
+        if msg is .ParameterDescription { param_oids } {
+            info.param_oids = param_oids.clone()
+        }
+        if msg is .RowDescription { fields } {
+            info.fields = fields.clone()
+        }
+    }
+    info
+}
+
+/// Binds `params` to the unnamed prepared statement, asks for its rows in `result_formats`,
+/// executes it, and reads up to `BindComplete`. The rows and the completion are then read one
+/// at a time with `PgSession.next_event`, so a row is decoded and measured as it arrives.
+pub fn PgSession.start_execute(mut s: PgSession, params: Vec<PgParam>, result_formats: Vec<u16>, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let ask = encode_execute(params, result_formats)
+    session_write(mut s, ask.view_of(), d)?
+    loop {
+        let msg = PgSession.next_message(mut s, d)?
+        match move msg {
+            .BindComplete => return,
+            .ServerError(err) => {
+                drain_until_ready(mut s, d)?
+                fail .Server(err)
+            }
+            .Notice(notice) => s.notices.push(notice),
+            .ReadyForQuery { .. } => fail .Protocol("the server is ready before the statement was bound"),
+            _ => ()
+        }
+    }
+}
+
+/// What the server sent for a statement that is running: one row, or the tag that says what
+/// it did once every row is in.
+pub enum PgQueryEvent {
+    Row(Vec<Option<Vec<u8>>>)
+    Complete { tag: str }
+}
+
+/// The next row or the completion of the statement that is running, and `.None` once the
+/// server is ready for what comes next. A server error is raised after the answer is drained.
+pub fn PgSession.next_event(mut s: PgSession, d: Deadline) -> Option<PgQueryEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    loop {
+        let msg = PgSession.next_message(mut s, d)?
+        match move msg {
+            .DataRow { values } => return .Some(.Row(values)),
+            .CommandComplete { tag } => return .Some(.Complete { tag }),
+            .EmptyQueryResponse => return .Some(.Complete { tag: "" }),
+            .PortalSuspended | .CloseComplete | .ParseComplete => return .Some(.Complete { tag: "" }),
+            .ReadyForQuery { .. } => return .None,
+            .CopyOffered => {
+                drain_until_ready(mut s, d)?
+                fail .Protocol("the server offered a copy, which this driver does not speak")
+            }
+            .ServerError(err) => {
+                drain_until_ready(mut s, d)?
+                fail .Server(err)
+            }
+            .Notice(notice) => s.notices.push(notice),
+            _ => ()
+        }
+    }
+}
+
+/// What a server answered to the `SSLRequest`.
+@derive(Copy, Eq, Show)
+pub enum TlsAnswer {
+    /// `S`: the server takes TLS on this connection.
+    Accepted
+    /// `N`: the server does not take TLS, and the connection is still plain.
+    Refused
+}
+
+/// Asks the server whether it takes TLS, before anything else is sent. An error it answers
+/// with is a TLS refusal: no credential has crossed the connection yet.
+pub fn PgSession.request_tls(mut s: PgSession, d: Deadline) -> TlsAnswer needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let request = encode_ssl_request()
+    session_write(mut s, request.view_of(), d)?
+    PgSession.compact(mut s)
+    while PgSession.buffered(s) < 1 {
+        if !session_fill(mut s, d)? {
+            fail .Io("the server closed the connection asked for TLS")
+        }
+    }
+    let answer = s.rx.byte(s.rx_pos)
+    if answer == 'S' {
+        s.rx_pos += 1
+        return .Accepted
+    }
+    if answer == 'N' {
+        s.rx_pos += 1
+        return .Refused
+    }
+    // `E`: an `ErrorResponse` follows, with a type byte of its own after the one just read.
+    s.rx_pos += 1
+    let msg = PgSession.next_message(mut s, d)?
+    match move msg {
+        .ServerError(err) => fail .TlsRefused(format_pg_error(err)),
+        other => fail .Protocol("the server answered the SSLRequest with something else"),
+    }
+}
+
+/// Closes the session and lets it go: `Terminate` first when it can still speak. This is
+/// what consumes a session a caller is done with; one that timed out gets `discard` instead.
+pub fn PgSession.close(move s: PgSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !s.closed {
+        let terminate = encode_terminate()
+        let _ = try session_write(mut s, terminate.view_of(), NO_DEADLINE)
+    }
+    match move s.fd {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => ()
+    }
+}
+
+/// Drops the connection without a word, which is what a session that timed out gets: nothing
+/// of what it was in the middle of is waited for, and it is never handed to anyone again.
+pub fn PgSession.discard(move s: PgSession) needs { std.sys.Net } {
+    match move s.fd {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => ()
+    }
+}
+
+/// Opens a connection of its own and asks the server to stop what the backend `pid`, with its
+/// `secret_key`, is running. The request goes the way the session went: over a plain socket,
+/// since this build makes no TLS session, and a TLS session reports `false` here. Best effort
+/// all the same: whatever cannot be sent reports `false`, and the server still stops the
+/// statement at its `statement_timeout` either way. The server answers by closing.
+pub fn send_cancel_request(target: PgTarget, pid: u32, secret_key: u32, tls: bool, d: Deadline) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { WireError } {
+    if tls {
+        return false
+    }
+    let fd = tcp_connect(target, d)?
+    defer std.sys.Net.close_quiet(move fd)
+    let request = encode_cancel_request(pid, secret_key)
+    let tx = std.bytes.Bytes.from_vec(request)
+    let _ = try std.sys.Net.send(fd, tx.view_of())
+    true
+}
+
+/// What a session logs in as.
+pub struct PgLogin {
+    pub user: str
+    /// The password as the connection URI carried it, decoded.
+    pub password: str
+    pub database: str
+    pub application_name: str
+    /// The client nonce of the SCRAM exchange. A real login leaves it `.None` and draws a
+    /// fresh random one; a session driven by a script names it, so the script can answer it.
+    pub scram_nonce: Option<str> = .None
+}
+
+/// Sends the `StartupMessage` of `login` and authenticates, until the server is ready for a
+/// query. The session asks for UTF-8 text, which is what the decoders read.
+///
+/// Three authentications are spoken: none, a cleartext password, and SCRAM-SHA-256, which is
+/// what a current server asks for by default. Anything else (`MD5`, GSS, SSPI) is refused by
+/// its code: this driver holds no MD5, and never answers a method it does not know.
+pub fn PgSession.startup(mut s: PgSession, login: PgLogin, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl } fails { WireError } {
+    let params: Vec<StartupParam> = [
+        StartupParam { name: "user", value: login.user.clone() },
+        StartupParam { name: "database", value: login.database.clone() },
+        StartupParam { name: "application_name", value: login.application_name.clone() },
+        StartupParam { name: "client_encoding", value: "UTF8" },
+    ]
+    let message = encode_startup(params)
+    session_write(mut s, message.view_of(), d)?
+    // The server says what it is once the login is accepted (`ParameterStatus`,
+    // `BackendKeyData`); the session is ready for a query only at `ReadyForQuery`.
+    let authenticated = false
+    loop {
+        let msg = PgSession.next_message(mut s, d)?
+        match move msg {
+            .AuthenticationOk => authenticated = true,
+            .ReadyForQuery { .. } => {
+                if authenticated {
+                    return
+                }
+                fail .Protocol("the server is ready for a query before it authenticated the session")
+            }
+            .AuthenticationCleartextPassword => {
+                let password = encode_password(login.password)
+                session_write(mut s, password.view_of(), d)?
+            }
+            .AuthenticationSasl { mechanisms } => scram_authenticate(mut s, login.user, login.password, login.scram_nonce, mechanisms, d)?,
+            .AuthenticationOther { code } => fail .AuthUnsupported { method: code },
+            .ServerError(err) => fail .Server(err),
+            .Notice(notice) => s.notices.push(notice),
+            _ => ()
+        }
+    }
+}
+
+/// The SCRAM-SHA-256 exchange (RFC 5802 with RFC 7677) on a session that was offered
+/// `mechanisms`. The channel is not bound and no authorization identity is named, as libpq
+/// does without `SCRAM-SHA-256-PLUS`; the password is taken as its UTF-8 bytes, not
+/// SASLprep'd, so an ASCII one is exact and any other is sent as it is.
+fn scram_authenticate(mut s: PgSession, user: str, password: str, login_nonce: Option<str>, mechanisms: Vec<str>, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl } fails { WireError } {
+    if !mechanisms.contains("SCRAM-SHA-256") {
+        fail .Auth("the server offers no SCRAM-SHA-256")
+    }
+    let nonce = match login_nonce {
+        .Some(fixed) => fixed.clone(),
+        .None => scram_nonce()?,
+    }
+    let client_first_bare = scram_client_first(user, nonce)
+    let initial = encode_sasl_initial("SCRAM-SHA-256", str_bytes("$SCRAM_GS2_HEADER$client_first_bare"))
+    session_write(mut s, initial.view_of(), d)?
+
+    // The server's first message carries the combined nonce, the salt and the round count.
+    let server_first = loop {
+        let msg = PgSession.next_message(mut s, d)?
+        match move msg {
+            .AuthenticationSaslContinue { data } => break lossy_text(data),
+            .ServerError(err) => fail .Server(err),
+            .Notice(notice) => s.notices.push(notice),
+            _ => fail .Protocol("the server sent something else where its first SCRAM message belongs"),
+        }
+    }
+    let (client_final, server_signature) = scram_client_final(password, client_first_bare, server_first, nonce)?
+    let response = encode_sasl_response(str_bytes(client_final))
+    session_write(mut s, response.view_of(), d)?
+
+    // The server's last message must prove it knows the password; without that proof the
+    // login is refused, whatever it says next.
+    loop {
+        let msg = PgSession.next_message(mut s, d)?
+        match move msg {
+            .AuthenticationSaslFinal { data } => {
+                if !scram_server_signature_ok(server_signature, lossy_text(data)) {
+                    fail .Auth("the server did not prove it knows the password")
+                }
+                return
+            }
+            .ServerError(err) => fail .Server(err),
+            .Notice(notice) => s.notices.push(notice),
+            _ => fail .Protocol("the server sent something else where its last SCRAM message belongs"),
+        }
+    }
+}
+
+/// Random bytes behind a client nonce: the 24 base64 characters the reference driver sends.
+const SCRAM_NONCE_BYTES: u64 = 18
+
+/// The GS2 header of a client that binds no channel and names no authorization identity. It
+/// precedes the first message: `"n,," + scram_client_first_message`.
+const SCRAM_GS2_HEADER: str = "n,,"
+
+/// The `c=` attribute of the client's final message: the GS2 header in base64.
+const SCRAM_CHANNEL_BINDING: str = "biws"
+
+/// Most PBKDF2 rounds accepted from a server, so a hostile one cannot hold the client at the
+/// derivation.
+const MAX_SCRAM_ITERATIONS: u32 = 1_000_000
+
+/// Longest SCRAM message read.
+const MAX_SCRAM_MESSAGE_BYTES: u64 = 4096
+
+/// HMAC-SHA-256 of `msg` under `key` (RFC 2104): the SHA-256 of the key padded to the 64-byte
+/// block, XORed with the outer pad, over the SHA-256 of the inner pad and `msg`. A key longer
+/// than the block is hashed first.
+pub fn hmac_sha256(key: [u8], msg: [u8]) -> [u8; 32] needs { qdx.crypto.Openssl } {
+    let (inner_pad, outer_pad) = hmac_pads(key)
+    let inner: Vec<u8> = inner_pad.clone()
+    inner.push_bytes(msg)
+    let outer: Vec<u8> = outer_pad.clone()
+    outer.push_bytes(qdx.crypto.sha256(inner.view_of()))
+    qdx.crypto.sha256(outer.view_of())
+}
+
+/// The HMAC key, cut to the 64-byte block (hashed first when longer) and XORed with the inner
+/// pad (`0x36`) and the outer pad (`0x5c`).
+priv fn hmac_pads(key: [u8]) -> (Vec<u8>, Vec<u8>) needs { qdx.crypto.Openssl } {
+    let short: Vec<u8> = if key.len() > 64 { std.slice.to_vec(qdx.crypto.sha256(key)) } else { std.slice.to_vec(key) }
+    let inner: Vec<u8> = Vec.with_capacity(64)
+    let outer: Vec<u8> = Vec.with_capacity(64)
+    let i: u64 = 0
+    while i < 64 {
+        let b = if i < short.len() { short[i] } else { 0 }
+        inner.push_byte(b ^ 0x36)
+        outer.push_byte(b ^ 0x5c)
+        i += 1
+    }
+    (inner, outer)
+}
+
+/// PBKDF2-HMAC-SHA-256 of `password` over `salt` (RFC 8018), one 32-byte block: the round
+/// count is `iterations`, so the work is bounded by what is accepted from a server, and 0
+/// rounds or more than `MAX_SCRAM_ITERATIONS` is refused.
+pub fn pbkdf2_sha256(password: [u8], salt: [u8], iterations: u32) -> [u8; 32] needs { qdx.crypto.Openssl } fails { WireError } {
+    if iterations == 0 || iterations > MAX_SCRAM_ITERATIONS {
+        fail .Auth("the server asked for $iterations PBKDF2 rounds, which is outside 1..=$MAX_SCRAM_ITERATIONS")
+    }
+    let (inner_pad, outer_pad) = hmac_pads(password)
+    // One buffer for the HMAC input of every round: the pads are written once per round and
+    // never allocated again.
+    let buf: Vec<u8> = Vec.with_capacity(96)
+    // U1 = PRF(P, S || INT_32_BE(1))
+    buf.push_bytes(inner_pad.view_of())
+    buf.push_bytes(salt)
+    buf.push_u32_be(1)
+    let digest = qdx.crypto.sha256(buf.view_of())
+    buf.clear()
+    buf.push_bytes(outer_pad.view_of())
+    buf.push_bytes(digest)
+    let u: [u8; 32] = qdx.crypto.sha256(buf.view_of())
+    let t: [u8; 32] = [0; 32]
+    std.slice.copy_bytes(mut t, u)
+    let i: u32 = 1
+    while i < iterations {
+        // U_j = PRF(P, U_{j-1})
+        buf.clear()
+        buf.push_bytes(inner_pad.view_of())
+        buf.push_bytes(u)
+        std.slice.copy_bytes(mut u, qdx.crypto.sha256(buf.view_of()))
+        buf.clear()
+        buf.push_bytes(outer_pad.view_of())
+        buf.push_bytes(u)
+        std.slice.copy_bytes(mut u, qdx.crypto.sha256(buf.view_of()))
+        for j in 0..32 {
+            t[j] ^= u[j]
+        }
+        i += 1
+    }
+    t
+}
+
+/// A fresh client nonce: `SCRAM_NONCE_BYTES` random bytes in base64.
+pub fn scram_nonce() -> str needs { qdx.crypto.Openssl } fails { WireError } {
+    // `random_bytes` fails for one reason only, which is named here rather than passed on.
+    let bytes = try qdx.crypto.random_bytes(SCRAM_NONCE_BYTES)
+    match move bytes {
+        .Ok(bytes) => std.enc.base64_str(bytes.view_of(), .Standard),
+        .Err(_) => fail .Auth("the system entropy source refused a client nonce"),
+    }
+}
+
+/// The client's first message without the GS2 header, `n=<user>,r=<nonce>`, which is also the
+/// first third of the auth message. A `=` in the user name is written `=3D` and a `,` as `=2C`.
+pub fn scram_client_first(username: str, client_nonce: str) -> str {
+    let out = "n="
+    // The text between two escapes, copied as it is so UTF-8 user names survive.
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < username.len() {
+        let b = username.byte(i)
+        if b == '=' || b == ',' {
+            out.push(username[run..i])
+            out.push(if b == '=' { "=3D" } else { "=2C" })
+            run = i + 1
+        }
+        i += 1
+    }
+    out.push(username[run..])
+    out.push(",r=")
+    out.push(client_nonce)
+    out
+}
+
+/// The client's final message for `server_first`, and the signature the server must prove in
+/// its own final message (`v=` in base64, to compare with `scram_server_signature_ok`).
+///
+/// `client_first_bare` is what `scram_client_first` returned and `client_nonce` the nonce it
+/// was built with; both are checked against the nonce the server echoes. The salt must be
+/// base64, the round count within what is accepted from a server, and the message must carry
+/// `r`, `s` and `i` and nothing else: `m` (mandatory channel binding) is refused.
+pub fn scram_client_final(password: str, client_first_bare: str, server_first: str, client_nonce: str) -> (str, [u8; 32]) needs { qdx.crypto.Openssl } fails { WireError } {
+    check_nonce(client_nonce)?
+    // The first message must have announced the nonce the caller says it did.
+    let announced = scram_value(scram_pairs(client_first_bare)?, "r")
+    if announced is .Some(text) {
+        if text != client_nonce {
+            fail .Auth("the client's first SCRAM message names another nonce")
+        }
+    } else {
+        fail .Auth("the client's first SCRAM message names no nonce")
+    }
+    let pairs = server_first_pairs(server_first)?
+    let combined = scram_required(pairs, "r")?
+    // The server's nonce extends the client's; a replacement is an impersonation.
+    if combined.len() <= client_nonce.len() || !combined.starts_with(client_nonce) {
+        fail .Auth("the server's SCRAM nonce does not extend the client's")
+    }
+    let salt_text = scram_required(pairs, "s")?
+    let decoded_salt = try std.enc.base64_decode_vec(salt_text, .Standard)
+    let salt = match move decoded_salt {
+        .Ok(salt) => salt,
+        .Err(_) => fail .Auth("the server's SCRAM salt is not base64"),
+    }
+    let iterations = scram_iterations(scram_required(pairs, "i")?)?
+    let salted_password = pbkdf2_sha256(str_bytes(password), salt, iterations)?
+    let client_key = hmac_sha256(salted_password, "Client Key")
+    let stored_key = qdx.crypto.sha256(client_key)
+    let client_final_bare = "c=$SCRAM_CHANNEL_BINDING,r=$combined"
+    let auth_message = "$client_first_bare,$server_first,$client_final_bare"
+    let client_signature = hmac_sha256(stored_key, auth_message)
+    let proof: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        proof[i] = client_key[i] ^ client_signature[i]
+        i += 1
+    }
+    let server_key = hmac_sha256(salted_password, "Server Key")
+    let server_signature = hmac_sha256(server_key, auth_message)
+    ("$client_final_bare,p=${std.enc.base64_str(proof, .Standard)}", server_signature)
+}
+
+/// True when `server_final`, the payload of the server's last message, carries in `v=` the
+/// base64 of `expected`. The comparison is in constant time. A message that reports an error
+/// (`e=`), lacks `v=`, or holds a `v=` that is not base64 never matches.
+pub fn scram_server_signature_ok(expected: [u8; 32], server_final: str) -> bool needs { qdx.crypto.Openssl } {
+    let parsed = try scram_pairs(server_final)
+    let .Ok(pairs) = parsed else { return false }
+    let claimed = try scram_required(pairs, "v")
+    let .Ok(text) = claimed else { return false }
+    let decoded = try std.enc.base64_decode_vec(text, .Standard)
+    let .Ok(bytes) = decoded else { return false }
+    qdx.crypto.constant_time_eq(expected, bytes.view_of())
+}
+
+/// A SCRAM nonce: 1 to 256 printable ASCII characters other than `,` (the `printable`
+/// production of RFC 5802), so it cannot end an attribute or a message early.
+priv fn check_nonce(nonce: str) fails { WireError } {
+    if nonce.is_empty() || nonce.len() > 256 {
+        fail .Auth("the SCRAM nonce has the wrong length")
+    }
+    let i: u64 = 0
+    while i < nonce.len() {
+        let b = nonce.byte(i)
+        let printable = (b >= 0x21 && b <= 0x2b) || (b >= 0x2d && b <= 0x7e)
+        if !printable {
+            fail .Auth("the SCRAM nonce holds a character it cannot")
+        }
+        i += 1
+    }
+}
+
+/// The `name=value` attributes of a SCRAM message. Every field must be `name=value` with a
+/// non-empty name, and each name must come once.
+priv fn scram_pairs(message: str) -> Vec<(str, str)> fails { WireError } {
+    if message.len() > MAX_SCRAM_MESSAGE_BYTES {
+        fail .Auth("a SCRAM message is longer than $MAX_SCRAM_MESSAGE_BYTES bytes")
+    }
+    let pairs: Vec<(str, str)> = []
+    for field in message.split(",") {
+        let eq = try field.find("=")
+        let at = match move eq {
+            .Ok(at) => at,
+            .Err(_) => fail .Auth("a SCRAM message holds a field without '='"),
+        }
+        if at == 0 {
+            fail .Auth("a SCRAM message holds a field without a name")
+        }
+        for pair in pairs {
+            if pair.0 == field[..at] {
+                fail .Auth("a SCRAM message names an attribute twice")
+            }
+        }
+        pairs.push((field[..at].clone(), field[at + 1..].clone()))
+    }
+    pairs
+}
+
+/// The value of `name` in `pairs`, when it is there.
+priv fn scram_value(pairs: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in pairs {
+        if pair.0 == name {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// The value of `name` in `pairs`, which must be there and not empty.
+priv fn scram_required(pairs: Vec<(str, str)>, name: str) -> str fails { WireError } {
+    for pair in pairs {
+        if pair.0 == name {
+            if pair.1.is_empty() {
+                fail .Auth("a SCRAM message holds an empty attribute")
+            }
+            return pair.1.clone()
+        }
+    }
+    fail .Auth("a SCRAM message lacks an attribute it must have")
+}
+
+/// The attributes of the server's first message: `r`, `s` and `i`, each once and nothing else.
+/// `m` (mandatory channel binding) is refused rather than ignored, since this client binds no
+/// channel.
+priv fn server_first_pairs(server_first: str) -> Vec<(str, str)> fails { WireError } {
+    let pairs = scram_pairs(server_first)?
+    for pair in pairs {
+        let name = pair.0
+        if name == "r" || name == "s" || name == "i" {
+            continue
+        }
+        fail .Auth("the server's first SCRAM message holds an attribute it may not")
+    }
+    if pairs.len() != 3 {
+        fail .Auth("the server's first SCRAM message lacks an attribute it must have")
+    }
+    pairs
+}
+
+/// The round count, a decimal number within the range accepted from a server.
+priv fn scram_iterations(text: str) -> u32 fails { WireError } {
+    // `parse_u32` fails two ways, malformed and too large; to the caller it is one refusal.
+    let n: Option<u32> = try std.num.parse_u32(text)
+    if n is .None {
+        fail .Auth("the server's SCRAM round count is not a number")
+    }
+    let rounds = n ?? 0
+    if rounds < 1 || rounds > MAX_SCRAM_ITERATIONS {
+        fail .Auth("the server asked for $rounds PBKDF2 rounds, which is outside 1..=$MAX_SCRAM_ITERATIONS")
+    }
+    rounds
+}

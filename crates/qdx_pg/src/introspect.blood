@@ -1,0 +1,464 @@
+/// The catalog queries of PostgreSQL: the SQL that reads `pg_catalog`, and the rows it
+/// answers turned into the schema tree, an object's structure, its size and the joins its
+/// foreign keys make possible.
+///
+/// Every statement here is a constant, and whatever a caller names reaches the server as a
+/// bound parameter, never as text spliced into the SQL. The row parsers take cells a driver
+/// already decoded, so nothing in this file talks to a database.
+namespace qdx.pg
+
+/// Longest catalog `comment` / `default_expr` kept in a `FieldInfo`, in bytes.
+pub const MAX_CATALOG_TEXT_BYTES: u64 = 4096
+
+/// Deadline for one catalog call, in milliseconds. The server enforces it through
+/// [`catalog_timeout_sql`] in every transaction a catalog call opens, and the driver holds
+/// the call to the same deadline on the client side.
+pub const CATALOG_TIMEOUT_MS: u64 = 15_000
+
+/// The statement every catalog transaction opens with. `LOCAL` keeps the timeout inside the
+/// transaction, so the pooled connection's session is handed back as it was, and the value
+/// is never `0`, which PostgreSQL reads as "no timeout".
+pub fn catalog_timeout_sql() -> str {
+    "SET LOCAL statement_timeout = '${CATALOG_TIMEOUT_MS}ms'"
+}
+
+/// The error a caller sees when a catalog call outlives `CATALOG_TIMEOUT_MS` on the client.
+pub fn catalog_timeout_error() -> qdx.core.QdxError {
+    .Timeout(CATALOG_TIMEOUT_MS)
+}
+
+/// Caps a catalog text field on a character boundary, so a planted oversized `COMMENT` or
+/// `DEFAULT` cannot balloon a describe.
+pub fn catalog_text(value: Option<str>) -> Option<str> {
+    if value is .Some(text) {
+        return .Some(truncate_utf8(text, MAX_CATALOG_TEXT_BYTES, "…"))
+    }
+    .None
+}
+
+/// `SHOW server_version`, the driver's health probe.
+pub const SERVER_VERSION_SQL: str = "SHOW server_version"
+
+/// The databases the login may connect to, the current one first.
+pub const LIST_DATABASES_SQL: str = r#"
+SELECT datname
+FROM pg_catalog.pg_database
+WHERE datistemplate = false AND datallowconn = true
+ORDER BY (datname = current_database()) DESC, datname ASC
+"#
+
+/// Every user schema with the relations it holds, and a schema with none as a row whose
+/// object is `NULL`. Rows: `schema_name`, `object_name`, `relkind`, `est_rows`.
+pub const SCHEMA_TREE_SQL: str = r#"
+SELECT
+    n.nspname AS schema_name,
+    c.relname AS object_name,
+    c.relkind::text AS relkind,
+    GREATEST(c.reltuples::bigint, 0) AS est_rows
+FROM pg_catalog.pg_namespace n
+LEFT JOIN pg_catalog.pg_class c
+    ON c.relnamespace = n.oid
+    AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+WHERE n.nspname NOT LIKE 'pg\_%' ESCAPE '\'
+  AND n.nspname <> 'information_schema'
+ORDER BY
+    CASE WHEN n.nspname = 'public' THEN 0 ELSE 1 END,
+    n.nspname,
+    c.relname
+"#
+
+/// The relation `namespace.name`: its `oid`, its `relkind` and its estimated row count, or
+/// no row when there is none. Parameters: `$1` the schema, `$2` the name.
+pub const OBJECT_META_SQL: str = r#"
+SELECT c.oid, c.relkind::text, GREATEST(c.reltuples::bigint, 0)
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = $1 AND c.relname = $2
+"#
+
+/// The columns of the relation's primary key, in key order. Parameter: `$1` the relation's
+/// `oid`. Rows: `attname`.
+pub const PRIMARY_KEY_SQL: str = r#"
+SELECT a.attname
+FROM pg_catalog.pg_constraint con
+JOIN pg_catalog.pg_attribute a
+  ON a.attrelid = con.conrelid
+ AND a.attnum = ANY(con.conkey)
+WHERE con.conrelid = $1 AND con.contype = 'p'
+ORDER BY array_position(con.conkey, a.attnum)
+"#
+
+/// The relation's columns. Parameter: `$1` the relation's `oid`. Rows: `attname`,
+/// `data_type`, `nullable`, `default_expr`, `comment`.
+pub const COLUMNS_SQL: str = r#"
+SELECT
+    a.attname,
+    pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
+    NOT a.attnotnull AS nullable,
+    pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS default_expr,
+    pg_catalog.col_description(a.attrelid, a.attnum) AS comment
+FROM pg_catalog.pg_attribute a
+LEFT JOIN pg_catalog.pg_attrdef ad
+  ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+WHERE a.attrelid = $1
+  AND a.attnum > 0
+  AND NOT a.attisdropped
+ORDER BY a.attnum
+"#
+
+/// The relation's foreign keys, each through its first column pair. Parameter: `$1` the
+/// relation's `oid`. Rows: `conname`, `local_col`, `ref_schema`, `ref_table`, `ref_col`.
+pub const FOREIGN_KEYS_SQL: str = r#"
+SELECT
+    con.conname,
+    la.attname AS local_col,
+    rn.nspname AS ref_schema,
+    rc.relname AS ref_table,
+    ra.attname AS ref_col
+FROM pg_catalog.pg_constraint con
+JOIN pg_catalog.pg_attribute la
+  ON la.attrelid = con.conrelid AND la.attnum = con.conkey[1]
+JOIN pg_catalog.pg_class rc ON rc.oid = con.confrelid
+JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace
+JOIN pg_catalog.pg_attribute ra
+  ON ra.attrelid = con.confrelid AND ra.attnum = con.confkey[1]
+WHERE con.conrelid = $1 AND con.contype = 'f'
+ORDER BY con.conname
+"#
+
+/// The relation's indexes, one row per indexed column in index order. Parameter: `$1` the
+/// relation's `oid`. Rows: `index_name`, `indisunique`, `indisprimary`, `amname`, `attname`.
+pub const INDEXES_SQL: str = r#"
+SELECT
+    ic.relname AS index_name,
+    ix.indisunique,
+    ix.indisprimary,
+    am.amname,
+    a.attname
+FROM pg_catalog.pg_index ix
+JOIN pg_catalog.pg_class ic ON ic.oid = ix.indexrelid
+JOIN pg_catalog.pg_am am ON am.oid = ic.relam
+JOIN pg_catalog.pg_attribute a
+  ON a.attrelid = ix.indrelid
+ AND a.attnum = ANY(ix.indkey)
+WHERE ix.indrelid = $1
+ORDER BY ic.relname, array_position(ix.indkey, a.attnum)
+"#
+
+/// How big the server says the relation `namespace.name` is, or no row when there is none.
+/// Parameters: `$1` the schema, `$2` the name. Row: `est_rows`, `table_bytes`,
+/// `index_bytes`, `total_bytes`.
+pub const OBJECT_STATS_SQL: str = r#"
+SELECT
+    GREATEST(c.reltuples::bigint, 0) AS est_rows,
+    pg_catalog.pg_relation_size(c.oid)::bigint AS table_bytes,
+    pg_catalog.pg_indexes_size(c.oid)::bigint AS index_bytes,
+    pg_catalog.pg_total_relation_size(c.oid)::bigint AS total_bytes
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = $1 AND c.relname = $2
+"#
+
+/// Every foreign key, or those of one schema (`$1`) or one table (`$2`): `NULL` for either
+/// widens the answer. Rows: `conname`, `from_schema`, `from_table`, `from_col`,
+/// `to_schema`, `to_table`, `to_col`.
+pub const SUGGEST_JOINS_SQL: str = r#"
+SELECT
+    con.conname,
+    ln.nspname AS from_schema,
+    lc.relname AS from_table,
+    la.attname AS from_col,
+    rn.nspname AS to_schema,
+    rc.relname AS to_table,
+    ra.attname AS to_col
+FROM pg_catalog.pg_constraint con
+JOIN pg_catalog.pg_class lc ON lc.oid = con.conrelid
+JOIN pg_catalog.pg_namespace ln ON ln.oid = lc.relnamespace
+JOIN pg_catalog.pg_attribute la
+  ON la.attrelid = con.conrelid AND la.attnum = con.conkey[1]
+JOIN pg_catalog.pg_class rc ON rc.oid = con.confrelid
+JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace
+JOIN pg_catalog.pg_attribute ra
+  ON ra.attrelid = con.confrelid AND ra.attnum = con.confkey[1]
+WHERE con.contype = 'f'
+  AND ($1::text IS NULL OR (ln.nspname = $1 OR rn.nspname = $1))
+  AND ($2::text IS NULL OR (lc.relname = $2 OR rc.relname = $2))
+ORDER BY ln.nspname, lc.relname, con.conname
+LIMIT 100
+"#
+
+/// The text of cell `i` of `cells`. An object identifier arrives as a number, so it is
+/// written out; anything else the catalog did not give as text is a row this parser does not
+/// know, which is refused rather than read as something else.
+priv fn text_at(cells: Vec<qdx.core.DataValue>, i: u64, what: str) -> str fails { qdx.core.QdxError } {
+    if cells.get_view(i) is .Some(cell) {
+        if cell is .String(text) {
+            return text.clone()
+        }
+        if cell is .Int(number) {
+            return "$number"
+        }
+    }
+    fail .Serialization("catalog row has no $what in column $i")
+}
+
+/// The text of cell `i` of `cells`, or `.None` for a `NULL`.
+priv fn opt_text_at(cells: Vec<qdx.core.DataValue>, i: u64, what: str) -> Option<str> fails { qdx.core.QdxError } {
+    if cells.get_view(i) is .Some(cell) {
+        if cell is .Null {
+            return .None
+        }
+        if cell is .String(text) {
+            return .Some(text.clone())
+        }
+    }
+    fail .Serialization("catalog row has no $what in column $i")
+}
+
+/// The whole number in cell `i` of `cells`, or `.None` for a `NULL`.
+pub fn opt_int_at(cells: Vec<qdx.core.DataValue>, i: u64, what: str) -> Option<i64> fails { qdx.core.QdxError } {
+    if cells.get_view(i) is .Some(cell) {
+        if cell is .Null {
+            return .None
+        }
+        if cell is .Int(number) {
+            return .Some(number)
+        }
+    }
+    fail .Serialization("catalog row has no $what in column $i")
+}
+
+/// The boolean in cell `i` of `cells`.
+priv fn bool_at(cells: Vec<qdx.core.DataValue>, i: u64, what: str) -> bool fails { qdx.core.QdxError } {
+    if cells.get_view(i) is .Some(cell) {
+        if cell is .Bool(flag) {
+            return flag
+        }
+    }
+    fail .Serialization("catalog row has no $what in column $i")
+}
+
+/// A count the server gave as `v`, which is never negative: a negative one is read as none.
+pub fn non_negative(v: Option<i64>) -> Option<u64> {
+    if v is .Some(n) {
+        if n >= 0 {
+            return .Some(n.to_u64())
+        }
+    }
+    .None
+}
+
+/// The kind of relation a `relkind` names: `v` a view, `m` a materialized view, and a table
+/// for every other kind the schema tree lists.
+pub fn container_kind(relkind: str) -> qdx.core.ContainerKind {
+    if relkind == "v" {
+        return .View
+    }
+    if relkind == "m" {
+        return .MaterializedView
+    }
+    .Table
+}
+
+/// The databases of the rows of `LIST_DATABASES_SQL`, in the order the server listed them.
+pub fn list_databases_from_rows(rows: Vec<Vec<qdx.core.DataValue>>) -> Vec<str> fails { qdx.core.QdxError } {
+    let out: Vec<str> = []
+    for cells in rows {
+        out.push(text_at(cells, 0, "database name")?)
+    }
+    out
+}
+
+/// The version of the one row of `SERVER_VERSION_SQL`.
+pub fn server_version_from_row(cells: Vec<qdx.core.DataValue>) -> str fails { qdx.core.QdxError } {
+    text_at(cells, 0, "server version")?
+}
+
+/// The schema tree of the rows of `SCHEMA_TREE_SQL`: one namespace per schema, in
+/// alphabetical order with `public` first, each holding its relations in the order the
+/// server listed them.
+pub fn schema_tree_from_rows(rows: Vec<Vec<qdx.core.DataValue>>) -> qdx.core.SchemaTree fails { qdx.core.QdxError } {
+    let namespaces: Vec<qdx.core.NamespaceNode> = []
+    for cells in rows {
+        let schema = text_at(cells, 0, "schema name")?
+        let found: Option<u64> = .None
+        for i in 0..namespaces.len() {
+            if namespaces[i].name == schema {
+                found = .Some(i)
+            }
+        }
+        if found is .None {
+            namespaces.push(qdx.core.NamespaceNode { name: schema.clone(), kind: .Schema })
+            found = .Some(namespaces.len() - 1)
+        }
+        let object = opt_text_at(cells, 1, "object name")?
+        if object is .Some(name) {
+            let relkind = text_at(cells, 2, "relation kind")?
+            let estimated_rows = non_negative(opt_int_at(cells, 3, "estimated row count")?)
+            namespaces[found ?? 0].containers.push(qdx.core.ContainerNode {
+                name: name.clone(),
+                kind: container_kind(relkind),
+                estimated_rows,
+            })
+        }
+    }
+    namespaces.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    let head: Vec<qdx.core.NamespaceNode> = []
+    let tail: Vec<qdx.core.NamespaceNode> = []
+    for ns in move namespaces {
+        if ns.name == "public" {
+            head.push(ns)
+        } else {
+            tail.push(ns)
+        }
+    }
+    head.append_move(move tail)
+    qdx.core.SchemaTree { namespaces: head }
+}
+
+/// The structure of `namespace.name` as the catalog rows describe it. `meta` is the one row
+/// of `OBJECT_META_SQL`, or none when there is no such relation; the rest are the rows of
+/// `PRIMARY_KEY_SQL`, `COLUMNS_SQL`, `FOREIGN_KEYS_SQL` and `INDEXES_SQL`.
+pub fn object_schema_from_rows(
+    schema: str,
+    name: str,
+    meta: Option<Vec<qdx.core.DataValue>>,
+    key_rows: Vec<Vec<qdx.core.DataValue>>,
+    column_rows: Vec<Vec<qdx.core.DataValue>>,
+    foreign_key_rows: Vec<Vec<qdx.core.DataValue>>,
+    index_rows: Vec<Vec<qdx.core.DataValue>>,
+) -> qdx.core.ObjectSchema fails { qdx.core.QdxError } {
+    let kind: qdx.core.ContainerKind = .Table
+    let estimated_rows: Option<u64> = .None
+    if meta is .Some(meta_cells) {
+        kind = container_kind(text_at(meta_cells, 1, "relation kind")?)
+        estimated_rows = non_negative(opt_int_at(meta_cells, 2, "estimated row count")?)
+    } else {
+        fail .Query("object '$schema.$name' not found")
+    }
+
+    let primary_key: Vec<str> = []
+    for cells in key_rows {
+        primary_key.push(text_at(cells, 0, "primary key column")?)
+    }
+
+    let fields: Vec<qdx.core.FieldInfo> = []
+    for cells in column_rows {
+        let column = text_at(cells, 0, "column name")?
+        let is_primary_key = primary_key.contains(column)
+        fields.push(qdx.core.FieldInfo {
+            is_primary_key,
+            name: column,
+            data_type: text_at(cells, 1, "data type")?,
+            nullable: bool_at(cells, 2, "nullability")?,
+            default_value: catalog_text(opt_text_at(cells, 3, "default")?),
+            comment: catalog_text(opt_text_at(cells, 4, "comment")?),
+        })
+    }
+
+    let foreign_keys: Vec<qdx.core.ForeignKeyInfo> = []
+    for cells in foreign_key_rows {
+        foreign_keys.push(qdx.core.ForeignKeyInfo {
+            name: text_at(cells, 0, "constraint name")?,
+            column: text_at(cells, 1, "local column")?,
+            referenced_schema: text_at(cells, 2, "referenced schema")?,
+            referenced_table: text_at(cells, 3, "referenced table")?,
+            referenced_column: text_at(cells, 4, "referenced column")?,
+        })
+    }
+
+    // An index has a row per indexed column, so its rows are gathered under the first of
+    // them, in the order the server listed the indexes.
+    let names: Vec<str> = []
+    let indexes: Vec<qdx.core.IndexInfo> = []
+    for cells in index_rows {
+        let index_name = text_at(cells, 0, "index name")?
+        let column = text_at(cells, 4, "indexed column")?
+        let found: Option<u64> = .None
+        for i in 0..names.len() {
+            if names[i] == index_name {
+                found = .Some(i)
+            }
+        }
+        if found is .None {
+            names.push(index_name.clone())
+            indexes.push(qdx.core.IndexInfo {
+                name: index_name.clone(),
+                columns: [],
+                is_unique: bool_at(cells, 1, "uniqueness")?,
+                is_primary: bool_at(cells, 2, "primary key flag")?,
+                index_type: .Some(text_at(cells, 3, "access method")?),
+            })
+            found = .Some(indexes.len() - 1)
+        }
+        indexes[found ?? 0].columns.push(column)
+    }
+
+    qdx.core.ObjectSchema {
+        r#namespace: schema.clone(),
+        name: name.clone(),
+        kind,
+        fields,
+        primary_key,
+        foreign_keys,
+        indexes,
+        estimated_rows,
+        sampled_docs: .None,
+    }
+}
+
+/// The size of `namespace.name` from the one row of `OBJECT_STATS_SQL`, or none when the
+/// catalog has no such relation.
+pub fn object_stats_from_rows(schema: str, name: str, row: Option<Vec<qdx.core.DataValue>>) -> qdx.core.ObjectStats fails { qdx.core.QdxError } {
+    if row is .Some(cells) {
+        return qdx.core.ObjectStats {
+            r#namespace: schema.clone(),
+            name: name.clone(),
+            estimated_rows: non_negative(opt_int_at(cells, 0, "estimated row count")?),
+            table_size_bytes: non_negative(opt_int_at(cells, 1, "table size")?),
+            index_size_bytes: non_negative(opt_int_at(cells, 2, "index size")?),
+            total_size_bytes: non_negative(opt_int_at(cells, 3, "total size")?),
+        }
+    }
+    fail .Query("object '$schema.$name' not found")
+}
+
+/// The joins of the rows of `SUGGEST_JOINS_SQL`.
+pub fn join_suggestions_from_rows(rows: Vec<Vec<qdx.core.DataValue>>) -> Vec<qdx.core.JoinSuggestion> fails { qdx.core.QdxError } {
+    let out: Vec<qdx.core.JoinSuggestion> = []
+    for cells in rows {
+        let from_namespace = text_at(cells, 1, "from schema")?
+        let from_object = text_at(cells, 2, "from table")?
+        let from_field = text_at(cells, 3, "from column")?
+        let to_namespace = text_at(cells, 4, "to schema")?
+        let to_object = text_at(cells, 5, "to table")?
+        let to_field = text_at(cells, 6, "to column")?
+        let snippet = join_snippet(from_namespace, from_object, from_field, to_namespace, to_object, to_field)
+        out.push(qdx.core.JoinSuggestion {
+            from_namespace,
+            from_object,
+            from_field,
+            to_namespace,
+            to_object,
+            to_field,
+            constraint_name: text_at(cells, 0, "constraint name")?,
+            snippet,
+        })
+    }
+    out
+}
+
+/// `schema`.`object`.`column`, with every identifier quoted.
+pub fn quoted_column(schema: str, object: str, column: str) -> str {
+    "${quote_ident(schema)}.${quote_ident(object)}.${quote_ident(column)}"
+}
+
+/// The `JOIN` snippet handed back to clients.
+///
+/// Every name comes straight from the catalog (`pg_constraint`, `pg_class`, `pg_attribute`),
+/// so each one is passed through `quote_ident`: a hostile identifier cannot terminate the
+/// quoted identifier and smuggle extra SQL into a statement the snippet is appended to.
+pub fn join_snippet(from_ns: str, from_obj: str, from_col: str, to_ns: str, to_obj: str, to_col: str) -> str {
+    "JOIN ${quote_ident(to_ns)}.${quote_ident(to_obj)} ON ${quoted_column(from_ns, from_obj, from_col)} = ${quoted_column(to_ns, to_obj, to_col)}"
+}
+

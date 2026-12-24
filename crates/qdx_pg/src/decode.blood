@@ -1,0 +1,1130 @@
+/// What PostgreSQL sends for one column value, turned into a `qdx.core.DataValue`.
+///
+/// A driver turns what the server sends into the shapes of `qdx.core.model`, and nothing past
+/// a driver ever deals with PostgreSQL's own types. A cell is decoded from the text or the
+/// binary wire format of the type its column announced, an array becomes a JSON list of its
+/// elements, and one that is longer than `MAX_CELL_BYTES` is cut before anything copies or
+/// parses it whole. Nothing here talks to a database.
+namespace qdx.pg
+
+/// Longest `String`, `Bytes` or `Json` cell kept; anything larger is cut down to this size.
+pub const MAX_CELL_BYTES: u64 = 1024 * 1024
+
+/// Total decoded bytes one batch may keep before the rest of its rows are dropped. The
+/// budget covers every statement in the batch, so they keep at most this much between them
+/// rather than this much each.
+pub const MAX_RESULT_BYTES: u64 = 16 * 1024 * 1024
+
+/// The text wire format: what the simple query returns and what a parameter is sent as.
+pub const FORMAT_TEXT: u16 = 0
+/// The binary wire format, which the extended query asks for the types decoded here.
+pub const FORMAT_BINARY: u16 = 1
+
+/// The type OIDs of PostgreSQL whose wire format this driver decodes by name.
+pub const OID_UNSPECIFIED: u32 = 0
+pub const OID_BOOL: u32 = 16
+pub const OID_BYTEA: u32 = 17
+pub const OID_NAME: u32 = 19
+pub const OID_INT8: u32 = 20
+pub const OID_INT2: u32 = 21
+pub const OID_INT4: u32 = 23
+pub const OID_TEXT: u32 = 25
+pub const OID_OID: u32 = 26
+pub const OID_JSON: u32 = 114
+pub const OID_FLOAT4: u32 = 700
+pub const OID_FLOAT8: u32 = 701
+pub const OID_UNKNOWN: u32 = 705
+pub const OID_BPCHAR: u32 = 1042
+pub const OID_VARCHAR: u32 = 1043
+pub const OID_DATE: u32 = 1082
+pub const OID_TIME: u32 = 1083
+pub const OID_TIMESTAMP: u32 = 1114
+pub const OID_TIMESTAMPTZ: u32 = 1184
+pub const OID_NUMERIC: u32 = 1700
+pub const OID_UUID: u32 = 2950
+pub const OID_JSONB: u32 = 3802
+
+/// Most elements one array cell is parsed into, and most dimensions: a larger one is a
+/// value the server should never send, so the row is refused rather than walked.
+pub const MAX_ARRAY_ELEMENTS: u64 = 65_536
+pub const MAX_ARRAY_DIMENSIONS: u64 = 8
+
+/// Why a cell that fits its limit could not be decoded. The server sent a value that does
+/// not have the wire format of the type it announced, so the row is refused rather than
+/// shown with a made-up cell.
+@derive(Eq, Show)
+pub enum DecodeError {
+    /// A fixed-width value arrived with another width: a `bool` in two bytes, a `uuid` in 15.
+    WrongWidth { type_oid: u32, wire_format: u16, len: u64 }
+    /// Bytes a value of that type cannot be read from: text that is not a number, a `numeric`
+    /// buffer shorter than its digit count says, a `json` cell that is not JSON, an array
+    /// literal that never closes. `detail` says which, and never holds more than the start
+    /// of the value.
+    Malformed { type_oid: u32, wire_format: u16, detail: str }
+}
+
+/// Content bytes a decoded cell keeps: the payload of every text-bearing variant plus
+/// `Bytes` and the approximate footprint of `Json`, and nothing for the fixed-size variants.
+pub fn cell_bytes(value: qdx.core.DataValue) -> u64 {
+    match value {
+        .String(s) => s.len()
+        .Decimal(s) => s.len()
+        .Timestamp(s) => s.len()
+        .Uuid(s) => s.len()
+        .ObjectId(s) => s.len()
+        .Bytes(bytes) => bytes.len()
+        .Json(v) => json_value_bytes(v)
+        .Null => 0
+        .Bool(_) => 0
+        .Int(_) => 0
+        .Float(_) => 0
+    }
+}
+
+/// Fixed cost charged per JSON node: the rough heap slot a `std.json.Value` takes next to
+/// the text it holds.
+pub const JSON_NODE_BYTES: u64 = 64
+
+/// Approximate heap footprint of a JSON value: the bytes of every string and key it holds
+/// plus `JSON_NODE_BYTES` per node, walked without allocating.
+pub fn json_value_bytes(value: std.json.Value) -> u64 {
+    match value {
+        .Null => JSON_NODE_BYTES
+        .Bool { .. } => JSON_NODE_BYTES
+        .Number { .. } => JSON_NODE_BYTES
+        .Str { value: s } => JSON_NODE_BYTES + s.len()
+        .List { items } => {
+            let total = JSON_NODE_BYTES
+            for item in std.buf.view_of(items) {
+                total += json_value_bytes(item)
+            }
+            total
+        }
+        .Object { keys, values } => {
+            let total = JSON_NODE_BYTES
+            for i in 0..std.buf.len(keys) {
+                total += std.buf.get(keys, i).len() + json_value_bytes(std.buf.get(values, i))
+            }
+            total
+        }
+    }
+}
+
+/// Length of the longest prefix of `raw` that is at most `max_bytes` long and does not end
+/// in the middle of a multi-byte character. A continuation byte (`0b10xxxxxx`) never starts
+/// a character, so the cut backs up to the lead byte in front of it.
+pub fn utf8_prefix_len(raw: [u8], max_bytes: u64) -> u64 {
+    let keep = std.num.min(max_bytes, raw.len())
+    while keep > 0 && keep < raw.len() && (raw[keep] & 0xC0) == 0x80 {
+        keep -= 1
+    }
+    keep
+}
+
+/// `utf8_prefix_len` for a value that is a `str` already, so the kept prefix is a slice of it.
+priv fn str_prefix_len(s: str, max_bytes: u64) -> u64 {
+    let keep = std.num.min(max_bytes, s.len())
+    while keep > 0 && keep < s.len() && (s.byte(keep) & 0xC0) == 0x80 {
+        keep -= 1
+    }
+    keep
+}
+
+/// What is left of `max_bytes` once `marker` is placed in it, and never less than nothing.
+priv fn room_for(max_bytes: u64, marker: str) -> u64 {
+    if max_bytes > marker.len() {
+        max_bytes - marker.len()
+    } else {
+        0
+    }
+}
+
+/// Cuts `value` to at most `max_bytes`, on a character boundary, ending it with `marker`
+/// whenever anything was cut. A value that already fits is returned untouched.
+pub fn truncate_utf8(value: str, max_bytes: u64, marker: str) -> str {
+    if value.len() <= max_bytes {
+        return value.clone()
+    }
+    let out = value[..str_prefix_len(value, room_for(max_bytes, marker))].clone()
+    out.push(marker)
+    out
+}
+
+/// [`truncate_utf8`] for bytes that are not a `str` yet, so an oversized wire value can be
+/// cut before it is copied: keeps the longest prefix of `raw` that fits next to `marker`
+/// and ends on a character boundary. Bytes that are not valid UTF-8 become replacement
+/// characters instead of failing the row.
+pub fn truncate_utf8_bytes(raw: [u8], max_bytes: u64, marker: str) -> str {
+    let out = std.text.from_utf8_lossy(raw[..utf8_prefix_len(raw, room_for(max_bytes, marker))])
+    out.push(marker)
+    out
+}
+
+/// Whether `text` can be shown as a string: no control characters other than tab and newline.
+priv fn is_displayable_text(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if (b < 0x20 && b != '\n' && b != '\t') || b == 0x7f {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// A decoded cell, already within [`MAX_CELL_BYTES`] when it arrived oversized.
+pub struct RawPgValue {
+    /// The decoded cell.
+    pub value: qdx.core.DataValue
+    /// The wire value was longer than [`MAX_CELL_BYTES`] and was cut before being decoded.
+    pub truncated: bool = false
+}
+
+/// Caps a decoded cell so its content fits in `max_bytes`.
+///
+/// `String` values keep a UTF-8 safe prefix followed by a marker naming the original size,
+/// `Bytes` values keep a prefix in a fresh allocation of exactly the length kept (so the
+/// heap the cell holds is what [`cell_bytes`] charges for it), and a `Json` value that is
+/// too large is replaced by a marker object. Returns the value to keep and whether anything
+/// was cut.
+pub fn cap_cell_bytes(value: qdx.core.DataValue, max_bytes: u64) -> (qdx.core.DataValue, bool) {
+    match value {
+        .String(s) if s.len() > max_bytes => {
+            let marker = "…[truncated from ${s.len()} bytes]"
+            (.String(truncate_utf8(s, max_bytes, marker)), true)
+        }
+        // A truncated `Vec` would keep its whole allocation behind the shorter length.
+        .Bytes(bytes) if bytes.len() > max_bytes => (.Bytes(bytes.view_of()[..max_bytes].to_vec()), true)
+        .Json(v) => {
+            let bytes = json_value_bytes(v)
+            if bytes <= max_bytes {
+                return (.Json(v.clone()), false)
+            }
+            // A JSON value over the cap is replaced by a marker carrying its original footprint.
+            let marker = std.json.object()
+            marker.push("$$qdxTruncated", .Bool { value: true })
+            marker.push("originalBytes", std.json.Value.from_u64(bytes))
+            (.Json(marker.finish()), true)
+        }
+        // The fixed-size variants pass through untouched.
+        other => (other.clone(), false)
+    }
+}
+
+/// Decodes one wire value of the column type `type_oid` in `wire_format`. A missing value is
+/// `NULL`; one longer than [`MAX_CELL_BYTES`] is cut on the wire by [`oversized_cell`];
+/// anything else is decoded whole.
+pub fn decode_cell(type_oid: u32, wire_format: u16, raw: Option<Vec<u8>>) -> RawPgValue fails { DecodeError } {
+    if raw is .Some(bytes) {
+        if bytes.len() > MAX_CELL_BYTES {
+            return oversized_cell(type_oid, wire_format, bytes.view_of())
+        }
+        return RawPgValue { value: decode_fitting(type_oid, wire_format, bytes.view_of())? }
+    }
+    RawPgValue { value: .Null }
+}
+
+priv fn decode_fitting(type_oid: u32, wire_format: u16, bytes: [u8]) -> qdx.core.DataValue fails { DecodeError } {
+    if wire_format == FORMAT_BINARY {
+        return decode_binary(type_oid, bytes)?
+    }
+    decode_text(type_oid, bytes)?
+}
+
+/// The start of `text` as a refusal may repeat it: at most 32 bytes, on a character boundary.
+priv fn echoed(text: str) -> str {
+    if text.len() <= 32 {
+        return text.clone()
+    }
+    "${text[..str_prefix_len(text, 32)]}…"
+}
+
+/// The cell kept for a wire value longer than [`MAX_CELL_BYTES`]: a prefix of at most that
+/// size, never a copy or a parse of the whole value. Text (and JSON, whose parsed tree could
+/// expand several times over) keeps a UTF-8 safe prefix closed by a marker naming the
+/// original size; anything else keeps its leading bytes.
+priv fn oversized_cell(type_oid: u32, wire_format: u16, raw: [u8]) -> RawPgValue {
+    let marker = "…[truncated from ${raw.len()} bytes]"
+    // `jsonb` prefixes its text with a version byte that is not part of the JSON.
+    let body: [u8] = if type_oid == OID_JSONB && wire_format == FORMAT_BINARY && raw.len() > 0 && raw[0] == 1 {
+        raw[1..]
+    } else {
+        raw
+    }
+    let always_text = type_oid == OID_TEXT
+        || type_oid == OID_VARCHAR
+        || type_oid == OID_BPCHAR
+        || type_oid == OID_NAME
+        || type_oid == OID_UNKNOWN
+        || type_oid == OID_JSON
+        || type_oid == OID_JSONB
+    // Any other type is kept the way a fitting one would be: as text when what is kept of it
+    // is UTF-8 without control characters, as raw bytes otherwise.
+    let is_text = if type_oid == OID_BYTEA {
+        false
+    } else if always_text {
+        true
+    } else {
+        let kept = try std.text.from_utf8_slice(body[..utf8_prefix_len(body, MAX_CELL_BYTES)])
+        if kept is .Ok(text) {
+            is_displayable_text(text)
+        } else {
+            false
+        }
+    }
+    let value: qdx.core.DataValue = if is_text {
+        .String(truncate_utf8_bytes(body, MAX_CELL_BYTES, marker))
+    } else {
+        .Bytes(body[..std.num.min(MAX_CELL_BYTES, body.len())].to_vec())
+    }
+    RawPgValue { value, truncated: true }
+}
+
+/// True for the types whose text is a string whatever it says.
+priv fn is_string_type(type_oid: u32) -> bool {
+    type_oid == OID_TEXT || type_oid == OID_VARCHAR || type_oid == OID_BPCHAR || type_oid == OID_NAME || type_oid == OID_UNKNOWN
+}
+
+/// The rule for a type with no decoder of its own: readable text when the bytes are UTF-8
+/// without control characters, raw bytes otherwise.
+priv fn untyped(bytes: [u8]) -> qdx.core.DataValue {
+    let decoded = try std.text.from_utf8_slice(bytes)
+    match move decoded {
+        .Ok(text) => if is_displayable_text(text) { .String(text) } else { .Bytes(bytes.to_vec()) }
+        .Err(_) => .Bytes(bytes.to_vec())
+    }
+}
+
+/// An integer as PostgreSQL writes it, with the type it was announced as in the refusal.
+priv fn text_int(type_oid: u32, wire_format: u16, text: str) -> i64 fails { DecodeError } {
+    let parsed: Option<i64> = try std.num.parse_i64(text.trim())
+    if parsed is .Some(n) {
+        return n
+    }
+    fail .Malformed { type_oid, wire_format, detail: "'${echoed(text)}' is not an integer" }
+}
+
+/// A float as PostgreSQL writes it: `NaN`, `Infinity` and `-Infinity` included.
+priv fn text_float(type_oid: u32, wire_format: u16, text: str) -> f64 fails { DecodeError } {
+    let t = text.trim()
+    if t == "NaN" {
+        return std.f64.NAN
+    }
+    if t == "Infinity" {
+        return std.f64.INFINITY
+    }
+    if t == "-Infinity" {
+        return std.f64.NEG_INFINITY
+    }
+    let parsed: Option<f64> = try std.num.parse_f64(t)
+    if parsed is .Some(v) {
+        return v
+    }
+    fail .Malformed { type_oid, wire_format, detail: "'${echoed(text)}' is not a number" }
+}
+
+/// A `json` or `jsonb` cell's text as the JSON value it holds.
+priv fn parse_json_str(type_oid: u32, wire_format: u16, text: str) -> qdx.core.DataValue fails { DecodeError } {
+    let parsed = try std.json.Value.parse(text)
+    if parsed is .Ok(value) {
+        return .Json(value)
+    }
+    fail .Malformed { type_oid, wire_format, detail: "is not valid JSON" }
+}
+
+/// A `bytea` in the text format: `\\x` and hex digits, or the older escape syntax.
+priv fn decode_bytea_text(text: str) -> Result<Vec<u8>, str> {
+    let out: Vec<u8> = []
+    if text.starts_with("\\x") {
+        let hex = text[2..]
+        if hex.len() % 2 != 0 {
+            return .Err("hex string has an odd number of digits")
+        }
+        let decoded = try std.enc.hex_decode_vec(hex)
+        match move decoded {
+            .Ok(bytes) => out.append_move(bytes),
+            .Err(_) => return .Err("hex string holds a character that is not a hex digit"),
+        }
+    } else {
+        let i: u64 = 0
+        while i < text.len() {
+            let b = text.byte(i)
+            if b != '\\' {
+                out.push_byte(b)
+                i += 1
+                continue
+            }
+            if i + 1 >= text.len() {
+                return .Err("a backslash ends the value")
+            }
+            if text.byte(i + 1) == '\\' {
+                out.push_byte('\\')
+                i += 2
+                continue
+            }
+            let value: u64 = 0
+            let digits: u64 = 0
+            let j = i + 1
+            while digits < 3 && j < text.len() && is_octal_digit(text.byte(j)) {
+                value = value * 8 + (text.byte(j) - '0').to_u64()
+                digits += 1
+                j += 1
+            }
+            if digits == 0 {
+                return .Err("a backslash escapes neither a backslash nor an octal byte")
+            }
+            out.push_byte(value.to_u8())
+            i = j
+        }
+    }
+    .Ok(out)
+}
+
+/// True for `0` to `7`.
+priv fn is_octal_digit(b: u8) -> bool {
+    b >= '0' && b <= '7'
+}
+
+/// A fitting value in the text format, which PostgreSQL wrote in the session's UTF-8.
+/// A type with no decoder of its own follows the rule of [`untyped`].
+priv fn decode_text(type_oid: u32, bytes: [u8]) -> qdx.core.DataValue fails { DecodeError } {
+    if !has_text_decoder(type_oid) {
+        return untyped(bytes)
+    }
+    let decoded = try std.text.from_utf8_slice(bytes)
+    let text = match move decoded {
+        .Ok(text) => text
+        .Err(_) => fail .Malformed { type_oid, wire_format: FORMAT_TEXT, detail: "is not valid UTF-8" }
+    }
+    decode_text_str(type_oid, text)?
+}
+
+/// True for every type whose text is read as more than a string, [`is_string_type`] aside.
+priv fn has_text_decoder(type_oid: u32) -> bool {
+    if is_string_type(type_oid) {
+        return true
+    }
+    type_oid == OID_BOOL
+        || type_oid == OID_INT2
+        || type_oid == OID_INT4
+        || type_oid == OID_INT8
+        || type_oid == OID_OID
+        || type_oid == OID_FLOAT4
+        || type_oid == OID_FLOAT8
+        || type_oid == OID_NUMERIC
+        || type_oid == OID_UUID
+        || type_oid == OID_JSON
+        || type_oid == OID_JSONB
+        || type_oid == OID_TIMESTAMP
+        || type_oid == OID_TIMESTAMPTZ
+        || type_oid == OID_DATE
+        || type_oid == OID_TIME
+        || type_oid == OID_BYTEA
+        || array_element_oid(type_oid) is .Some(_)
+}
+
+/// The value of the UTF-8 `text` of a type that has a text decoder. The text of a point in
+/// time is kept exactly as the server sent it.
+priv fn decode_text_str(type_oid: u32, text: str) -> qdx.core.DataValue fails { DecodeError } {
+    let f = FORMAT_TEXT
+    if is_string_type(type_oid) {
+        return .String(text.clone())
+    }
+    if type_oid == OID_BOOL {
+        if text == "t" || text == "true" || text == "y" || text == "yes" || text == "on" {
+            return .Bool(true)
+        }
+        if text == "f" || text == "false" || text == "n" || text == "no" || text == "off" {
+            return .Bool(false)
+        }
+        fail .Malformed { type_oid, wire_format: f, detail: "'${echoed(text)}' is not a boolean" }
+    }
+    if type_oid == OID_INT2 || type_oid == OID_INT4 || type_oid == OID_INT8 || type_oid == OID_OID {
+        return .Int(text_int(type_oid, f, text)?)
+    }
+    if type_oid == OID_FLOAT4 || type_oid == OID_FLOAT8 {
+        return .Float(text_float(type_oid, f, text)?)
+    }
+    if type_oid == OID_NUMERIC {
+        return .Decimal(text.clone())
+    }
+    if type_oid == OID_UUID {
+        return .Uuid(text.clone())
+    }
+    if type_oid == OID_JSON || type_oid == OID_JSONB {
+        return parse_json_str(type_oid, f, text)?
+    }
+    if type_oid == OID_TIMESTAMP || type_oid == OID_TIMESTAMPTZ || type_oid == OID_DATE || type_oid == OID_TIME {
+        return .Timestamp(text.clone())
+    }
+    if type_oid == OID_BYTEA {
+        let decoded = decode_bytea_text(text)
+        return match move decoded {
+            .Ok(bytes) => .Bytes(bytes)
+            .Err(reason) => fail .Malformed { type_oid, wire_format: f, detail: reason }
+        }
+    }
+    if array_element_oid(type_oid) is .Some(element_oid) {
+        return .Json(parse_array_literal(type_oid, text, element_oid)?)
+    }
+    .String(text.clone())
+}
+
+/// Refuses a fixed-width value that arrived with another width.
+priv fn need_width(type_oid: u32, wire_format: u16, bytes: [u8], width: u64) fails { DecodeError } {
+    if bytes.len() != width {
+        fail .WrongWidth { type_oid, wire_format, len: bytes.len() }
+    }
+}
+
+/// A big-endian signed integer of `width` bytes (2, 4 or 8) at the start of `bytes`.
+priv fn read_signed(bytes: [u8], width: u64) -> i64 {
+    if width == 2 {
+        return std.bytes.load_i16_be(bytes, 0).to_i64()
+    }
+    if width == 8 {
+        return std.bytes.load_i64_be(bytes, 0)
+    }
+    std.bytes.load_i32_be(bytes, 0).to_i64()
+}
+
+/// The 16 bytes of a `uuid` as the hyphenated text PostgreSQL writes.
+pub fn uuid_text(bytes: [u8]) -> str {
+    "${std.enc.hex_str(bytes[0..4])}-${std.enc.hex_str(bytes[4..6])}-${std.enc.hex_str(bytes[6..8])}-${std.enc.hex_str(bytes[8..10])}-${std.enc.hex_str(bytes[10..16])}"
+}
+
+/// A fitting value in the binary format.
+priv fn decode_binary(type_oid: u32, bytes: [u8]) -> qdx.core.DataValue fails { DecodeError } {
+    let f = FORMAT_BINARY
+    if type_oid == OID_BOOL {
+        need_width(type_oid, f, bytes, 1)?
+        if bytes[0] == 1 {
+            return .Bool(true)
+        }
+        if bytes[0] == 0 {
+            return .Bool(false)
+        }
+        fail .Malformed { type_oid, wire_format: f, detail: "is neither 0 nor 1" }
+    }
+    if type_oid == OID_INT2 {
+        need_width(type_oid, f, bytes, 2)?
+        return .Int(read_signed(bytes, 2))
+    }
+    if type_oid == OID_INT4 {
+        need_width(type_oid, f, bytes, 4)?
+        return .Int(read_signed(bytes, 4))
+    }
+    if type_oid == OID_INT8 {
+        need_width(type_oid, f, bytes, 8)?
+        return .Int(read_signed(bytes, 8))
+    }
+    if type_oid == OID_OID {
+        need_width(type_oid, f, bytes, 4)?
+        return .Int(std.bytes.load_u32_be(bytes, 0).to_i64())
+    }
+    if type_oid == OID_FLOAT4 {
+        need_width(type_oid, f, bytes, 4)?
+        return .Float(std.f32.from_bits(std.bytes.load_u32_be(bytes, 0)).to_f64())
+    }
+    if type_oid == OID_FLOAT8 {
+        need_width(type_oid, f, bytes, 8)?
+        return .Float(std.f64.from_bits(std.bytes.load_u64_be(bytes, 0)))
+    }
+    if type_oid == OID_NUMERIC {
+        return .Decimal(decode_pg_numeric(bytes)?)
+    }
+    if type_oid == OID_UUID {
+        need_width(type_oid, f, bytes, 16)?
+        return .Uuid(uuid_text(bytes))
+    }
+    if type_oid == OID_JSON || type_oid == OID_JSONB {
+        let body: [u8] = bytes
+        if type_oid == OID_JSONB {
+            if bytes.len() < 1 || bytes[0] != 1 {
+                fail .Malformed { type_oid, wire_format: f, detail: "does not start with the jsonb version byte" }
+            }
+            body = bytes[1..]
+        }
+        return parse_json_str(type_oid, f, binary_text(type_oid, f, body)?)?
+    }
+    if type_oid == OID_TIMESTAMP {
+        need_width(type_oid, f, bytes, 8)?
+        return .Timestamp(format_timestamp(std.bytes.load_i64_be(bytes, 0)))
+    }
+    if type_oid == OID_TIMESTAMPTZ {
+        need_width(type_oid, f, bytes, 8)?
+        return .Timestamp(format_timestamptz(std.bytes.load_i64_be(bytes, 0)))
+    }
+    if type_oid == OID_DATE {
+        need_width(type_oid, f, bytes, 4)?
+        return .Timestamp(format_date(std.bytes.load_i32_be(bytes, 0)))
+    }
+    if type_oid == OID_TIME {
+        need_width(type_oid, f, bytes, 8)?
+        return .Timestamp(format_time(std.bytes.load_i64_be(bytes, 0)))
+    }
+    if type_oid == OID_BYTEA {
+        return .Bytes(bytes.to_vec())
+    }
+    if array_element_oid(type_oid) is .Some(element_oid) {
+        return .Json(parse_array_binary(type_oid, bytes, element_oid)?)
+    }
+    untyped(bytes)
+}
+
+/// The UTF-8 text of a binary value whose type says its bytes are text.
+priv fn binary_text(type_oid: u32, wire_format: u16, bytes: [u8]) -> str fails { DecodeError } {
+    let decoded = try std.text.from_utf8_slice(bytes)
+    match move decoded {
+        .Ok(text) => text
+        .Err(_) => fail .Malformed { type_oid, wire_format, detail: "is not valid UTF-8" }
+    }
+}
+
+/// Decodes PostgreSQL binary `NUMERIC` wire representation (base-10000 digits) into an exact
+/// decimal string.
+pub fn decode_pg_numeric(raw: [u8]) -> str fails { DecodeError } {
+    let f = FORMAT_BINARY
+    if raw.len() < 8 {
+        fail .Malformed { type_oid: OID_NUMERIC, wire_format: f, detail: "truncated PostgreSQL numeric buffer" }
+    }
+    let ndigits = std.bytes.load_u16_be(raw, 0).to_u64()
+    // Read in 64 bits: the weight is the server's to choose, and a hostile one must not make
+    // the driver negate the smallest 16-bit number.
+    let weight = std.bytes.load_i16_be(raw, 2).to_i64()
+    let sign = std.bytes.load_u16_be(raw, 4)
+    let dscale = std.bytes.load_u16_be(raw, 6).to_u64()
+
+    if sign == 0xC000 {
+        return "NaN"
+    }
+    if sign == 0xD000 {
+        return "Infinity"
+    }
+    if sign == 0xF000 {
+        return "-Infinity"
+    }
+    if sign != 0x0000 && sign != 0x4000 {
+        let hex = std.bytes.Bytes.new()
+        hex.push_hex(sign.to_u64(), 4, std.enc.Case.Lower)
+        fail .Malformed { type_oid: OID_NUMERIC, wire_format: f, detail: "invalid PostgreSQL numeric sign 0x${hex.to_str() ?? ""}" }
+    }
+
+    if raw.len() < 8 + ndigits * 2 {
+        fail .Malformed { type_oid: OID_NUMERIC, wire_format: f, detail: "truncated PostgreSQL numeric digits" }
+    }
+
+    if ndigits == 0 {
+        if dscale > 0 {
+            let zeros = ""
+            for _ in 0..dscale {
+                zeros.push("0")
+            }
+            return "0.$zeros"
+        }
+        return "0"
+    }
+
+    let out = ""
+    if sign == 0x4000 {
+        out.push("-")
+    }
+
+    // The base-10000 digit groups, as the buffer lists them.
+    let digits: Vec<u64> = Vec.with_capacity(ndigits)
+    for ix in 0..ndigits {
+        digits.push(std.bytes.load_u16_be(raw, 8 + ix * 2).to_u64())
+    }
+
+    // Integer part. The first group is written as it is, every later one as four digits.
+    if weight < 0 {
+        out.push("0")
+    } else {
+        for pos in 0..=weight.to_u64() {
+            if pos == 0 {
+                out.push("${digits.get(0) ?? 0u64}")
+            } else {
+                out.push(zero_pad(digits.get(pos) ?? 0u64, 4))
+            }
+        }
+    }
+
+    // Fractional part
+    if dscale > 0 {
+        out.push(".")
+        let frac = ""
+        if weight < -1 {
+            for _ in 0..(-weight - 1) {
+                frac.push("0000")
+            }
+        }
+        let frac_start: u64 = if weight < 0 { 0 } else { (weight + 1).to_u64() }
+        for pos in frac_start..ndigits {
+            frac.push(zero_pad(digits.get(pos) ?? 0u64, 4))
+        }
+        while frac.len() < dscale {
+            frac.push("0")
+        }
+        out.push(frac[..dscale].clone())
+    }
+
+    out
+}
+/// `n` in decimal, in front of as many zeros as it takes to reach `width` digits.
+pub fn zero_pad(n: u64, width: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    let i = digits.len()
+    while i < width {
+        out.push("0")
+        i += 1
+    }
+    out.push(digits)
+    out
+}
+
+/// Microseconds between 1970-01-01 and 2000-01-01, the epoch PostgreSQL counts from, and
+/// the length of a day and of a second in the same unit.
+const PG_EPOCH_MICROS: i64 = 946_684_800_000_000
+const PG_EPOCH_DAYS: i64 = 10_957
+const MICROS_PER_DAY: i64 = 86_400_000_000
+const MICROS_PER_SECOND: i64 = 1_000_000
+
+/// What PostgreSQL stores for `infinity` in a timestamp or a date, and the point from which
+/// it reads a value as `-infinity`. (The smallest 64-bit number cannot be written down.)
+const PG_TIMESTAMP_INFINITY: i64 = 9_223_372_036_854_775_807
+const PG_TIMESTAMP_NEG_INFINITY: i64 = -9_223_372_036_854_775_807
+const PG_DATE_INFINITY: i32 = 2_147_483_647
+const PG_DATE_NEG_INFINITY: i32 = -2_147_483_647
+
+/// How far from its epoch, in either direction, a timestamp or a date is still laid out as
+/// a date and a time. Past it the raw distance is shown, so nothing overflows on the way.
+const PG_TIMESTAMP_LAYOUT_LIMIT: i64 = 250_000_000_000_000_000
+const PG_DATE_LAYOUT_LIMIT: i32 = 730_000
+
+/// The whole days since 1970-01-01 in `micros`, and the microseconds past midnight of the
+/// last of them. The day floor goes down, not toward zero.
+priv fn split_days(micros: i64) -> (i64, i64) {
+    let days = micros / MICROS_PER_DAY
+    let rest = micros - days * MICROS_PER_DAY
+    if rest < 0 {
+        return (days - 1, rest + MICROS_PER_DAY)
+    }
+    (days, rest)
+}
+
+/// The year, month and day of the day `days` after 1970-01-01, by Howard Hinnant's
+/// calendar algorithm.
+priv fn civil_from_days(days: i64) -> (i64, u64, u64) {
+    let z = days + 719_468
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m.to_u64(), d.to_u64())
+}
+
+/// A date as `2001-02-03`, with a four-digit year and a minus sign in front of a negative one.
+priv fn date_text(year: i64, month: u64, day: u64) -> str {
+    let y = if year < 0 {
+        "-${zero_pad((-year).to_u64(), 4)}"
+    } else {
+        zero_pad(year.to_u64(), 4)
+    }
+    "$y-${zero_pad(month, 2)}-${zero_pad(day, 2)}"
+}
+
+/// The fraction of a second in `frac` microseconds, as `.5`, `.123456` or nothing at all.
+priv fn fraction_text(frac: i64) -> str {
+    if frac <= 0 {
+        return ""
+    }
+    let text = zero_pad(frac.to_u64(), 6)
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '0' {
+        end -= 1
+    }
+    ".${text[..end]}"
+}
+
+/// A time of day as `04:05:06`, with as many fractional digits as it takes.
+priv fn time_of_day_text(micros: i64) -> str {
+    let seconds = micros / MICROS_PER_SECOND
+    let fraction = micros - seconds * MICROS_PER_SECOND
+    "${zero_pad((seconds / 3_600).to_u64(), 2)}:${zero_pad(((seconds / 60) % 60).to_u64(), 2)}:${zero_pad((seconds % 60).to_u64(), 2)}${fraction_text(fraction)}"
+}
+
+/// A timestamp as its date and the microseconds past midnight, when it is laid out as those.
+priv fn stamp_parts(micros: i64) -> Option<(i64, u64, u64, i64)> {
+    if micros > PG_TIMESTAMP_LAYOUT_LIMIT || micros < -PG_TIMESTAMP_LAYOUT_LIMIT {
+        return .None
+    }
+    let (days, time) = split_days(micros + PG_EPOCH_MICROS)
+    let (year, month, day) = civil_from_days(days)
+    .Some((year, month, day, time))
+}
+
+/// The text of a timestamp that is not laid out as a date and a time: either infinity, or
+/// the raw distance from the epoch.
+priv fn timestamp_outside_layout(micros: i64) -> Option<str> {
+    if micros == PG_TIMESTAMP_INFINITY {
+        return .Some("infinity")
+    }
+    if micros <= PG_TIMESTAMP_NEG_INFINITY {
+        return .Some("-infinity")
+    }
+    if micros > PG_TIMESTAMP_LAYOUT_LIMIT || micros < -PG_TIMESTAMP_LAYOUT_LIMIT {
+        return .Some("<${micros} microseconds from 2000-01-01>")
+    }
+    .None
+}
+
+/// The microseconds since 2000-01-01 of a `timestamp` as `2001-02-03 04:05:06.5`.
+pub fn format_timestamp(micros: i64) -> str {
+    let outside = timestamp_outside_layout(micros)
+    if outside is .Some(text) {
+        return text.clone()
+    }
+    let parts = stamp_parts(micros)
+    if parts is .Some(p) {
+        return "${date_text(p.0, p.1, p.2)} ${time_of_day_text(p.3)}"
+    }
+    ""
+}
+
+/// The microseconds since 2000-01-01 UTC of a `timestamptz`, in RFC 3339 form.
+pub fn format_timestamptz(micros: i64) -> str {
+    let outside = timestamp_outside_layout(micros)
+    if outside is .Some(text) {
+        return text.clone()
+    }
+    let parts = stamp_parts(micros)
+    if parts is .Some(p) {
+        return "${date_text(p.0, p.1, p.2)}T${time_of_day_text(p.3)}+00:00"
+    }
+    ""
+}
+
+/// The days since 2000-01-01 of a `date` as `2001-02-03`.
+pub fn format_date(days: i32) -> str {
+    if days == PG_DATE_INFINITY {
+        return "infinity"
+    }
+    if days <= PG_DATE_NEG_INFINITY {
+        return "-infinity"
+    }
+    if days > PG_DATE_LAYOUT_LIMIT || days < -PG_DATE_LAYOUT_LIMIT {
+        return "<${days.to_i64()} days from 2000-01-01>"
+    }
+    let (year, month, day) = civil_from_days(days.to_i64() + PG_EPOCH_DAYS)
+    date_text(year, month, day)
+}
+
+/// The microseconds past midnight of a `time` as `04:05:06.5`.
+pub fn format_time(micros: i64) -> str {
+    if micros < 0 || micros >= 2 * MICROS_PER_DAY {
+        return "<${micros} microseconds past midnight>"
+    }
+    time_of_day_text(micros)
+}
+
+/// The element type of an array type this driver parses, and `.None` for any other type.
+pub fn array_element_oid(type_oid: u32) -> Option<u32> {
+    if type_oid == 1000 {
+        return .Some(OID_BOOL)
+    }
+    if type_oid == 1001 {
+        return .Some(OID_BYTEA)
+    }
+    if type_oid == 1003 {
+        return .Some(OID_NAME)
+    }
+    if type_oid == 1005 {
+        return .Some(OID_INT2)
+    }
+    if type_oid == 1007 {
+        return .Some(OID_INT4)
+    }
+    if type_oid == 1009 {
+        return .Some(OID_TEXT)
+    }
+    if type_oid == 1014 {
+        return .Some(OID_BPCHAR)
+    }
+    if type_oid == 1015 {
+        return .Some(OID_VARCHAR)
+    }
+    if type_oid == 1016 {
+        return .Some(OID_INT8)
+    }
+    if type_oid == 1021 {
+        return .Some(OID_FLOAT4)
+    }
+    if type_oid == 1022 {
+        return .Some(OID_FLOAT8)
+    }
+    if type_oid == 1231 {
+        return .Some(OID_NUMERIC)
+    }
+    if type_oid == 1182 {
+        return .Some(OID_DATE)
+    }
+    if type_oid == 1183 {
+        return .Some(OID_TIME)
+    }
+    if type_oid == 1115 {
+        return .Some(OID_TIMESTAMP)
+    }
+    if type_oid == 1185 {
+        return .Some(OID_TIMESTAMPTZ)
+    }
+    if type_oid == 2951 {
+        return .Some(OID_UUID)
+    }
+    if type_oid == 199 {
+        return .Some(OID_JSON)
+    }
+    if type_oid == 3807 {
+        return .Some(OID_JSONB)
+    }
+    .None
+}
+
+/// A decoded cell as the JSON an array holds it as: a JSON value as it is, a `numeric` as a
+/// number with its exact digits, and everything else as `DataValue.to_json_value` writes it.
+priv fn cell_to_json(cell: qdx.core.DataValue) -> std.json.Value {
+    match cell {
+        .Json(value) => value.clone()
+        .Decimal(text) => .Number { value: std.json.Number { text: text.clone() } }
+        other => qdx.core.DataValue.to_json_value(other)
+    }
+}
+
+/// `items` as a JSON list.
+pub fn json_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in move items {
+        out.push(item)
+    }
+    .List { items: out }
+}
+
+/// The refusal of an array literal: what is wrong with it, behind the start of its text.
+priv fn array_error(type_oid: u32, text: str, detail: str) -> DecodeError {
+    .Malformed { type_oid, wire_format: FORMAT_TEXT, detail: "'${echoed(text)}': $detail" }
+}
+
+priv fn array_peek(type_oid: u32, text: str, at: u64) -> u8 fails { DecodeError } {
+    if at >= text.len() {
+        fail array_error(type_oid, text, "ends before the array is closed")
+    }
+    text.byte(at)
+}
+
+priv fn skip_blanks(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() {
+        let b = text.byte(i)
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != 0x0b && b != 0x0c {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+/// The PostgreSQL array literal `text` of the array type `type_oid` as nested JSON lists: one
+/// list per dimension, with every element decoded as a value of `element_oid` and a `NULL`
+/// element as JSON `null`.
+pub fn parse_array_literal(type_oid: u32, text: str, element_oid: u32) -> std.json.Value fails { DecodeError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed.byte(0) != '{' {
+        fail array_error(type_oid, trimmed, "does not start with '{'")
+    }
+    let count: u64 = 0
+    let (value, at) = parse_array_level(type_oid, trimmed, 0, element_oid, 1, mut count)?
+    if at != trimmed.len() {
+        fail array_error(type_oid, trimmed, "has text after its closing '}'")
+    }
+    value
+}
+
+/// One `{ ... }` level of an array literal, which starts at `at`. `count` is the number of
+/// elements read so far in the whole literal, so the bound covers every dimension at once.
+priv fn parse_array_level(
+    type_oid: u32,
+    text: str,
+    at: u64,
+    element_oid: u32,
+    depth: u64,
+    mut count: u64,
+) -> (std.json.Value, u64) fails { DecodeError } {
+    if depth > MAX_ARRAY_DIMENSIONS {
+        fail array_error(type_oid, text, "is nested deeper than $MAX_ARRAY_DIMENSIONS levels")
+    }
+    let items = std.buf.new<std.json.Value>()
+    let i = skip_blanks(text, at + 1)
+    if array_peek(type_oid, text, i)? == '}' {
+        return (.List { items }, i + 1)
+    }
+    loop {
+        i = skip_blanks(text, i)
+        count += 1
+        if count > MAX_ARRAY_ELEMENTS {
+            fail array_error(type_oid, text, "holds more than $MAX_ARRAY_ELEMENTS elements")
+        }
+        if array_peek(type_oid, text, i)? == '{' {
+            let (inner, next) = parse_array_level(type_oid, text, i, element_oid, depth + 1, mut count)?
+            items.push(inner)
+            i = next
+        } else {
+            let (raw, quoted, next) = parse_array_element(type_oid, text, i)?
+            if !quoted && std.text.eq_ignore_ascii_case(raw, "NULL") {
+                items.push(.Null)
+            } else {
+                items.push(cell_to_json(decode_text_str(element_oid, raw)?))
+            }
+            i = next
+        }
+        i = skip_blanks(text, i)
+        let separator = array_peek(type_oid, text, i)?
+        i += 1
+        if separator == ',' {
+            continue
+        }
+        if separator == '}' {
+            break
+        }
+        fail array_error(type_oid, text, "has neither ',' nor '}' after an element")
+    }
+    (.List { items }, i)
+}
+
+/// One element of an array literal, which starts at `at`: its text without the quoting, whether
+/// it was quoted (only an unquoted `NULL` is a null), and where it ends.
+priv fn parse_array_element(type_oid: u32, text: str, at: u64) -> (str, bool, u64) fails { DecodeError } {
+    let out = ""
+    if array_peek(type_oid, text, at)? == '"' {
+        let i = at + 1
+        loop {
+            let b = array_peek(type_oid, text, i)?
+            i += 1
+            if b == '"' {
+                return (out, true, i)
+            }
+            if b == '\\' {
+                // Only a quote and a backslash are escaped; any other backslash is written out.
+                let next = array_peek(type_oid, text, i)?
+                if next == '"' || next == '\\' {
+                    i += 1
+                    out.push(std.text.from_scalar(next.to_u32()))
+                } else {
+                    out.push("\\")
+                }
+            } else {
+                out.push(text[i - 1..i])
+            }
+        }
+    }
+    let i = at
+    let end: u64 = 0
+    loop {
+        let b = array_peek(type_oid, text, i)?
+        if b == ',' || b == '}' {
+            break
+        }
+        if b == '\\' {
+            let next = array_peek(type_oid, text, i + 1)?
+            out.push(std.text.from_scalar(next.to_u32()))
+            i += 2
+        } else {
+            out.push(text[i..i + 1])
+            i += 1
+        }
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+            end = out.len()
+        }
+    }
+    (out[..end].clone(), false, i)
+}
+
+/// A binary array of the array type `type_oid`: its header names the length of every
+/// dimension, and the elements follow in row-major order, each as its length and its bytes.
+pub fn parse_array_binary(type_oid: u32, bytes: [u8], element_oid: u32) -> std.json.Value fails { DecodeError } {
+    let f = FORMAT_BINARY
+    if bytes.len() < 12 {
+        fail .Malformed { type_oid, wire_format: f, detail: "array header is truncated" }
+    }
+    let ndim = std.bytes.load_i32_be(bytes, 0)
+    if ndim < 0 || ndim.to_u64() > MAX_ARRAY_DIMENSIONS {
+        fail .Malformed { type_oid, wire_format: f, detail: "array has $ndim dimensions" }
+    }
+    let dims = ndim.to_u64()
+    if bytes.len() < 12 + dims * 8 {
+        fail .Malformed { type_oid, wire_format: f, detail: "array header is truncated" }
+    }
+    let shape: Vec<u64> = Vec.with_capacity(dims)
+    let total: u64 = if dims == 0 { 0 } else { 1 }
+    for d in 0..dims {
+        let n = std.bytes.load_i32_be(bytes, 12 + d * 8)
+        if n < 0 {
+            fail .Malformed { type_oid, wire_format: f, detail: "an array dimension is negative" }
+        }
+        let size = n.to_u64()
+        if size > 0 && total > MAX_ARRAY_ELEMENTS / size {
+            fail .Malformed { type_oid, wire_format: f, detail: "array holds more than $MAX_ARRAY_ELEMENTS elements" }
+        }
+        shape.push(size)
+        total *= size
+    }
+    let flat: Vec<std.json.Value> = Vec.with_capacity(total)
+    let at = 12 + dims * 8
+    for _ in 0..total {
+        if at + 4 > bytes.len() {
+            fail .Malformed { type_oid, wire_format: f, detail: "an array element's length is truncated" }
+        }
+        let len = std.bytes.load_i32_be(bytes, at)
+        at += 4
+        if len < 0 {
+            flat.push(.Null)
+            continue
+        }
+        let size = len.to_u64()
+        if size > bytes.len() - at {
+            fail .Malformed { type_oid, wire_format: f, detail: "an array element is truncated" }
+        }
+        flat.push(cell_to_json(decode_fitting(element_oid, f, bytes[at..at + size])?))
+        at += size
+    }
+    nest_lists(move flat, shape)
+}
+
+/// The row-major `flat` elements as one JSON list per dimension of `shape`.
+priv fn nest_lists(move flat: Vec<std.json.Value>, shape: Vec<u64>) -> std.json.Value {
+    let level = flat
+    // Every dimension but the outermost groups the level below it; the outermost is the list
+    // the function returns.
+    let d = shape.len()
+    while d > 1 {
+        d -= 1
+        let count = shape[d]
+        let next: Vec<std.json.Value> = []
+        let base: u64 = 0
+        while base < level.len() {
+            let group = std.buf.new<std.json.Value>()
+            for item in level.view_of()[base..base + count] {
+                group.push(item.clone())
+            }
+            next.push(.List { items: group })
+            base += count
+        }
+        level = next
+    }
+    json_list(move level)
+}

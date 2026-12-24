@@ -5,5 +5,6 @@ Workspace {
         "deps/mongo_wire",
         "deps/sql_parser",
         "crates/qdx_core",
+        "crates/qdx_pg",
     ]
 }

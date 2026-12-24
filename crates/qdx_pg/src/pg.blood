@@ -1,0 +1,1630 @@
+/// The PostgreSQL driver: how a connection is configured and pooled, how the TLS mode of a
+/// profile is applied to it, and the layer that makes a live driver a `qdx.core.DatabaseDriver`.
+///
+/// Every operation the layer answers follows the same three rules. A caller's SQL is validated
+/// by `qdx.core.validate_sql_statements` before a pooled session is even taken, and the text
+/// that was validated is the text that runs. A call that outlives its wall-clock budget gets
+/// its session cancelled on the server, best effort, and that session is then thrown away:
+/// one a batch left mid-statement is never handed to the next caller. And every value a
+/// caller names, an object, a schema, a cell being edited, reaches the server as a bound
+/// parameter.
+namespace qdx.pg
+
+/// Driver-level `sslmode`, the subset of libpq's that `qdx` uses. The TLS mode of a profile is
+/// mapped to it, and it is what the driver asks the server for; which certificate checks a
+/// TLS session then makes is decided by the connector built from the same profile mode.
+@derive(Copy, Eq, Show)
+pub enum PgSslMode {
+    Disable
+    Prefer
+    Require
+}
+
+/// The driver-level `sslmode` of `tls_mode`, so the mode the driver negotiates never drifts
+/// from the connector its TLS policy asks for. `Require` and `VerifyFull` both negotiate TLS;
+/// what they check is `TlsConnector.verify_server`.
+pub fn pg_ssl_mode(tls_mode: qdx.core.TlsMode) -> PgSslMode {
+    if tls_mode == .Disable {
+        return .Disable
+    }
+    if tls_mode == .Prefer {
+        return .Prefer
+    }
+    .Require
+}
+
+/// The lower-case name of `m`, as libpq's `sslmode` spells the modes it shares.
+pub fn PgSslMode.label(m: PgSslMode) -> str {
+    if m == .Disable {
+        return "disable"
+    }
+    if m == .Prefer {
+        return "prefer"
+    }
+    "require"
+}
+
+/// The driver-level `sslmode` the URI parameter `value` names, in any letter case and with
+/// either `-` or `_`: `disable`, `allow` and `prefer` prefer, `require`, `verify-ca` and
+/// `verify-full` require.
+pub fn PgSslMode.parse(value: str) -> PgSslMode fails { qdx.core.QdxError } {
+    let lower = std.text.ascii_lower_str(value.trim()).replace("_", "-")
+    if lower == "disable" {
+        return .Disable
+    }
+    if lower == "allow" || lower == "prefer" {
+        return .Prefer
+    }
+    if lower == "require" || lower == "verify-ca" || lower == "verify-full" {
+        return .Require
+    }
+    fail .Config("invalid PostgreSQL connection URI: unknown sslmode")
+}
+
+/// What a TLS session must prove about the server it talks to.
+pub struct TlsConnector {
+    /// True when the server's certificate chain and host name are verified before the
+    /// session continues; false for an encrypted but unauthenticated session.
+    pub verify_server: bool
+}
+
+/// Whether this build can make a TLS session at all. It cannot: no TLS transport is linked,
+/// so a connection that needs TLS fails closed rather than go on in plaintext.
+pub const TLS_TRANSPORT_AVAILABLE: bool = false
+
+/// The connector a session of `tls_mode` uses.
+///
+/// `Require` and `VerifyFull` verify the server, so the certificate chain and the host name
+/// are checked before the session continues. `Prefer` is encrypted but unverified, matching
+/// libpq's `sslmode=prefer`, and is wired for that mode only, which an operator has to pick
+/// explicitly. `Disable` is refused, since a disabled profile must use a plain socket rather
+/// than a TLS connector.
+pub fn build_tls_connector(tls_mode: qdx.core.TlsMode) -> Result<TlsConnector, qdx.core.QdxError> {
+    if tls_mode == .Disable {
+        return .Err(.Connection("TLS is disabled for this profile; no TLS connector can be built"))
+    }
+    .Ok(TlsConnector { verify_server: tls_mode == .Require || tls_mode == .VerifyFull })
+}
+
+/// How the TLS mode of a profile reaches a connection, decided before any credential is sent.
+pub enum TlsPolicy {
+    /// No `SSLRequest` is sent: the profile disabled TLS, and the login goes in plaintext.
+    Plaintext
+    /// The server is asked first. When it does not take TLS the login goes in plaintext, the
+    /// one downgrade there is; when it does, the session needs TLS.
+    Opportunistic
+    /// The session needs TLS whatever the server says, and nothing is sent until it has it.
+    Mandatory
+}
+
+/// The policy of `tls_mode`.
+pub fn tls_policy(tls_mode: qdx.core.TlsMode) -> TlsPolicy {
+    if tls_mode == .Disable {
+        return .Plaintext
+    }
+    if tls_mode == .Prefer {
+        return .Opportunistic
+    }
+    .Mandatory
+}
+
+/// The error a connection fails with when its policy needs TLS and this build has no
+/// transport to make it: nothing is sent, so nothing can leak, and the way out is an explicit
+/// `Disable`.
+pub fn tls_unavailable(tls_mode: qdx.core.TlsMode) -> qdx.core.QdxError {
+    if tls_mode == .Prefer {
+        return .Connection("the server accepts TLS, but this build has no TLS transport; set tls_mode to \"disable\" to connect to it in plaintext")
+    }
+    .Connection("TLS is required by this profile, but this build has no TLS transport")
+}
+
+/// True only when a failed `Prefer` connection says the server would not take TLS.
+///
+/// This covers the `SSLRequest` being answered with `N` ("server refused TLS upgrade") and the
+/// driver's own TLS setup failures. Database, authentication and missing-database errors never
+/// qualify, and neither does a plain TCP "connection refused": those are returned as-is, so no
+/// caller can make qdx authenticate in plaintext.
+pub fn is_tls_refusal(error_message: str) -> bool {
+    let msg = std.text.ascii_lower_str(strip_quoted(error_message))
+    let mentions_tls = msg.contains("ssl") || msg.contains("tls")
+    // An `hba` rejection arrives after the channel was already negotiated, whatever it says
+    // about SSL, so a second attempt cannot change the outcome.
+    mentions_tls && !msg.contains("pg_hba")
+}
+
+/// Drops every double-quoted span from a server error before it is inspected for TLS
+/// keywords. PostgreSQL quotes identifiers in its messages, and those identifiers are not
+/// ours to trust: with `show_all_databases` an API key picks the database name, so
+/// `database "tls_evil" does not exist` must not read as a TLS refusal.
+pub fn strip_quoted(message: str) -> str {
+    let out = ""
+    let run: u64 = 0
+    let in_quotes = false
+    let i: u64 = 0
+    while i < message.len() {
+        if message.byte(i) == '"' {
+            if in_quotes && i + 1 < message.len() && message.byte(i + 1) == '"' {
+                // A doubled quote is part of the identifier; the span stays open.
+                i += 2
+            } else {
+                if !in_quotes {
+                    out.push(message[run..i])
+                }
+                in_quotes = !in_quotes
+                i += 1
+                run = i
+            }
+        } else {
+            i += 1
+        }
+    }
+    // An unterminated quote swallows the remainder rather than leaking it as keywords.
+    if !in_quotes {
+        out.push(message[run..])
+    }
+    out
+}
+
+/// What a connection URI names, with its percent-escapes decoded.
+pub struct ConnectUri {
+    pub host: str
+    pub port: u16 = 5432
+    pub user: str = ""
+    /// The password, or empty when the URI carries none.
+    pub password: str = ""
+    pub database: str = ""
+    pub ssl_mode: Option<PgSslMode> = .None
+    pub application_name: Option<str> = .None
+    pub connect_timeout_ms: Option<u64> = .None
+}
+
+/// The refusal of a connection URI. It says what is wrong and never repeats the URI: the URI
+/// carries the password.
+priv fn bad_uri(detail: str) -> qdx.core.QdxError {
+    .Config("invalid PostgreSQL connection URI: $detail")
+}
+
+/// The value of a hex digit, or 255 for a byte that is not one.
+priv fn hex_value(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        return b - '0'
+    }
+    if b >= 'a' && b <= 'f' {
+        return b - 'a' + 10
+    }
+    if b >= 'A' && b <= 'F' {
+        return b - 'A' + 10
+    }
+    255
+}
+
+/// Percent-decodes `text`: `%XX` becomes the byte `XX`, and `+` a space when `plus_is_space`.
+/// What does not decode is refused by `label`, never by its own text.
+priv fn percent_decode(text: str, plus_is_space: bool, label: str) -> str fails { qdx.core.QdxError } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '%' {
+            if i + 2 >= text.len() || hex_value(text.byte(i + 1)) == 255 || hex_value(text.byte(i + 2)) == 255 {
+                fail bad_uri("the $label holds a malformed percent escape")
+            }
+            out.push_byte(hex_value(text.byte(i + 1)) * 16 + hex_value(text.byte(i + 2)))
+            i += 3
+        } else if b == '+' && plus_is_space {
+            out.push_byte(' ')
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    let decoded = try std.text.from_utf8(out)
+    match move decoded {
+        .Ok(text) => text,
+        .Err(_) => fail bad_uri("the $label is not UTF-8 once decoded"),
+    }
+}
+
+/// `text` cut at its first `separator`, and what follows it, or `.None` when there is none.
+priv fn cut_first(text: str, separator: u8) -> (str, Option<str>) {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == separator {
+            return (text[..i].clone(), .Some(text[i + 1..].clone()))
+        }
+        i += 1
+    }
+    (text.clone(), .None)
+}
+
+/// `text` cut at its last `separator`, and what follows it, or `.None` when there is none.
+priv fn cut_last(text: str, separator: u8) -> (str, Option<str>) {
+    let i: u64 = 0
+    let found: Option<u64> = .None
+    while i < text.len() {
+        if text.byte(i) == separator {
+            found = .Some(i)
+        }
+        i += 1
+    }
+    if found is .Some(at) {
+        return (text[..at].clone(), .Some(text[at + 1..].clone()))
+    }
+    (text.clone(), .None)
+}
+
+/// The connection URI `uri` in the form libpq reads (`postgres://` or `postgresql://`), with
+/// one host. A URI that names several hosts, a Unix socket directory, or a parameter this
+/// driver does not apply is refused: nothing of a URI is ignored, since an ignored parameter
+/// could change where or how the connection is made.
+pub fn parse_connect_uri(uri: str) -> ConnectUri fails { qdx.core.QdxError } {
+    let text = uri.trim()
+    let lower = std.text.ascii_lower_str(text)
+    let rest = if lower.starts_with("postgres://") {
+        text[11..].clone()
+    } else if lower.starts_with("postgresql://") {
+        text[13..].clone()
+    } else {
+        fail bad_uri("it does not start with postgres://")
+    }
+    if text.contains("#") {
+        fail bad_uri("it holds a fragment")
+    }
+
+    let (address, query) = cut_first(rest, '?')
+    let (authority, path) = cut_first(address, '/')
+    let at_sign = cut_last(authority, '@')
+    let (userinfo, hostport) = if at_sign.1 is .Some(h) {
+        (at_sign.0.clone(), h.clone())
+    } else {
+        ("", at_sign.0.clone())
+    }
+
+    let (user_part, password_part) = cut_first(userinfo, ':')
+    let user = percent_decode(user_part, false, "user name")?
+    let password = if password_part is .Some(encoded) {
+        percent_decode(encoded, false, "password")?
+    } else {
+        ""
+    }
+
+    // The host: an IPv6 address between brackets, or a name with the port after the last colon.
+    let (host_part, port_part): (str, Option<str>) = if hostport.starts_with("[") {
+        let closing = try hostport.find("]")
+        if closing is .Err(_) {
+            fail bad_uri("an IPv6 address is not closed with ]")
+        }
+        let end = match move closing {
+            .Ok(end) => end,
+            .Err(_) => 0,
+        }
+        let inside = hostport[1..end].clone()
+        let after = hostport[end + 1..].clone()
+        if after.starts_with(":") {
+            (inside, .Some(after[1..].clone()))
+        } else {
+            if !after.is_empty() {
+                fail bad_uri("text follows the IPv6 address")
+            }
+            (inside, .None)
+        }
+    } else {
+        let (h, p) = cut_last(hostport, ':')
+        if h.contains(":") {
+            fail bad_uri("an IPv6 address goes between brackets")
+        }
+        (h, p)
+    }
+    if host_part.contains(",") {
+        fail bad_uri("a URI with several hosts is not supported")
+    }
+    if host_part.contains("%") {
+        fail bad_uri("the host holds a percent escape")
+    }
+    let port: u16 = if port_part is .Some(p) {
+        if p.is_empty() {
+            5432
+        } else {
+            let parsed: Option<u16> = try std.num.parse_u16(p)
+            if parsed is .None {
+                fail bad_uri("the port is not a number between 0 and 65535")
+            }
+            match move parsed {
+                .Some(number) => number,
+                .None => 5432,
+            }
+        }
+    } else {
+        5432
+    }
+    if host_part.is_empty() && port_part is .None {
+        fail bad_uri("it names no host")
+    }
+
+    // The database is the path, and defaults to the user name as libpq does.
+    let database = if path is .Some(name) {
+        percent_decode(name, false, "database name")?
+    } else {
+        ""
+    }
+
+    let ssl_mode: Option<PgSslMode> = .None
+    let application_name: Option<str> = .None
+    let connect_timeout_ms: Option<u64> = .None
+    if query is .Some(params) {
+        for pair in params.split("&") {
+            if pair.is_empty() {
+                continue
+            }
+            let (key, value) = cut_first(pair, '=')
+            let name = std.text.ascii_lower_str(percent_decode(key, true, "parameter name")?)
+            let setting = if value is .Some(v) { percent_decode(v, true, "parameter value")? } else { "" }
+            if name == "sslmode" {
+                ssl_mode = .Some(PgSslMode.parse(setting)?)
+            } else if name == "application_name" {
+                application_name = .Some(setting)
+            } else if name == "connect_timeout" {
+                let seconds: Option<u64> = try std.num.parse_u64(setting.trim())
+                if seconds is .None {
+                    fail bad_uri("connect_timeout is not a number of seconds")
+                }
+                let count = seconds ?? 0
+                if count > 0 && count <= 3_600 {
+                    connect_timeout_ms = .Some(count * 1_000)
+                }
+            } else {
+                fail bad_uri("it holds a parameter this driver does not apply")
+            }
+        }
+    }
+
+    ConnectUri {
+        host: if host_part.is_empty() { "localhost" } else { host_part },
+        port,
+        user,
+        password,
+        database: if database.is_empty() { user.clone() } else { database },
+        ssl_mode,
+        application_name,
+        connect_timeout_ms,
+    }
+}
+
+/// How one connection is made: what it connects to, with which TLS, how long it may take,
+/// and how its connections are pooled.
+pub struct PgConfig {
+    pub host: str
+    pub port: u16 = 5432
+    pub user: str
+    pub database: str
+    /// The password as the connection URI carried it, decoded.
+    pub password: qdx.crypto.SecretString
+    /// The driver-level `sslmode`, always the one `tls_mode` maps to.
+    pub ssl_mode: PgSslMode = .Prefer
+    /// The TLS mode of the profile the connection belongs to.
+    pub tls_mode: qdx.core.TlsMode = .Require
+    pub application_name: str = "qdx"
+    pub connect_timeout_ms: u64 = 10_000
+    pub pool: PgPoolConfig = PgPoolConfig {}
+}
+
+/// How a pooled connection is reset before it is handed out again.
+@derive(Copy, Eq, Show)
+pub enum RecyclingMethod {
+    /// `DISCARD ALL` runs first, and a session that cannot be reset is dropped.
+    Clean
+}
+
+/// The pool settings of one profile.
+///
+/// Connections come back in whatever state their last request left them. `Clean` resets the
+/// session before it is handed out again, and a session it cannot reset is dropped rather
+/// than handed to the next caller as it is: a batch that hit its total timeout can leave its
+/// backend inside an open transaction.
+pub struct PgPoolConfig {
+    pub max_size: u64 = 8
+    pub wait_timeout_ms: u64 = 5_000
+    pub create_timeout_ms: u64 = 10_000
+    pub recycle_timeout_ms: u64 = 5_000
+    pub recycling: RecyclingMethod = .Clean
+}
+
+/// The configuration of the connection `secret_uri` names, for a profile of `tls_mode`.
+///
+/// The profile's TLS mode always wins over the URI: `sslmode` is read, so a value libpq would
+/// refuse is refused here too, and then replaced. A URI that cannot be read is refused without
+/// one byte of its password in the refusal.
+pub fn PgConfig.from_uri(tls_mode: qdx.core.TlsMode, secret_uri: qdx.crypto.SecretString) -> PgConfig fails { qdx.core.QdxError } {
+    let parsed = parse_connect_uri(qdx.crypto.SecretString.expose(secret_uri))?
+    if parsed.user.is_empty() {
+        fail bad_uri("it names no user")
+    }
+    let password = qdx.crypto.SecretString.new(parsed.password)
+    let config = PgConfig {
+        host: parsed.host.clone(),
+        port: parsed.port,
+        user: parsed.user.clone(),
+        database: parsed.database.clone(),
+        password,
+        ssl_mode: pg_ssl_mode(tls_mode),
+        tls_mode,
+        application_name: parsed.application_name ?? "qdx",
+        connect_timeout_ms: parsed.connect_timeout_ms ?? 10_000,
+    }
+    // The decoded copy the parser kept has done its work.
+    std.text.zeroize(mut parsed.password)
+    config
+}
+
+/// Where the connections of `config` go.
+pub fn PgConfig.target(config: PgConfig) -> PgTarget {
+    PgTarget { host: config.host.clone(), port: config.port }
+}
+
+/// What the connections of `config` log in as. This is the one place the password leaves its
+/// wrapper on the way to the server.
+pub fn PgConfig.login(config: PgConfig) -> PgLogin {
+    PgLogin {
+        user: config.user.clone(),
+        password: qdx.crypto.SecretString.expose(config.password).to_owned(),
+        database: config.database.clone(),
+        application_name: config.application_name.clone(),
+    }
+}
+
+/// How a call that ran on a session ended, when it did not end well.
+pub enum CallFailure {
+    /// The server or a caller's statement refused something, and the session is still usable.
+    Failed(qdx.core.QdxError)
+    /// The wall-clock budget ran out while the call waited on the server. The backend may
+    /// still be running what it was given, inside the transaction the call opened.
+    TimedOut
+    /// The connection is gone: it closed, broke, or sent what the protocol does not say.
+    Broken(qdx.core.QdxError)
+}
+
+/// The failure of a call, from what its session reported. Everything the server said is
+/// scrubbed of `secret` first.
+pub fn call_failure(e: WireError, secret: str) -> CallFailure {
+    match e {
+        .TimedOut => .TimedOut
+        .Server(err) => .Failed(scrub(format_pg_error(err), secret))
+        .Io(message) => .Broken(.Connection(qdx.core.redact_secrets(message, [secret.clone()])))
+        .Auth(message) => .Failed(.Auth(qdx.core.redact_secrets(message, [secret.clone()])))
+        .AuthUnsupported { method } => .Failed(.Auth("authentication method $method is not supported"))
+        .TlsRefused(message) => .Failed(.Connection(qdx.core.redact_secrets(message, [secret.clone()])))
+        .Protocol(message) => .Broken(.Connection("the server broke the protocol: $message"))
+        .TooLarge { len } => .Broken(.Connection("the server sent a message of $len bytes, over the limit of $MAX_MESSAGE_BYTES"))
+        .Truncated { what } => .Broken(.Connection("the server closed the connection inside $what"))
+        .Closed => .Broken(.Connection("the connection is closed"))
+    }
+}
+
+/// The failure a control statement ended with, if any.
+fn failed(move result: Result<(), CallFailure>) -> Option<CallFailure> {
+    match move result {
+        .Ok(_) => .None,
+        .Err(failure) => .Some(failure),
+    }
+}
+
+/// Runs one of the driver's own control statements and hands the session back.
+fn control(move s: PgSession, sql: str, d: Deadline, secret: str) -> (PgSession, Result<(), CallFailure>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let run = try PgSession.simple_query(mut s, sql, d)
+    match move run {
+        .Ok(_) => (s, .Ok(())),
+        .Err(e) => (s, .Err(call_failure(e, secret))),
+    }
+}
+
+/// True when a session that failed this way is still worth rolling back.
+fn needs_rollback(failure: CallFailure) -> bool {
+    match failure {
+        .Failed(_) => true,
+        .TimedOut => false,
+        .Broken(_) => false,
+    }
+}
+
+/// Abandons whatever a failed call left open. A session that still answers is rolled back,
+/// so nothing of the failed call survives into the next one; one that timed out or lost its
+/// connection is handed back as it is, for the driver to throw away.
+fn abandon(move s: PgSession, move failure: Option<CallFailure>, d: Deadline, secret: str) -> (PgSession, Option<CallFailure>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let roll_back = match failure {
+        .Some(cause) => needs_rollback(cause),
+        .None => false,
+    }
+    if !roll_back {
+        return (s, failure)
+    }
+    let rolled = try PgSession.simple_query(mut s, "ROLLBACK", d)
+    match move rolled {
+        .Ok(_) => (s, failure),
+        // A session that stopped answering while it was rolled back is treated as timed out,
+        // and cancelled like one; one that lost the connection is thrown away.
+        .Err(e) => match call_failure(e, secret) {
+            .TimedOut => (s, .Some(.TimedOut)),
+            .Broken(_) => (s, .Some(.Broken(.Connection("the connection was lost rolling a failed call back")))),
+            .Failed(_) => (s, failure),
+        },
+    }
+}
+
+/// True for the scalar types whose binary wire format `decode.blood` reads. Every other
+/// column is asked for in the text format, which every type can send.
+pub fn decodes_binary(type_oid: u32) -> bool {
+    type_oid == OID_BOOL
+        || type_oid == OID_BYTEA
+        || type_oid == OID_INT2
+        || type_oid == OID_INT4
+        || type_oid == OID_INT8
+        || type_oid == OID_OID
+        || type_oid == OID_FLOAT4
+        || type_oid == OID_FLOAT8
+        || type_oid == OID_NUMERIC
+        || type_oid == OID_UUID
+        || type_oid == OID_JSON
+        || type_oid == OID_JSONB
+        || type_oid == OID_TIMESTAMP
+        || type_oid == OID_TIMESTAMPTZ
+        || type_oid == OID_DATE
+        || type_oid == OID_TIME
+}
+
+/// The format each column of a statement's rows is asked in.
+pub fn result_formats(fields: Vec<PgFieldDesc>) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for field in fields {
+        out.push(if decodes_binary(field.type_oid) { FORMAT_BINARY } else { FORMAT_TEXT })
+    }
+    out
+}
+
+/// The name PostgreSQL gives a built-in type (`int4`, `text`, `_int4`); an OID it does not
+/// know is named by its number.
+pub fn type_name(type_oid: u32) -> str {
+    if type_oid == OID_BOOL {
+        return "bool"
+    }
+    if type_oid == OID_BYTEA {
+        return "bytea"
+    }
+    if type_oid == OID_NAME {
+        return "name"
+    }
+    if type_oid == OID_INT8 {
+        return "int8"
+    }
+    if type_oid == OID_INT2 {
+        return "int2"
+    }
+    if type_oid == OID_INT4 {
+        return "int4"
+    }
+    if type_oid == OID_TEXT {
+        return "text"
+    }
+    if type_oid == OID_OID {
+        return "oid"
+    }
+    if type_oid == OID_JSON {
+        return "json"
+    }
+    if type_oid == OID_FLOAT4 {
+        return "float4"
+    }
+    if type_oid == OID_FLOAT8 {
+        return "float8"
+    }
+    if type_oid == OID_UNKNOWN {
+        return "unknown"
+    }
+    if type_oid == OID_BPCHAR {
+        return "bpchar"
+    }
+    if type_oid == OID_VARCHAR {
+        return "varchar"
+    }
+    if type_oid == OID_DATE {
+        return "date"
+    }
+    if type_oid == OID_TIME {
+        return "time"
+    }
+    if type_oid == OID_TIMESTAMP {
+        return "timestamp"
+    }
+    if type_oid == OID_TIMESTAMPTZ {
+        return "timestamptz"
+    }
+    if type_oid == OID_NUMERIC {
+        return "numeric"
+    }
+    if type_oid == OID_UUID {
+        return "uuid"
+    }
+    if type_oid == OID_JSONB {
+        return "jsonb"
+    }
+    if array_element_oid(type_oid) is .Some(element) {
+        return "_${type_name(element)}"
+    }
+    "oid$type_oid"
+}
+
+/// The columns of a statement as a result announces them. Whether a column can be `NULL` and
+/// whether it is a key is the catalog's to say, not a result's.
+pub fn column_metas(fields: Vec<PgFieldDesc>) -> Vec<qdx.core.ColumnMeta> {
+    let out: Vec<qdx.core.ColumnMeta> = []
+    for field in fields {
+        out.push(qdx.core.ColumnMeta { name: field.name.clone(), data_type: type_name(field.type_oid), nullable: true, is_primary_key: false })
+    }
+    out
+}
+
+/// How many rows a completion tag says changed: the last number of `UPDATE 3`, `INSERT 0 1`,
+/// `DELETE 2` or `COPY 5`, and 0 for a tag that names none.
+pub fn tag_count(tag: str) -> u64 {
+    let words = tag.split(" ")
+    let last = words.get(words.len() - 1) ?? ""
+    let count: Option<u64> = try std.num.parse_u64(last.trim())
+    count ?? 0
+}
+
+/// What a statement answered with.
+pub enum ExecOutcome {
+    /// The statement changed `affected` rows, and the server called it `tag`.
+    Affected { affected: u64, tag: str }
+    /// The statement answered with rows instead.
+    Rows(FetchedRows)
+}
+
+/// Reads the rows of the statement that is running, one at a time: each is decoded, capped and
+/// charged against the batch's `budget` before it is kept, and the first that does not fit, or
+/// the row cap, ends the drain. What the server still sends after that is read and dropped,
+/// never kept, so at most one row is held without being budgeted at any time.
+fn drain_rows(move s: PgSession, fields: Vec<PgFieldDesc>, move fetched: FetchedRows, mut budget: ByteBudget, d: Deadline, secret: str) -> (PgSession, FetchedRows, Option<CallFailure>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let failure: Option<CallFailure> = .None
+    let stopping = false
+    loop {
+        let event = try PgSession.next_event(mut s, d)
+        match move event {
+            .Err(e) => {
+                failure = .Some(call_failure(e, secret))
+                break
+            }
+            .Ok(next) => match move next {
+                .None => break,
+                .Some(shot) => match move shot {
+                    .Complete { tag } => fetched.tag = tag.clone(),
+                    .Row(values) => {
+                        if stopping {
+                            continue
+                        }
+                        let decoded = try decode_row(fields, values, mut fetched.capped_cells)
+                        match move decoded {
+                            .Err(err) => {
+                                failure = .Some(.Failed(err))
+                                break
+                            }
+                            .Ok(cells) => {
+                                let kept = FetchedRows.keep_row(mut fetched, cells, mut budget)
+                                if !kept || FetchedRows.row_cap_reached(fetched) {
+                                    stopping = true
+                                }
+                            }
+                        }
+                    }
+                },
+            },
+        }
+    }
+    (s, fetched, failure)
+}
+
+/// Prepares `sql`, binds `params` to it, executes it and reads everything it answers, as the
+/// extended protocol sends it: the statement is prepared and described first, so each column
+/// is asked for in the format its type decodes from.
+fn run_statement(move s: PgSession, sql: str, params: Vec<PgParam>, max_rows: u64, mut budget: ByteBudget, d: Deadline, secret: str) -> (PgSession, ExecOutcome, Option<CallFailure>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fetched = FetchedRows.empty(max_rows)
+    let prepared = try PgSession.prepare(mut s, sql, d)
+    let info = match move prepared {
+        .Err(e) => return (s, .Rows(fetched), .Some(call_failure(e, secret))),
+        .Ok(info) => info,
+    }
+    fetched.columns = column_metas(info.fields)
+    let formats = result_formats(info.fields)
+    let started = try PgSession.start_execute(mut s, params, formats, d)
+    match move started {
+        .Err(e) => return (s, .Rows(fetched), .Some(call_failure(e, secret))),
+        .Ok(_) => ()
+    }
+    let (s, fetched, failure) = drain_rows(move s, info.fields, move fetched, mut budget, d, secret)
+    if fetched.columns.is_empty() {
+        let tag = fetched.tag.clone()
+        return (s, .Affected { affected: tag_count(tag), tag }, failure)
+    }
+    (s, .Rows(fetched), failure)
+}
+
+/// The statement a cursor is declared over: the validated text without the whitespace and the
+/// semicolon around it.
+pub fn cursor_body(stmt: str) -> str {
+    let body = stmt.trim()
+    loop {
+        if body.ends_with(";") {
+            body = body[..body.len() - 1].trim()
+        } else {
+            break
+        }
+    }
+    body
+}
+
+/// Reads a query through a cursor, so the server only ever sends the rows that can be kept:
+/// `FETCH FORWARD max_rows + 1` proves the row cap without sending the whole answer, and
+/// `CLOSE` makes the server forget the rest whatever the drain kept.
+fn fetch_via_cursor(move s: PgSession, stmt: str, max_rows: u64, mut budget: ByteBudget, d: Deadline, secret: str) -> (PgSession, ExecOutcome, Option<CallFailure>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fetched = FetchedRows.empty(max_rows)
+    let declared = control(move s, declare_cursor_sql(cursor_body(stmt)), d, secret)
+    let s = declared.0
+    match move declared.1 {
+        .Err(failure) => return (s, .Rows(fetched), .Some(failure)),
+        .Ok(_) => ()
+    }
+    let limit = cursor_fetch_limit(max_rows)
+    let (s, outcome, failure) = run_statement(move s, fetch_cursor_sql(limit), [], max_rows, mut budget, d, secret)
+    if failure is .None {
+        let closed = control(move s, CLOSE_CURSOR_SQL, d, secret)
+        s = closed.0
+        match move closed.1 {
+            .Err(close_failure) => return (s, outcome, .Some(close_failure)),
+            .Ok(_) => ()
+        }
+        return (s, outcome, failure)
+    }
+    // The transaction is over, one way or the other: a refused statement aborted it and took
+    // the cursor with it, and the caller rolls back; a call that timed out left it behind.
+    (s, outcome, failure)
+}
+
+/// The result of one statement of a batch.
+fn result_for(index: u64, elapsed_ms: u64, move outcome: ExecOutcome, max_rows: u64) -> qdx.core.QueryResult {
+    let result: qdx.core.QueryResultKind = .Tabular(qdx.core.TabularResult {})
+    let warnings: Vec<str> = []
+    match move outcome {
+        .Affected { affected, tag: _ } => {
+            result = .Mutation(qdx.core.MutationResult { affected_rows: affected, summary: "$affected row(s) affected" })
+        }
+        .Rows(fetched) => {
+            let (tabular, notes) = FetchedRows.into_result(fetched, max_rows)
+            result = .Tabular(tabular)
+            warnings = notes
+        }
+    }
+    qdx.core.QueryResult { statement_index: index, elapsed_ms, result, warnings }
+}
+
+/// Opens the transaction a call runs in, and bounds every statement in it on the server.
+///
+/// Under a readonly policy the transaction is made read-only with `SET TRANSACTION READ ONLY`,
+/// so nothing a statement does can be kept whatever it says. With a `timeout_ms` every
+/// statement in the transaction is bounded on the server; a batch passes `.None`, because it
+/// bounds each of its statements separately. The timeout is `SET LOCAL`: it lives inside this
+/// transaction and leaves the session as it found it.
+fn open_transaction(move s: PgSession, read_only: bool, timeout_ms: Option<u64>, d: Deadline, secret: str) -> (PgSession, Option<CallFailure>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let begun = control(move s, "BEGIN", d, secret)
+    let s = begun.0
+    let failure = failed(move begun.1)
+    if failure is .Some(_) {
+        return (s, failure)
+    }
+    if read_only {
+        let restricted = control(move s, "SET TRANSACTION READ ONLY", d, secret)
+        s = restricted.0
+        let failure = failed(restricted.1)
+        if failure is .Some(_) {
+            return abandon(move s, failure, d, secret)
+        }
+    }
+    if timeout_ms is .Some(ms) {
+        let bounded = control(move s, statement_timeout_sql(ms), d, secret)
+        s = bounded.0
+        let failure = failed(bounded.1)
+        if failure is .Some(_) {
+            return abandon(s, failure, d, secret)
+        }
+    }
+    (s, .None)
+}
+
+/// Runs the statements of `batch` exactly as [`batch_steps`] lays them out, in a single
+/// transaction: the transaction opens (read-only under a readonly policy), every caller
+/// statement is bounded again by whatever is left of the batch's budget immediately before it
+/// runs, and the changes are kept only under a write policy.
+///
+/// A query is read through a cursor, so the server only ever sends the rows that can be kept.
+/// Whatever fails, the transaction is rolled back if the session still answers, and a session
+/// the budget ran out on is handed back for the driver to cancel and throw away.
+fn run_batch(move s: PgSession, batch: PreparedBatch, policy: qdx.core.ExecutionPolicy, d: Deadline, secret: str) -> (PgSession, Vec<qdx.core.QueryResult>, Option<CallFailure>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let results: Vec<qdx.core.QueryResult> = []
+    let budget = ByteBudget.new(MAX_RESULT_BYTES)
+    for step in batch_steps(batch, policy, 0) {
+        // Each statement gets whatever is left of the batch's time budget, so N statements
+        // still run for at most `policy.timeout_ms` on the server.
+        let control_sql: Option<str> = match step {
+            .Begin => .Some("BEGIN"),
+            .ReadOnly => .Some("SET TRANSACTION READ ONLY"),
+            .BoundStatement { .. } => .Some(statement_timeout_sql(Deadline.remaining_ms(d, std.sys.Clock.now()))),
+            .Finish { commit } => .Some(if commit { "COMMIT" } else { "ROLLBACK" }),
+            .RunStatement { .. } => .None,
+        }
+        if control_sql is .Some(sql) {
+            let ran = control(move s, sql, d, secret)
+            s = ran.0
+            match move ran.1 {
+                .Err(failure) => {
+                    let (s, failure) = abandon(move s, .Some(failure), d, secret)
+                    return (s, results, failure)
+                }
+                .Ok(_) => ()
+            }
+        }
+        if step is .RunStatement { index } {
+            let started = std.sys.Clock.now()
+            let stmt = batch.statements.get(index) ?? ""
+            let ran = if can_use_server_cursor(stmt, policy.readonly) {
+                fetch_via_cursor(move s, stmt, policy.max_rows, mut budget, d, secret)
+            } else if looks_like_row_returning(stmt) {
+                run_statement(move s, stmt, [], policy.max_rows, mut budget, d, secret)
+            } else {
+                run_statement(move s, stmt, [], 1, mut budget, d, secret)
+            }
+            s = ran.0
+            let outcome = ran.1
+            match move ran.2 {
+                .Some(failure) => {
+                    let (s, failure) = abandon(move s, .Some(failure), d, secret)
+                    return (s, results, failure)
+                }
+                .None => ()
+            }
+            let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000
+            results.push(result_for(index, elapsed_ms, outcome, policy.max_rows))
+        }
+    }
+    (s, results, .None)
+}
+
+/// Closes the transaction of a finished call: rolled back when it succeeded (and a rollback
+/// that fails fails the call, since the session is then not what the next caller expects),
+/// and abandoned when it did not.
+fn rollback_after<T>(move ran: (PgSession, Result<T, CallFailure>), d: Deadline, secret: str) -> (PgSession, Result<T, CallFailure>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let s = ran.0
+    let outcome = ran.1
+    match move outcome {
+        .Ok(value) => {
+            let done = control(move s, "ROLLBACK", d, secret)
+            let s = done.0
+            match move done.1 {
+                .Ok(_) => (s, .Ok(value)),
+                .Err(failure) => (s, .Err(failure)),
+            }
+        }
+        .Err(failure) => {
+            let (s, failure) = abandon(move s, .Some(failure), d, secret)
+            match move failure {
+                .Some(failure) => (s, .Err(failure)),
+                .None => (s, .Err(.Broken(.Connection("the connection was lost")))),
+            }
+        }
+    }
+}
+
+/// Reads everything a catalog statement answers, as decoded rows.
+fn collect_rows(move s: PgSession, sql: str, params: Vec<PgParam>, max_rows: u64, d: Deadline, secret: str) -> (PgSession, Result<Vec<Vec<qdx.core.DataValue>>, CallFailure>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let budget = ByteBudget.new(MAX_RESULT_BYTES)
+    let (s, outcome, failure) = run_statement(move s, sql, params, max_rows, mut budget, d, secret)
+    match move failure {
+        .Some(failure) => (s, .Err(failure)),
+        .None => match move outcome {
+            .Rows(fetched) => (s, .Ok(fetched.rows)),
+            .Affected { .. } => (s, .Ok([])),
+        },
+    }
+}
+
+/// A text parameter: `None` is a `NULL`.
+pub fn text_param_or(value: Option<str>) -> PgParam {
+    if value is .Some(text) {
+        return PgParam { oid: OID_UNSPECIFIED, bytes: .Some(str_bytes(text)) }
+    }
+    PgParam { oid: OID_UNSPECIFIED, bytes: .None }
+}
+
+/// The failure of a call, as the error a caller sees.
+fn failure_error(move failure: CallFailure) -> qdx.core.QdxError {
+    match failure {
+        .Failed(err) => err,
+        .TimedOut => .Timeout(0),
+        .Broken(err) => err,
+    }
+}
+
+/// What a session reported, as the text of a connection error.
+fn wire_message(e: WireError) -> str {
+    qdx.core.QdxError.display(failure_error(call_failure(e, "")))
+}
+
+/// Applies the TLS policy of the profile before anything else is sent, and hands the session
+/// back with whether it is encrypted.
+///
+/// A plaintext policy sends nothing. Every other policy asks the server first. `Prefer` falls
+/// back to plaintext only when the server itself refused TLS, which is the one downgrade there
+/// is; a `Prefer` server that takes TLS needs a transport this build lacks, and the connection
+/// fails rather than carry the login in plaintext behind the server's back. `Require` and
+/// `VerifyFull` accept no refusal at all.
+fn negotiate_tls(move s: PgSession, tls_mode: qdx.core.TlsMode, policy: TlsPolicy, d: Deadline) -> (PgSession, Result<bool, str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if policy is .Plaintext {
+        return (s, .Ok(false))
+    }
+    let asked = try PgSession.request_tls(mut s, d)
+    match move asked {
+        .Err(e) => {
+            // The server answered the request with an error. Only a `Prefer` profile may read
+            // a refusal of TLS itself as permission to go on in plaintext.
+            let downgrade = match e {
+                .TlsRefused(text) => is_tls_refusal(text) && policy is .Opportunistic,
+                _ => false,
+            }
+            if downgrade {
+                return (s, .Ok(false))
+            }
+            return (s, .Err(wire_message(e)))
+        }
+        .Ok(answer) => {
+            if answer is .Refused {
+                if policy is .Opportunistic {
+                    return (s, .Ok(false))
+                }
+                return (s, .Err("the server refused TLS, which this profile requires"))
+            }
+        }
+    }
+    // The server takes TLS. Making the session is a TLS transport's work, and this build links
+    // none, so the login is not sent at all rather than sent in plaintext to a server that
+    // would have encrypted it.
+    (s, .Err(qdx.core.QdxError.display(tls_unavailable(tls_mode))))
+}
+
+/// Opens a session to the server of `config`, secures it the way its profile asks, and logs
+/// in. Nothing of the login is sent before the channel is what the profile asked for, and
+/// whatever the server says on the way is scrubbed of the password.
+fn open_session(config: PgConfig, d: Deadline) -> Result<PgSession, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+    let policy = tls_policy(config.tls_mode)
+    if policy is .Mandatory && !TLS_TRANSPORT_AVAILABLE {
+        return .Err(tls_unavailable(config.tls_mode))
+    }
+    let target = PgConfig.target(config)
+    let connected = try tcp_connect(target, d)
+    let fd = match move connected {
+        .Ok(fd) => fd,
+        .Err(e) => return .Err(.Connection(wire_message(e))),
+    }
+    let s = PgSession.over_socket(move fd)
+    let (s, secured) = negotiate_tls(move s, config.tls_mode, policy, d)
+    match move secured {
+        .Err(message) => {
+            PgSession.discard(move s)
+            return .Err(.Connection(message))
+        }
+        .Ok(tls) => s.tls = tls,
+    }
+    let login = PgConfig.login(config)
+    let started = try PgSession.startup(mut s, login, d)
+    match move started {
+        .Ok(_) => .Ok(s),
+        .Err(e) => {
+            let failure = call_failure(e, qdx.crypto.SecretString.expose(config.password).to_owned())
+            PgSession.discard(move s)
+            .Err(.Connection(qdx.core.QdxError.display(failure_error(failure))))
+        }
+    }
+}
+
+/// The password of the connection: the text every server message is scrubbed of before a
+/// caller sees it.
+fn secret_of(inner: DriverInner) -> str {
+    qdx.crypto.SecretString.expose(inner.config.password).to_owned()
+}
+
+/// Resets a pooled session before it is handed out again (`DISCARD ALL`), so whatever its last
+/// caller left behind is gone. Returns the session when it is fit to use; one that cannot be
+/// reset is thrown away here and never handed out, and one that stopped answering while it was
+/// reset is told to stop like a session a call timed out on.
+fn reset_session(mut inner: DriverInner, move s: PgSession, recycle: Deadline, secret: str) -> Option<PgSession> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+    let reset = control(s, "DISCARD ALL", recycle, secret)
+    let s = reset.0
+    match move reset.1 {
+        .Ok(_) => .Some(s),
+        .Err(failure) => match failure {
+            .TimedOut => {
+                evict_session(mut inner, s, true)
+                .None
+            }
+            .Failed(_) => {
+                PgSession.discard(move s)
+                .None
+            }
+            .Broken(_) => {
+                PgSession.discard(move s)
+                .None
+            }
+        },
+    }
+}
+
+/// A session to run something on: an idle one, reset first, or a new one while the pool has
+/// room. A session that cannot be reset is dropped and never handed out.
+fn acquire_session(mut inner: DriverInner) -> Result<PgSession, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+    let now = std.sys.Clock.now()
+    let secret = secret_of(inner)
+    let idle = try inner.idle.pop_linear()
+    match move idle {
+        .Ok(s) => {
+            let recycle = Deadline.after(now, inner.config.pool.recycle_timeout_ms)
+            let again = reset_session(mut inner, s, recycle, secret)
+            match move again {
+                .Some(s) => {
+                    inner.in_use += 1
+                    return .Ok(s)
+                }
+                .None => ()
+            }
+        }
+        .Err(_) => ()
+    }
+    if inner.in_use >= inner.config.pool.max_size {
+        return .Err(.Connection("connection pool timeout: ${inner.config.pool.max_size} connections are already in use"))
+    }
+    let opened = open_session(inner.config, Deadline.after(now, inner.config.pool.create_timeout_ms))?
+    inner.in_use += 1
+    .Ok(opened)
+}
+
+/// Hands a healthy session back to the pool, or closes it when the pool has no room for it.
+fn return_session(mut inner: DriverInner, move s: PgSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if inner.in_use > 0 {
+        inner.in_use -= 1
+    }
+    if s.closed || inner.idle.len() >= inner.config.pool.max_size {
+        PgSession.close(move s)
+    } else {
+        inner.idle.push_linear(move s)
+    }
+}
+
+/// How long a cancel request may take to reach the server, in milliseconds. It has a budget of
+/// its own: the call it belongs to has already spent all of its own.
+pub const CANCEL_TIMEOUT_MS: u64 = 2_000
+
+/// Throws a session away for good, so nothing of what it was in the middle of reaches the next
+/// caller. One a call timed out on is first told to stop, on a connection of its own and the
+/// way its own session reached the server. The request is best effort: when it does not get
+/// through, the server still stops the statement at its own `statement_timeout`.
+fn evict_session(mut inner: DriverInner, move s: PgSession, cancel: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    if inner.in_use > 0 {
+        inner.in_use -= 1
+    }
+    inner.evicted += 1
+    let was_tls = s.tls
+    let pid = s.backend_pid
+    let secret_key = s.secret_key
+    let target = PgTarget { host: inner.target.host.clone(), port: inner.target.port }
+    PgSession.discard(move s)
+    if cancel {
+        let by = Deadline.after(std.sys.Clock.now(), CANCEL_TIMEOUT_MS)
+        let sent = try send_cancel_request(target, pid, secret_key, was_tls, by)
+        match move sent {
+            .Ok(true) => ()
+            .Ok(false) => inner.cancels_failed += 1
+            .Err(_) => inner.cancels_failed += 1
+        }
+    }
+}
+
+/// Ends a call that ran on a session. A healthy session goes back to the pool; one the call
+/// timed out on is cancelled and thrown away, and the caller is told `timeout_error`; one the
+/// connection was lost on is thrown away too. Returns what the caller is told.
+fn finish<T>(mut inner: DriverInner, move ran: (PgSession, Result<T, CallFailure>), move timeout_error: qdx.core.QdxError) -> Result<T, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+    let s = ran.0
+    let outcome = ran.1
+    match move outcome {
+        .Ok(value) => {
+            return_session(mut inner, s)
+            .Ok(value)
+        }
+        .Err(failure) => match move failure {
+            .Failed(err) => {
+                return_session(mut inner, s)
+                .Err(err)
+            }
+            .TimedOut => {
+                evict_session(mut inner, s, true)
+                .Err(timeout_error)
+            }
+            .Broken(err) => {
+                evict_session(mut inner, s, false)
+                .Err(err)
+            }
+        },
+    }
+}
+
+/// The pool behind a driver, behind a lock: what every operation of the layer reads and writes.
+priv struct DriverInner {
+    config: PgConfig
+    target: PgTarget
+    /// Sessions handed back and waiting to be handed out again, the latest first.
+    idle: Vec<PgSession>
+    /// Sessions handed out right now.
+    in_use: u64
+    /// Sessions thrown away because a call timed out on them or lost them.
+    evicted: u64
+    /// Thrown-away sessions whose statement could not be told to stop.
+    cancels_failed: u64
+}
+
+/// A live PostgreSQL driver: a bounded pool of sessions to one server, built from one
+/// `PgConfig`.
+///
+/// The driver is the connection type a `qdx.core.ConnectionManager` pools: a root opens one
+/// with `PgDriver.connect` (or `PgDriver.open`, which also keeps the profile's TLS mode), hands
+/// it to `DatabaseDriver.Pg`, and calls `PgDriver.close` on it once, when the profile is
+/// disconnected. Blood has no destructors, so a driver that is simply dropped leaks its
+/// sockets.
+///
+/// Every operation takes a session from the pool, runs on it, and hands it back, or throws it
+/// away when the call timed out on it: that backend may still be running inside the
+/// transaction the call opened, and running the next caller's statements inside it is what
+/// never happens.
+pub struct PgDriver {
+    priv inner: std.sync.Shared<std.sync.Mutex<DriverInner>>
+}
+
+/// Opens a driver for `config`: one session is connected and logged in now, to verify the
+/// credentials and the channel before the driver exists, and it is pooled as the first idle
+/// one.
+pub fn PgDriver.connect(move config: PgConfig) -> PgDriver needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } fails { qdx.core.QdxError } {
+    let opened = open_session(config, Deadline.after(std.sys.Clock.now(), config.connect_timeout_ms))?
+    let target = PgConfig.target(config)
+    let idle = Vec.new_linear<PgSession>()
+    idle.push_linear(opened)
+    let inner = DriverInner { config, target, idle, in_use: 0, evicted: 0, cancels_failed: 0 }
+    PgDriver { inner: std.sync.Shared.new_mutex(inner) }
+}
+
+/// Opens a driver for the profile of `tls_mode` whose connection is `secret_uri`: the
+/// configuration is read from the URI, and the session is made as `PgDriver.connect` makes it.
+pub fn PgDriver.open(tls_mode: qdx.core.TlsMode, secret_uri: qdx.crypto.SecretString) -> PgDriver needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } fails { qdx.core.QdxError } {
+    PgDriver.connect(PgConfig.from_uri(tls_mode, secret_uri)?)?
+}
+
+/// A driver whose pool holds exactly one session and opens no other: what a test builds
+/// around a scripted session.
+pub fn PgDriver.over(move config: PgConfig, move session: PgSession) -> PgDriver {
+    let target = PgConfig.target(config)
+    let idle = Vec.new_linear<PgSession>()
+    idle.push_linear(session)
+    let inner = DriverInner { config, target, idle, in_use: 0, evicted: 0, cancels_failed: 0 }
+    PgDriver { inner: std.sync.Shared.new_mutex(inner) }
+}
+
+/// A driver whose one session is scripted: the "server" answers with `script`, in the order it
+/// is written, and a session thrown away is not replaced by a real one.
+pub fn PgDriver.scripted(move script: Vec<u8>) -> PgDriver {
+    PgDriver.over(scripted_config(), PgSession.scripted(move script))
+}
+
+/// A driver whose one session is scripted and then stalls, for a call that must time out.
+pub fn PgDriver.stalling(move script: Vec<u8>) -> PgDriver {
+    PgDriver.over(scripted_config(), PgSession.stalling(move script))
+}
+
+/// The configuration of a scripted driver: a server called "scripted", which no DNS name
+/// resolves to, so a cancel request aimed at it is one that cannot be delivered.
+pub fn scripted_config() -> PgConfig {
+    PgConfig { host: "scripted", user: "scripted", database: "scripted", password: qdx.crypto.SecretString.new("") }
+}
+
+/// Everything the pooled session of a scripted driver wrote, for its test to read.
+pub fn PgDriver.sent(d: PgDriver) -> Vec<u8> {
+    d.inner.with_mutex { mut inner =>
+        let out: Vec<u8> = []
+        let idle = try inner.idle.pop_linear()
+        match move idle {
+            .Ok(session) => {
+                out.append_move(PgSession.sent(session))
+                inner.idle.push_linear(session)
+            }
+            .Err(_) => ()
+        }
+        out
+    }
+}
+
+/// True when the driver holds no session at all, as after one was thrown away.
+pub fn PgDriver.is_empty(d: PgDriver) -> bool {
+    d.inner.with_mutex { inner => inner.idle.is_empty() }
+}
+
+/// Closes the driver: every idle session is closed and the pool is let go. A root calls this
+/// once, when the profile is disconnected; a driver that is dropped without it leaks its
+/// sockets.
+pub fn PgDriver.close(move d: PgDriver) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    std.sync.Shared.release_mutex_with(move d.inner) { move inner =>
+        for s in move inner.idle {
+            PgSession.close(move s)
+        }
+    }
+}
+
+/// How many sessions are pooled and waiting.
+pub fn PgDriver.idle(d: PgDriver) -> u64 {
+    d.inner.with_mutex { inner => inner.idle.len() }
+}
+
+/// How many sessions were thrown away because a call timed out on them or lost them.
+pub fn PgDriver.evicted(d: PgDriver) -> u64 {
+    d.inner.with_mutex { inner => inner.evicted }
+}
+
+/// How many thrown-away sessions could not be told to stop what they were running.
+pub fn PgDriver.cancels_failed(d: PgDriver) -> u64 {
+    d.inner.with_mutex { inner => inner.cancels_failed }
+}
+
+/// What a PostgreSQL driver can do.
+pub fn pg_capabilities() -> qdx.core.DriverCapabilities {
+    qdx.core.DriverCapabilities.of(.SQL).with(.EXPLAIN).with(.TRANSACTIONS).with(.SCHEMA_STRICT)
+}
+
+/// What the PostgreSQL driver package offers before any connection is open.
+@derive(Copy, Eq, Show)
+pub struct PgDriverFactory {}
+
+impl qdx.core.DriverFactory for PgDriverFactory {
+    fn kind(f: PgDriverFactory) -> qdx.core.DriverKind {
+        .Postgres
+    }
+
+    fn capabilities(f: PgDriverFactory) -> qdx.core.DriverCapabilities {
+        pg_capabilities()
+    }
+}
+
+/// Most rows one catalog statement keeps: the catalog of any database there is fits well
+/// under this, and a server that sends more is cut off like any other result.
+pub const CATALOG_MAX_ROWS: u64 = 100_000
+
+/// Runs one catalog statement on a pooled session: a read-only transaction bounded by
+/// `CATALOG_TIMEOUT_MS` on the server, the statement with `params`, and a rollback. The
+/// session goes back to the pool, or is cancelled and thrown away when the call timed out.
+fn catalog_call(mut inner: DriverInner, sql: str, params: Vec<PgParam>) -> Result<Vec<Vec<qdx.core.DataValue>>, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+    let d = Deadline.after(std.sys.Clock.now(), CATALOG_TIMEOUT_MS)
+    let secret = secret_of(inner)
+    let s = acquire_session(mut inner)?
+    let (s, failure) = open_transaction(move s, true, .Some(CATALOG_TIMEOUT_MS), d, secret)
+    let ran: (PgSession, Result<Vec<Vec<qdx.core.DataValue>>, CallFailure>) = match move failure {
+        .Some(failure) => (s, .Err(failure)),
+        .None => collect_rows(move s, sql, params, CATALOG_MAX_ROWS, d, secret),
+    }
+    finish(mut inner, rollback_after(ran, d, secret), catalog_timeout_error())
+}
+
+/// The first row of a statement that answers with exactly one.
+fn one_row(rows: Vec<Vec<qdx.core.DataValue>>, what: str) -> Vec<qdx.core.DataValue> fails { qdx.core.QdxError } {
+    let first = try rows.get(0)
+    match move first {
+        .Ok(row) => row,
+        .Err(_) => fail .Serialization("the server sent no row where $what belongs"),
+    }
+}
+
+/// The first row of a statement, and `.None` when it answered with none.
+fn first_row(rows: Vec<Vec<qdx.core.DataValue>>) -> Option<Vec<qdx.core.DataValue>> {
+    if rows.get_view(0) is .Some(row) {
+        return .Some(row.to_owned())
+    }
+    .None
+}
+
+/// The whole number in the first cell of a row.
+fn first_count(row: Vec<qdx.core.DataValue>) -> u64 fails { qdx.core.QdxError } {
+    if row.get_view(0) is .Some(cell) {
+        if cell is .Int(n) {
+            return std.num.max(n, 0).to_u64()
+        }
+    }
+    fail .Serialization("the server sent no count where one belongs")
+}
+
+/// The JSON document in the first cell of a row: the value a `json` column decodes to, or
+/// the text of a column that sent its JSON as text.
+fn first_json(row: Vec<qdx.core.DataValue>) -> std.json.Value fails { qdx.core.QdxError } {
+    if row.get_view(0) is .Some(cell) {
+        if cell is .Json(value) {
+            return value.clone()
+        }
+        if cell is .String(text) {
+            let parsed = try std.json.Value.parse(text)
+            match move parsed {
+                .Ok(value) => return value,
+                .Err(_) => fail .Serialization("the server sent an EXPLAIN plan that is not JSON"),
+            }
+        }
+    }
+    fail .Serialization("the server sent no plan where one belongs")
+}
+
+/// The version of the server, in the same catalog bounds as every other catalog call.
+fn server_version(mut inner: DriverInner) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } fails { qdx.core.QdxError } {
+    let rows = catalog_call(mut inner, SERVER_VERSION_SQL, [])?
+    server_version_from_row(one_row(rows, "the server version")?)?
+}
+
+/// `SHOW server_version`: one round trip to the server, and how long it took.
+fn health_check_inner(mut inner: DriverInner) -> qdx.core.ConnectionHealth needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } fails { qdx.core.QdxError } {
+    let started = std.sys.Clock.now()
+    let version = server_version(mut inner)?
+    let latency_ms = (std.sys.Clock.now() - started) / 1_000_000
+    qdx.core.ConnectionHealth { driver_version: "PostgreSQL $version", latency_ms }
+}
+
+/// Runs a single validated statement in a read-only transaction bounded by `timeout_ms`, and
+/// reads everything it answers.
+fn read_rows(mut inner: DriverInner, sql: str, params: Vec<PgParam>, max_rows: u64, timeout_ms: u64) -> Result<Vec<Vec<qdx.core.DataValue>>, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+    let d = Deadline.after(std.sys.Clock.now(), timeout_ms)
+    let secret = secret_of(inner)
+    let s = acquire_session(mut inner)?
+    let (s, failure) = open_transaction(move s, true, .Some(timeout_ms), d, secret)
+    let budget = ByteBudget.new(MAX_RESULT_BYTES)
+    let ran: (PgSession, Result<Vec<Vec<qdx.core.DataValue>>, CallFailure>) = match move failure {
+        .Some(failure) => (s, .Err(failure)),
+        .None => collect_rows(move s, sql, params, max_rows, d, secret),
+    }
+    finish(mut inner, rollback_after(ran, d, secret), .Timeout(timeout_ms))
+}
+
+/// The structure of `schema.name`: five catalog statements, each on a pooled session.
+fn describe_object_inner(mut inner: DriverInner, schema: str, name: str) -> qdx.core.ObjectSchema needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } fails { qdx.core.QdxError } {
+    let meta = catalog_call(mut inner, OBJECT_META_SQL, [text_param_or(.Some(schema.clone())), text_param_or(.Some(name.clone()))])?
+    if meta.get_view(0) is .None {
+        fail .Query("object '$schema.$name' not found")
+    }
+    let oid = if meta.get_view(0) is .Some(row) {
+        if row.get_view(0) is .Some(cell) {
+        if cell is .Int(number) {
+            "$number"
+        } else {
+            fail .Serialization("the catalog sent no object identifier where one belongs")
+        }
+        } else {
+            fail .Serialization("the catalog sent no object identifier where one belongs")
+        }
+    } else {
+        fail .Serialization("the catalog sent no object identifier where one belongs")
+    }
+    let key_rows = catalog_call(mut inner, PRIMARY_KEY_SQL, [text_param_or(.Some(oid.clone()))])?
+    let column_rows = catalog_call(mut inner, COLUMNS_SQL, [text_param_or(.Some(oid.clone()))])?
+    let foreign_key_rows = catalog_call(mut inner, FOREIGN_KEYS_SQL, [text_param_or(.Some(oid.clone()))])?
+    let index_rows = catalog_call(mut inner, INDEXES_SQL, [text_param_or(.Some(oid.clone()))])?
+    let meta_row = first_row(meta)
+    object_schema_from_rows(schema, name, meta_row, key_rows, column_rows, foreign_key_rows, index_rows)?
+}
+
+/// The statements of one edit transaction, each bounded by the policy timeout, and every lock
+/// wait by the same.
+fn run_edits(move s: PgSession, edits: [qdx.core.StagedEdit], policy: qdx.core.ExecutionPolicy, d: Deadline, secret: str) -> (PgSession, u64, Option<CallFailure>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total: u64 = 0
+    let begun = control(move s, "BEGIN", d, secret)
+    let s = begun.0
+    match move begun.1 {
+        .Err(failure) => return (s, total, .Some(failure)),
+        .Ok(_) => ()
+    }
+    // Every statement and lock wait in this transaction is bounded by the policy timeout, like
+    // the read paths: a row locked by another session cannot pin the pooled connection and its
+    // backend indefinitely.
+    for sql in staged_edits_timeout_sql(policy.timeout_ms) {
+        let bounded = control(move s, sql, d, secret)
+        s = bounded.0
+        match move bounded.1 {
+            .Err(failure) => {
+                let (s, failure) = abandon(move s, .Some(failure), d, secret)
+                return (s, total, failure)
+            }
+            .Ok(_) => ()
+        }
+    }
+    for edit in edits {
+        if edit.primary_key.is_empty() {
+            let refused: Option<CallFailure> = .Some(.Failed(.Query("table '${edit.r#namespace}.${edit.container}' has no primary key for safe row update")))
+            let (s, failure) = abandon(move s, refused, d, secret)
+            return (s, total, failure)
+        }
+        let (sql, params) = staged_edit_sql(edit)
+        let budget = ByteBudget.new(MAX_RESULT_BYTES)
+        let ran = run_statement(move s, sql, params, 1, mut budget, d, secret)
+        s = ran.0
+        match move ran.2 {
+            .Some(failure) => {
+                let (s, failure) = abandon(move s, .Some(failure), d, secret)
+                return (s, total, failure)
+            }
+            .None => ()
+        }
+        match ran.1 {
+            .Affected { affected, tag: _ } => total += affected,
+            .Rows(_) => ()
+        }
+    }
+    let committed = control(move s, "COMMIT", d, secret)
+    let s = committed.0
+    match move committed.1 {
+        .Err(failure) => {
+            let (s, failure) = abandon(move s, .Some(failure), d, secret)
+            return (s, total, failure)
+        }
+        .Ok(_) => ()
+    }
+    (s, total, .None)
+}
+
+/// `qdx.core.DatabaseDriver` over a live `PgDriver`.
+///
+/// A root provides it with the host services its sessions need and the SHA-256 SCRAM
+/// authenticates with, as in `provide { std.sys.Host, qdx.crypto.Openssl, DatabaseDriver.Pg(driver) }`.
+pub layer qdx.core.DatabaseDriver.Pg(driver: PgDriver): qdx.core.DatabaseDriver needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+    fn kind() -> qdx.core.DriverKind {
+        .Postgres
+    }
+
+    fn capabilities() -> qdx.core.DriverCapabilities {
+        pg_capabilities()
+    }
+
+    fn health_check() -> qdx.core.ConnectionHealth fails { qdx.core.QdxError } {
+        let checked = driver.inner.with_mutex { mut inner => health_check_inner(mut inner)? }
+        checked
+    }
+
+    fn list_databases() -> Vec<str> fails { qdx.core.QdxError } {
+        let rows = driver.inner.with_mutex { mut inner => catalog_call(mut inner, LIST_DATABASES_SQL, []) }?
+        list_databases_from_rows(rows)?
+    }
+
+    fn introspect_schema() -> qdx.core.SchemaTree fails { qdx.core.QdxError } {
+        let rows = driver.inner.with_mutex { mut inner => catalog_call(mut inner, SCHEMA_TREE_SQL, []) }?
+        schema_tree_from_rows(rows)?
+    }
+
+    fn describe_object(r#namespace: str, name: str) -> qdx.core.ObjectSchema fails { qdx.core.QdxError } {
+        let described = driver.inner.with_mutex { mut inner => describe_object_inner(mut inner, r#namespace, name)? }
+        described
+    }
+
+    fn object_stats(r#namespace: str, name: str) -> qdx.core.ObjectStats fails { qdx.core.QdxError } {
+        let rows = driver.inner.with_mutex {
+            mut inner => catalog_call(mut inner, OBJECT_STATS_SQL, [text_param_or(.Some(r#namespace.clone())), text_param_or(.Some(name.clone()))])
+        }?
+        object_stats_from_rows(r#namespace, name, first_row(rows))?
+    }
+
+    fn count_rows(r#namespace: str, name: str, filter: Option<str>, policy: qdx.core.ExecutionPolicy) -> u64 fails { qdx.core.QdxError } {
+        // The spliced statement is validated as a whole before a session is taken.
+        let sql = count_rows_statement(r#namespace, name, filter, policy)?
+        let rows = driver.inner.with_mutex { mut inner => read_rows(mut inner, sql, [], 1, policy.timeout_ms) }?
+        first_count(one_row(rows, "the row count")?)?
+    }
+
+    fn suggest_joins(r#namespace: Option<str>, object: Option<str>) -> Vec<qdx.core.JoinSuggestion> fails { qdx.core.QdxError } {
+        let rows = driver.inner.with_mutex {
+            mut inner => catalog_call(mut inner, SUGGEST_JOINS_SQL, [text_param_or(r#namespace), text_param_or(object)])
+        }?
+        join_suggestions_from_rows(rows)?
+    }
+
+    fn execute_query(query: str, policy: qdx.core.ExecutionPolicy) -> Vec<qdx.core.QueryResult> fails { qdx.core.QdxError } {
+        // Validate before a connection is checked out, so a rejected batch never holds one.
+        let batch = PreparedBatch.prepare(query, policy)?
+        let d = Deadline.after(std.sys.Clock.now(), PreparedBatch.timeout(batch))
+        let ran = driver.inner.with_mutex { mut inner =>
+            let secret = secret_of(inner)
+            let s = acquire_session(mut inner)?
+            let (s, results, failure) = run_batch(move s, batch, policy, d, secret)
+            let outcome: Result<Vec<qdx.core.QueryResult>, CallFailure> = match move failure {
+                .Some(failure) => .Err(failure),
+                .None => .Ok(results)
+            }
+            finish(mut inner, (s, outcome), PreparedBatch.timeout_error(batch))?
+        }
+        ran
+    }
+
+    fn browse_object(request: qdx.core.BrowseRequest, policy: qdx.core.ExecutionPolicy) -> qdx.core.QueryResult fails { qdx.core.QdxError } {
+        let target = quoted_object(request.r#namespace, request.container)
+        let effective_limit = std.num.min(request.limit, policy.max_rows)
+        // One statement, validated as a whole by the builder, and read-only whatever the
+        // policy says.
+        let built = qdx.core.build_sql_browse_query(target, request.filter, request.order_by, effective_limit, request.offset)?
+        let started = std.sys.Clock.now()
+        let fetched = driver.inner.with_mutex { mut inner =>
+            let d = Deadline.after(started, policy.timeout_ms)
+            let secret = secret_of(inner)
+            let s = acquire_session(mut inner)?
+            let (s, failure) = open_transaction(move s, true, .Some(policy.timeout_ms), d, secret)
+            let budget = ByteBudget.new(MAX_RESULT_BYTES)
+            let ran: (PgSession, Result<FetchedRows, CallFailure>) = match move failure {
+                .Some(failure) => (s, .Err(failure)),
+                .None => browse_rows(move s, built.sql, effective_limit, mut budget, d, secret),
+            }
+            finish(mut inner, rollback_after(ran, d, secret), .Timeout(policy.timeout_ms))?
+        }
+        let (tabular, warnings) = FetchedRows.into_result(fetched, effective_limit)
+        qdx.core.QueryResult {
+            statement_index: 0,
+            elapsed_ms: (std.sys.Clock.now() - started) / 1_000_000,
+            result: .Tabular(tabular),
+            warnings,
+        }
+    }
+
+    fn explain_query(query: str, analyze: bool, policy: qdx.core.ExecutionPolicy) -> qdx.core.ExplainPlan fails { qdx.core.QdxError } {
+        // The statement is validated under the policy, whatever `analyze` says: run for real it
+        // executes, so a write is refused under a readonly policy here as anywhere else.
+        let statements = qdx.core.validate_sql_statements(query, policy)?
+        let first = try statements.get(0)
+        let target_stmt = match move first {
+            .Ok(stmt) => stmt,
+            .Err(_) => fail .Query("nothing to explain")
+        }
+        let rows = driver.inner.with_mutex { mut inner => read_rows(mut inner, explain_sql(target_stmt, analyze), [], 1, policy.timeout_ms) }?
+        parse_pg_explain(first_json(one_row(rows, "the plan")?)?)?
+    }
+
+    fn apply_staged_edits(edits: [qdx.core.StagedEdit], policy: qdx.core.ExecutionPolicy) -> qdx.core.MutationResult fails { qdx.core.QdxError } {
+        if policy.readonly {
+            fail .ReadOnlyViolation("cannot apply staged edits while connection is readonly")
+        }
+        if edits.is_empty() {
+            return qdx.core.MutationResult { affected_rows: 0, summary: "No staged edits to apply" }
+        }
+        check_edit_count(edits)?
+        let d = Deadline.after(std.sys.Clock.now(), policy.timeout_ms)
+        let applied = driver.inner.with_mutex { mut inner =>
+            let secret = secret_of(inner)
+            let s = acquire_session(mut inner)?
+            let (s, total, failure) = run_edits(move s, edits, policy, d, secret)
+            let outcome: Result<u64, CallFailure> = match move failure {
+                .Some(failure) => .Err(failure),
+                .None => .Ok(total)
+            }
+            finish(mut inner, (s, outcome), .Timeout(policy.timeout_ms))?
+        }
+        qdx.core.MutationResult { affected_rows: applied, summary: "Applied ${edits.len()} staged edit(s); $applied row(s) updated" }
+    }
+}
+
+/// Reads the one statement of a browse, which answers with rows or with nothing at all.
+fn browse_rows(move s: PgSession, sql: str, limit: u64, mut budget: ByteBudget, d: Deadline, secret: str) -> (PgSession, Result<FetchedRows, CallFailure>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (s, outcome, failure) = run_statement(move s, sql, [], limit, mut budget, d, secret)
+    match move failure {
+        .Some(failure) => (s, .Err(failure)),
+        .None => match move outcome {
+            .Rows(fetched) => (s, .Ok(fetched)),
+            .Affected { .. } => (s, .Err(.Failed(.Serialization("the browse returned no columns")))),
+        },
+    }
+}

@@ -1,0 +1,98 @@
+/// PostgreSQL's answer to `EXPLAIN (FORMAT JSON)`: the statement that asks for it, and the
+/// one plan the server sends back turned into a `qdx.core.ExplainPlan`. Nothing here talks
+/// to a database.
+namespace qdx.pg
+
+/// The `EXPLAIN` statement for the one validated statement `stmt`: with `FORMAT JSON`, so the
+/// plan comes back as one JSON document, and run for real when `analyze` is true, with the
+/// buffer counts beside.
+pub fn explain_sql(stmt: str, analyze: bool) -> str {
+    if analyze {
+        return "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) $stmt"
+    }
+    "EXPLAIN (FORMAT JSON) $stmt"
+}
+
+/// The text `node` holds under `key`, when it holds a string there.
+pub fn json_str(node: std.json.Value, key: str) -> Option<str> {
+    if node.get_view(key) is .Some(field) {
+        if field is .Str { value: s } {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+/// The number `node` holds under `key`, when it holds a number that fits.
+pub fn json_f64(node: std.json.Value, key: str) -> Option<f64> {
+    if node.get_view(key) is .Some(field) {
+        return field.as_f64()
+    }
+    .None
+}
+
+/// The whole number `node` holds under `key`, when it holds one that is not negative.
+pub fn json_u64(node: std.json.Value, key: str) -> Option<u64> {
+    if node.get_view(key) is .Some(field) {
+        return field.as_u64()
+    }
+    .None
+}
+
+/// The plan in `raw`, the JSON of one `EXPLAIN (FORMAT JSON)` row: an array with one object
+/// whose `Plan` is the root node. `Execution Time` is there only when the statement was run.
+pub fn parse_pg_explain(raw: std.json.Value) -> qdx.core.ExplainPlan fails { qdx.core.QdxError } {
+    if raw.at_view(0) is .Some(top) {
+        if top.get_view("Plan") is .Some(plan) {
+            let root = parse_plan_node(plan)
+            let total_cost = root.total_cost
+            return qdx.core.ExplainPlan {
+                root,
+                total_cost,
+                execution_time_ms: json_f64(top, "Execution Time"),
+                raw_json: raw.clone(),
+            }
+        }
+        fail .Query("missing 'Plan' key in PostgreSQL EXPLAIN JSON")
+    }
+    fail .Query("unexpected PostgreSQL EXPLAIN JSON structure")
+}
+
+/// One node of the plan: what it does, over which relation, at what cost and with how many
+/// rows, the conditions it names, and its child nodes.
+pub fn parse_plan_node(node: std.json.Value) -> qdx.core.ExplainNode {
+    let details: Vec<str> = []
+    if json_str(node, "Filter") is .Some(cond) {
+        details.push("Filter: $cond")
+    }
+    if json_str(node, "Index Name") is .Some(idx) {
+        details.push("Index: $idx")
+    }
+    if json_str(node, "Index Cond") is .Some(cond) {
+        details.push("Cond: $cond")
+    }
+    if json_str(node, "Hash Cond") is .Some(cond) {
+        details.push("Hash Cond: $cond")
+    }
+
+    let children: Vec<qdx.core.ExplainNode> = []
+    if node.get_view("Plans") is .Some(plans) {
+        if plans is .List { items } {
+            for child in std.buf.view_of(items) {
+                children.push(parse_plan_node(child))
+            }
+        }
+    }
+
+    qdx.core.ExplainNode {
+        operation: json_str(node, "Node Type") ?? "Unknown",
+        relation: json_str(node, "Relation Name"),
+        startup_cost: json_f64(node, "Startup Cost"),
+        total_cost: json_f64(node, "Total Cost"),
+        estimated_rows: json_u64(node, "Plan Rows"),
+        actual_time_ms: json_f64(node, "Actual Total Time"),
+        actual_rows: json_u64(node, "Actual Rows"),
+        detail: if details.is_empty() { .None } else { .Some(std.text.join(details, " · ")) },
+        children,
+    }
+}

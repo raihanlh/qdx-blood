@@ -1,0 +1,522 @@
+/// What a caller's SQL becomes before the server sees any of it: the batch of validated
+/// statements with the control SQL the driver wraps them in, the budget of bytes and of time
+/// the whole batch shares, the bounded text of a server error, and the statements the driver
+/// builds itself (a row count, the update of a staged edit).
+///
+/// Every statement that reaches the server here is either a constant of this file or a text
+/// `qdx.core.validate_sql_statements` handed back, and it is sent exactly as it was
+/// validated. Nothing in this file talks to a database.
+namespace qdx.pg
+
+/// Most staged edits a single transaction applies.
+pub const MAX_STAGED_EDITS: u64 = 500
+
+/// Maximum bytes kept from a PostgreSQL error's primary message.
+pub const MAX_PG_ERROR_MESSAGE_BYTES: u64 = 4096
+/// Maximum bytes kept from secondary error fields (`detail`, `hint`, the severity and the
+/// SQLSTATE code).
+pub const MAX_PG_ERROR_FIELD_BYTES: u64 = 1024
+/// Maximum bytes returned by [`format_pg_error`] or [`format_pg_fault`] overall.
+pub const MAX_PG_ERROR_TOTAL_BYTES: u64 = 8192
+const TRUNCATED_SUFFIX: str = "… [truncated]"
+
+/// What the server says went wrong, or says beside a result: the fields of an `ErrorResponse`
+/// or a `NoticeResponse`. A field the message did not carry is empty.
+@derive(Eq, Show)
+pub struct PgDbError {
+    pub severity: str = ""
+    /// The SQLSTATE code (`23505`).
+    pub code: str = ""
+    pub message: str = ""
+    pub detail: str = ""
+    pub hint: str = ""
+    /// The character of the statement the error is about, counted from 1, when it says.
+    pub position: u32 = 0
+    pub schema: str = ""
+    pub table: str = ""
+    pub column: str = ""
+    pub constraint: str = ""
+}
+
+/// `s` cut to at most `max_bytes`, on a character boundary, ending with a marker whenever
+/// anything was cut. A string that already fits is returned untouched.
+pub fn truncate_error_text(s: str, max_bytes: u64) -> str {
+    truncate_utf8(s, max_bytes, TRUNCATED_SUFFIX)
+}
+
+/// Formats a server error with its severity, SQLSTATE code, message, detail and hint when it
+/// has them, instead of a bare "db error".
+///
+/// Every field and the combined string are bounded, so an oversized database error never
+/// becomes an unbounded allocation, and no cut ever splits a character.
+pub fn format_pg_error(err: PgDbError) -> str {
+    let severity = truncate_error_text(err.severity, MAX_PG_ERROR_FIELD_BYTES)
+    let code = truncate_error_text(err.code, MAX_PG_ERROR_FIELD_BYTES)
+    let message = truncate_error_text(err.message, MAX_PG_ERROR_MESSAGE_BYTES)
+    let out = "$severity ($code): $message"
+    if !err.detail.is_empty() {
+        out.push(" — ")
+        out.push(truncate_error_text(err.detail, MAX_PG_ERROR_FIELD_BYTES))
+    }
+    if !err.hint.is_empty() {
+        out.push(" (hint: ")
+        out.push(truncate_error_text(err.hint, MAX_PG_ERROR_FIELD_BYTES))
+        out.push(")")
+    }
+    truncate_error_text(out, MAX_PG_ERROR_TOTAL_BYTES)
+}
+
+/// Formats a failure that is not the server's: what happened in `base`, and the cause
+/// underneath when it says something `base` did not. Bounded the same way as a server error.
+pub fn format_pg_fault(base: str, source: Option<str>) -> str {
+    let bounded = truncate_error_text(base, MAX_PG_ERROR_MESSAGE_BYTES)
+    if source is .Some(cause) {
+        let cause_text = truncate_error_text(cause, MAX_PG_ERROR_FIELD_BYTES)
+        if !cause_text.is_empty() && !bounded.contains(cause_text) {
+            return truncate_error_text("$bounded: $cause_text", MAX_PG_ERROR_TOTAL_BYTES)
+        }
+    }
+    truncate_error_text(bounded, MAX_PG_ERROR_TOTAL_BYTES)
+}
+
+/// `message` as the query error a caller sees, with the credential `secret` redacted from it.
+pub fn scrub(message: str, secret: str) -> qdx.core.QdxError {
+    .Query(qdx.core.redact_secrets(message, [secret.clone()]))
+}
+
+/// The heap slot one decoded cell takes next to its content, so the byte budget tracks real
+/// memory rather than only the large payloads.
+pub const DATA_VALUE_SLOT_BYTES: u64 = 32
+
+/// Heap bytes one decoded row occupies: every cell's content plus its slot.
+pub fn decoded_row_bytes(cells: Vec<qdx.core.DataValue>) -> u64 {
+    let total: u64 = 0
+    for cell in cells {
+        total += cell_bytes(cell) + DATA_VALUE_SLOT_BYTES
+    }
+    total
+}
+
+/// Memory budget shared by every statement of one batch.
+///
+/// Each kept row is charged against `remaining` as it arrives, so a batch of N statements
+/// keeps at most `MAX_RESULT_BYTES` of rows in total rather than N times that.
+pub struct ByteBudget {
+    pub remaining: u64
+}
+
+/// A budget of `limit` bytes.
+pub fn ByteBudget.new(limit: u64) -> ByteBudget {
+    ByteBudget { remaining: limit }
+}
+
+/// Charges `row_bytes`, or returns `false` when the row would not fit in what is left; the
+/// caller then stops fetching without keeping that row, and nothing is charged.
+pub fn ByteBudget.charge(mut b: ByteBudget, row_bytes: u64) -> bool {
+    if row_bytes > b.remaining {
+        return false
+    }
+    b.remaining -= row_bytes
+    true
+}
+
+/// Rows decoded from one statement, measured as they arrived and before the row cap is
+/// applied. They were charged against the `ByteBudget` the whole batch shares.
+pub struct FetchedRows {
+    pub columns: Vec<qdx.core.ColumnMeta> = []
+    /// One row of cells, in the order of `columns`.
+    pub rows: Vec<Vec<qdx.core.DataValue>> = []
+    /// Rows this statement keeps before the row cap is proven to be hit: `max_rows + 1`.
+    pub cap: u64 = 1
+    /// A row of this statement was dropped because the batch's budget could not fit it.
+    pub exhausted: bool = false
+    /// Cells of this statement cut down to `MAX_CELL_BYTES`.
+    pub capped_cells: u64 = 0
+    /// What the server called the statement once every row was in (`UPDATE 3`).
+    pub tag: str = ""
+}
+
+/// The empty result of a statement allowed to keep `max_rows` rows.
+pub fn FetchedRows.empty(max_rows: u64) -> FetchedRows {
+    let cap = if max_rows == 18_446_744_073_709_551_615 { max_rows } else { max_rows + 1 }
+    FetchedRows { cap }
+}
+
+/// Charges one decoded row against the batch's `budget` and keeps it. Returns `false` when the
+/// row would not fit: it is dropped, the statement is marked truncated at the result-size
+/// limit, and the drain stops.
+pub fn FetchedRows.keep_row(mut f: FetchedRows, move cells: Vec<qdx.core.DataValue>, mut budget: ByteBudget) -> bool {
+    if !ByteBudget.charge(mut budget, decoded_row_bytes(cells)) {
+        f.exhausted = true
+        return false
+    }
+    f.rows.push(cells)
+    true
+}
+
+/// True once enough rows were kept to prove the row cap was hit.
+pub fn FetchedRows.row_cap_reached(f: FetchedRows) -> bool {
+    f.rows.len() >= f.cap
+}
+
+/// Applies the row cap and spells out every reason the result is incomplete.
+pub fn FetchedRows.into_result(move f: FetchedRows, max_rows: u64) -> (qdx.core.TabularResult, Vec<str>) {
+    let warnings: Vec<str> = []
+    if f.capped_cells > 0 {
+        warnings.push("${f.capped_cells} cell(s) exceeded the ${MAX_CELL_BYTES / (1024 * 1024)} MiB per-cell limit and were truncated")
+    }
+    if f.exhausted {
+        warnings.push("Result truncated at the ${MAX_RESULT_BYTES / (1024 * 1024)} MiB result-size limit for the batch; narrow the queries")
+    }
+    let row_truncated = f.rows.len() > max_rows
+    if row_truncated {
+        warnings.push("Result truncated at $max_rows row limit")
+    }
+
+    let take_count = std.num.min(f.rows.len(), max_rows)
+    f.rows.truncate(take_count)
+    let truncated = f.exhausted || row_truncated
+    let total_rows: Option<u64> = if truncated { .None } else { .Some(take_count) }
+    (
+        qdx.core.TabularResult {
+            columns: f.columns,
+            rows: f.rows,
+            total_rows,
+            truncated,
+        },
+        warnings,
+    )
+}
+
+/// `ident` between double quotes with every quote in it doubled, ready to name an object: a
+/// doubled quote can never end the identifier and let the rest of the text be read as SQL.
+pub fn quote_ident(ident: str) -> str {
+    "\"${ident.replace("\"", "\"\"")}\""
+}
+
+/// `"namespace"."container"`, with every embedded quote doubled.
+pub fn quoted_object(schema: str, container: str) -> str {
+    "${quote_ident(schema)}.${quote_ident(container)}"
+}
+
+/// Caps one decoded cell at `MAX_CELL_BYTES`, counting it in `capped_cells` when it had to be
+/// cut, whether that happened on the wire (see `RawPgValue.truncated`) or just here.
+pub fn kept_cell(move val: RawPgValue, mut capped_cells: u64) -> qdx.core.DataValue {
+    let (cell, capped) = cap_cell_bytes(val.value, MAX_CELL_BYTES)
+    if capped || val.truncated {
+        capped_cells += 1
+    }
+    cell
+}
+
+/// Decodes one wire row into cells already capped at `MAX_CELL_BYTES`, counting in
+/// `capped_cells` how many of them had to be cut.
+pub fn decode_row(fields: Vec<PgFieldDesc>, move values: Vec<Option<Vec<u8>>>, mut capped_cells: u64) -> Vec<qdx.core.DataValue> fails { qdx.core.QdxError } {
+    if fields.len() != values.len() {
+        fail .Serialization("a row arrived with ${values.len()} values for ${fields.len()} columns")
+    }
+    let cells: Vec<qdx.core.DataValue> = Vec.with_capacity(values.len())
+    let index: u64 = 0
+    for value in move values {
+        if fields.get_view(index) is .Some(field) {
+            let decoded = try decode_cell(field.type_oid, field.format, value)
+            match move decoded {
+                .Ok(raw) => cells.push(kept_cell(raw, mut capped_cells)),
+                .Err(e) => fail .Query("column decode error: $e"),
+            }
+        }
+        index += 1
+    }
+    cells
+}
+
+/// A caller batch that passed `qdx.core.validate_sql_statements`, together with the
+/// wall-clock budget it may run for: `policy.timeout_ms` for the whole batch, however many
+/// statements it holds.
+///
+/// Preparing is kept apart from running so the driver can reject a batch before a pooled
+/// connection is checked out, and still owns that connection when the budget runs out.
+pub struct PreparedBatch {
+    /// The statements exactly as the validator handed them back, in order.
+    pub statements: Vec<str> = []
+    pub total_budget_ms: u64 = 0
+}
+
+/// Validates `sql` under `policy` and gives the whole batch `policy.timeout_ms` to run in.
+pub fn PreparedBatch.prepare(sql: str, policy: qdx.core.ExecutionPolicy) -> PreparedBatch fails { qdx.core.QdxError } {
+    let statements = qdx.core.validate_sql_statements(sql, policy)?
+    PreparedBatch.within_budget(statements, policy.timeout_ms)
+}
+
+/// A batch of `statements` that may run for `timeout_ms` in total. The statement count plays
+/// no part, so a longer batch never gets a longer budget.
+pub fn PreparedBatch.within_budget(move statements: Vec<str>, timeout_ms: u64) -> PreparedBatch {
+    PreparedBatch { statements, total_budget_ms: timeout_ms }
+}
+
+/// The wall-clock budget of the whole batch in milliseconds, never less than one.
+pub fn PreparedBatch.timeout(batch: PreparedBatch) -> u64 {
+    std.num.max(batch.total_budget_ms, 1)
+}
+
+/// The error a caller sees when the batch's total budget runs out.
+pub fn PreparedBatch.timeout_error(batch: PreparedBatch) -> qdx.core.QdxError {
+    .Query("query batch exceeded total timeout of ${batch.total_budget_ms}ms")
+}
+
+/// Why a [`PreparedBatch`] produced no results.
+pub enum BatchFailure {
+    /// A statement failed and the batch was rolled back; the connection is still usable.
+    Failed(qdx.core.QdxError)
+    /// The total budget ran out while the batch was still running. Dropping the batch stops
+    /// the client side only: the backend may still be executing a statement inside the
+    /// transaction the batch opened, so the connection must not be reused as it is.
+    TimedOut
+}
+
+/// One thing the driver does while a batch runs, in the order it does it. A caller's
+/// statements are `RunStatement`; every other step is control SQL of the driver's own.
+pub enum BatchStep {
+    /// `BEGIN`.
+    Begin
+    /// `SET TRANSACTION READ ONLY`, which a readonly policy always follows `Begin` with.
+    ReadOnly
+    /// `SET LOCAL statement_timeout`, to what is left of the batch's budget at that moment.
+    BoundStatement { timeout_ms: u64 }
+    /// The validated statement `index`, sent exactly as it was validated.
+    RunStatement { index: u64 }
+    /// `COMMIT`, or `ROLLBACK` under a readonly policy, which never keeps what it ran.
+    Finish { commit: bool }
+}
+
+/// The steps of `batch` under `policy`: a transaction opens, every caller statement is bounded
+/// by `timeout_ms` immediately before it runs, and the transaction closes.
+///
+/// The bound is re-asserted before *every* statement, which also undoes a
+/// `SET statement_timeout = 0` or `RESET ALL` an earlier statement of a write-mode batch ran.
+/// Whatever a batch holds, it never gets a step that is not one of these.
+pub fn batch_steps(batch: PreparedBatch, policy: qdx.core.ExecutionPolicy, timeout_ms: u64) -> Vec<BatchStep> {
+    let steps: Vec<BatchStep> = [BatchStep.Begin]
+    if policy.readonly {
+        steps.push(.ReadOnly)
+    }
+    for index in 0..batch.statements.len() {
+        steps.push(.BoundStatement { timeout_ms })
+        steps.push(.RunStatement { index })
+    }
+    steps.push(.Finish { commit: !policy.readonly })
+    steps
+}
+
+/// The SQL a step sends: the driver's own control text, or the validated caller statement
+/// handed through untouched.
+pub fn batch_step_sql(batch: PreparedBatch, step: BatchStep) -> str {
+    match step {
+        .Begin => "BEGIN"
+        .ReadOnly => "SET TRANSACTION READ ONLY"
+        .BoundStatement { timeout_ms } => statement_timeout_sql(timeout_ms)
+        .RunStatement { index } => batch.statements.get(index) ?? ""
+        .Finish { commit } => if commit { "COMMIT" } else { "ROLLBACK" }
+    }
+}
+
+/// The SQL of every step of [`batch_steps`], in send order: what a person would type to run
+/// the batch by hand, with each caller statement exactly as it was validated.
+pub fn batch_script(batch: PreparedBatch, policy: qdx.core.ExecutionPolicy, timeout_ms: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for step in batch_steps(batch, policy, timeout_ms) {
+        out.push(batch_step_sql(batch, step))
+    }
+    out
+}
+
+/// Bounds one statement, and only inside its transaction, to `timeout_ms` on the server.
+pub fn statement_timeout_sql(timeout_ms: u64) -> str {
+    "SET LOCAL statement_timeout = '${timeout_ms}ms'"
+}
+
+/// The wall-clock budget of one batch: how long it may run in total, never less than one
+/// millisecond.
+///
+/// Every statement is handed whatever is left, so a batch of N statements still runs for at
+/// most `policy.timeout_ms` on the server, never N times that.
+pub struct TimeBudget {
+    pub total_ms: u64
+}
+
+/// A budget of `timeout_ms`, or of one millisecond when asked for none.
+pub fn TimeBudget.start(timeout_ms: u64) -> TimeBudget {
+    TimeBudget { total_ms: std.num.max(timeout_ms, 1) }
+}
+
+/// Milliseconds left once `elapsed_ms` of the budget have gone by, never less than one:
+/// `statement_timeout = 0` would disable the server-side timeout instead of shortening it.
+pub fn TimeBudget.remaining_ms(b: TimeBudget, elapsed_ms: u64) -> u64 {
+    if elapsed_ms >= b.total_ms {
+        return 1
+    }
+    std.num.max(b.total_ms - elapsed_ms, 1)
+}
+
+/// The statement without the comments and the whitespace in front of its first token, and
+/// empty when a comment swallows all of it.
+pub fn strip_leading_sql_comments(text: str) -> str {
+    let at: u64 = 0
+    loop {
+        while at < text.len() && is_sql_space(text.byte(at)) {
+            at += 1
+        }
+        if text.len() - at >= 2 && text.byte(at) == '-' && text.byte(at + 1) == '-' {
+            let newline = try text.find_from("\n", at)
+            if newline is .Ok(nl) {
+                at = nl + 1
+                continue
+            }
+            return ""
+        }
+        if text.len() - at >= 2 && text.byte(at) == '/' && text.byte(at + 1) == '*' {
+            let end = try text.find_from("*/", at)
+            if end is .Ok(stop) {
+                at = stop + 2
+                continue
+            }
+            return ""
+        }
+        return text[at..].clone()
+    }
+}
+
+/// The whitespace PostgreSQL skips between tokens.
+priv fn is_sql_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c
+}
+
+/// True when the statement can be read through a cursor, so the server only ever sends the
+/// rows that are kept: a query, and under a write policy no `SELECT ... INTO` and no
+/// data-modifying `WITH`, neither of which a cursor can wrap.
+pub fn can_use_server_cursor(stmt: str, readonly: bool) -> bool {
+    let upper = std.text.ascii_upper_str(strip_leading_sql_comments(stmt))
+    if upper.starts_with("SELECT") || upper.starts_with("TABLE") || upper.starts_with("VALUES") {
+        // `SELECT ... INTO` creates a table and cannot be wrapped in DECLARE CURSOR.
+        return readonly || !upper.contains(" INTO ")
+    }
+    if upper.starts_with("WITH") {
+        return readonly || (!upper.contains("INSERT") && !upper.contains("UPDATE") && !upper.contains("DELETE"))
+    }
+    false
+}
+
+/// True when the statement answers with rows rather than a count of what it changed.
+pub fn looks_like_row_returning(stmt: str) -> bool {
+    let upper = std.text.ascii_upper_str(strip_leading_sql_comments(stmt))
+    upper.starts_with("SELECT")
+        || upper.starts_with("WITH")
+        || upper.starts_with("SHOW")
+        || upper.starts_with("VALUES")
+        || upper.starts_with("TABLE")
+        || upper.starts_with("EXPLAIN")
+        || upper.contains(" RETURNING ")
+}
+
+/// The name of the cursor a batch reads a query through.
+pub const CURSOR_NAME: str = "_qdx_cur"
+
+/// Most rows one `FETCH` asks for: `max_rows + 1`, so the extra row proves the cap was hit,
+/// and never more than a 32-bit count can name.
+pub fn cursor_fetch_limit(max_rows: u64) -> u64 {
+    std.num.min(max_rows, 2_147_483_646) + 1
+}
+
+/// `DECLARE`s the cursor over the statement `body`, a validated statement without its
+/// trailing semicolon.
+pub fn declare_cursor_sql(body: str) -> str {
+    "DECLARE $CURSOR_NAME NO SCROLL CURSOR FOR $body"
+}
+
+/// `FETCH`es up to `limit` rows from the cursor.
+pub fn fetch_cursor_sql(limit: u64) -> str {
+    "FETCH FORWARD $limit FROM $CURSOR_NAME"
+}
+
+/// `CLOSE`s the cursor, so the server forgets the rest of its rows.
+pub const CLOSE_CURSOR_SQL: str = "CLOSE _qdx_cur"
+
+/// The `SELECT COUNT(*)` statement over `namespace.name`, narrowed by the caller's `filter`
+/// behind a `WHERE` when there is one.
+pub fn count_rows_sql(schema: str, name: str, filter: Option<str>) -> str fails { qdx.core.QdxError } {
+    let out = "SELECT COUNT(*)::bigint FROM ${quoted_object(schema, name)}"
+    if filter is .Some(clause) {
+        let where_clause = qdx.core.normalize_sql_where_clause(clause)?
+        if !where_clause.is_empty() {
+            out.push(" WHERE ")
+            out.push(where_clause)
+        }
+    }
+    out
+}
+
+/// [`count_rows_sql`] after `qdx.core.validate_sql_statements`: the single statement to
+/// execute.
+///
+/// The caller's filter is spliced into the statement, so it is never vetted as a fragment on
+/// its own. The exact statement the server would see is validated as a whole under a
+/// read-only policy, which also fails closed on backslash-quote lexing differentials, and the
+/// re-verified rendered statement is what runs.
+pub fn count_rows_statement(schema: str, name: str, filter: Option<str>, policy: qdx.core.ExecutionPolicy) -> str fails { qdx.core.QdxError } {
+    let sql = count_rows_sql(schema, name, filter)?
+    let readonly = qdx.core.ExecutionPolicy { readonly: true, max_rows: policy.max_rows, timeout_ms: policy.timeout_ms }
+    let statements = qdx.core.validate_sql_statements(sql, readonly)?
+    if statements.len() == 1 {
+        return statements.get(0) ?? ""
+    }
+    fail .Query("row count must stay a single statement, got ${statements.len()}")
+}
+
+/// Rejects an edit list longer than `MAX_STAGED_EDITS` before any transaction is opened, so
+/// one request cannot keep a pooled connection busy with an unbounded run of statements.
+pub fn check_edit_count(edits: [qdx.core.StagedEdit]) fails { qdx.core.QdxError } {
+    if edits.len() > MAX_STAGED_EDITS {
+        fail .Query("too many staged edits: ${edits.len()} exceeds the limit of $MAX_STAGED_EDITS per transaction")
+    }
+}
+
+/// A cell as the text PostgreSQL reads a parameter back as: a boolean or a number as it is
+/// written, anything else as its text, bytes as the hex a `bytea` takes. A null is a missing
+/// value.
+pub fn text_param(value: qdx.core.DataValue) -> PgParam {
+    if value is .Null {
+        return PgParam { oid: OID_UNSPECIFIED, bytes: .None }
+    }
+    let text = match value {
+        .Bytes(bytes) => "\\x${std.enc.hex_str(bytes)}"
+        other => qdx.core.DataValue.to_display_string(other),
+    }
+    PgParam { oid: OID_UNSPECIFIED, bytes: .Some(str_bytes(text)) }
+}
+
+/// The `UPDATE` of one staged edit, with its values as bound parameters rather than text
+/// spliced into the statement: the new value, then every primary key value in the order the
+/// `WHERE` clause names them.
+pub fn staged_edit_sql(edit: qdx.core.StagedEdit) -> (str, Vec<PgParam>) {
+    let sql = "UPDATE ${quoted_object(edit.r#namespace, edit.container)} SET ${quote_ident(edit.column)} = $$1 WHERE "
+    let params: Vec<PgParam> = [text_param(edit.new_value)]
+    let first = true
+    for pair in edit.primary_key {
+        if !first {
+            sql.push(" AND ")
+        }
+        let number = params.len() + 1
+        sql.push("${quote_ident(pair.0)} = $$$number")
+        params.push(text_param(pair.1))
+        first = false
+    }
+    (sql, params)
+}
+
+/// The settings that bound every statement and every lock wait of the transaction that
+/// applies staged edits, like the read paths: a row locked by another session cannot pin the
+/// pooled connection and its backend indefinitely.
+pub fn staged_edits_timeout_sql(timeout_ms: u64) -> Vec<str> {
+    [statement_timeout_sql(timeout_ms), "SET LOCAL lock_timeout = '${timeout_ms}ms'"]
+}
+
