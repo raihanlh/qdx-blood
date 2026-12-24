@@ -1,0 +1,843 @@
+/// The scanner and the lexer.
+///
+/// The scanner is one linear pass over the bytes that reports the code outside string
+/// literals and comments; the bounds and the backslash-quote check run on it before anything
+/// else looks at the text. The lexer turns the text into `Token`s for the validator and the
+/// classifier. Both follow PostgreSQL: a backslash escapes nothing in a plain `'...'` literal
+/// (with `standard_conforming_strings` on, the default since 9.1) and always escapes in an
+/// `E'...'` literal, a dollar-quote tag ends at the first `$`, and a block comment ends at the
+/// first `*/`. Where a more permissive lexer could read a literal differently, the text is
+/// refused rather than guessed at.
+namespace qdx.sql_parser
+
+/// Byte that may start an unquoted identifier: a letter, `_`, or a non-ASCII byte.
+priv fn is_ident_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_' || b >= 0x80
+}
+
+/// Byte that may continue an unquoted identifier: letters, digits, `_`, `$`, non-ASCII.
+priv fn is_ident_cont(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '$' || b >= 0x80
+}
+
+/// Byte that may make up the tag of a dollar-quoted string.
+priv fn is_tag_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '$'
+}
+
+/// The whitespace PostgreSQL skips: space, tab, newline, carriage return and form feed.
+/// Nothing else separates tokens, so no other byte can be made to hide a keyword boundary.
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0c
+}
+
+/// Byte `i` of `sql`, or 0 past the end.
+priv fn at(sql: str, i: u64) -> u8 {
+    if i < sql.len() {
+        sql.byte(i)
+    } else {
+        0
+    }
+}
+
+/// "No such position".
+priv const NONE: u64 = std.u64.MAX
+
+/// First occurrence of `needle` in `sql` at or after `from`, or `fallback` when there is none.
+priv fn find_from_or(sql: str, needle: str, from: u64, fallback: u64) -> u64 {
+    if from > sql.len() {
+        return fallback
+    }
+    try {
+        sql.find_from(needle, from)?
+    } catch {
+        NotFound { .. } => fallback
+    }
+}
+
+/// True when the quote at `i` opens an escape string (`E'...'`): the byte before it is `E` or
+/// `e`, and that byte starts a token. PostgreSQL always honours backslash escapes in an
+/// escape string, whatever `standard_conforming_strings` says, so this literal reads the same
+/// under every setting and needs no differential check.
+priv fn is_escape_string_start(sql: str, i: u64) -> bool {
+    if i == 0 {
+        return false
+    }
+    let e = sql.byte(i - 1)
+    if e != 'E' && e != 'e' {
+        return false
+    }
+    if i == 1 {
+        return true
+    }
+    let before = sql.byte(i - 2)
+    !is_ident_cont(before) && before != '.'
+}
+
+/// End (exclusive) of the quoted text that opens at `i`, a `'` or a `"`. A doubled quote
+/// stands for one quote. With `backslash`, a backslash escapes the next byte, which can hide
+/// the closing quote. `.None` when the text never closes.
+priv fn scan_quoted(sql: str, i: u64, backslash: bool) -> Option<u64> {
+    let quote = sql.byte(i)
+    let n = sql.len()
+    loop (j: u64 = i + 1) {
+        if j >= n {
+            break .None
+        }
+        let c = sql.byte(j)
+        if c == '\\' && backslash {
+            if j + 2 > n {
+                break .None
+            }
+            continue(j + 2)
+        }
+        if c == quote {
+            if at(sql, j + 1) == quote {
+                continue(j + 2)
+            }
+            break .Some(j + 1)
+        }
+        continue(j + 1)
+    }
+}
+
+/// `scan_quoted` for the scanner, which only needs to know where the literal stops: an
+/// unterminated one runs to the end of the text, and the lexer reports it.
+priv fn quoted_end(sql: str, i: u64, backslash: bool) -> u64 {
+    scan_quoted(sql, i, backslash) ?? sql.len()
+}
+
+/// For a `$` at `i`: `(run_end, first)`, where `run_end` is just past the run of tag bytes
+/// that follows and `first` is the first `$` inside that run, or `NONE` when the run holds
+/// none and the `$` opens no dollar-quoted string (`$1`, `$name`, a lone `$`).
+priv fn dollar_run(sql: str, i: u64) -> (u64, u64) {
+    let n = sql.len()
+    let j = i + 1
+    while j < n && is_tag_byte(sql.byte(j)) {
+        j += 1
+    }
+    let run_end = j
+    let first = NONE
+    let k = i + 1
+    while k < run_end {
+        if sql.byte(k) == '$' {
+            first = k
+            break
+        }
+        k += 1
+    }
+    (run_end, first)
+}
+
+/// End (exclusive) of the dollar-quoted string opening at `i`, read as PostgreSQL reads it:
+/// the tag ends at the first `$`. `.None` when the `$` opens no such string. An unterminated
+/// string runs to the end of the text.
+priv fn dollar_string_end(sql: str, i: u64) -> Option<u64> {
+    let (run_end, first) = dollar_run(sql, i)
+    if first == NONE {
+        return .None
+    }
+    let close = find_from_or(sql, sql[i..first + 1], first + 1, NONE)
+    if close == NONE {
+        return .Some(sql.len())
+    }
+    .Some(close + first + 1 - i)
+}
+
+/// End (exclusive) of the block comment opening at `i` (`/*`): just past the first `*/`.
+/// Nesting is not modelled, so a comment can only end earlier than in PostgreSQL, never later,
+/// which surfaces more code to the checks, not less. `NONE` when it never closes.
+priv fn block_comment_end(sql: str, i: u64) -> u64 {
+    let close = find_from_or(sql, "*/", i + 2, NONE)
+    if close == NONE {
+        NONE
+    } else {
+        close + 2
+    }
+}
+
+/// Every byte of `sql` outside string literals and comments, whitespace included, under one
+/// reading of a backslash before a quote in a plain `'...'` literal. With `backslash_escapes`
+/// the backslash escapes the quote, as a lexer that ignores `standard_conforming_strings`
+/// reads it; without, it is an ordinary character, which is how PostgreSQL reads it by
+/// default. Quoted identifiers, escape strings and dollar-quoted strings are skipped alike
+/// under both.
+priv fn code_bytes(sql: str, backslash_escapes: bool) -> Vec<u8> {
+    let n = sql.len()
+    let code: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = sql.byte(i)
+        if b == '\'' || b == '"' {
+            let backslash = backslash_escapes || (b == '\'' && is_escape_string_start(sql, i))
+            i = quoted_end(sql, i, backslash)
+            continue
+        }
+        if b == '$' && (i == 0 || !is_ident_cont(sql.byte(i - 1))) {
+            if dollar_string_end(sql, i) is .Some(end) {
+                i = end
+                continue
+            }
+        }
+        if b == '-' && at(sql, i + 1) == '-' {
+            let nl = find_from_or(sql, "\n", i + 2, n)
+            i = if nl < n {
+                nl + 1
+            } else {
+                n
+            }
+            continue
+        }
+        if b == '/' && at(sql, i + 1) == '*' {
+            i = block_comment_end(sql, i)
+            continue
+        }
+        code.push(b)
+        i += 1
+    }
+    code
+}
+
+/// True when `sql` holds only the whitespace PostgreSQL skips.
+priv fn is_blank(sql: str) -> bool {
+    for i in 0..sql.len() {
+        if !is_space(sql.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Deep `(`/`[` nesting in `code`, with `)`/`]` closing it.
+priv fn paren_depth(code: [u8]) -> u64 {
+    let depth: u64 = 0
+    let deepest: u64 = 0
+    for b in code {
+        if b == '(' || b == '[' {
+            depth += 1
+            if depth > deepest {
+                deepest = depth
+            }
+        }
+        if b == ')' || b == ']' {
+            if depth > 0 {
+                depth -= 1
+            }
+        }
+    }
+    deepest
+}
+
+/// Keyword operators, matched ASCII-case-insensitively as whole words.
+const KEYWORD_OPERATORS: [str; 23] = [
+    "and", "or", "not", "like", "ilike", "in", "is", "between", "similar", "isnull", "notnull",
+    "overlaps", "collate", "union", "intersect", "except", "case", "cast", "rlike", "regexp",
+    "xor", "div", "mod",
+]
+
+/// Two-character operators.
+const TWO_CHARACTER_OPERATORS: [str; 6] = ["||", "<>", "!=", "<=", ">=", "::"]
+
+/// Length of the identifier-like word at the start of `code`.
+priv fn word_len(code: [u8]) -> u64 {
+    let n = code.len()
+    let i: u64 = 0
+    while i < n && is_ident_cont(code[i]) {
+        i += 1
+    }
+    i
+}
+
+/// `word` against a lowercase, sorted `table`, ASCII case-insensitively. Non-ASCII bytes never
+/// match, as no entry holds any.
+priv fn find_word(table: [str], word: str) -> bool {
+    let lo: u64 = 0
+    let hi = table.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let entry = table[mid]
+        let a = word.len()
+        let b = entry.len()
+        let n = std.num.min(a, b)
+        // -1 when `word` sorts first, 1 when the entry does, 0 while they are equal.
+        let order: i64 = 0
+        let i: u64 = 0
+        while i < n {
+            let x = std.text.ascii_lower(word.byte(i))
+            let y = entry.byte(i)
+            if x != y {
+                if x < y {
+                    order = -1
+                } else {
+                    order = 1
+                }
+                break
+            }
+            i += 1
+        }
+        if order == 0 {
+            if a < b {
+                order = -1
+            } else if a > b {
+                order = 1
+            }
+        }
+        if order == 0 {
+            return true
+        }
+        if order < 0 {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    false
+}
+
+/// `word` against a lowercase keyword, ASCII case-insensitively, on raw bytes.
+priv fn eq_ignore_ascii_case_bytes(word: [u8], lower: str) -> bool {
+    if word.len() != lower.len() {
+        return false
+    }
+    for i in 0..word.len() {
+        if std.text.ascii_lower(word[i]) != lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `word` (one identifier-like word) is a keyword operator.
+priv fn is_keyword_operator(word: [u8]) -> bool {
+    for keyword in KEYWORD_OPERATORS {
+        if eq_ignore_ascii_case_bytes(word, keyword) {
+            return true
+        }
+    }
+    false
+}
+
+/// Length of the two-character operator that starts `code`, or 0.
+priv fn two_character_operator(code: [u8]) -> u64 {
+    if code.len() < 2 {
+        return 0
+    }
+    for op in TWO_CHARACTER_OPERATORS {
+        if code[0] == op.byte(0) && code[1] == op.byte(1) {
+            return 2
+        }
+    }
+    0
+}
+
+/// Length of the operator `AT TIME ZONE` at the start of `code`, or 0 unless the words `AT`,
+/// `TIME` and `ZONE` follow one another, each after whitespace: on their own, `at`, `time` and
+/// `zone` are ordinary column names.
+priv fn at_time_zone_len(code: [u8]) -> u64 {
+    let n = code.len()
+    let head = word_len(code)
+    if head != 2 || !eq_ignore_ascii_case_bytes(code[..2], "at") {
+        return 0
+    }
+    let pos = head
+    for expected in ["time", "zone"] {
+        let word_at = pos
+        while word_at < n && is_space(code[word_at]) {
+            word_at += 1
+        }
+        if word_at == pos || word_at >= n {
+            return 0
+        }
+        let len = word_len(code[word_at..])
+        if len != expected.len() || !eq_ignore_ascii_case_bytes(code[word_at..word_at + len], expected) {
+            return 0
+        }
+        pos = word_at + len
+    }
+    pos
+}
+
+/// Operator tokens in `code`: symbol operators matched longest first (`<>` and `||` are one
+/// token each), keyword operators matched as whole identifier-like words, and `AT TIME ZONE`.
+/// Every symbol PostgreSQL uses as an operator is counted, including the bitwise, regex and
+/// JSON ones, so no operator chain goes unbounded; multi-symbol operators such as `->>` count
+/// once per symbol.
+priv fn count_operator_tokens(code: [u8]) -> u64 {
+    let n = code.len()
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = code[i]
+        let rest = code[i..]
+        let two = two_character_operator(rest)
+        if two > 0 {
+            count += 1
+            i += 2
+        } else if is_one_character_operator(b) {
+            count += 1
+            i += 1
+        } else if is_ident_cont(b) {
+            let len = word_len(rest)
+            if is_keyword_operator(rest[..len]) {
+                count += 1
+                i += len
+            } else {
+                let zone = at_time_zone_len(rest)
+                if zone > 0 {
+                    count += 1
+                    i += zone
+                } else {
+                    i += len
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+    count
+}
+
+/// True for one of `+ - * / % ^ = < > | & ~ ? @ ! #`.
+priv fn is_one_character_operator(b: u8) -> bool {
+    b == '+' || b == '-' || b == '*' || b == '/' || b == '%' || b == '^' || b == '=' || b == '<'
+        || b == '>' || b == '|' || b == '&' || b == '~' || b == '?' || b == '@' || b == '!' || b == '#'
+}
+
+/// Rejects SQL text that is too large, too deeply nested or too dense with operators. Runs
+/// first in every entry point: the depth and the count are taken over both readings of a
+/// backslash before a quote, so whichever way a literal is lexed the limit holds.
+pub fn check_sql_input_limits(sql: str) fails { Error } {
+    if sql.len() > MAX_SQL_INPUT_BYTES {
+        fail .TooLarge { len: sql.len() }
+    }
+    let plain = code_bytes(sql, false)
+    let escaped = code_bytes(sql, true)
+    let depth = std.num.max(paren_depth(plain.view_of()), paren_depth(escaped.view_of()))
+    if depth > MAX_SQL_NESTING_DEPTH {
+        fail .TooDeep { depth }
+    }
+    let count = std.num.max(count_operator_tokens(plain.view_of()), count_operator_tokens(escaped.view_of()))
+    if count > MAX_SQL_OPERATORS {
+        fail .TooManyOperators { count }
+    }
+}
+
+/// Rejects `sql` when a backslash before a quote makes the two readings of a plain `'...'`
+/// literal disagree on which bytes are code.
+///
+/// PostgreSQL treats a backslash as an ordinary character in a plain literal while
+/// `standard_conforming_strings` is on, so `'a\'` is the two-character string `a\` and
+/// whatever follows is code; a lexer that honours backslash escapes reads that quote as
+/// escaped and the same text as one long literal. `'a\' OR pg_sleep(1) --'` would then keep a
+/// call from the function allow-list while the server runs it. Rather than trust one reading,
+/// both are scanned: whenever the code they report differs (ignoring whitespace, which hides
+/// nothing), the text is refused. Escape it by doubling the quote (`'it''s'`), or write an
+/// `E'...'` literal, which reads the same everywhere.
+pub fn ensure_no_backslash_quote_differential(sql: str) fails { Error } {
+    if same_code_ignoring_space(code_bytes(sql, false).view_of(), code_bytes(sql, true).view_of()) {
+        return
+    }
+    fail .BackslashQuoteDifferential
+}
+
+/// True when `a` and `b` hold the same bytes once whitespace is dropped.
+priv fn same_code_ignoring_space(a: [u8], b: [u8]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if is_space(a[i]) {
+            i += 1
+            continue
+        }
+        if is_space(b[j]) {
+            j += 1
+            continue
+        }
+        if a[i] != b[j] {
+            return false
+        }
+        i += 1
+        j += 1
+    }
+    // One side ran out: the other may only have whitespace left.
+    while i < a.len() {
+        if !is_space(a[i]) {
+            return false
+        }
+        i += 1
+    }
+    while j < b.len() {
+        if !is_space(b[j]) {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+/// What a `Token` is.
+@derive(Copy, Eq)
+pub enum TokenKind {
+    /// An unquoted name that is not in the keyword table: a column, table, function or alias.
+    Ident
+    /// A `"..."` name, which is never a keyword.
+    QuotedIdent
+    /// An unquoted word from the keyword table, whatever its case.
+    Keyword
+    /// A `'...'` literal, in which a backslash is an ordinary character.
+    StringLit
+    /// An `E'...'` literal, in which a backslash escapes.
+    EscapeStringLit
+    /// A `$$...$$` or `$tag$...$tag$` literal.
+    DollarQuoted
+    /// A number.
+    Number
+    /// An operator, or punctuation other than the kinds below.
+    Symbol
+    LParen
+    RParen
+    Comma
+    Semi
+    Dot
+    /// A `--` or `/* ... */` comment.
+    Comment
+    /// Past the last byte. The one token `lex` appends.
+    Eof
+}
+
+/// One lexeme: its kind and its byte range in the source text. The text of a token is
+/// `sql[start..end]`, so a token never holds a copy of its own.
+@derive(Copy, Eq)
+pub struct Token {
+    pub kind: TokenKind
+    /// Byte offset of the first character.
+    pub start: u64
+    /// Byte offset just past the last character.
+    pub end: u64
+}
+
+/// The tag of the dollar-quoted literal `t`, without its `$`: empty for `$$...$$`.
+pub fn Token.dollar_tag(t: Token, sql: str) -> view str {
+    let run = dollar_run(sql, t.start)
+    sql[t.start + 1..run.1]
+}
+
+/// The text between the delimiters of the dollar-quoted literal `t`.
+pub fn Token.dollar_body(t: Token, sql: str) -> view str {
+    let run = dollar_run(sql, t.start)
+    let delimiter = run.1 + 1 - t.start
+    sql[t.start + delimiter..t.end - delimiter]
+}
+
+/// Lowercase and sorted, for `find_word`. The words the lexer tags `Keyword`: PostgreSQL's
+/// reserved words, the keywords that name a type or a function, and the unreserved ones that
+/// introduce a clause a structural validator must see (`BY`, `OVER`, `LIMIT`, ...). Any other
+/// word is an `Ident`, so a column named `lock`, `start` or `comment` is never mistaken for a
+/// statement.
+const KEYWORDS: [str; 112] = [
+    "all", "alter", "analyze", "and", "any", "array", "as", "asc", "between", "by", "call",
+    "case", "cast", "collate", "copy", "create", "cross", "cube", "current_catalog",
+    "current_date", "current_role", "current_schema", "current_time", "current_timestamp",
+    "current_user", "default", "delete", "desc", "distinct", "do", "drop", "else", "end",
+    "escape", "except", "exists", "explain", "false", "fetch", "filter", "first", "for", "from",
+    "full", "grant", "group", "having", "ilike", "in", "inner", "insert", "intersect",
+    "interval", "into", "is", "isnull", "join", "key", "lateral", "left", "like", "limit",
+    "localtime", "localtimestamp", "materialized", "merge", "natural", "next", "not", "notnull",
+    "null", "offset", "on", "only", "or", "order", "outer", "over", "program", "recursive",
+    "repeatable", "returning", "revoke", "right", "rollup", "select", "session_user", "set",
+    "sets", "share", "show", "similar", "some", "table", "tablesample", "then", "to", "true",
+    "truncate", "union", "update", "user", "using", "vacuum", "values", "verbose", "when",
+    "where", "window", "with", "within", "zone"
+]
+
+/// The keywords that name a function when an unqualified one is directly followed by `(`, as
+/// PostgreSQL's grammar lets them. Every other keyword before a `(` introduces a clause or an
+/// operand: `IN (`, `FROM (`, `OVER (`, `LIMIT (`, `ROLLUP (`, and so on.
+const CALLED_KEYWORDS: [str; 23] = [
+    "array", "cross", "current_catalog", "current_date", "current_schema", "current_time",
+    "current_timestamp", "current_user", "default", "full", "inner", "is", "isnull", "left",
+    "localtime", "localtimestamp", "natural", "notnull", "outer", "right", "session_user",
+    "similar", "user",
+]
+
+/// The only functions a readonly statement may call. Matched ASCII-case-insensitively against
+/// the final, unquoted name segment, so `pg_catalog.pg_sleep` and `"PG_Sleep"` resolve to
+/// `pg_sleep`. The call itself must be unqualified or qualified through `pg_catalog`.
+///
+/// Every other function is refused: builtins that mutate server or session state, cancel or
+/// signal backends, reset statistics, write server files or make outbound requests, every
+/// extension function, and every user-defined function. The READ ONLY transaction that wraps
+/// execution blocks table writes, not the non-transactional side effects of a call, so an
+/// allow-list is the only safe default. Sorted and free of duplicates.
+pub const ALLOWED_READONLY_FUNCTIONS: [str; 197] = [
+    "abs", "age", "array_agg", "array_length", "array_position", "array_remove",
+    "array_to_string", "ascii", "avg", "bit_and", "bit_length", "bit_or", "bool_and", "bool_or",
+    "btrim", "cardinality", "ceil", "ceiling", "char_length", "character_length", "chr",
+    "coalesce", "concat", "concat_ws", "corr", "count", "covar_pop", "covar_samp",
+    "current_catalog", "current_database", "current_date", "current_schema", "current_schemas",
+    "current_time", "current_timestamp", "current_user", "date_bin", "date_part", "date_trunc",
+    "decode", "dense_rank", "div", "encode", "every", "exp", "extract", "first_value", "floor",
+    "format", "generate_series", "generate_subscripts", "greatest", "initcap", "isfinite",
+    "json_agg", "json_array_elements", "json_array_elements_text", "json_array_length",
+    "json_build_array", "json_build_object", "json_each", "json_each_text", "json_extract_path",
+    "json_extract_path_text", "json_object_agg", "json_object_keys", "json_typeof", "jsonb_agg",
+    "jsonb_array_elements", "jsonb_array_elements_text", "jsonb_array_length",
+    "jsonb_build_array", "jsonb_build_object", "jsonb_each", "jsonb_each_text",
+    "jsonb_extract_path", "jsonb_extract_path_text", "jsonb_object_agg", "jsonb_object_keys",
+    "jsonb_path_exists", "jsonb_path_match", "jsonb_path_query", "jsonb_path_query_array",
+    "jsonb_path_query_first", "jsonb_pretty", "jsonb_strip_nulls", "jsonb_typeof", "lag",
+    "last_value", "lead", "least", "left", "length", "ln", "localtime", "localtimestamp", "log",
+    "log10", "lower", "lpad", "ltrim", "make_date", "make_interval", "make_time",
+    "make_timestamp", "make_timestamptz", "max", "md5", "min", "mod", "now", "nth_value",
+    "ntile", "nullif", "num_nonnulls", "num_nulls", "octet_length", "overlay", "percent_rank",
+    "percentile_cont", "percentile_disc", "pg_column_size", "pg_database_size",
+    "pg_encoding_to_char", "pg_get_constraintdef", "pg_get_expr", "pg_get_indexdef",
+    "pg_get_viewdef", "pg_indexes_size", "pg_is_in_recovery", "pg_relation_size",
+    "pg_size_pretty", "pg_table_is_visible", "pg_table_size", "pg_total_relation_size",
+    "pg_typeof", "pi", "position", "power", "quote_ident", "quote_literal", "quote_nullable",
+    "radians", "rank", "regexp_count", "regexp_instr", "regexp_like", "regexp_match",
+    "regexp_matches", "regexp_replace", "regexp_split_to_array", "regexp_split_to_table",
+    "regexp_substr", "repeat", "replace", "reverse", "right", "round", "row_number",
+    "row_to_json", "rpad", "rtrim", "session_user", "sha256", "sign", "split_part", "sqrt",
+    "starts_with", "stddev", "stddev_pop", "stddev_samp", "string_agg", "string_to_array",
+    "string_to_table", "strpos", "substr", "substring", "sum", "timezone", "to_char", "to_date",
+    "to_hex", "to_json", "to_jsonb", "to_number", "to_timestamp", "translate", "trim", "trunc",
+    "unnest", "upper", "user", "var_pop", "var_samp", "variance", "version", "width_bucket",
+]
+
+/// Operators and punctuation lexed as one `Symbol`, longest first. PostgreSQL has no
+/// `*/`-like operator, so anything not listed is one `Symbol` per byte.
+const OPERATORS: [str; 37] = [
+    "!~~*", "<<=", ">>=", "->>", "#>>", "!~~", "~~*", "!~*", "<<|", "|>>", "&<|", "|&>",
+    "::", "||", "<<", ">>", "<=", ">=", "<>", "!=", "->", "#>", "#-", "@>", "<@", "?|", "?&",
+    "~*", "!~", "~~", "^~", "^@", "&&", "@?", "@@", "&<", "&>",
+]
+
+/// End (exclusive) of the unquoted identifier that starts at `i`.
+priv fn ident_end(sql: str, i: u64) -> u64 {
+    let n = sql.len()
+    let j = i + 1
+    while j < n && is_ident_cont(sql.byte(j)) {
+        j += 1
+    }
+    j
+}
+
+/// End (exclusive) of the number that starts at `i`: an integer, a decimal, a decimal
+/// exponent, or a `0x` hexadecimal integer.
+priv fn number_end(sql: str, i: u64) -> u64 {
+    let n = sql.len()
+    if sql.byte(i) == '0' && (at(sql, i + 1) == 'x' || at(sql, i + 1) == 'X') && std.text.is_ascii_hexdigit(at(sql, i + 2)) {
+        let h = i + 2
+        while h < n && std.text.is_ascii_hexdigit(sql.byte(h)) {
+            h += 1
+        }
+        return h
+    }
+    let j = i
+    while std.text.is_ascii_digit(at(sql, j)) {
+        j += 1
+    }
+    if at(sql, j) == '.' && std.text.is_ascii_digit(at(sql, j + 1)) {
+        j += 1
+        while std.text.is_ascii_digit(at(sql, j)) {
+            j += 1
+        }
+    }
+    if at(sql, j) == 'e' || at(sql, j) == 'E' {
+        let k = if at(sql, j + 1) == '+' || at(sql, j + 1) == '-' {
+            j + 2
+        } else {
+            j + 1
+        }
+        if std.text.is_ascii_digit(at(sql, k)) {
+            j = k
+            while std.text.is_ascii_digit(at(sql, j)) {
+                j += 1
+            }
+        }
+    }
+    j
+}
+
+/// End (exclusive) of the operator that starts at `i`.
+priv fn operator_end(sql: str, i: u64) -> u64 {
+    for op in OPERATORS {
+        if sql.matches_at(i, op) {
+            return i + op.len()
+        }
+    }
+    i + 1
+}
+
+/// Lexes the dollar-quoted string opening at `i`, whose tag run ends at `run_end` and whose
+/// first `$` after the opening one is at `first`. Returns the end of the string.
+///
+/// Fails `InvalidDollarTag` when the tag is not empty or `[A-Za-z_][A-Za-z0-9_]*`, and when the
+/// run of tag bytes holds a second `$`: PostgreSQL ends the tag at the first one, so `$a$b$`
+/// opens the string `$a$b$ ... $a$` and its content starts with `b$`, while a permissive lexer
+/// reads the tag `a$b` and ends the string only at a later `$a$b$`. For
+/// `SELECT $a$b$ $a$ , pg_sleep(1), $a$ $a$b$` that lexer sees one harmless string where
+/// PostgreSQL runs `pg_sleep(1)`. The tag is the permissive one in the error, so it shows the
+/// `$`. `$$` never starts with `$` and is always unambiguous.
+priv fn lex_dollar_quoted(sql: str, i: u64, run_end: u64, first: u64, mut toks: Vec<Token>) -> u64 fails { Error } {
+    if first == i + 1 {
+        let close = find_from_or(sql, r"$$", first + 1, NONE)
+        if close == NONE {
+            fail .UnclosedDollarQuote
+        }
+        toks.push(Token { kind: .DollarQuoted, start: i, end: close + 2 })
+        return close + 2
+    }
+    let tag: view str = sql[i + 1..first]
+    // The tag holds no `$` and only tag bytes, so it is valid exactly when it starts with a
+    // letter or `_`: `$1$...$1$` is not a string.
+    if !is_ident_start(sql.byte(i + 1)) {
+        fail .InvalidDollarTag { tag: tag.to_owned() }
+    }
+    // The last `$` of the run: a permissive lexer would end the tag there.
+    let last = first
+    let k = first + 1
+    while k < run_end {
+        if sql.byte(k) == '$' {
+            last = k
+        }
+        k += 1
+    }
+    if last != first {
+        let permissive: view str = sql[i + 1..last]
+        fail .InvalidDollarTag { tag: permissive.to_owned() }
+    }
+    let close = find_from_or(sql, sql[i..first + 1], first + 1, NONE)
+    if close == NONE {
+        fail .UnclosedDollarQuote
+    }
+    toks.push(Token { kind: .DollarQuoted, start: i, end: close + first + 1 - i })
+    close + first + 1 - i
+}
+
+/// Splits `sql` into tokens, the last of which is `Eof`. Whitespace is not a token; comments
+/// are, so a validator can refuse them where they are not allowed.
+///
+/// Fails `NulByte`, `UnclosedQuote`, `UnclosedDollarQuote`, `UnclosedBlockComment`,
+/// `UnexpectedCommentEnd` (a `*/` with no comment to close) and `InvalidDollarTag`: text
+/// PostgreSQL cannot scan the same way. A string that starts with `E` is an escape string,
+/// in which a backslash escapes the next byte.
+pub fn lex(sql: str) -> Vec<Token> fails { Error } {
+    // PostgreSQL cannot be sent text that holds a NUL byte, wherever it sits, even in a literal.
+    if sql.contains("\x00") {
+        fail .NulByte
+    }
+    let n = sql.len()
+    let toks: Vec<Token> = Vec.with_capacity(n / 4 + 1)
+    let i: u64 = 0
+    while i < n {
+        let b = sql.byte(i)
+        if is_space(b) {
+            i += 1
+            continue
+        }
+        if (b == 'E' || b == 'e') && at(sql, i + 1) == '\'' {
+            // An escape string: the prefix is part of the token, and a backslash escapes.
+            if scan_quoted(sql, i + 1, true) is .Some(end) {
+                toks.push(Token { kind: .EscapeStringLit, start: i, end })
+                i = end
+                continue
+            }
+            fail .UnclosedQuote
+        }
+        if b == '\'' {
+            if scan_quoted(sql, i, false) is .Some(end) {
+                toks.push(Token { kind: .StringLit, start: i, end })
+                i = end
+                continue
+            }
+            fail .UnclosedQuote
+        }
+        if b == '"' {
+            if scan_quoted(sql, i, false) is .Some(end) {
+                toks.push(Token { kind: .QuotedIdent, start: i, end })
+                i = end
+                continue
+            }
+            fail .UnclosedQuote
+        }
+        if b == '-' && at(sql, i + 1) == '-' {
+            let nl = find_from_or(sql, "\n", i + 2, n)
+            let end = if nl < n {
+                nl + 1
+            } else {
+                n
+            }
+            toks.push(Token { kind: .Comment, start: i, end })
+            i = end
+            continue
+        }
+        if b == '/' && at(sql, i + 1) == '*' {
+            let close = block_comment_end(sql, i)
+            if close == NONE {
+                fail .UnclosedBlockComment
+            }
+            toks.push(Token { kind: .Comment, start: i, end: close })
+            i = close
+            continue
+        }
+        if b == '*' && at(sql, i + 1) == '/' {
+            fail .UnexpectedCommentEnd
+        }
+        if b == '$' && (i == 0 || !is_ident_cont(sql.byte(i - 1))) {
+            let (run_end, first) = dollar_run(sql, i)
+            if first != NONE {
+                i = lex_dollar_quoted(sql, i, run_end, first, mut toks)?
+                continue
+            }
+        }
+        if is_ident_start(b) {
+            let end = ident_end(sql, i)
+            let kind: TokenKind = if find_word(KEYWORDS, sql[i..end]) {
+                .Keyword
+            } else {
+                .Ident
+            }
+            toks.push(Token { kind, start: i, end })
+            i = end
+            continue
+        }
+        if std.text.is_ascii_digit(b) || (b == '.' && std.text.is_ascii_digit(at(sql, i + 1))) {
+            let end = number_end(sql, i)
+            toks.push(Token { kind: .Number, start: i, end })
+            i = end
+            continue
+        }
+        if b == '(' {
+            toks.push(Token { kind: .LParen, start: i, end: i + 1 })
+            i += 1
+            continue
+        }
+        if b == ')' {
+            toks.push(Token { kind: .RParen, start: i, end: i + 1 })
+            i += 1
+            continue
+        }
+        if b == ',' {
+            toks.push(Token { kind: .Comma, start: i, end: i + 1 })
+            i += 1
+            continue
+        }
+        if b == ';' {
+            toks.push(Token { kind: .Semi, start: i, end: i + 1 })
+            i += 1
+            continue
+        }
+        if b == '.' {
+            toks.push(Token { kind: .Dot, start: i, end: i + 1 })
+            i += 1
+            continue
+        }
+        let end = operator_end(sql, i)
+        toks.push(Token { kind: .Symbol, start: i, end })
+        i = end
+    }
+    toks.push(Token { kind: .Eof, start: n, end: n })
+    toks
+}

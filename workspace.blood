@@ -2,5 +2,6 @@ Workspace {
     members: [
         "deps/crypto",
         "deps/keychain",
+        "deps/sql_parser",
     ]
 }

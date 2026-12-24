@@ -1,0 +1,322 @@
+/// Risk classification of SQL text, for badges and confirmation dialogs.
+namespace qdx.sql_parser
+
+/// Records one hazard of `severity`.
+priv fn push_hazard(mut hazards: Vec<Hazard>, move code: str, move message: str, severity: RiskLevel) {
+    hazards.push(Hazard { code, message, severity })
+}
+
+/// True when `word` spells one of the lowercase `words`, whatever its case.
+priv fn spells_any(word: view str, words: [str]) -> bool {
+    for w in words {
+        if std.text.eq_ignore_ascii_case(word, w) {
+            return true
+        }
+    }
+    false
+}
+
+/// `s` cut to its first 160 bytes, on a character boundary. A refusal names at most one word
+/// of the text, and a hazard is shown in a dialog.
+priv fn brief(s: str) -> str {
+    if s.len() <= 160 {
+        return s.clone()
+    }
+    let head: view str = s[..s.floor_char_boundary(160)]
+    head.to_owned()
+}
+
+/// True when at least one hazard is `Destructive`.
+priv fn has_destructive(hazards: Vec<Hazard>) -> bool {
+    for h in hazards {
+        if h.severity == .Destructive {
+            return true
+        }
+    }
+    false
+}
+
+/// True when the keyword `word` sits at the top level of `toks` (parenthesis depth zero), so
+/// a `WHERE` or a `PROGRAM` inside a subquery, a string or a comment does not count.
+priv fn has_top_keyword(sql: str, toks: [Token], word: str) -> bool {
+    let depth: u64 = 0
+    for t in toks {
+        if t.kind == .LParen {
+            depth += 1
+        }
+        if t.kind == .RParen && depth > 0 {
+            depth -= 1
+        }
+        if depth == 0 && is_kw(sql, t, word) {
+            return true
+        }
+    }
+    false
+}
+
+/// Classifies a SQL query into `SafeRead`, `Mutating` or `Destructive` and lists the hazards
+/// found in it. Never fails, and never trusts what it cannot read: SQL that does not scan, or
+/// whose `SELECT` calls a function outside the allow-list, is never `SafeRead`, so history
+/// redacts it and MCP excludes it. The risk is the highest found in any statement, a hazard of
+/// `Destructive` severity raises it to `Destructive`, and that risk asks for a typed
+/// confirmation. Empty text is no command at all, so it is a safe read.
+pub fn classify_sql(query: str) -> Classification {
+    let sql = query.trim()
+    if sql.is_empty() {
+        return Classification { risk: .SafeRead, verb: "SELECT", hazards: [], requires_typed_confirmation: false }
+    }
+    let hazards: Vec<Hazard> = []
+    // A literal the two backslash readings lex differently, or a dollar-quote tag two lexers
+    // could split differently, is never classified from its tokens: the fallback fails closed.
+    // So does anything else the lexer refuses, which is the only way this can fail.
+    let (risk, verb) = try {
+        classify_parsed(sql, mut hazards)?
+    } catch {
+        e => classify_fallback(sql, brief(": $e"), mut hazards)
+    }
+    let final: RiskLevel = if risk == .Destructive || has_destructive(hazards) {
+        .Destructive
+    } else {
+        risk
+    }
+    Classification { risk: final, verb, hazards, requires_typed_confirmation: final == .Destructive }
+}
+
+/// Classifies each statement of SQL that scans. The risk is the highest one found and the verb
+/// belongs to the last statement that has it.
+priv fn classify_parsed(sql: str, mut hazards: Vec<Hazard>) -> (RiskLevel, str) fails { Error } {
+    check_sql_input_limits(sql)?
+    ensure_no_backslash_quote_differential(sql)?
+    let toks = without_comments(lex(sql)?)
+    let ranges = statement_ranges(toks)?
+    if ranges.is_empty() {
+        push_hazard(mut hazards, "unparsable_sql", "Statement is not valid SQL (or is empty), so it cannot be verified as a safe read", .Mutating)
+        return (.Mutating, "SQL")
+    }
+    let risk: RiskLevel = .SafeRead
+    let verb = "SELECT"
+    for r in ranges {
+        let (found, label) = classify_statement(sql, toks[r.0..r.1], mut hazards)
+        if found >= risk {
+            risk = found
+            verb = label
+        }
+    }
+    (risk, verb)
+}
+
+/// The statements PostgreSQL spells with an unreserved word, which the lexer reads as an
+/// identifier: `BEGIN`, `LOCK TABLE`, `COMMENT ON`, ... Lowercase and sorted.
+const OTHER_STATEMENTS: [str; 30] = [
+    "abort", "begin", "checkpoint", "close", "cluster", "comment", "commit", "deallocate",
+    "declare", "discard", "execute", "import", "install", "label", "listen", "load", "lock",
+    "move", "notify", "prepare", "reassign", "refresh", "reindex", "release", "reset",
+    "rollback", "savepoint", "security", "start", "unlisten"
+]
+
+/// The four `CREATE` statements reported as `CREATE`; every other `CREATE` is `WRITE/ADMIN`.
+const CREATE_LABEL_HEADS: [str; 4] = ["table", "view", "index", "schema"]
+
+/// The label a statement is reported under: its own head for the ones named in the badge
+/// (`INSERT`, `ALTER`, `CREATE`, ...), `PERMISSION` for `GRANT` and `REVOKE`, and `WRITE/ADMIN`
+/// for every other statement.
+priv fn statement_label(sql: str, toks: [Token]) -> str {
+    let head = toks[0]
+    if is_kw_in(sql, head, DATA_MODIFYING) {
+        return text(sql, head).to_owned()
+    }
+    if is_kw(sql, head, "CREATE") && toks.len() > 1 && spells_any(text(sql, toks[1]), CREATE_LABEL_HEADS) {
+        return "CREATE"
+    }
+    if is_kw(sql, head, "ALTER") || is_kw(sql, head, "DROP") || is_kw(sql, head, "TRUNCATE") || is_kw(sql, head, "COPY") {
+        return text(sql, head).to_owned()
+    }
+    if is_kw(sql, head, "GRANT") || is_kw(sql, head, "REVOKE") {
+        return "PERMISSION"
+    }
+    if is_kw(sql, head, "CALL") {
+        return "CALL"
+    }
+    "WRITE/ADMIN"
+}
+
+/// True when the head of `toks` names a statement the classifier reports as `WRITE/ADMIN`:
+/// one of the statements that change data or schema (`ANALYZE`, `CALL`, `DO`, `SET`) or one of
+/// the unreserved statement words, which the lexer reads as identifiers.
+priv fn is_known_statement(sql: str, toks: [Token]) -> bool {
+    let head = toks[0]
+    if head.kind == .Ident {
+        return spells_any(text(sql, head), OTHER_STATEMENTS)
+    }
+    is_kw_in(sql, head, MUTATING_HEADS)
+}
+
+/// Classifies one statement and records its hazards.
+priv fn classify_statement(sql: str, toks: [Token], mut hazards: Vec<Hazard>) -> (RiskLevel, str) {
+    let head = toks[0]
+    if head.kind == .Keyword {
+        if is_kw(sql, head, "EXPLAIN") {
+            return classify_explain(sql, toks, mut hazards)
+        }
+        if is_kw(sql, head, "SHOW") {
+            return (.SafeRead, "SHOW")
+        }
+        if is_kw(sql, head, "DROP") {
+            push_hazard(mut hazards, "drop", "DROP permanently removes database objects and data", .Destructive)
+            return (.Destructive, "DROP")
+        }
+        if is_kw(sql, head, "TRUNCATE") {
+            push_hazard(mut hazards, "truncate", "TRUNCATE removes all rows from the target table", .Destructive)
+            return (.Destructive, "TRUNCATE")
+        }
+        if is_kw(sql, head, "DELETE") {
+            if has_top_keyword(sql, toks, "WHERE") {
+                push_hazard(mut hazards, "delete", "DELETE modifies live table rows", .Mutating)
+                return (.Mutating, "DELETE")
+            }
+            push_hazard(mut hazards, "delete_without_where", "DELETE without a WHERE clause will delete every row in the table", .Destructive)
+            return (.Destructive, "DELETE")
+        }
+        if is_kw(sql, head, "UPDATE") {
+            if has_top_keyword(sql, toks, "WHERE") {
+                push_hazard(mut hazards, "update", "UPDATE modifies live table rows", .Mutating)
+                return (.Mutating, "UPDATE")
+            }
+            push_hazard(mut hazards, "update_without_where", "UPDATE without a WHERE clause will overwrite every row in the table", .Destructive)
+            return (.Destructive, "UPDATE")
+        }
+        if is_kw(sql, head, "ALTER") {
+            // Only `ALTER TABLE ... DROP` removes columns, constraints or partitions.
+            if toks.len() > 1 && is_kw(sql, toks[1], "TABLE") && has_top_keyword(sql, toks, "DROP") {
+                push_hazard(mut hazards, "alter_drop", "ALTER TABLE ... DROP removes columns, constraints, or partitions", .Destructive)
+                return (.Destructive, "ALTER DROP")
+            }
+            push_hazard(mut hazards, "alter", "ALTER modifies table schema", .Mutating)
+            return (.Mutating, "ALTER")
+        }
+        if is_kw(sql, head, "GRANT") || is_kw(sql, head, "REVOKE") {
+            push_hazard(mut hazards, "privilege_change", "GRANT/REVOKE alters database access privileges", .Destructive)
+            return (.Destructive, "GRANT/REVOKE")
+        }
+        if is_kw(sql, head, "COPY") {
+            if has_top_keyword(sql, toks, "PROGRAM") {
+                push_hazard(mut hazards, "copy_program", "COPY ... PROGRAM executes an OS shell command on the database host", .Destructive)
+                return (.Destructive, "COPY PROGRAM")
+            }
+            push_hazard(mut hazards, "copy", "COPY reads/writes bulk table data", .Mutating)
+            return (.Mutating, "COPY")
+        }
+        if is_kw(sql, head, "INSERT") || is_kw(sql, head, "MERGE") {
+            push_hazard(mut hazards, "write_dml", "Statement inserts or merges live rows", .Mutating)
+            return (.Mutating, text(sql, head).to_owned())
+        }
+        if is_kw(sql, head, "VACUUM") && has_top_keyword(sql, toks, "FULL") {
+            push_hazard(mut hazards, "vacuum_full", "VACUUM FULL takes an exclusive table lock and rewrites the table", .Destructive)
+            return (.Destructive, "VACUUM FULL")
+        }
+    }
+    if head.kind == .LParen || is_kw_in(sql, head, QUERY_HEADS) {
+        return classify_query(sql, toks, mut hazards)
+    }
+    if is_known_statement(sql, toks) {
+        let label = statement_label(sql, toks)
+        push_hazard(mut hazards, "ddl_or_write", "Statement '$label' modifies schema or database state", .Mutating)
+        return (.Mutating, label)
+    }
+    // Not a statement at all: judged by its keywords.
+    classify_fallback(sql, "", mut hazards)
+}
+
+/// `EXPLAIN` reports the risk of the statement it explains.
+priv fn classify_explain(sql: str, toks: [Token], mut hazards: Vec<Hazard>) -> (RiskLevel, str) {
+    // An `EXPLAIN` with nothing to explain is text that does not scan.
+    let inner = match move find_explain_parts(sql, toks) {
+        .Ok(parts) => parts.1,
+        .Err(_) => toks.len(),
+    }
+    if inner >= toks.len() {
+        return classify_fallback(sql, "", mut hazards)
+    }
+    classify_statement(sql, toks[inner..], mut hazards)
+}
+
+/// A query is a safe read only when it passes every readonly rule. Otherwise the hazard says
+/// whether the query itself writes (`mutating_query_clause`) or merely cannot be verified
+/// (`unverified_read`).
+priv fn classify_query(sql: str, toks: [Token], mut hazards: Vec<Hazard>) -> (RiskLevel, str) {
+    // `WITH c AS (...) INSERT ...`: a data-modifying statement that carries a CTE.
+    if is_kw(sql, toks[0], "WITH") {
+        // A malformed `WITH` clause is judged by the walker below.
+        let head = match move find_cte_bodies(sql, toks) {
+            .Ok(clause) => clause.1,
+            .Err(_) => toks.len(),
+        }
+        if head < toks.len() && is_kw_in(sql, toks[head], DATA_MODIFYING) {
+            let label = text(sql, toks[head]).to_owned()
+            push_hazard(mut hazards, "write_dml", "Statement inserts or merges live rows", .Mutating)
+            return (.Mutating, label)
+        }
+    }
+    let err: Option<Error> = try {
+        walk_statement(sql, toks)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if err is .Some(e) {
+        // The walker's own message names the refused construct or function.
+        let detail = ": $e"
+        let structural = e is .SelectInto
+            || e is .DataModifyingCte { .. }
+            || e is .RowLocking
+            || e is .NestedStatement { .. }
+            || e is .NotPermitted { .. }
+            || e is .Invalid { .. }
+        if structural {
+            push_hazard(mut hazards, "mutating_query_clause", "Query contains data-modifying CTE, SELECT ... INTO, or a row-locking clause (FOR UPDATE / FOR SHARE)$detail", .Mutating)
+            return (.Mutating, "QUERY (WRITE)")
+        }
+        push_hazard(mut hazards, "unverified_read", "Query cannot be verified as a safe read$detail", .Mutating)
+        return (.Mutating, "SELECT (UNVERIFIED)")
+    }
+    (.SafeRead, "SELECT")
+}
+
+/// The keywords that mark text as destructive when it could not be read as statements.
+const DESTRUCTIVE_KEYWORDS: [str; 5] = ["DROP ", "TRUNCATE ", "COPY ", "GRANT ", "REVOKE "]
+
+/// The keywords that mark it as a write without naming a destructive one.
+const MUTATING_KEYWORDS: [str; 6] = ["INSERT ", "UPDATE ", "DELETE ", "ALTER ", "CREATE ", "MERGE "]
+
+/// Keyword-level classification for text that could not be read as statements: too large, too
+/// deeply nested, or not valid SQL. Anything without keyword evidence of a specific write is
+/// `Mutating`, never `SafeRead`. `detail`, when not empty, says why the text could not be read
+/// and is appended to the hazard of the text that shows no write at all.
+priv fn classify_fallback(sql: str, detail: str, mut hazards: Vec<Hazard>) -> (RiskLevel, str) {
+    let upper = std.text.ascii_upper_str(sql)
+    for kw in DESTRUCTIVE_KEYWORDS {
+        if upper.contains(kw) {
+            let verb = kw.trim()
+            push_hazard(mut hazards, "destructive_keyword", "Contains potentially destructive SQL keyword '$verb'", .Destructive)
+            return (.Destructive, verb)
+        }
+    }
+    if upper.contains("DELETE ") && !upper.contains(" WHERE ") {
+        push_hazard(mut hazards, "delete_without_where", "DELETE appears to have no WHERE clause", .Destructive)
+        return (.Destructive, "DELETE")
+    }
+    if upper.contains("UPDATE ") && !upper.contains(" WHERE ") {
+        push_hazard(mut hazards, "update_without_where", "UPDATE appears to have no WHERE clause", .Destructive)
+        return (.Destructive, "UPDATE")
+    }
+    for kw in MUTATING_KEYWORDS {
+        if upper.contains(kw) {
+            let verb = kw.trim()
+            push_hazard(mut hazards, "mutating_keyword", "Contains write SQL keyword '$verb'", .Mutating)
+            return (.Mutating, verb)
+        }
+    }
+    // Unparsable, oversized, or empty text can never be verified as a read: fail closed.
+    push_hazard(mut hazards, "unparsable_sql", "Statement is not valid SQL (or is empty), so it cannot be verified as a safe read$detail", .Mutating)
+    (.Mutating, "SQL")
+}

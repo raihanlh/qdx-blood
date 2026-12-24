@@ -1,0 +1,238 @@
+/// PostgreSQL SQL text as `qdx` checks it before running it: bounds, a lexer, a structural
+/// readonly validator and a risk classifier, in pure Blood.
+///
+/// Nothing here talks to a database, and nothing here parses expressions. A statement is judged
+/// by its keyword structure: which keyword heads it, which clauses it has, what each
+/// parenthesised group introduces, and which names are called as functions. That is enough to
+/// refuse everything a readonly statement must never do, and it fails closed: a construct the
+/// validator does not recognise as a plain read is refused, never waved through.
+namespace qdx.sql_parser
+
+/// Hard ceiling on the size of SQL text, in bytes. Checked before anything else reads it, so
+/// no later pass can be made to scale past it.
+pub const MAX_SQL_INPUT_BYTES: u64 = 128 * 1024
+
+/// Hard ceiling on `(`/`[` nesting outside string literals and comments, counted before any
+/// token is read.
+pub const MAX_SQL_NESTING_DEPTH: u64 = 64
+
+/// Hard ceiling on operator tokens outside string literals and comments: every operator symbol
+/// (`+ - * / < > = ...`, `||`, `::`) and every operator keyword (`AND`, `OR`, `NOT`, `LIKE`,
+/// `IN`, `BETWEEN`, `COLLATE`, `AT TIME ZONE`, `UNION`, `CASE`, `CAST`, ...). A flat chain
+/// opens no bracket, so nothing else bounds it.
+pub const MAX_SQL_OPERATORS: u64 = 128
+
+/// Hard ceiling on statements in one query under a readonly policy. A timeout bounds each
+/// statement on its own, so an unbounded batch would outlive it.
+pub const MAX_READONLY_STATEMENTS: u64 = 10
+
+/// Hard ceiling on the nesting the readonly walker descends into: every parenthesised
+/// subquery, CTE body and set-operation operand.
+pub const MAX_READONLY_WALK_DEPTH: u64 = 64
+
+/// What refused a SQL text. A variant names the cause; a payload is a count, or a name the
+/// text spells (a verb, a function, a tag), never the text itself.
+@derive(Show, Eq)
+pub enum Error {
+    /// The text is `len` bytes, more than `MAX_SQL_INPUT_BYTES`.
+    TooLarge { len: u64 }
+    /// `(`/`[` nesting reaches `depth`, more than `MAX_SQL_NESTING_DEPTH`.
+    TooDeep { depth: u64 }
+    /// The text holds `count` operator tokens, more than `MAX_SQL_OPERATORS`.
+    TooManyOperators { count: u64 }
+    /// The text holds `count` statements, more than `MAX_READONLY_STATEMENTS`.
+    TooManyStatements { count: u64 }
+    /// The readonly walker descended past `MAX_READONLY_WALK_DEPTH`.
+    WalkTooDeep
+    /// The text holds a NUL byte, which PostgreSQL cannot parse.
+    NulByte
+    /// A `'...'` or `"..."` literal never ends.
+    UnclosedQuote
+    /// A `$$...$$` or `$tag$...$tag$` literal never ends.
+    UnclosedDollarQuote
+    /// A `/* ... */` comment never ends.
+    UnclosedBlockComment
+    /// A `*/` closes no comment.
+    UnexpectedCommentEnd
+    /// `tag` is the tag of a dollar-quoted literal that does not start with a letter or `_`
+    /// (`$1$`), or that a permissive lexer would read longer than PostgreSQL does: its run of
+    /// tag bytes holds a second `$`, which the reported tag includes.
+    InvalidDollarTag { tag: str }
+    /// A backslash before a quote makes the two readings of a plain `'...'` literal disagree on
+    /// which bytes are code. Double the quote (`'it''s'`) or write an `E'...'` literal.
+    BackslashQuoteDifferential
+    /// A `)` closes nothing.
+    UnbalancedParen
+    /// A `(` is never closed.
+    UnclosedParen
+    /// The text is empty or holds only whitespace.
+    Empty
+    /// The text holds no statement, only separators and comments.
+    NoStatements
+    /// A `;` where a single expression was expected.
+    SemicolonNotAllowed
+    /// A comment where none is permitted. `token` is `--` or `/*`.
+    CommentsNotAllowed { token: str }
+    /// `keyword` heads a statement or a query, and sits at the top of a predicate, where only an
+    /// expression may stand.
+    StatementInPredicate { keyword: str }
+    /// A structure the validator does not recognise; `message` says what it expected.
+    Invalid { message: str }
+    /// The statement headed by `verb` is not permitted in readonly mode.
+    NotPermitted { verb: str }
+    /// `SELECT ... INTO` creates a table.
+    SelectInto
+    /// `verb` (`INSERT`, `UPDATE`, `DELETE` or `MERGE`) modifies data inside a CTE or subquery.
+    DataModifyingCte { verb: str }
+    /// A row-locking clause: `FOR UPDATE`, `FOR SHARE`, `FOR NO KEY UPDATE`, `FOR KEY SHARE`.
+    RowLocking
+    /// `verb` heads a statement nested where only a query may appear.
+    NestedStatement { verb: str }
+    /// `name` is not on the readonly function allow-list.
+    FunctionDenied { name: str }
+    /// `name` is a call qualified through a schema other than `pg_catalog`.
+    FunctionSchemaQualified { name: str }
+    /// A statement text handed back for execution did not lex to the tokens that were walked.
+    RenderMismatch
+}
+
+/// Risk assigned to a query before it runs. Ordered: `SafeRead` is below `Mutating`, which is
+/// below `Destructive`.
+@derive(Copy, Eq, Ord, Show)
+pub enum RiskLevel {
+    SafeRead
+    Mutating
+    Destructive
+}
+
+/// The badge text of a risk level.
+pub fn RiskLevel.label(r: RiskLevel) -> str {
+    match r {
+        .SafeRead => "Safe Read"
+        .Mutating => "Mutating"
+        .Destructive => "⚠ Destructive"
+    }
+}
+
+/// One hazard found in a query.
+pub struct Hazard {
+    /// What was found, a short stable code (`drop`, `delete_without_where`, ...).
+    pub code: str
+    /// What it does, for a confirmation dialog.
+    pub message: str
+    /// How bad it is.
+    pub severity: RiskLevel
+}
+
+/// Full classification of a SQL query.
+pub struct Classification {
+    /// The highest risk found, raised to `Destructive` by any `Destructive` hazard.
+    pub risk: RiskLevel
+    /// What the riskiest statement does (`SELECT`, `DROP`, `DELETE`, ...).
+    pub verb: str
+    /// Everything found, in order.
+    pub hazards: Vec<Hazard>
+    /// True when running it asks the user to type a confirmation.
+    pub requires_typed_confirmation: bool
+}
+
+/// The statements of `sql`, split on `;` outside parentheses, string literals and comments.
+/// Each one is the exact text from its first token to its last, without the `;`, the whitespace
+/// around it and the comments before and after it; empty statements are dropped. Fails like `lex` and
+/// `check_sql_input_limits`, and when parentheses do not balance.
+pub fn split_statements(sql: str) -> Vec<str> fails { Error } {
+    check_sql_input_limits(sql)?
+    ensure_no_backslash_quote_differential(sql)?
+    let toks = without_comments(lex(sql)?)
+    let out: Vec<str> = []
+    for r in statement_ranges(toks)? {
+        out.push(statement_text(sql, toks[r.0..r.1]))
+    }
+    out
+}
+
+/// Parses `sql` into statements and enforces the readonly rules on each. Returns the exact
+/// text of every statement, ready to be run in a READ ONLY transaction.
+///
+/// Runs in this order, and stops at the first refusal:
+/// - the bounds (`check_sql_input_limits`) and the backslash-quote check, on the raw input;
+/// - the lexer, which also refuses dollar-quote tags two lexers could split differently;
+/// - the split on `;`, and `MAX_READONLY_STATEMENTS`, before any statement is walked;
+/// - the readonly rules on each statement: only a query, `SHOW` or `EXPLAIN` of one; no
+///   `SELECT ... INTO`, no data-modifying CTE, no row-locking clause, at any depth; every
+///   called function on the allow-list and unqualified or `pg_catalog`-qualified.
+///
+/// The text returned for a statement is a slice of the very input that was walked (from its
+/// first token to its last, so without the comments around it), and it is lexed once more to
+/// prove it is still that statement, so the string that is run is the one the rules were
+/// checked on.
+pub fn validate_sql_readonly(sql: str) -> Vec<str> fails { Error } {
+    // Checked on the raw input: nothing is trimmed first, so padding cannot keep an oversized
+    // query under the byte cap.
+    check_sql_input_limits(sql)?
+    ensure_no_backslash_quote_differential(sql)?
+    if is_blank(sql) {
+        fail .Empty
+    }
+    let toks = without_comments(lex(sql)?)
+    let ranges = statement_ranges(toks)?
+    if ranges.is_empty() {
+        fail .NoStatements
+    }
+    if ranges.len() > MAX_READONLY_STATEMENTS {
+        fail .TooManyStatements { count: ranges.len() }
+    }
+    let out: Vec<str> = Vec.with_capacity(ranges.len())
+    for r in ranges {
+        let stmt = toks[r.0..r.1]
+        walk_statement(sql, stmt)?
+        let rendered = statement_text(sql, stmt)
+        verify_rendered(rendered, sql, stmt)?
+        out.push(rendered)
+    }
+    out
+}
+
+/// Validates a WHERE predicate for the browse and count filters, with or without a leading
+/// `WHERE`, `AND` or `OR`, and returns the predicate without them. An empty clause is allowed
+/// and comes back empty.
+///
+/// The browse bar splices the predicate into a query as raw text, so it must be one expression
+/// and nothing that changes what the rest of the query means: a `;` stacks a statement, a
+/// trailing `--` or `/*` comments out the `LIMIT` appended after it, a backslash before a quote
+/// hides code from one reading, and a `SELECT`, a set operator or a statement keyword at the
+/// top turns the clause into something else. Inside, the predicate meets the same readonly
+/// rules as a statement: it is validated as the `WHERE` clause of a query built around it, on
+/// the exact text that is returned, so a subquery in it cannot select into a table, modify
+/// data, take a row lock or call a refused function.
+pub fn validate_sql_where_clause(clause: str) -> str fails { Error } {
+    check_sql_input_limits(clause)?
+    ensure_no_backslash_quote_differential(clause)?
+    let toks = lex(clause)?
+    let body = toks[0..toks.len() - 1]
+    for t in body {
+        if t.kind == .Semi {
+            fail .SemicolonNotAllowed
+        }
+        if t.kind == .Comment {
+            fail .CommentsNotAllowed { token: comment_introducer(clause, t).to_owned() }
+        }
+    }
+    let start: u64 = 0
+    if start < body.len() && is_kw(clause, body[start], "WHERE") {
+        start += 1
+    }
+    if start < body.len() && (is_kw(clause, body[start], "AND") || is_kw(clause, body[start], "OR")) {
+        start += 1
+    }
+    if start >= body.len() {
+        return ""
+    }
+    let rest = body[start..]
+    check_predicate(clause, rest)?
+    let span: view str = clause[rest[0].start..rest[rest.len() - 1].end]
+    let predicate = span.to_owned()
+    let synthetic = "SELECT 1 FROM _qdx_filter_probe WHERE $predicate"
+    validate_single(synthetic)?
+    predicate
+}

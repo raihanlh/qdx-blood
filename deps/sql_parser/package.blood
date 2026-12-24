@@ -1,0 +1,8 @@
+/// `qdx.sql_parser`: the PostgreSQL SQL lexer, readonly validator and risk classifier `qdx`
+/// uses, in pure Blood.
+///
+/// No C, no services, no dependencies: the package reads SQL text and judges it. It is the
+/// port of the SQL policy invariants of `qdx-core`'s `policy.rs`, kept to what `qdx` runs.
+Package {
+    name: "qdx.sql_parser"
+}

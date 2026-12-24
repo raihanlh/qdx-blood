@@ -1,0 +1,1241 @@
+/// Tests for the SQL lexer, the bounds, the readonly validator and the classifier.
+///
+/// SQL text that holds a `$` (a dollar-quoted string, `$1`) or a backslash is written as a raw
+/// string, so what the lexer reads is exactly what is on the page.
+namespace qdx.sql_parser
+
+/// `s` cut on `|` into the list a test expects.
+priv fn want(s: str) -> Vec<str> {
+    s.split("|")
+}
+
+/// True when `got` and the `|`-separated `expected` hold the same strings in the same order.
+priv fn same_texts(got: Vec<str>, expected: str) -> bool {
+    let w = want(expected)
+    if got.len() != w.len() {
+        return false
+    }
+    for i in 0..w.len() {
+        if got[i] != w[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `validate_sql_readonly` accepts `sql` and hands back exactly the `|`-separated
+/// `expected` statements.
+priv fn readonly_yields(sql: str, expected: str) -> bool {
+    let r = try validate_sql_readonly(sql)
+    if r is .Ok(stmts) {
+        return same_texts(stmts, expected)
+    }
+    false
+}
+
+/// True when `validate_sql_readonly` accepts `sql`, whatever texts it hands back.
+priv fn readonly_ok(sql: str) -> bool {
+    let r = try validate_sql_readonly(sql)
+    r is .Ok(_)
+}
+
+/// The error `validate_sql_readonly` refuses `sql` with, or `RenderMismatch` (a refusal no
+/// input can produce) when it accepts it.
+priv fn readonly_refusal(sql: str) -> Error {
+    let r = try validate_sql_readonly(sql)
+    match move r {
+        .Err(e) => e,
+        .Ok(_) => .RenderMismatch,
+    }
+}
+
+/// True when `validate_sql_readonly` refuses `sql` with exactly `expected`.
+priv fn readonly_refused(sql: str, expected: Error) -> bool {
+    readonly_refusal(sql) == expected
+}
+
+/// The error `validate_sql_where_clause` refuses `clause` with, or `RenderMismatch` when it
+/// accepts it.
+priv fn where_refusal(clause: str) -> Error {
+    let r = try validate_sql_where_clause(clause)
+    match move r {
+        .Err(e) => e,
+        .Ok(_) => .RenderMismatch,
+    }
+}
+
+/// True when `validate_sql_where_clause` refuses `clause` with exactly `expected`.
+priv fn where_refused(clause: str, expected: Error) -> bool {
+    where_refusal(clause) == expected
+}
+
+/// True when `validate_sql_where_clause` accepts `clause`.
+priv fn where_ok(clause: str) -> bool {
+    where_refusal(clause) == .RenderMismatch
+}
+
+/// The text `validate_sql_where_clause` hands back for `clause`, or "" when it refuses it.
+priv fn where_normalized(clause: str) -> str {
+    let r = try validate_sql_where_clause(clause)
+    r.unwrap_or("")
+}
+
+/// The error `lex` refuses `sql` with, or `RenderMismatch` when it scans.
+priv fn lex_refusal(sql: str) -> Error {
+    let r = try lex(sql)
+    match move r {
+        .Err(e) => e,
+        .Ok(_) => .RenderMismatch,
+    }
+}
+
+/// True when `lex` refuses `sql` with exactly `expected`.
+priv fn lex_refused(sql: str, expected: Error) -> bool {
+    lex_refusal(sql) == expected
+}
+
+/// True when `lex` scans `sql`.
+priv fn lex_ok(sql: str) -> bool {
+    lex_refusal(sql) == .RenderMismatch
+}
+
+/// The error `check_sql_input_limits` refuses `sql` with, or `RenderMismatch` when it passes.
+priv fn limits_refusal(sql: str) -> Error {
+    let r = try check_sql_input_limits(sql)
+    match move r {
+        .Err(e) => e,
+        .Ok(_) => .RenderMismatch,
+    }
+}
+
+/// True when `check_sql_input_limits` refuses `sql` with exactly `expected`.
+priv fn limits_refused(sql: str, expected: Error) -> bool {
+    limits_refusal(sql) == expected
+}
+
+/// True when `check_sql_input_limits` passes `sql`.
+priv fn limits_ok(sql: str) -> bool {
+    limits_refusal(sql) == .RenderMismatch
+}
+
+/// The name of a token kind.
+priv fn kind_name(k: TokenKind) -> str {
+    match k {
+        .Ident => "Ident"
+        .QuotedIdent => "QuotedIdent"
+        .Keyword => "Keyword"
+        .StringLit => "StringLit"
+        .EscapeStringLit => "EscapeStringLit"
+        .DollarQuoted => "DollarQuoted"
+        .Number => "Number"
+        .Symbol => "Symbol"
+        .LParen => "LParen"
+        .RParen => "RParen"
+        .Comma => "Comma"
+        .Semi => "Semi"
+        .Dot => "Dot"
+        .Comment => "Comment"
+        .Eof => "Eof"
+    }
+}
+
+/// The kinds of the tokens `lex` reads in `sql`, without the final `Eof`, by name and separated
+/// by one space.
+priv fn kind_names(sql: str) -> str fails { Error } {
+    let toks = lex(sql)?
+    let names: Vec<str> = []
+    for i in 0..toks.len() - 1 {
+        names.push(kind_name(toks[i].kind))
+    }
+    std.text.join(names, " ")
+}
+
+/// The texts of the tokens `lex` reads in `sql`, without the final `Eof`, separated by one
+/// space (no token text in these tests holds a space but a comment).
+priv fn token_texts(sql: str) -> str fails { Error } {
+    let toks = lex(sql)?
+    let out = ""
+    for i in 0..toks.len() - 1 {
+        if i > 0 {
+            out.push(" ")
+        }
+        out.push(text(sql, toks[i]))
+    }
+    out
+}
+
+/// Operator tokens in `sql` outside string literals and comments.
+priv fn operators(sql: str) -> u64 {
+    count_operator_tokens(code_bytes(sql, false).view_of())
+}
+
+/// The hazard codes of `c`, in order.
+priv fn hazard_codes(c: Classification) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in c.hazards {
+        out.push(h.code.clone())
+    }
+    out
+}
+
+/// True when every hazard of `c` has the severity `severity`.
+priv fn all_severity(c: Classification, severity: RiskLevel) -> bool {
+    for h in c.hazards {
+        if h.severity != severity {
+            return false
+        }
+    }
+    true
+}
+
+/// `n` copies of `s`.
+priv fn times(s: str, n: u64) -> str {
+    s.repeat(n)
+}
+
+/// `SELECT 1 UNION SELECT 1 ...` with `unions` set operators.
+priv fn union_chain(unions: u64) -> str {
+    let sql = "SELECT 1"
+    for i in 0..unions {
+        sql.push(" UNION SELECT 1")
+    }
+    sql
+}
+
+test "lex reads keywords, identifiers, literals, numbers, symbols and punctuation" {
+    assert kind_names("SELECT a, b FROM t WHERE c = 'x' AND d")? == "Keyword Ident Comma Ident Keyword Ident Keyword Ident Symbol StringLit Keyword Ident"
+    assert kind_names("SELECT 1, 1.5, .5, 1e5, 1.5E-3, 0x1F, -2")? == "Keyword Number Comma Number Comma Number Comma Number Comma Number Comma Number Comma Symbol Number"
+    assert token_texts("SELECT a || b, x::int, p ->> 'k', a <> b, a != b, a #> 'b', q ?| a, t.*")? == "SELECT a || b , x :: int , p ->> 'k' , a <> b , a != b , a #> 'b' , q ?| a , t . *"
+    assert kind_names("SELECT (a + b) * c; SELECT d.e")? == "Keyword LParen Ident Symbol Ident RParen Symbol Ident Semi Keyword Ident Dot Ident"
+    // The one token `lex` appends is `Eof`, at the end of the text; it is also the only one of
+    // empty text.
+    let toks = lex("SELECT 1 ")?
+    assert toks[toks.len() - 1] == Token { kind: .Eof, start: 9, end: 9 }
+    let none = lex("")?
+    assert none.len() == 1 && none[0] == Token { kind: .Eof, start: 0, end: 0 }
+}
+
+test "lex tags words by the keyword table, whatever their case, and never a quoted name" {
+    assert kind_names("select Select SELECT selection")? == "Keyword Keyword Keyword Ident"
+    assert kind_names(r"current_date pg_catalog a$b left over lock start comment")? == "Keyword Ident Ident Keyword Keyword Ident Ident Ident"
+    assert kind_names(r#"SELECT "select", "from", "Weird ""Name""""#)? == "Keyword QuotedIdent Comma QuotedIdent Comma QuotedIdent"
+    let quoted = r#"SELECT "Weird ""Name""" "#
+    let toks = lex(quoted)?
+    assert text(quoted, toks[1]) == r#""Weird ""Name""""#
+    assert name_value(quoted, toks[1]) == r#"Weird "Name""#
+    // A keyword glued to more letters is an identifier, so it cannot hide a clause boundary.
+    assert kind_names("SELECTx 1")? == "Ident Number"
+    // `$` continues an identifier but starts a parameter, which is no dollar-quoted string.
+    assert kind_names(r"SELECT a$b, $1, $name")? == "Keyword Ident Comma Symbol Number Comma Symbol Ident"
+}
+
+test "lex reads escape strings and dollar-quoted strings as one token each" {
+    assert kind_names(r"SELECT E'a\'b ', e'x', 'it''s'")? == "Keyword EscapeStringLit Comma EscapeStringLit Comma StringLit"
+    // `E` only opens an escape string when it starts a token.
+    assert kind_names("SELECT xe'a', b.E'a', le'a''b'")? == "Keyword Ident StringLit Comma Ident Dot EscapeStringLit Comma Ident StringLit"
+    assert kind_names(r#"SELECT $$it's; ""q""$$, $tag$ body $tag$, $T$'$T$, $$$$"#)? == "Keyword DollarQuoted Comma DollarQuoted Comma DollarQuoted Comma DollarQuoted"
+    let tagged = r"SELECT $tag$ body $tag$ "
+    let toks = lex(tagged)?
+    assert text(tagged, toks[1]) == r"$tag$ body $tag$"
+    assert toks[1].dollar_tag(tagged) == "tag"
+    assert toks[1].dollar_body(tagged) == " body "
+    let empty_tag = lex(r"SELECT $$a $tag$ '$$")?
+    assert empty_tag[1].dollar_tag(r"SELECT $$a $tag$ '$$") == ""
+    assert empty_tag[1].dollar_body(r"SELECT $$a $tag$ '$$") == r"a $tag$ '"
+    let nothing = lex(r"SELECT $$$$")?
+    assert nothing[1].dollar_tag(r"SELECT $$$$") == ""
+    assert nothing[1].dollar_body(r"SELECT $$$$") == ""
+    // Everything inside is inert: quotes, comments and semicolons.
+    assert kind_names(r"SELECT $x$ /* ' -- ; $x$")? == "Keyword DollarQuoted"
+    // Other string prefixes are a name and a plain literal.
+    assert kind_names("SELECT B'1010', X'ff', N'abc'")? == "Keyword Ident StringLit Comma Ident StringLit Comma Ident StringLit"
+}
+
+test "lex reads comments as Comment tokens and skips whitespace" {
+    assert kind_names("SELECT 1 -- note\n, 2 /* block\n comment */ , 3")? == "Keyword Number Comment Comma Number Comment Comma Number"
+    assert token_texts("SELECT /* a */ 1")? == "SELECT /* a */ 1"
+    // Only space, tab, newline, carriage return and form feed separate tokens, as in PostgreSQL.
+    assert kind_names("SELECT\t1\r\n,\n2\x0c")? == "Keyword Number Comma Number"
+    // A byte that is not whitespace to PostgreSQL is a token of its own.
+    assert kind_names("SELECT 1\x0b2")? == "Keyword Number Symbol Number"
+}
+
+test "lex rejects unclosed quotes, unclosed block comments, NUL bytes and a stray comment end" {
+    assert lex_refused("SELECT 'x", .UnclosedQuote)
+    assert lex_refused(r#"SELECT 'it\"#, .UnclosedQuote)
+    assert lex_refused(r#"SELECT E'a\"#, .UnclosedQuote)
+    assert lex_refused(r#"SELECT "x"#, .UnclosedQuote)
+    assert lex_refused("SELECT /* x", .UnclosedBlockComment)
+    assert lex_refused("SELECT 1 /* a */ */ 2", .UnexpectedCommentEnd)
+    assert lex_refused("SELECT 1\x00", .NulByte)
+    assert lex_refused("SELECT '\x00'", .NulByte)
+    assert lex_refused(r"SELECT $$x", .UnclosedDollarQuote)
+    assert lex_refused(r"SELECT $tag$x", .UnclosedDollarQuote)
+    assert lex_refused(r"SELECT $tag$x y", .UnclosedDollarQuote)
+    // A run of tag bytes with a second `$` is refused as a tag, before it is looked for a close.
+    assert lex_refused(r"SELECT $tag$x$tag", .InvalidDollarTag { tag: r"tag$x" })
+}
+
+test "lex rejects a dollar-quote tag that is not a PostgreSQL tag, or that two lexers split differently" {
+    // A tag must be empty or start with a letter or `_`.
+    assert lex_refused(r"SELECT $1$x$1$", .InvalidDollarTag { tag: "1" })
+    assert lex_ok(r"SELECT $tag_1$ ok $tag_1$, $x$ ok $x$, $$ ok $$")
+    // PostgreSQL ends the tag at the first `$`; a permissive lexer reads `a$b` and would end
+    // the string only at a later `$a$b$`, so the code in between could be hidden from one of them.
+    assert lex_refused(r"SELECT $a$b$ $a$ , pg_sleep(1), $a$ $a$b$", .InvalidDollarTag { tag: r"a$b" })
+    // The same when the content is made of tag bytes and runs into the closing delimiter: the
+    // run then reaches through that delimiter, and the tag reported is the permissive one.
+    assert lex_refused(r"SELECT $tag$hello$tag$, 1", .InvalidDollarTag { tag: r"tag$hello$tag" })
+    assert lex_refused(r"SELECT $tag$$tag$", .InvalidDollarTag { tag: r"tag$$tag" })
+    // Unambiguous: `$$`, and a tagged string whose content does not open as a tag.
+    assert readonly_ok(r"SELECT $tag$ $tag$")
+    assert readonly_ok(r"SELECT $tag$hello $tag$")
+    assert lex_refused(r"SELECT $t$y$t$", .InvalidDollarTag { tag: r"t$y$t" })
+
+    assert readonly_ok(r#"SELECT $tag${"a": 1}$tag$"#)
+}
+
+test "check_sql_input_limits caps the input size before anything reads it" {
+    let padding = times("x", MAX_SQL_INPUT_BYTES - 9)
+    assert limits_ok("SELECT '$padding'")
+    let over = times("x", MAX_SQL_INPUT_BYTES - 8)
+    assert limits_refused("SELECT '$over'", .TooLarge { len: MAX_SQL_INPUT_BYTES + 1 })
+    // Padding counts: nothing is trimmed first.
+    let spaces = times(" ", MAX_SQL_INPUT_BYTES)
+    assert readonly_refused("${spaces}SELECT 1", .TooLarge { len: MAX_SQL_INPUT_BYTES + 8 })
+    // The cap holds for every entry point.
+    assert where_refused("${spaces}id = 1", .TooLarge { len: MAX_SQL_INPUT_BYTES + 6 })
+    assert split_refused("${spaces}SELECT 1", .TooLarge { len: MAX_SQL_INPUT_BYTES + 8 })
+    assert lex_ok(times("x", MAX_SQL_INPUT_BYTES))
+    let drop = classify_sql("DROP TABLE $over")
+    assert drop.risk == .Destructive && drop.verb == "DROP"
+}
+
+test "check_sql_input_limits caps nesting outside strings and comments" {
+    let open = times("(", MAX_SQL_NESTING_DEPTH)
+    let close = times(")", MAX_SQL_NESTING_DEPTH)
+    assert readonly_ok("SELECT $open 1 $close")
+    let deeper_open = times("(", MAX_SQL_NESTING_DEPTH + 1)
+    let deeper_close = times(")", MAX_SQL_NESTING_DEPTH + 1)
+    assert readonly_refused("SELECT $deeper_open 1 $deeper_close", .TooDeep { depth: MAX_SQL_NESTING_DEPTH + 1 })
+    assert limits_refused(times("[", 70), .TooDeep { depth: 70 })
+    // Brackets inside literals and comments are text, not nesting.
+    let inert = "SELECT '$deeper_open' /* $deeper_open */ -- $deeper_open\n, "
+    inert.push(r"$$")
+    inert.push(" $deeper_open ")
+    inert.push(r"$$")
+    assert limits_ok(inert)
+    assert readonly_ok("SELECT '$deeper_open', '$deeper_close'")
+    assert where_refused("$deeper_open 1 $deeper_close = 1", .TooDeep { depth: MAX_SQL_NESTING_DEPTH + 1 })
+}
+
+test "check_sql_input_limits caps operator tokens, symbol and keyword alike" {
+    let plus = times(" + 1", MAX_SQL_OPERATORS)
+    assert limits_ok("SELECT 1$plus")
+    let one_more = times(" + 1", MAX_SQL_OPERATORS + 1)
+    assert limits_refused("SELECT 1$one_more", .TooManyOperators { count: MAX_SQL_OPERATORS + 1 })
+    // A flat set-operation chain, a flat COLLATE chain and a flat AT TIME ZONE chain open no
+    // bracket, so nothing else bounds them.
+    assert limits_refused(union_chain(MAX_SQL_OPERATORS + 1), .TooManyOperators { count: MAX_SQL_OPERATORS + 1 })
+    let collate = times(r#" COLLATE "C""#, MAX_SQL_OPERATORS + 1)
+    assert limits_refused("SELECT 'a'$collate", .TooManyOperators { count: MAX_SQL_OPERATORS + 1 })
+    let zones = times(" AT TIME ZONE 'UTC'", MAX_SQL_OPERATORS + 1)
+    assert limits_refused("SELECT now()$zones", .TooManyOperators { count: MAX_SQL_OPERATORS + 1 })
+    let cases = times("CASE WHEN a THEN ", MAX_SQL_OPERATORS + 1)
+    assert limits_refused("SELECT $cases 1", .TooManyOperators { count: MAX_SQL_OPERATORS + 1 })
+    assert where_refused("a$one_more = 1", .TooManyOperators { count: MAX_SQL_OPERATORS + 2 })
+}
+
+test "operator tokens are counted as PostgreSQL's words, longest first, outside literals" {
+    // `<>`, `||`, `::` and `->>` are one token each; `->>` counts once per symbol.
+    assert operators("a <> b || c ->> d :: e") == 6
+    assert operators("a < > b | | c - > > d") == 7
+    // Keyword operators are whole words: `android`, `is_active` and a quoted column are none.
+    assert operators("android is_active \"and\" \"or\" \"case\" a.b.c xory") == 0
+    // A reserved keyword between dots is a word of its own, exactly as the reference counts it.
+    assert operators("a.not.b") == 1
+    assert operators("a AND b OR NOT c LIKE d ILIKE e IN f IS g BETWEEN h AND i") == 9
+    assert operators("a ISNULL b NOTNULL c OVERLAPS d COLLATE \"C\" UNION e INTERSECT f EXCEPT g") == 7
+    assert operators("CASE WHEN a THEN b ELSE c END CAST (d AS int)") == 2
+    // The operators only a permissive parser accepts count too.
+    assert operators("a RLIKE b REGEXP c XOR d DIV e MOD f") == 5
+    // `at`, `time` and `zone` on their own are column names; together they are one operator.
+    assert operators("at, time, zone, atx time zone, at timezone, at  time  zone") == 1
+    assert operators("x at time zone 'UTC', y AT TIME ZONE z") == 2
+    // Strings and comments hold none.
+    assert operators("'+ - = AND' /* UNION */ -- CASE\n x || y") == 1
+    assert operators(r"$$ + AND$$ $t$ CASE $t$") == 0
+    assert operators("E'+ AND' '+ AND'") == 0
+    // Every operator symbol counts, including the bitwise, regex and JSON ones.
+    assert operators("a | b & c # d ~ e ? f @ g ! h") == 7
+    assert operators("a % b ^ c = d < e > f * g / h + i - j") == 9
+    // Punctuation that is no operator does not.
+    assert operators("f(a, b); t.c (d) [e]") == 0
+}
+
+test "the backslash-quote check refuses a literal the two readings lex differently" {
+    // With standard_conforming_strings on, `'it\'` is the string `it\` and `s'` reopens a string;
+    // with it off, `'it\'s'` is one string. The code the two readings disagree on is `s`.
+    assert readonly_refused(r"SELECT 'it\'s'", .BackslashQuoteDifferential)
+    assert limits_ok(r"SELECT 'it\'s'")
+    assert where_refused(r"name = 'it\'s'", .BackslashQuoteDifferential)
+    // The payload: one reading keeps `pg_sleep(1)` from the function allow-list.
+    assert readonly_refused("SELECT 'a\\' OR pg_sleep(1) --'", .BackslashQuoteDifferential)
+    assert readonly_refused("SELECT 'a\\' ; DROP TABLE users; --'", .BackslashQuoteDifferential)
+    // A later quote on another line re-syncs nothing: the two readings still disagree.
+    assert readonly_refused("SELECT 'a\\'\n, pg_sleep(1), '", .BackslashQuoteDifferential)
+    assert readonly_refused("SELECT 'a\\'  DROP TABLE users  '", .BackslashQuoteDifferential)
+    // A quoted identifier is read the same way by both readings, and so refused alike.
+    assert readonly_refused(r#"SELECT "a\"b""#, .BackslashQuoteDifferential)
+    // The check runs on the whole input, whatever statement holds the literal.
+    assert readonly_refused(r"SELECT 1; SELECT 'x\' , pg_sleep(1), '", .BackslashQuoteDifferential)
+    assert readonly_ok(r"SELECT 1; SELECT 'x\'")
+    // It is a refusal before anything is walked, so it comes without a statement count.
+    let many = times("SELECT 'x\\'; ", MAX_READONLY_STATEMENTS + 1)
+    assert readonly_refused(many, .BackslashQuoteDifferential)
+}
+
+test "the backslash-quote check accepts doubled quotes, escape strings and backslashes before anything else" {
+    assert readonly_ok("SELECT 'it''s'")
+    assert readonly_ok("SELECT 'a''''b', \"it's\"")
+    // A backslash before anything but a quote is an ordinary character under both readings.
+    assert readonly_ok("SELECT 'C:\\\\path', 'a\\nb', '\\\\', 'tab\\there'")
+    // An escape string always honours the backslash, so it reads the same under every setting.
+    assert readonly_ok("SELECT E'a\\'b', e'it\\'s'")
+    assert readonly_ok("SELECT E'a\\\\', E'a''b'")
+    assert readonly_ok(r"SELECT E'it\'s ', e'\'', 'a\\b'")
+    // Only whitespace differs between the two readings here, and whitespace hides no code.
+    assert readonly_ok("SELECT 'a\\' ' '")
+    // One reading leaves the literal unterminated; the lexer reports the reading PostgreSQL
+    // uses by default, under which the literal closes.
+    assert readonly_ok("SELECT 'a\\'")
+    assert where_ok("name = 'a\\'")
+}
+
+
+/// True when `split_statements` refuses `sql` with exactly `expected`.
+priv fn split_refused(sql: str, expected: Error) -> bool {
+    let r = try split_statements(sql)
+    match move r {
+        .Err(e) => e == expected,
+        .Ok(_) => false,
+    }
+}
+
+test "split_statements splits on top-level semicolons only and trims each statement" {
+    let two = split_statements("  SELECT 1 ;  SELECT 2  ")?
+    assert same_texts(two, "SELECT 1|SELECT 2")
+    let separators = split_statements(";;")?
+    assert separators.is_empty()
+    let empty = split_statements("")?
+    assert empty.is_empty()
+    let sql = "SELECT 1; SELECT ';' ; SELECT $$$$;$$$$ ; SELECT (1); -- c;\nSELECT 2 /* d; */"
+    let parts = split_statements(sql)?
+    assert same_texts(parts, "SELECT 1|SELECT ';'|SELECT $$$$;$$$$|SELECT (1)|SELECT 2")
+    let mixed = split_statements("SELECT a; DROP TABLE b")?
+    assert same_texts(mixed, "SELECT a|DROP TABLE b")
+    // A comment that ends the text is not part of the statement before it; a comment alone is none.
+    let trailing = split_statements("SELECT 1 -- done")?
+    assert same_texts(trailing, "SELECT 1")
+    let inner_comment = split_statements("SELECT /* in */ 1")?
+    assert same_texts(inner_comment, "SELECT /* in */ 1")
+    let only_comment = split_statements("/* only */ ;")?
+    assert only_comment.is_empty()
+    // Parentheses keep a semicolon from splitting, and must balance.
+    let inner = split_statements("SELECT (1; 2)")?
+    assert same_texts(inner, "SELECT (1; 2)")
+    assert split_refused("SELECT )", .UnbalancedParen)
+    assert split_refused("SELECT (", .UnclosedParen)
+    assert split_refused("SELECT ';", .UnclosedQuote)
+}
+
+test "validate_sql_readonly accepts plain reads and hands back their exact text" {
+    assert readonly_yields("SELECT 1", "SELECT 1")
+    assert readonly_yields("  select 1 ;  ", "select 1")
+    assert readonly_yields("SELECT 1;", "SELECT 1")
+    assert readonly_yields("SELECT 1;;SELECT 2;", "SELECT 1|SELECT 2")
+    // Comments before and after a statement are not part of the text handed back.
+    assert readonly_yields("/* hi */ SELECT 1 -- there", "SELECT 1")
+    assert readonly_yields("SELECT 1 -- comment\n; /* another */ ; SELECT 2", "SELECT 1|SELECT 2")
+    assert readonly_yields("SELECT /* in */ 1", "SELECT /* in */ 1")
+    assert readonly_ok(r"SELECT * FROM users WHERE id = $1")
+    assert readonly_ok("SELECT a, b FROM t WHERE c = 'x' AND d LIKE 'y%' OR e IS NULL ORDER BY a DESC NULLS LAST LIMIT 10 OFFSET 5")
+    assert readonly_ok("SELECT DISTINCT ON (loc) loc, time FROM weather ORDER BY loc, time DESC")
+    assert readonly_ok("SELECT t.a, u.b AS alias FROM s.t t JOIN public.u u ON t.id = u.id LEFT OUTER JOIN v USING (x) FULL JOIN w CROSS JOIN z")
+    assert readonly_ok("SELECT a FROM t WHERE x BETWEEN 1 AND 10 AND y IN (1, 2, 3) AND z = ANY (ARRAY[4, 5])")
+}
+
+test "validate_sql_readonly accepts CTEs, set operations, VALUES and TABLE" {
+    assert readonly_ok("WITH a AS (SELECT 1), b AS (SELECT * FROM a) SELECT * FROM b")
+    assert readonly_ok("WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t WHERE n < 10) SELECT sum(n) FROM t")
+    assert readonly_ok("WITH a AS NOT MATERIALIZED (SELECT 1), b(b) AS MATERIALIZED (SELECT 2) SELECT * FROM a, b")
+    assert readonly_ok("SELECT 1 UNION SELECT 2 UNION ALL (SELECT 3) ORDER BY 1 LIMIT 2")
+    assert readonly_ok("SELECT 1 INTERSECT SELECT 2 EXCEPT SELECT 3")
+    assert readonly_ok("SELECT 1 UNION DISTINCT SELECT 2")
+    assert readonly_ok("(SELECT 1) UNION (SELECT 2)")
+    assert readonly_ok("(SELECT 1) ORDER BY 1")
+    assert readonly_ok("SELECT * FROM (SELECT 1 UNION SELECT 2) x")
+    assert readonly_yields("VALUES (1, 'a'), (2, 'b')", "VALUES (1, 'a'), (2, 'b')")
+    assert readonly_ok("TABLE t")
+    assert readonly_ok("TABLE s.t")
+    assert readonly_ok("TABLE t UNION SELECT 1")
+    assert readonly_ok("SELECT * FROM (VALUES (1), (2)) v")
+    assert readonly_ok("SELECT * FROM (TABLE t) x")
+}
+
+test "validate_sql_readonly accepts quoted identifiers, dollar-quoted strings and nested subqueries" {
+    assert readonly_ok(r#"SELECT "select", "from" FROM "Weird Table" WHERE "col ""q""" = 1 "#)
+    assert readonly_ok(r#"SELECT $$it's; a ""quote"" --$$, $tag$ body $tag$"#)
+    assert readonly_ok("SELECT E'a\\'b', 'it''s'")
+    assert readonly_ok("SELECT * FROM (SELECT * FROM (SELECT 1) a) b")
+    assert readonly_ok("SELECT (SELECT (SELECT 1))")
+    assert readonly_ok("SELECT * FROM (WITH x AS (SELECT 1) SELECT * FROM x) y")
+    assert readonly_ok("SELECT EXISTS (WITH d AS (SELECT 1) SELECT * FROM d)")
+    assert readonly_ok("SELECT * FROM ((SELECT 1) JOIN (SELECT 2) ON true) x")
+    assert readonly_ok("SELECT * FROM t WHERE id IN (SELECT id FROM u WHERE x = 1)")
+    assert readonly_ok("SELECT COALESCE ((SELECT 1), 0), GREATEST (1, 2), NULLIF (a, b)")
+    assert readonly_ok("SELECT * FROM t, LATERAL (SELECT 1) l, generate_series (1, 3) g")
+    assert readonly_ok("SELECT ARRAY[1, 2][1], (1, 2) = (1, 2)")
+    assert readonly_ok("SELECT CASE WHEN (a) THEN (b) WHEN (c) THEN (d) ELSE (e) END")
+    assert readonly_ok("SELECT ((1)), ((SELECT 1)), ((SELECT 1), (SELECT 2))")
+}
+
+test "validate_sql_readonly accepts the expression forms that are not function calls" {
+    assert readonly_ok("SELECT CAST (x AS numeric (10, 2)), y::pg_catalog.varchar (20), CAST (z AS public.numeric (10, 2)) FROM t")
+    assert readonly_ok("SELECT substring (name FROM 1 FOR 2), trim (both ' ' FROM name), position ('a' IN name) FROM t")
+    assert readonly_ok("SELECT extract (epoch FROM ts), overlay (name PLACING 'x' FROM 1), interval '1 day', interval ('2 days')")
+    assert readonly_ok("SELECT NOT (a), NOT (b AND (c OR d)), (TRUE), (FALSE), (NULL), x IS NOT DISTINCT FROM (y)")
+    assert readonly_ok("SELECT CASE WHEN a THEN 1 ELSE 2 END, x AT TIME ZONE ('UTC') FROM t")
+    assert readonly_ok("SELECT a FROM t WHERE x LIKE 'a%' ESCAPE ('!') AND y SIMILAR TO ('b%')")
+    assert readonly_ok("SELECT a FROM t FETCH FIRST (1) ROWS ONLY")
+    assert readonly_ok("SELECT a FROM t ORDER BY (a + b), (c) LIMIT (10) OFFSET (5)")
+    assert readonly_ok("SELECT a FROM t GROUP BY ROLLUP (a, (b, c)), CUBE (a, b), GROUPING SETS ((a), (b), ())")
+    assert readonly_ok("SELECT count(DISTINCT (x)), max(ALL (y)), sum(x) FROM t")
+    assert readonly_ok("SELECT B'1010', X'ff', N'abc', current_date, current_timestamp (6), localtime (3), localtimestamp (6)")
+    assert readonly_ok("SELECT current_user, session_user, user, current_catalog, current_schema, current_role")
+}
+
+test "validate_sql_readonly accepts window clauses, sampling and parenthesised relations" {
+    assert readonly_ok("SELECT count(*), max(x) FILTER (WHERE y) OVER (PARTITION BY z ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t GROUP BY z")
+    assert readonly_ok("SELECT row_number() OVER w, rank() OVER () FROM t WINDOW w AS (PARTITION BY y ORDER BY x)")
+    assert readonly_ok("SELECT percentile_cont (0.5) WITHIN GROUP (ORDER BY x) FROM t")
+    assert readonly_ok("SELECT a FROM t TABLESAMPLE SYSTEM (10) REPEATABLE (42)")
+    assert readonly_ok("SELECT a FROM t TABLESAMPLE BERNOULLI (50)")
+    assert readonly_ok("SELECT * FROM only (t)")
+    assert readonly_ok("SELECT * FROM (t) x")
+    assert readonly_ok("SELECT * FROM t, (u) v")
+    // An alias may list the column names of the table it names; that list is not a call.
+    assert readonly_ok("SELECT * FROM (VALUES (1, 2)) AS v (a, b)")
+    assert readonly_ok("SELECT v.a FROM (SELECT 1) v (n)")
+    assert readonly_ok("SELECT * FROM (SELECT 1) x (n), lower('a')")
+    assert readonly_ok("SELECT g.x FROM generate_series (1, 3) g (x)")
+    assert readonly_ok("SELECT * FROM generate_series (1, 3) AS g (x) CROSS JOIN (SELECT 1) h (y) ON g.x = h.y")
+    assert readonly_ok(r#"SELECT * FROM t "alias" (x)"#)
+    // A call still follows a comma, a join keyword, LATERAL and FROM, and a qualifier's dot.
+    assert readonly_ok("SELECT * FROM t, lower('a')")
+    assert readonly_ok("SELECT * FROM t CROSS JOIN lower('a')")
+    assert readonly_ok("SELECT * FROM LATERAL lower('a')")
+    assert readonly_ok("SELECT * FROM public.lower('a')") == false
+    assert readonly_refused("SELECT * FROM (SELECT 1) x (n), public.lower('a')", .FunctionSchemaQualified { name: "public.lower" })
+    assert readonly_refused("SELECT * FROM generate_series (1, 3) g (x), pg_sleep(1)", .FunctionDenied { name: "pg_sleep" })
+    // Column names that spell an unreserved statement word are still columns inside an operand.
+    assert readonly_ok("SELECT lock, comment, merge FROM t WHERE (lock = 1 OR comment IS NULL) AND (start > 1) AND (close) AND (load) AND (merge = 2)")
+    assert readonly_ok("SELECT (copy), (show), (call), (vacuum), (alter), (explain) FROM t")
+}
+
+test "validate_sql_readonly accepts SHOW and EXPLAIN of a read" {
+    assert readonly_ok("SHOW server_version")
+    assert readonly_ok("SHOW ALL")
+    assert readonly_ok("SHOW TIME ZONE")
+    assert readonly_ok("EXPLAIN SELECT 1")
+    assert readonly_ok("EXPLAIN VERBOSE SELECT 1")
+    assert readonly_ok("EXPLAIN ANALYZE SELECT 1")
+    assert readonly_ok("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT 1")
+    assert readonly_ok("EXPLAIN (costs off) SELECT * FROM t WHERE a = 1")
+    assert readonly_ok("EXPLAIN (SELECT 1)")
+    assert readonly_ok("EXPLAIN TABLE t")
+    // What EXPLAIN wraps meets the same rules.
+    assert readonly_refused("EXPLAIN SELECT 1 FOR UPDATE", .RowLocking)
+    assert readonly_refused("EXPLAIN (ANALYZE) SELECT pg_sleep(1)", .FunctionDenied { name: "pg_sleep" })
+    assert readonly_refused("EXPLAIN SELECT * INTO t2 FROM t", .SelectInto)
+    assert readonly_refused("EXPLAIN", .Invalid { message: "EXPLAIN has no statement to explain" })
+    assert readonly_refused("EXPLAIN ANALYZE", .Invalid { message: "EXPLAIN has no statement to explain" })
+}
+
+test "validate_sql_readonly refuses SELECT ... INTO at every depth" {
+    assert readonly_refused("SELECT * INTO t2 FROM t", .SelectInto)
+    assert readonly_refused("SELECT 1 INTO TEMP TABLE t", .SelectInto)
+    assert readonly_refused("SELECT 1 INTO UNLOGGED TABLE t", .SelectInto)
+    assert readonly_refused("SELECT a, b INTO t2 FROM t WHERE a = 1", .SelectInto)
+    assert readonly_refused("SELECT * FROM (SELECT 1 INTO t) x", .SelectInto)
+    assert readonly_refused("SELECT (SELECT 1 INTO t)", .SelectInto)
+    assert readonly_refused("WITH c AS (SELECT 1 INTO t) SELECT * FROM c", .SelectInto)
+    assert readonly_refused("WITH c AS (SELECT 1) SELECT * INTO t2 FROM c", .SelectInto)
+    assert readonly_refused("SELECT 1 UNION (SELECT 2 INTO t)", .SelectInto)
+    assert readonly_refused("SELECT 1 UNION SELECT 2 INTO t", .SelectInto)
+    assert readonly_refused("SELECT * FROM (VALUES (1)) INTO t", .SelectInto)
+    // `INTO` inside an operand, a literal or a name is not the clause.
+    assert readonly_ok("SELECT split_part ('a INTO b', ' INTO ', 1) AS into_col FROM t")
+    assert readonly_ok(r#"SELECT "into", 'into' FROM t"#)
+}
+
+test "validate_sql_readonly refuses data-modifying CTEs and nested writes" {
+    assert readonly_refused("WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d", .DataModifyingCte { verb: "DELETE" })
+    assert readonly_refused("WITH d AS (UPDATE t SET x = 1 RETURNING *) SELECT * FROM d", .DataModifyingCte { verb: "UPDATE" })
+    assert readonly_refused("WITH d AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM d", .DataModifyingCte { verb: "INSERT" })
+    assert readonly_refused("WITH d AS (MERGE INTO t USING s ON (t.id = s.id) WHEN MATCHED THEN DO NOTHING) SELECT * FROM d", .DataModifyingCte { verb: "MERGE" })
+    assert readonly_refused("WITH a AS (WITH b AS (DELETE FROM t RETURNING *) SELECT * FROM b) SELECT * FROM a", .DataModifyingCte { verb: "DELETE" })
+    assert readonly_refused("WITH a AS (SELECT 1), b AS (DELETE FROM t RETURNING *) SELECT * FROM a, b", .DataModifyingCte { verb: "DELETE" })
+    assert readonly_refused("WITH a AS NOT MATERIALIZED (DELETE FROM t RETURNING *) SELECT * FROM a", .DataModifyingCte { verb: "DELETE" })
+    assert readonly_refused("SELECT * FROM (DELETE FROM t) x", .DataModifyingCte { verb: "DELETE" })
+    assert readonly_refused("SELECT * FROM (MERGE INTO t USING s ON (true) WHEN MATCHED THEN DO NOTHING) x", .DataModifyingCte { verb: "MERGE" })
+    assert readonly_refused("SELECT (DELETE FROM t)", .DataModifyingCte { verb: "DELETE" })
+    assert readonly_refused("SELECT (UPDATE t SET a = 1)", .DataModifyingCte { verb: "UPDATE" })
+    assert readonly_refused("SELECT (INSERT INTO t VALUES (1))", .DataModifyingCte { verb: "INSERT" })
+    assert readonly_refused("SELECT 1 UNION DELETE FROM t", .NotPermitted { verb: "DELETE" })
+    assert readonly_refused("SELECT * FROM (SELECT 1 UNION ALL DELETE FROM t) x", .DataModifyingCte { verb: "DELETE" })
+    assert readonly_refused("SELECT * FROM t WHERE x IN (WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d)", .DataModifyingCte { verb: "DELETE" })
+    // The write the statement is headed by is named in the refusal.
+    let r = try validate_sql_readonly("WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d")
+    if r is .Err(.DataModifyingCte { verb }) {
+        assert verb == "DELETE"
+    } else {
+        assert false
+    }
+}
+
+test "validate_sql_readonly refuses statements nested where only a query may appear" {
+    assert readonly_refused("WITH x AS (DROP TABLE t) SELECT 1", .NestedStatement { verb: "DROP" })
+    assert readonly_refused("WITH x AS (TRUNCATE t) SELECT 1", .NestedStatement { verb: "TRUNCATE" })
+    assert readonly_refused("WITH x AS (CREATE TABLE t (i int)) SELECT 1", .NestedStatement { verb: "CREATE" })
+    assert readonly_refused("WITH x AS (GRANT ALL ON t TO u) SELECT 1", .NestedStatement { verb: "GRANT" })
+    assert readonly_refused("WITH x AS (ALTER TABLE t ADD COLUMN c int) SELECT 1", .NestedStatement { verb: "ALTER" })
+    assert readonly_refused("WITH x AS (COPY t FROM '/etc/passwd') SELECT 1", .NestedStatement { verb: "COPY" })
+    assert readonly_refused("WITH x AS (CALL p()) SELECT 1", .NestedStatement { verb: "CALL" })
+    assert readonly_refused("WITH x AS (EXPLAIN SELECT 1) SELECT 1", .NestedStatement { verb: "EXPLAIN" })
+    assert readonly_refused("WITH x AS (VACUUM t) SELECT 1", .NestedStatement { verb: "VACUUM" })
+    assert readonly_refused("SELECT * FROM (ALTER TABLE t ADD COLUMN c int) x", .NestedStatement { verb: "ALTER" })
+    assert readonly_refused("SELECT * FROM (COPY t TO '/x') x", .NestedStatement { verb: "COPY" })
+    assert readonly_refused("SELECT * FROM t, (TRUNCATE u) v", .NestedStatement { verb: "TRUNCATE" })
+    assert readonly_refused("SELECT * FROM t JOIN (DROP TABLE u) v ON true", .NestedStatement { verb: "DROP" })
+    assert readonly_refused("SELECT * FROM t LEFT JOIN LATERAL (DROP TABLE u) v ON true", .NestedStatement { verb: "DROP" })
+    assert readonly_refused("SELECT * FROM only (TRUNCATE u)", .NestedStatement { verb: "TRUNCATE" })
+    assert readonly_refused("SELECT 1 UNION DROP TABLE t", .NotPermitted { verb: "DROP" })
+    // Reserved statement words are refused even in an operand; the server would refuse them too.
+    assert readonly_refused("SELECT (DROP TABLE t)", .NestedStatement { verb: "DROP" })
+    assert readonly_refused("SELECT (CREATE TABLE t (i int))", .NestedStatement { verb: "CREATE" })
+    assert readonly_refused("SELECT (TRUNCATE t)", .NestedStatement { verb: "TRUNCATE" })
+    assert readonly_refused("SELECT (GRANT ALL ON t TO u)", .NestedStatement { verb: "GRANT" })
+    assert readonly_refused("SELECT (SET work_mem = '1GB')", .NestedStatement { verb: "SET" })
+    assert readonly_refused("SELECT (DO $$$$ BEGIN END $$$$)", .NestedStatement { verb: "DO" })
+    assert readonly_refused("SELECT (ANALYZE t)", .NestedStatement { verb: "ANALYZE" })
+    // A CTE body or a set operand that is no query at all is malformed.
+    assert readonly_refused("WITH x AS (1) SELECT 1", .Invalid { message: "expected a query" })
+    assert readonly_refused("WITH x AS () SELECT 1", .Invalid { message: "expected a query" })
+    assert readonly_refused("WITH x AS (foo) SELECT 1", .Invalid { message: "expected a query" })
+    assert readonly_refused("SELECT 1 UNION (lock = 1)", .Invalid { message: "expected a query" })
+}
+
+test "validate_sql_readonly refuses row-locking clauses at every depth" {
+    assert readonly_refused("SELECT 1 FOR UPDATE", .RowLocking)
+    assert readonly_refused("SELECT 1 FOR SHARE", .RowLocking)
+    assert readonly_refused("SELECT 1 FOR NO KEY UPDATE", .RowLocking)
+    assert readonly_refused("SELECT 1 FOR KEY SHARE", .RowLocking)
+    assert readonly_refused("SELECT * FROM t FOR UPDATE OF t NOWAIT", .RowLocking)
+    assert readonly_refused("SELECT * FROM t FOR SHARE SKIP LOCKED", .RowLocking)
+    assert readonly_refused("SELECT * FROM t WHERE a = 1 FOR UPDATE", .RowLocking)
+    assert readonly_refused("SELECT * FROM t ORDER BY a LIMIT 1 FOR UPDATE", .RowLocking)
+    assert readonly_refused("SELECT * FROM (SELECT 1 FOR UPDATE) x", .RowLocking)
+    assert readonly_refused("SELECT 1 UNION (SELECT 2 FOR UPDATE)", .RowLocking)
+    assert readonly_refused("SELECT 1 UNION SELECT 2 FOR NO KEY UPDATE", .RowLocking)
+    assert readonly_refused("(SELECT 1) FOR UPDATE", .RowLocking)
+    assert readonly_refused("(SELECT 1) UNION (SELECT 2) FOR SHARE", .RowLocking)
+    assert readonly_refused("WITH c AS (SELECT 1 FOR UPDATE) SELECT * FROM c", .RowLocking)
+    // `FOR` inside a function's parentheses is an argument separator, not a lock.
+    assert readonly_ok("SELECT substring (name FOR 2), substring (name FOR (2)) FROM t")
+}
+
+test "validate_sql_readonly refuses every statement that is not a read" {
+    assert readonly_refused("INSERT INTO t VALUES (1)", .NotPermitted { verb: "INSERT" })
+    assert readonly_refused("UPDATE t SET a = 1", .NotPermitted { verb: "UPDATE" })
+    assert readonly_refused("DELETE FROM t", .NotPermitted { verb: "DELETE" })
+    assert readonly_refused("MERGE INTO t USING s ON (true) WHEN MATCHED THEN DO NOTHING", .NotPermitted { verb: "MERGE" })
+    assert readonly_refused("CREATE TABLE t (i int)", .NotPermitted { verb: "CREATE" })
+    assert readonly_refused("CREATE INDEX i ON t (c)", .NotPermitted { verb: "CREATE" })
+    assert readonly_refused("DROP TABLE t", .NotPermitted { verb: "DROP" })
+    assert readonly_refused("TRUNCATE t", .NotPermitted { verb: "TRUNCATE" })
+    assert readonly_refused("GRANT SELECT ON t TO u", .NotPermitted { verb: "GRANT" })
+    assert readonly_refused("REVOKE SELECT ON t FROM u", .NotPermitted { verb: "REVOKE" })
+    assert readonly_refused("COPY t FROM '/etc/passwd'", .NotPermitted { verb: "COPY" })
+    assert readonly_refused("COPY t TO PROGRAM 'cat /etc/passwd'", .NotPermitted { verb: "COPY" })
+    assert readonly_refused("VACUUM t", .NotPermitted { verb: "VACUUM" })
+    assert readonly_refused("VACUUM FULL t", .NotPermitted { verb: "VACUUM" })
+    assert readonly_refused("ANALYZE t", .NotPermitted { verb: "ANALYZE" })
+    assert readonly_refused("ALTER TABLE t ADD COLUMN c int", .NotPermitted { verb: "ALTER" })
+    assert readonly_refused("SET work_mem = '1GB'", .NotPermitted { verb: "SET" })
+    assert readonly_refused("SET LOCAL statement_timeout = '1s'", .NotPermitted { verb: "SET" })
+    assert readonly_refused("SHOW x; SET work_mem = '1GB'", .NotPermitted { verb: "SET" })
+    assert readonly_refused("CALL p()", .NotPermitted { verb: "CALL" })
+    assert readonly_refused("DO $$$$ BEGIN END $$$$", .NotPermitted { verb: "DO" })
+    assert readonly_refused("BEGIN", .NotPermitted { verb: "BEGIN" })
+    assert readonly_refused("COMMIT", .NotPermitted { verb: "COMMIT" })
+    assert readonly_refused("LOCK TABLE t", .NotPermitted { verb: "LOCK" })
+    assert readonly_refused("COMMENT ON TABLE t IS 'x'", .NotPermitted { verb: "COMMENT" })
+    assert readonly_refused("EXPLAIN DELETE FROM t", .NotPermitted { verb: "DELETE" })
+    assert readonly_refused("EXPLAIN (ANALYZE) INSERT INTO t VALUES (1)", .NotPermitted { verb: "INSERT" })
+    assert readonly_refused("SHOW x; DROP TABLE t", .NotPermitted { verb: "DROP" })
+    assert readonly_refused("SELECT 1; DELETE FROM t WHERE id = 1", .NotPermitted { verb: "DELETE" })
+    // A write that carries a CTE is the write, not a read with a CTE.
+    assert readonly_refused("WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x", .NotPermitted { verb: "INSERT" })
+    assert readonly_refused("WITH x AS (SELECT 1) UPDATE t SET a = 1", .NotPermitted { verb: "UPDATE" })
+    assert readonly_refused("WITH x AS (SELECT 1) DELETE FROM t", .NotPermitted { verb: "DELETE" })
+    assert readonly_refused("WITH x AS (SELECT 1) TRUNCATE t", .NotPermitted { verb: "TRUNCATE" })
+    assert readonly_refused("WITH x AS (SELECT 1) MERGE INTO t USING s ON (true) WHEN MATCHED THEN DO NOTHING", .NotPermitted { verb: "MERGE" })
+    // Text that is no statement at all.
+    assert readonly_refused("foo bar", .NotPermitted { verb: "foo" })
+    assert readonly_refused("42", .NotPermitted { verb: "42" })
+    assert readonly_refused("=", .NotPermitted { verb: "=" })
+}
+
+test "validate_sql_readonly refuses malformed queries" {
+    assert readonly_refused("WITH x SELECT 1", .Invalid { message: "expected AS after the name of a CTE" })
+    assert readonly_refused("WITH x AS SELECT 1", .Invalid { message: "expected ( after AS in a CTE" })
+    assert readonly_refused("WITH (SELECT 1) SELECT 2", .Invalid { message: "expected the name of a CTE" })
+    assert readonly_refused("WITH", .Invalid { message: "expected the name of a CTE" })
+    assert readonly_refused("WITH x AS (SELECT 1), SELECT 2", .Invalid { message: "expected AS after the name of a CTE" })
+    // A bare `SELECT`, `VALUES` or `TABLE` is no query.
+    assert readonly_refused("SELECT", .Invalid { message: "expected a query" })
+    assert readonly_refused("VALUES", .Invalid { message: "expected a query" })
+    assert readonly_refused("TABLE", .Invalid { message: "expected a query" })
+    assert readonly_refused("SELECT * FROM (SELECT) x", .Invalid { message: "expected a query" })
+    assert readonly_refused("SELECT 1 UNION", .Invalid { message: "expected a query" })
+    assert readonly_refused("SELECT 1 UNION 2", .NotPermitted { verb: "2" })
+    assert readonly_refused("SELECT 1 UNION (2)", .Invalid { message: "expected a query" })
+    assert readonly_refused("SELECT * FROM () x", .Invalid { message: "expected a query" })
+    assert readonly_refused("SELECT a FROM t WHERE b = (", .UnclosedParen)
+    assert readonly_refused("SELECT a FROM t WHERE b = )", .UnbalancedParen)
+}
+
+test "validate_sql_readonly refuses any function outside the allow-list" {
+    assert readonly_refused("SELECT pg_sleep(1)", .FunctionDenied { name: "pg_sleep" })
+    assert readonly_refused("SELECT pg_catalog.pg_sleep(1)", .FunctionDenied { name: "pg_catalog.pg_sleep" })
+    assert readonly_refused(r#"SELECT pg_catalog."PG_Sleep"(1)"#, .FunctionDenied { name: r#"pg_catalog."PG_Sleep""# })
+    assert readonly_refused("SELECT PG_SLEEP(1)", .FunctionDenied { name: "PG_SLEEP" })
+    // Builtins that mutate state, signal backends, reset statistics, read or write server files.
+    assert readonly_refused("SELECT nextval('s')", .FunctionDenied { name: "nextval" })
+    assert readonly_refused("SELECT currval('s')", .FunctionDenied { name: "currval" })
+    assert readonly_refused("SELECT setval('s', 1)", .FunctionDenied { name: "setval" })
+    assert readonly_refused("SELECT pg_terminate_backend(1)", .FunctionDenied { name: "pg_terminate_backend" })
+    assert readonly_refused("SELECT pg_cancel_backend(1)", .FunctionDenied { name: "pg_cancel_backend" })
+    assert readonly_refused("SELECT pg_reload_conf()", .FunctionDenied { name: "pg_reload_conf" })
+    assert readonly_refused("SELECT pg_stat_reset()", .FunctionDenied { name: "pg_stat_reset" })
+    assert readonly_refused("SELECT pg_promote(true)", .FunctionDenied { name: "pg_promote" })
+    assert readonly_refused("SELECT pg_advisory_lock(1)", .FunctionDenied { name: "pg_advisory_lock" })
+    assert readonly_refused("SELECT lo_import('/etc/passwd')", .FunctionDenied { name: "lo_import" })
+    assert readonly_refused("SELECT lo_export(1234, '/tmp/x')", .FunctionDenied { name: "lo_export" })
+    assert readonly_refused("SELECT pg_read_file('/etc/passwd')", .FunctionDenied { name: "pg_read_file" })
+    assert readonly_refused("SELECT pg_ls_dir('.')", .FunctionDenied { name: "pg_ls_dir" })
+    assert readonly_refused("SELECT set_config('work_mem', '1GB', false)", .FunctionDenied { name: "set_config" })
+    assert readonly_refused("SELECT dblink('host=x', 'select 1')", .FunctionDenied { name: "dblink" })
+    assert readonly_refused("SELECT http_get('http://x')", .FunctionDenied { name: "http_get" })
+    assert readonly_refused("SELECT txid_current()", .FunctionDenied { name: "txid_current" })
+    // A quoted name is matched by what it spells, so quoting cannot smuggle one past.
+    assert readonly_refused(r#"SELECT "pg_sleep"(1)"#, .FunctionDenied { name: r#""pg_sleep""# })
+    assert readonly_ok(r#"SELECT "COUNT"(*) FROM t"#)
+    // The special syntaxes the reference models as functions are refused as functions too.
+    assert readonly_refused("SELECT row (1, 2)", .FunctionDenied { name: "row" })
+    assert readonly_refused("SELECT grouping (a) FROM t GROUP BY a", .FunctionDenied { name: "grouping" })
+    assert readonly_refused("SELECT ARRAY (SELECT 1)", .FunctionDenied { name: "ARRAY" })
+    // Found wherever the call sits.
+    assert readonly_refused("SELECT (SELECT pg_sleep(1))", .FunctionDenied { name: "pg_sleep" })
+    assert readonly_refused("SELECT * FROM (SELECT pg_sleep(1)) x", .FunctionDenied { name: "pg_sleep" })
+    assert readonly_refused("SELECT * FROM pg_sleep(1)", .FunctionDenied { name: "pg_sleep" })
+    assert readonly_refused("SELECT * FROM t WHERE x IN (SELECT pg_sleep(1))", .FunctionDenied { name: "pg_sleep" })
+    assert readonly_refused("SELECT coalesce(1, pg_catalog.pg_sleep(2))", .FunctionDenied { name: "pg_catalog.pg_sleep" })
+    assert readonly_refused("SELECT max(pg_sleep(x)) OVER () FROM t", .FunctionDenied { name: "pg_sleep" })
+    assert readonly_refused("WITH c AS (SELECT 1 UNION SELECT pg_sleep(1)) SELECT * FROM c", .FunctionDenied { name: "pg_sleep" })
+    assert readonly_refused("SELECT count(*) FILTER (WHERE pg_sleep(1) IS NULL) FROM t", .FunctionDenied { name: "pg_sleep" })
+    assert readonly_refused("SELECT CASE WHEN pg_sleep(1) > 0 THEN 1 END", .FunctionDenied { name: "pg_sleep" })
+    assert readonly_refused("SELECT pg_sleep (1)", .FunctionDenied { name: "pg_sleep" })
+    assert readonly_refused("SELECT a FROM t ORDER BY pg_sleep(1)", .FunctionDenied { name: "pg_sleep" })
+}
+
+test "validate_sql_readonly accepts allow-listed functions and refuses a call through any schema but pg_catalog" {
+    assert readonly_ok("SELECT lower('A'), LEFT('abc', 1), count(*), sum(x), now(), version(), replace(a, b, c) FROM t")
+    assert readonly_ok("SELECT pg_catalog.lower('A'), PG_CATALOG.LOWER('A'), pg_catalog.LEFT('abc', 1)")
+    assert readonly_ok(r#"SELECT "pg_catalog".lower('A')"#)
+    assert readonly_ok("SELECT pg_catalog.count(*) FROM t")
+    assert readonly_ok(r#"SELECT "LOWER"('A') FROM t"#)
+    // `public.lower` and `evil.count` are user-defined functions, whatever allow-listed leaf they shadow.
+    assert readonly_refused("SELECT public.lower('A')", .FunctionSchemaQualified { name: "public.lower" })
+    assert readonly_refused("SELECT evil.count(*)", .FunctionSchemaQualified { name: "evil.count" })
+    assert readonly_refused("SELECT evil.count(*) FROM t", .FunctionSchemaQualified { name: "evil.count" })
+    assert readonly_refused(r#"SELECT "public".lower('A')"#, .FunctionSchemaQualified { name: r#""public".lower"# })
+    // `PG_CATALOG` folds to `pg_catalog` unquoted; quoted, it is a different schema.
+    assert readonly_refused(r#"SELECT "PG_CATALOG".lower('A')"#, .FunctionSchemaQualified { name: r#""PG_CATALOG".lower"# })
+    assert readonly_refused(r#"SELECT "PG_CATALOG".pg_sleep(1)"#, .FunctionDenied { name: r#""PG_CATALOG".pg_sleep"# })
+    // Three parts name no function PostgreSQL resolves through pg_catalog.
+    assert readonly_refused("SELECT db.pg_catalog.lower('A')", .FunctionSchemaQualified { name: "db.pg_catalog.lower" })
+    // A denied leaf is refused before its qualifier is looked at.
+    assert readonly_refused("SELECT public.pg_sleep(1)", .FunctionDenied { name: "public.pg_sleep" })
+    // Qualified calls are checked wherever they sit, and the keyword-named ones too.
+    assert readonly_refused("SELECT * FROM t WHERE a = (SELECT public.lower(b) LIMIT 1)", .FunctionSchemaQualified { name: "public.lower" })
+    assert readonly_refused("SELECT * FROM public.generate_series(1, 3)", .FunctionSchemaQualified { name: "public.generate_series" })
+    assert readonly_refused("SELECT public.left(a, 1) FROM t", .FunctionSchemaQualified { name: "public.left" })
+    assert readonly_refused("SELECT * FROM public.pg_ls_dir('.')", .FunctionDenied { name: "public.pg_ls_dir" })
+    assert readonly_refused("SELECT public.trim(a)", .FunctionSchemaQualified { name: "public.trim" })
+    assert readonly_refused("SELECT evil.left(a, 1)", .FunctionSchemaQualified { name: "evil.left" })
+    assert readonly_refused("SELECT public.version()", .FunctionSchemaQualified { name: "public.version" })
+    // A qualified name that is not called is a table or a column, and no function at all.
+    assert readonly_ok("SELECT * FROM public.tables")
+    assert readonly_ok("SELECT public.lower FROM t")
+    assert readonly_ok("SELECT t.lower FROM public.t")
+}
+
+test "validate_sql_readonly accepts at most MAX_READONLY_STATEMENTS and refuses empty text" {
+    let tail = times("; SELECT 1", MAX_READONLY_STATEMENTS - 1)
+    let ten = "SELECT 1$tail"
+    assert readonly_ok(ten)
+    let eleven = "$ten; SELECT 1"
+    assert readonly_refused(eleven, .TooManyStatements { count: MAX_READONLY_STATEMENTS + 1 })
+    // Counted before any statement is walked: the refusal is the count, not the DROP.
+    assert readonly_refused("$eleven; DROP TABLE users", .TooManyStatements { count: MAX_READONLY_STATEMENTS + 2 })
+    assert readonly_refused("SELECT 1; SELECT 'it\\'s'", .BackslashQuoteDifferential)
+    // Empty separators are no statements.
+    assert readonly_refused("", .Empty)
+    assert readonly_refused("   \n\t ", .Empty)
+    assert readonly_refused(";", .NoStatements)
+    assert readonly_refused(";; ;", .NoStatements)
+    assert readonly_refused("/* nothing */ ;", .NoStatements)
+}
+
+test "validate_sql_readonly bounds the nesting the walker descends into" {
+    let open = times("(", MAX_SQL_NESTING_DEPTH)
+    let close = times(")", MAX_SQL_NESTING_DEPTH)
+    assert readonly_ok("SELECT $open 1 $close")
+    let inner = times("(SELECT * FROM ", MAX_SQL_NESTING_DEPTH - 1)
+    let outer = times(") d", MAX_SQL_NESTING_DEPTH - 1)
+    assert readonly_ok("SELECT * FROM $inner(SELECT 1)$outer")
+    // A flat chain of set operands is as deep as the tree a parser builds from it.
+    assert readonly_ok(union_chain(MAX_READONLY_WALK_DEPTH))
+    assert readonly_refused(union_chain(MAX_READONLY_WALK_DEPTH + 1), .WalkTooDeep)
+    assert readonly_ok("SELECT 1 INTERSECT SELECT 2 EXCEPT SELECT 3 UNION ALL SELECT 4")
+    let nested = times("SELECT * FROM (", 10)
+    let aliases = times(") x", 10)
+    assert readonly_ok("$nested SELECT 1 $aliases")
+}
+
+test "validate_sql_readonly re-lexes what it hands back" {
+    // Each text is a slice of the input that lexes to the same tokens on its own.
+    let sql = "  SELECT a FROM t WHERE b = ';' ; /* c */ SELECT $$$$;$$$$ -- d\n"
+    let stmts = validate_sql_readonly(sql)?
+    assert same_texts(stmts, "SELECT a FROM t WHERE b = ';'|SELECT $$$$;$$$$")
+    for s in stmts {
+        assert readonly_ok(s)
+    }
+    // A statement that starts with `E'...'`, `$$` or a tagged string reads the same when cut out.
+    let cut = validate_sql_readonly(r"SELECT E'a\'b'; SELECT $$x$$; SELECT $t$ y $t$")?
+    assert same_texts(cut, r"SELECT E'a\'b'|SELECT $$x$$|SELECT $t$ y $t$")
+    // A statement that starts with a name ending in `$` or with a `$` parameter keeps its tokens.
+    let dollars = validate_sql_readonly(r"SELECT a$b; SELECT $1")?
+    assert same_texts(dollars, r"SELECT a$b|SELECT $1")
+}
+
+test "validate_sql_where_clause accepts predicates and returns them without a leading WHERE, AND or OR" {
+    assert where_normalized("id = 1") == "id = 1"
+    assert where_normalized("WHERE status = 'active'") == "status = 'active'"
+    assert where_normalized("WHERE status = 'active'  ") == "status = 'active'"
+    assert where_normalized("AND x > 1") == "x > 1"
+    assert where_normalized("OR x < 1") == "x < 1"
+    assert where_normalized("where lower(name) LIKE 'a%'") == "lower(name) LIKE 'a%'"
+    assert where_normalized("  ") == ""
+    assert where_ok("  ")
+    assert where_normalized("WHERE") == ""
+    assert where_ok("WHERE")
+    // `AND` and `OR` are each stripped once, as the clause is spliced in after a WHERE.
+    assert where_normalized("OR AND") == "AND"
+    assert where_ok("OR AND")
+    // Only the keywords go: the rest of the text is returned as written.
+    assert where_normalized("WHERE  (a = 1  OR b = 2) ") == "(a = 1  OR b = 2)"
+    assert where_normalized("AND x IN (1, 2)") == "x IN (1, 2)"
+    // A word that merely starts like the keyword is no keyword.
+    assert where_normalized("whereas = 1") == "whereas = 1"
+    assert where_normalized("android = 1") == "android = 1"
+    assert where_normalized(r#"WHERE "where" = 'x'"#) == r#""where" = 'x'"#
+    assert where_normalized("WHERE (a) = 1") == "(a) = 1"
+}
+
+test "validate_sql_where_clause accepts the expressions a filter is made of" {
+    assert where_normalized("id IN (1, 2, 3)") == "id IN (1, 2, 3)"
+    assert where_normalized("id IN (SELECT id FROM other WHERE other.x = 1)") == "id IN (SELECT id FROM other WHERE other.x = 1)"
+    assert where_normalized("EXISTS (SELECT 1 FROM o WHERE o.id = t.id)") == "EXISTS (SELECT 1 FROM o WHERE o.id = t.id)"
+    assert where_normalized("NOT EXISTS (SELECT 1 FROM o)") == "NOT EXISTS (SELECT 1 FROM o)"
+    assert where_normalized("created_at > now() - interval '7 days'") == "created_at > now() - interval '7 days'"
+    assert where_normalized("pg_catalog.lower(x) = 'y'") == "pg_catalog.lower(x) = 'y'"
+    assert where_normalized("(a = 1 OR b = 2) AND NOT c") == "(a = 1 OR b = 2) AND NOT c"
+    assert where_normalized("x = ';'") == "x = ';'"
+    assert where_normalized("name = $$$$O'Brien$$$$") == "name = $$$$O'Brien$$$$"
+    assert where_normalized("name = E'O\\'Brien'") == "name = E'O\\'Brien'"
+    assert where_normalized("name = 'O''Brien'") == "name = 'O''Brien'"
+    assert where_normalized("x = 'a -- not a comment'") == "x = 'a -- not a comment'"
+    assert where_normalized("x = '/* not a comment */'") == "x = '/* not a comment */'"
+    assert where_normalized("data->>'key' = 'v' AND (a & 1) = 1 AND a::int = 2") == "data->>'key' = 'v' AND (a & 1) = 1 AND a::int = 2"
+    assert where_normalized("x = ANY(ARRAY[1, 2]) AND y BETWEEN 1 AND 2 AND z IS NOT NULL") == "x = ANY(ARRAY[1, 2]) AND y BETWEEN 1 AND 2 AND z IS NOT NULL"
+    assert where_normalized("lock = 1 AND (comment IS NULL OR start > 1)") == "lock = 1 AND (comment IS NULL OR start > 1)"
+    assert where_normalized("amount > CAST ('1.5' AS numeric (10, 2))") == "amount > CAST ('1.5' AS numeric (10, 2))"
+    assert where_normalized("row_number() OVER (PARTITION BY a) = 1") == "row_number() OVER (PARTITION BY a) = 1"
+    assert where_normalized("a AT TIME ZONE 'UTC' > b") == "a AT TIME ZONE 'UTC' > b"
+    assert where_normalized("a LIKE 'x%' ESCAPE ('!')") == "a LIKE 'x%' ESCAPE ('!')"
+    // Inside its own parentheses a subquery may say what a subquery may.
+    assert where_normalized("EXISTS (SELECT 1 LIMIT 1)") == "EXISTS (SELECT 1 LIMIT 1)"
+    assert where_normalized("x = (SELECT max(y) FROM t GROUP BY z HAVING count(*) > 1)") == "x = (SELECT max(y) FROM t GROUP BY z HAVING count(*) > 1)"
+}
+
+test "validate_sql_where_clause refuses stacked statements, comments and hidden code" {
+    assert where_refused("; DROP TABLE users", .SemicolonNotAllowed)
+    assert where_refused("x = 1; DROP TABLE users", .SemicolonNotAllowed)
+    assert where_refused("x = 1; SELECT 1", .SemicolonNotAllowed)
+    assert where_refused("x = 1;", .SemicolonNotAllowed)
+    assert where_ok("x = ';'")
+    assert where_ok("x = $$$$;$$$$")
+    assert where_ok("x = '; DROP TABLE users'")
+    // A comment would swallow the LIMIT appended after the predicate.
+    assert where_refused("x = 1 -- and stop here", .CommentsNotAllowed { token: "--" })
+    assert where_refused("-- leading", .CommentsNotAllowed { token: "--" })
+    assert where_refused("/* leading */ x = 1", .CommentsNotAllowed { token: "/*" })
+    assert where_refused("x = 1 /* closed */", .CommentsNotAllowed { token: "/*" })
+    assert where_refused("x = 1 /* open", .UnclosedBlockComment)
+    assert where_refused("x = 1 */", .UnexpectedCommentEnd)
+    assert where_ok("x = 'a -- not a comment'")
+    assert where_ok("x = $$$$ /* $$$$")
+    // A backslash before a quote hides code from one reading of the literal.
+    assert where_refused("x = 'a\\' OR 1=1 --'", .BackslashQuoteDifferential)
+    assert where_refused("x = 'it\\'s'", .BackslashQuoteDifferential)
+    // A dollar-quote tag two lexers split differently.
+    assert where_refused(r"x = $a$b$ $a$ OR 1=1", .InvalidDollarTag { tag: r"a$b" })
+    assert where_refused(r"x = $1$ OR 1=1", .InvalidDollarTag { tag: "1" })
+    assert where_ok(r"x = $tag$ ; DROP TABLE users $tag$")
+    // Bounds hold for a clause too.
+    assert where_refused(times("x", MAX_SQL_INPUT_BYTES + 1), .TooLarge { len: MAX_SQL_INPUT_BYTES + 1 })
+    let open = times("(", MAX_SQL_NESTING_DEPTH + 1)
+    let close = times(")", MAX_SQL_NESTING_DEPTH + 1)
+    assert where_refused("$open 1 $close = 1", .TooDeep { depth: MAX_SQL_NESTING_DEPTH + 1 })
+    let plus = times(" + 1", MAX_SQL_OPERATORS + 1)
+    assert where_refused("a$plus = 1", .TooManyOperators { count: MAX_SQL_OPERATORS + 2 })
+    assert where_refused("x = 1\x00", .NulByte)
+    assert where_refused("x = (1", .UnclosedParen)
+    assert where_refused("x = 1)", .UnbalancedParen)
+}
+
+test "validate_sql_where_clause refuses a clause that is a statement, a write, a lock or a refused call" {
+    // Not an expression: a statement or a query head at the top of the predicate.
+    assert where_refused("SELECT 1", .StatementInPredicate { keyword: "SELECT" })
+    assert where_refused("VALUES (1)", .StatementInPredicate { keyword: "VALUES" })
+    assert where_refused("TABLE t", .StatementInPredicate { keyword: "TABLE" })
+    assert where_refused("DROP TABLE users", .StatementInPredicate { keyword: "DROP" })
+    assert where_refused("INSERT INTO t VALUES (1)", .StatementInPredicate { keyword: "INSERT" })
+    assert where_refused("DELETE FROM t", .StatementInPredicate { keyword: "DELETE" })
+    assert where_refused("UPDATE t SET a = 1", .StatementInPredicate { keyword: "UPDATE" })
+    assert where_refused("CREATE TABLE t (i int)", .StatementInPredicate { keyword: "CREATE" })
+    assert where_refused("TRUNCATE t", .StatementInPredicate { keyword: "TRUNCATE" })
+    assert where_refused("x = 1 UNION SELECT 2", .StatementInPredicate { keyword: "UNION" })
+    assert where_refused("x = 1 INTERSECT SELECT 2", .StatementInPredicate { keyword: "INTERSECT" })
+    assert where_refused("x = 1 EXCEPT SELECT 2", .StatementInPredicate { keyword: "EXCEPT" })
+    assert where_refused("WITH d AS (SELECT 1) SELECT * FROM d", .StatementInPredicate { keyword: "WITH" })
+    // A column that spells an unreserved statement word is a column here, as it is to the server.
+    assert where_ok("lock = 1 AND call = 2 AND merge = 3")
+    assert where_refused("lock TABLE t", .StatementInPredicate { keyword: "LOCK" }) == false
+    assert where_normalized("x = 1 AND (SELECT 1)") == "x = 1 AND (SELECT 1)"
+    // Inside a subquery the readonly rules apply in full.
+    assert where_refused("x = (SELECT 1 INTO t)", .SelectInto)
+    assert where_refused("x IN (WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d)", .DataModifyingCte { verb: "DELETE" })
+    assert where_refused("EXISTS (UPDATE t SET a = 1)", .DataModifyingCte { verb: "UPDATE" })
+    assert where_refused("x = (WITH d AS (DROP TABLE t) SELECT 1)", .NestedStatement { verb: "DROP" })
+    assert where_refused("x = 1 FOR UPDATE", .RowLocking)
+    assert where_refused("x = (SELECT 1 FOR SHARE)", .RowLocking)
+    assert where_refused("public.lower(x) = 'y'", .FunctionSchemaQualified { name: "public.lower" })
+    assert where_refused("x = pg_sleep(1)", .FunctionDenied { name: "pg_sleep" })
+    assert where_refused("x IN (SELECT pg_sleep(1))", .FunctionDenied { name: "pg_sleep" })
+    // The predicate that comes back is the one that was validated as a whole statement.
+    let kept = validate_sql_where_clause("WHERE pg_catalog.lower(x) = 'y' AND lock = 1")?
+    assert kept == "pg_catalog.lower(x) = 'y' AND lock = 1"
+    assert readonly_ok("SELECT * FROM t WHERE $kept")
+}
+
+test "classify_sql reads an empty editor and a plain read as safe" {
+    let empty = classify_sql("")
+    assert empty.risk == .SafeRead && empty.verb == "SELECT" && empty.hazards.is_empty()
+    assert !empty.requires_typed_confirmation
+    let blank = classify_sql("   \n ")
+    assert blank.risk == .SafeRead && blank.verb == "SELECT"
+    let read = classify_sql("SELECT * FROM t WHERE a = 1 LIMIT 10")
+    assert read.risk == .SafeRead && read.verb == "SELECT" && read.hazards.is_empty()
+    assert !read.requires_typed_confirmation
+    let cte = classify_sql("WITH a AS (SELECT 1) SELECT * FROM a")
+    assert cte.risk == .SafeRead
+    let show = classify_sql("SHOW server_version")
+    assert show.risk == .SafeRead && show.verb == "SHOW"
+    let explain = classify_sql("EXPLAIN SELECT 1")
+    assert explain.risk == .SafeRead && explain.verb == "SELECT"
+    let union = classify_sql("(SELECT 1) UNION VALUES (2)")
+    assert union.risk == .SafeRead
+    let lower = classify_sql("SELECT lower(a), pg_catalog.lower(a) FROM t")
+    assert lower.risk == .SafeRead
+    let many = classify_sql("SELECT 1; SELECT 2; SHOW ALL")
+    assert many.risk == .SafeRead && many.verb == "SHOW"
+}
+
+test "classify_sql marks a read it cannot verify as Mutating, never SafeRead" {
+    let sleep = classify_sql("SELECT pg_sleep(1)")
+    assert sleep.risk == .Mutating && sleep.verb == "SELECT (UNVERIFIED)"
+    assert same_texts(hazard_codes(sleep), "unverified_read")
+    assert all_severity(sleep, .Mutating)
+    assert !sleep.requires_typed_confirmation
+    let shadow = classify_sql("SELECT public.lower('A')")
+    assert shadow.risk == .Mutating && shadow.verb == "SELECT (UNVERIFIED)"
+    assert same_texts(hazard_codes(shadow), "unverified_read")
+    // A query that writes by its structure.
+    let into = classify_sql("SELECT * INTO t2 FROM t")
+    assert into.risk == .Mutating && into.verb == "QUERY (WRITE)"
+    assert same_texts(hazard_codes(into), "mutating_query_clause")
+    let lock = classify_sql("SELECT 1 FOR UPDATE")
+    assert lock.risk == .Mutating && lock.verb == "QUERY (WRITE)"
+    let cte_write = classify_sql("WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d")
+    assert cte_write.risk == .Mutating && cte_write.verb == "QUERY (WRITE)"
+    assert same_texts(hazard_codes(cte_write), "mutating_query_clause")
+    let carried = classify_sql("WITH d AS (SELECT 1) INSERT INTO t SELECT * FROM d")
+    assert carried.risk == .Mutating && carried.verb == "INSERT"
+    // Text that does not scan has no keyword evidence of a write: Mutating and no more.
+    for bad in ["foo bar", "SELECT 'unterminated", "SELECT (1", "SELEC 1", ";", "SELECT )"] {
+        let c = classify_sql(bad)
+        assert c.risk == .Mutating && c.verb == "SQL"
+        assert same_texts(hazard_codes(c), "unparsable_sql")
+    }
+    let bare = classify_sql("SELECT")
+    assert bare.risk == .Mutating && bare.verb == "QUERY (WRITE)"
+    // The hazard of text that does not scan says why it could not be read.
+    let unterminated = classify_sql("SELECT 'unterminated")
+    assert unterminated.hazards.len() == 1 && unterminated.hazards[0].severity == .Mutating
+    assert unterminated.hazards[0].message.contains("UnclosedQuote")
+    let unbalanced = classify_sql("SELECT (1")
+    assert unbalanced.hazards[0].message.contains("UnclosedParen")
+    // A refusal is named in the hazard of a query too.
+    let locked = classify_sql("SELECT 1 FOR UPDATE")
+    assert locked.hazards[0].message.contains("RowLocking")
+    // Too dense to read.
+    let plus = times("1 + ", MAX_SQL_OPERATORS + 1)
+    let too_dense = classify_sql("SELECT $plus 1")
+    assert too_dense.risk == .Mutating && too_dense.verb == "SQL"
+    // A literal two lexers read differently is never classified from its tokens.
+    let differential = classify_sql("SELECT 'a\\' OR pg_sleep(1) --'")
+    assert differential.risk == .Mutating && differential.verb == "SQL"
+    let hidden = classify_sql("SELECT 'a\\' ; DROP TABLE users; --'")
+    assert hidden.risk == .Destructive && hidden.verb == "DROP"
+}
+
+test "classify_sql reports a Destructive statement with its hazard and a typed confirmation" {
+    let drop = classify_sql("DROP TABLE t")
+    assert drop.risk == .Destructive && drop.verb == "DROP" && drop.requires_typed_confirmation
+    assert same_texts(hazard_codes(drop), "drop")
+    assert all_severity(drop, .Destructive)
+    let truncate = classify_sql("TRUNCATE t")
+    assert truncate.risk == .Destructive && truncate.verb == "TRUNCATE"
+    assert same_texts(hazard_codes(truncate), "truncate")
+    let delete_all = classify_sql("DELETE FROM t")
+    assert delete_all.risk == .Destructive && delete_all.verb == "DELETE"
+    assert same_texts(hazard_codes(delete_all), "delete_without_where")
+    let update_all = classify_sql("UPDATE t SET a = 1")
+    assert update_all.risk == .Destructive && update_all.verb == "UPDATE"
+    assert same_texts(hazard_codes(update_all), "update_without_where")
+    let alter_drop = classify_sql("ALTER TABLE t DROP COLUMN c")
+    assert alter_drop.risk == .Destructive && alter_drop.verb == "ALTER DROP"
+    assert same_texts(hazard_codes(alter_drop), "alter_drop")
+    let alter_pk = classify_sql("ALTER TABLE t DROP CONSTRAINT pk")
+    assert alter_pk.risk == .Destructive && alter_pk.verb == "ALTER DROP"
+    let grant = classify_sql("GRANT SELECT ON t TO u")
+    assert grant.risk == .Destructive && grant.verb == "GRANT/REVOKE"
+    assert same_texts(hazard_codes(grant), "privilege_change")
+    let revoke = classify_sql("REVOKE SELECT ON t FROM u")
+    assert revoke.risk == .Destructive && revoke.verb == "GRANT/REVOKE"
+    assert same_texts(hazard_codes(revoke), "privilege_change")
+    let program = classify_sql("COPY t TO PROGRAM 'cat /etc/passwd'")
+    assert program.risk == .Destructive && program.verb == "COPY PROGRAM"
+    assert same_texts(hazard_codes(program), "copy_program")
+    let vacuum = classify_sql("VACUUM FULL t")
+    assert vacuum.risk == .Destructive && vacuum.verb == "VACUUM FULL"
+    assert same_texts(hazard_codes(vacuum), "vacuum_full")
+    // A WHERE at the top of the statement is what keeps a write from hitting every row.
+    let subquery = classify_sql("DELETE FROM t WHERE id IN (SELECT id FROM u)")
+    assert subquery.risk == .Mutating
+    let using = classify_sql("DELETE FROM t USING u WHERE t.id = u.id")
+    assert using.risk == .Mutating
+    let scalar = classify_sql("DELETE FROM t WHERE (SELECT count(*) FROM u WHERE u.x = 1) > 0")
+    assert scalar.risk == .Mutating
+    // `PROGRAM` and `FULL` only count as keywords outside literals, names and comments.
+    let file = classify_sql("COPY t TO '/tmp/program file'")
+    assert file.risk == .Mutating
+    let commented = classify_sql("COPY t TO '/tmp/out' -- PROGRAM")
+    assert commented.risk == .Mutating
+    let column = classify_sql("COPY t (program) TO '/tmp/out'")
+    assert column.risk == .Mutating
+    let vacuum_comment = classify_sql("VACUUM t -- FULL")
+    assert vacuum_comment.risk == .Mutating
+    // Only `ALTER TABLE ... DROP` is destructive; any other ALTER is a schema change.
+    let alter_index = classify_sql("ALTER INDEX i RENAME TO j")
+    assert alter_index.risk == .Mutating
+}
+
+test "classify_sql reports a Mutating statement with its hazard" {
+    let delete = classify_sql("DELETE FROM t WHERE id = 1")
+    assert delete.risk == .Mutating && delete.verb == "DELETE" && !delete.requires_typed_confirmation
+    assert same_texts(hazard_codes(delete), "delete")
+    let update = classify_sql("UPDATE t SET a = 1 WHERE id = 2")
+    assert update.risk == .Mutating && update.verb == "UPDATE"
+    assert same_texts(hazard_codes(update), "update")
+    let insert = classify_sql("INSERT INTO t VALUES (1)")
+    assert insert.risk == .Mutating && insert.verb == "INSERT"
+    assert same_texts(hazard_codes(insert), "write_dml")
+    let merge = classify_sql("MERGE INTO t USING s ON (true) WHEN MATCHED THEN DO NOTHING")
+    assert merge.risk == .Mutating && merge.verb == "MERGE"
+    assert same_texts(hazard_codes(merge), "write_dml")
+    let alter = classify_sql("ALTER TABLE t ADD COLUMN c int")
+    assert alter.risk == .Mutating && alter.verb == "ALTER"
+    assert same_texts(hazard_codes(alter), "alter")
+    let alter_index = classify_sql("ALTER INDEX i RENAME TO j")
+    assert alter_index.risk == .Mutating && alter_index.verb == "ALTER"
+    let copy = classify_sql("COPY t FROM '/tmp/data.csv'")
+    assert copy.risk == .Mutating && copy.verb == "COPY"
+    assert same_texts(hazard_codes(copy), "copy")
+    let create = classify_sql("CREATE TABLE t (i int)")
+    assert create.risk == .Mutating && create.verb == "CREATE"
+    assert same_texts(hazard_codes(create), "ddl_or_write")
+    let index = classify_sql("CREATE INDEX i ON t (c)")
+    assert index.verb == "CREATE"
+    let function = classify_sql("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$$$ SELECT 1 $$$$")
+    assert function.risk == .Mutating && function.verb == "WRITE/ADMIN"
+    assert classify_sql("VACUUM t").verb == "WRITE/ADMIN"
+    assert classify_sql("SET work_mem = '1GB'").verb == "WRITE/ADMIN"
+    assert classify_sql("BEGIN").verb == "WRITE/ADMIN"
+    assert classify_sql("LOCK TABLE t").verb == "WRITE/ADMIN"
+    assert classify_sql("COMMENT ON TABLE t IS 'x'").verb == "WRITE/ADMIN"
+    let call = classify_sql("CALL p()")
+    assert call.risk == .Mutating && call.verb == "CALL"
+    let explain = classify_sql("EXPLAIN DELETE FROM t")
+    assert explain.risk == .Destructive && explain.verb == "DELETE"
+    assert same_texts(hazard_codes(explain), "delete_without_where")
+}
+
+test "classify_sql takes the highest risk over every statement" {
+    let mixed = classify_sql("SELECT 1; DROP TABLE t")
+    assert mixed.risk == .Destructive && mixed.verb == "DROP" && mixed.requires_typed_confirmation
+    assert same_texts(hazard_codes(mixed), "drop")
+    let write = classify_sql("SELECT 1; UPDATE t SET a = 1 WHERE id = 2")
+    assert write.risk == .Mutating && write.verb == "UPDATE"
+    let worst_first = classify_sql("DELETE FROM a; SELECT 1")
+    assert worst_first.risk == .Destructive && worst_first.verb == "DELETE"
+    // The verb belongs to the last statement that carries the highest risk.
+    let two = classify_sql("DROP TABLE a; TRUNCATE b")
+    assert two.risk == .Destructive && two.verb == "TRUNCATE"
+    assert same_texts(hazard_codes(two), "drop|truncate")
+    // A read beside a write is still no safe read.
+    let beside = classify_sql("SELECT pg_sleep(1); SELECT 1")
+    assert beside.risk == .Mutating && beside.verb == "SELECT (UNVERIFIED)"
+}
+
+test "classify_sql falls back to keywords for text that cannot be read as statements" {
+    let truncate = classify_sql("TRUNCATE 'unterminated")
+    assert truncate.risk == .Destructive && truncate.verb == "TRUNCATE"
+    assert same_texts(hazard_codes(truncate), "destructive_keyword")
+    assert classify_sql("DROP 'x").verb == "DROP"
+    assert classify_sql("COPY 'x").verb == "COPY"
+    assert classify_sql("GRANT 'x").verb == "GRANT"
+    assert classify_sql("REVOKE 'x").verb == "REVOKE"
+    let delete = classify_sql("DELETE FROM t 'unterminated")
+    assert delete.risk == .Destructive && delete.verb == "DELETE"
+    assert same_texts(hazard_codes(delete), "delete_without_where")
+    let update = classify_sql("UPDATE t SET a = 1 'unterminated")
+    assert update.risk == .Destructive && update.verb == "UPDATE"
+    assert same_texts(hazard_codes(update), "update_without_where")
+    let delete_where = classify_sql("DELETE FROM t WHERE id = 1 'unterminated")
+    assert delete_where.risk == .Mutating && delete_where.verb == "DELETE"
+    assert same_texts(hazard_codes(delete_where), "mutating_keyword")
+    let insert = classify_sql("INSERT INTO t VALUES ('unterminated")
+    assert insert.risk == .Mutating && insert.verb == "INSERT"
+    assert same_texts(hazard_codes(insert), "mutating_keyword")
+    let create = classify_sql("CREATE TABLE 'unterminated")
+    assert create.risk == .Mutating && create.verb == "CREATE"
+    // Without keyword evidence of a write, text that does not scan is Mutating and no more.
+    let nothing = classify_sql("' OR '1'='1")
+    assert nothing.risk == .Mutating && nothing.verb == "SQL"
+    assert same_texts(hazard_codes(nothing), "unparsable_sql")
+    // Keyword evidence is a word followed by a space, as in the reference.
+    let dropped = classify_sql("dropped 'unterminated")
+    assert dropped.risk == .Mutating && dropped.verb == "SQL"
+}
+
+test "RiskLevel orders from safe to destructive and labels itself" {
+    let lo: RiskLevel = .SafeRead
+    let mid: RiskLevel = .Mutating
+    let hi: RiskLevel = .Destructive
+    assert lo < mid && mid < hi && lo < hi
+    assert lo.label() == "Safe Read"
+    assert mid.label() == "Mutating"
+    assert hi.label() == "⚠ Destructive"
+    assert std.num.max(lo, hi) == hi
+}
+
+test "a refusal names its cause when shown" {
+    let e = readonly_refusal("WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d")
+    let shown = "$e"
+    assert shown.contains("DELETE")
+    assert shown.contains("DataModifyingCte")
+    let denied = readonly_refusal("SELECT public.lower('A')")
+    let denied_shown = "$denied"
+    assert denied_shown.contains("public.lower")
+    let plain = readonly_refusal("SELECT * INTO t2 FROM t")
+    assert ("$plain").contains("SelectInto")
+}
+
+
+/// True when `find_word` finds every entry of `table`, in either case.
+priv fn finds_all(table: [str]) -> bool {
+    for entry in table {
+        let upper = std.text.ascii_upper_str(entry)
+        if !find_word(table, entry) || !find_word(table, upper) {
+            return false
+        }
+    }
+    // And nothing next to an entry.
+    for entry in table {
+        if find_word(table, "$entry x") || find_word(table, "x$entry") || find_word(table, "") {
+            return false
+        }
+    }
+    true
+}
+
+test "every table that is searched by bisection is sorted and finds each of its entries" {
+    assert finds_all(KEYWORDS)
+    assert finds_all(CALLED_KEYWORDS)
+    assert finds_all(ALLOWED_READONLY_FUNCTIONS)
+    assert finds_all(OTHER_STATEMENTS)
+    // A keyword the lexer tags is spelled by a call only when it is a called keyword.
+    for called in CALLED_KEYWORDS {
+        assert find_word(KEYWORDS, called)
+    }
+    // The heads the walker judges are keywords the lexer tags, so a clause is never mistaken.
+    for head in QUERY_HEADS {
+        assert find_word(KEYWORDS, head)
+    }
+    for head in DATA_MODIFYING {
+        assert find_word(KEYWORDS, head)
+    }
+    for head in MUTATING_HEADS {
+        assert find_word(KEYWORDS, head)
+    }
+    for head in CLAUSE_ENDS {
+        assert find_word(KEYWORDS, head)
+    }
+    assert KEYWORDS.len() == 112
+    assert ALLOWED_READONLY_FUNCTIONS.len() == 197
+}
