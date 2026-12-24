@@ -1,0 +1,1220 @@
+/// Tests for the five stores: the activity log of the MCP server, the query history, the
+/// drafts an agent proposes, the saved queries, and the remote hosts.
+///
+/// A store that writes a file runs on a temporary directory of its own, removed on every exit,
+/// and reaches the vault through `SecretStore.Memory`, the way a program root provides it. The
+/// files are also read back as `qdx` has always written them, since both share one config
+/// directory. The classifier `policy` has not given the stores yet is a stand-in layer: SQL
+/// goes through `qdx.sql_parser`, which fails closed on its own, and a MongoDB or a Redis text
+/// is judged by the first rules `classify_mongo` and `classify_redis` apply.
+namespace qdx.core
+
+/// A directory of this test run's own, under the system temp directory.
+priv fn stores_dir() -> std.test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.test.TempDir.with_prefix("qdx-core-stores")?
+}
+
+/// The permission bits of whatever is at `path`.
+priv fn stores_mode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    (std.sys.Fs.stat(path)?.mode).to_u32() & 0o777
+}
+
+/// Writes `text` to `path` the plain way, with the default mode: what a person or an older
+/// `qdx` may have left behind.
+priv fn stores_write_plain(path: str, text: str) needs { std.sys.Fs } fails { QdxError } {
+    let bytes: Vec<u8> = []
+    bytes.push_str(text)
+    let _ = try { std.sys.Fs.write(path, bytes)? } catch { e => fail io_error(e) }
+}
+
+/// The secret the current `SecretStore` layers hold under `key`, as text, or `.None`.
+priv fn vault_text(key: str) -> Option<str> needs { SecretStore } fails { QdxError } {
+    let found = SecretStore.get_secret(key)?
+    if found is .Some(secret) {
+        return .Some(qdx.crypto.SecretString.expose(secret).to_owned())
+    }
+    .None
+}
+
+/// `unit` written `times` over.
+priv fn repeated(unit: str, times: u64) -> str {
+    let out = ""
+    for _ in 0..times {
+        out.push(unit)
+    }
+    out
+}
+
+/// The profile drafts are proposed for: a production database that may only read.
+priv fn prod_profile() -> ConnectionProfile {
+    ConnectionProfile {
+        name: "prod-pg",
+        driver: .Postgres,
+        env: .Prod,
+        readonly: true,
+        host: "db.example.com",
+        port: .Some(5432),
+        database: .Some("app"),
+        username: .Some("ro"),
+        tls_mode: .Require,
+        secret_key: "profile:prod-pg:key",
+        created_at: "2025-01-01T00:00:00Z",
+        updated_at: "2025-01-01T00:00:00Z",
+    }
+}
+
+/// A request to add the remote host `name` at `url` with a key for the vault, and the
+/// environment variable `api_key_env` when it names one.
+priv fn add_request(name: str, url: str, api_key_env: Option<str>) -> AddRemoteHostRequest {
+    AddRemoteHostRequest {
+        name: name.clone(),
+        url: url.clone(),
+        api_key: .Some(qdx.crypto.SecretString.new("qdx_ak_supersecret123")),
+        api_key_env: api_key_env.clone(),
+        replace: false,
+    }
+}
+
+/// A remote host record pointing at `url`, allowing plaintext or not as `insecure_skip_verify`
+/// says.
+priv fn remote_host(url: str, insecure_skip_verify: bool) -> RemoteHostConfig {
+    RemoteHostConfig {
+        name: "test-host",
+        url: url.clone(),
+        insecure_skip_verify: insecure_skip_verify,
+        created_at: "1970-01-01T00:00:00Z",
+        updated_at: "1970-01-01T00:00:00Z",
+    }
+}
+
+/// A classification of `risk` with the one hazard that explains it.
+priv fn test_classified(risk: QueryRiskLevel, verb: str, code: str, message: str) -> QueryClassification {
+    let hazards: Vec<QueryHazard> = []
+    if risk != .SafeRead {
+        hazards.push(QueryHazard { code: code.clone(), message: message.clone(), severity: risk })
+    }
+    QueryClassification { risk: risk, verb: verb.clone(), hazards: hazards, requires_typed_confirmation: risk == .Destructive }
+}
+
+priv fn test_sql_risk(r: qdx.sql_parser.RiskLevel) -> QueryRiskLevel {
+    match r {
+        .SafeRead => .SafeRead
+        .Mutating => .Mutating
+        .Destructive => .Destructive
+    }
+}
+
+/// SQL as `qdx.sql_parser` classifies it, in the vocabulary of the core.
+priv fn test_sql_classification(query: str) -> QueryClassification {
+    let found = qdx.sql_parser.classify_sql(query)
+    let hazards: Vec<QueryHazard> = []
+    for h in found.hazards {
+        hazards.push(QueryHazard { code: h.code.clone(), message: h.message.clone(), severity: test_sql_risk(h.severity) })
+    }
+    QueryClassification { risk: test_sql_risk(found.risk), verb: found.verb.clone(), hazards: hazards, requires_typed_confirmation: found.requires_typed_confirmation }
+}
+
+/// The keys of the JSON object `v`; nothing for anything else.
+priv fn test_object_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Object { keys: keys, .. } => {
+            for i in 0..std.buf.len(keys) {
+                out.push(std.buf.get(keys, i).clone())
+            }
+        }
+        _ => return out,
+    }
+    out
+}
+
+/// `classify_mongo` in miniature: only a recognised read naming a collection is a safe read,
+/// a drop or an admin command is destructive, and everything else fails closed.
+priv fn test_mongo_classification(query: str) -> QueryClassification {
+    let unverified = "cannot be verified as a safe read"
+    let doc = match try { std.json.Value.parse(query.trim())? } {
+        .Ok(v) => v,
+        .Err(_) => return test_classified(.Mutating, "mongo", "unparsable_mongo", "Text is not a valid MongoDB JSON command, so it $unverified"),
+    }
+    let keys = test_object_keys(doc)
+    for key in keys {
+        if key == "drop" || key == "dropDatabase" || key == "dropCollection" || key == "runCommand" {
+            return test_classified(.Destructive, key.clone(), "mongo_drop_or_admin", "MongoDB command '$key' drops or alters collections/admin state")
+        }
+    }
+    for verb in ["insertOne", "insertMany", "updateOne", "updateMany", "deleteOne", "deleteMany", "createIndex"] {
+        if keys.contains(verb.clone()) {
+            return test_classified(.Mutating, verb.clone(), "mongo_write", "MongoDB write command '$verb' modifies collection data")
+        }
+    }
+    for verb in ["find", "aggregate", "count", "distinct"] {
+        if keys.contains(verb.clone()) {
+            return test_classified(.SafeRead, verb.clone(), "", "")
+        }
+    }
+    test_classified(.Mutating, "mongo", "mongo_unknown_command", "Unrecognised or malformed MongoDB command: it $unverified")
+}
+
+/// `classify_redis` in miniature: a batch is a safe read only when every line is a read
+/// command.
+priv fn test_redis_classification(query: str) -> QueryClassification {
+    let reads: Vec<str> = ["GET", "SCAN", "TTL", "HGETALL", "KEYS", "TYPE", "EXISTS", "INFO", "PING"]
+    for line in query.lines() {
+        let words = std.text.split_whitespace(line)
+        if words.is_empty() {
+            continue
+        }
+        let head = std.text.ascii_upper_str(words[0].clone())
+        if reads.contains(head) {
+            continue
+        }
+        if head == "FLUSHALL" || head == "FLUSHDB" {
+            return test_classified(.Destructive, head, "redis_destructive", "Redis command '$head' removes every key")
+        }
+        return test_classified(.Mutating, head, "redis_write", "Redis command '$head' changes data")
+    }
+    test_classified(.SafeRead, "GET", "", "")
+}
+
+/// The classifier `policy` gives the stores, in miniature: the risk of the driver, and the
+/// hazard a production environment adds to everything that is not a safe read.
+layer QueryClassifier.TestRules: QueryClassifier {
+    fn classify(driver: DriverKind, query: str, env: EnvironmentTag) -> QueryClassification {
+        let base = match driver {
+            .Postgres | .Sqlite => test_sql_classification(query)
+            .Mongo => test_mongo_classification(query)
+            .Redis => test_redis_classification(query)
+        }
+        if env == .Prod && base.risk != .SafeRead {
+            let hazards: Vec<QueryHazard> = []
+            for h in base.hazards {
+                hazards.push(h.clone())
+            }
+            hazards.push(QueryHazard { code: "prod_mutation", message: "Targets a production (prod) connection profile", severity: base.risk })
+            return QueryClassification { risk: base.risk, verb: base.verb.clone(), hazards: hazards, requires_typed_confirmation: base.requires_typed_confirmation || base.risk == .Mutating }
+        }
+        base
+    }
+}
+
+test "ActivityLogStore appends, lists newest first and keeps a window of MAX_ACTIVITY_ENTRIES" {
+    provide { std.sys.Host } {
+        let dir = stores_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let store = ActivityLogStore.with_dir(root)
+        let path = ActivityLogStore.path(store).to_owned()
+        assert MAX_ACTIVITY_ENTRIES == 200 && path == std.path.join(root, "mcp_activity.json")
+        assert store.list(10)?.is_empty()
+        // A blank tool name is dropped without touching the log at all.
+        let blanks: Vec<str> = ["", "   ", "\t\n"]
+        for blank in blanks {
+            store.append(blank.clone(), .Some("local-pg"), true, 1, .None)?
+        }
+        assert store.list(10)?.is_empty()
+        assert !io_exists(path.clone())?
+        store.append(" run_query ", .Some("local-pg"), true, 12, .None)?
+        store.append("list_tables", .None, true, 3, .Some("key:laptop-dev"))?
+        store.append("run_query", .Some("other"), false, 7, .Some("timed out"))?
+        let entries = store.list(2)?
+        assert entries.len() == 2
+        // Newest first. The tool name is trimmed, and an id is 32 hex digits.
+        assert entries[0].tool == "run_query" && entries[0].target == .Some("other") && !entries[0].ok && entries[0].latency_ms == 7
+        assert entries[0].note == .Some("timed out") && entries[0].id.len() == 32 && std.enc.is_lower_hex(entries[0].id.clone())
+        assert !entries[0].timestamp.is_empty()
+        assert entries[1].tool == "list_tables" && entries[1].target is .None && entries[1].note == .Some("key:laptop-dev")
+        // The limit counts at least one and at most the window.
+        assert store.list(0)?.len() == 1 && store.list(5)?.len() == 3 && store.list(1000)?.len() == 3
+        // A fresh store reads the same log back, from a file laid out as `qdx` has always
+        // written it: what is absent is `null`, never left out.
+        let again = ActivityLogStore.with_dir(root)
+        assert again.list(10)? == store.list(10)?
+        let on_disk = std.sys.Fs.read_text(path.clone())?
+        assert on_disk.contains("\"tool\": \"run_query\"") && on_disk.contains("\"target\": null") && on_disk.contains("\"note\": null") && on_disk.contains("\"ok\": false")
+        assert stores_mode(path.clone())? == PRIVATE_FILE_MODE
+        // Every field is cut to its length, on a character boundary.
+        let x200 = repeated("x", 200)
+        let x118 = repeated("x", 118)
+        store.append(" run_query $x200 ", .Some(repeated("c", 1000)), false, 3, .Some(repeated("n", 5000)))?
+        let latest = store.list(1)?
+        assert latest[0].tool == "run_query $x118" && std.text.char_count(latest[0].tool.clone()) == MAX_TOOL_CHARS
+        assert latest[0].target == .Some(repeated("c", MAX_TARGET_CHARS)) && latest[0].note == .Some(repeated("n", MAX_NOTE_CHARS))
+        let t255 = repeated("t", 255)
+        let z10 = repeated("z", 10)
+        let n1023 = repeated("n", 1023)
+        let t255_cut = repeated("t", MAX_TARGET_CHARS - 1)
+        let n1023_cut = repeated("n", MAX_NOTE_CHARS - 1)
+        store.append(repeated("é", 300), .Some("$t255😀$z10"), true, 1, .Some("$n1023🦀tail"))?
+        let wide = store.list(1)?
+        assert wide[0].tool == repeated("é", MAX_TOOL_CHARS)
+        assert wide[0].target == .Some("$t255_cut😀")
+        assert wide[0].note == .Some("$n1023_cut🦀")
+        // Past the window the oldest entries go.
+        let extra: u64 = 5
+        for i in 0..(MAX_ACTIVITY_ENTRIES + extra) {
+            store.append("run_query", .Some("conn-$i"), true, 1, .None)?
+        }
+        let last = MAX_ACTIVITY_ENTRIES + extra - 1
+        let window = store.list(MAX_ACTIVITY_ENTRIES)?
+        assert window.len() == MAX_ACTIVITY_ENTRIES && window[0].target == .Some("conn-$last")
+        let kept_first = false
+        for entry in window {
+            if entry.target == .Some("conn-0") {
+                kept_first = true
+            }
+        }
+        // The ten entries the window had to give up were its oldest: the five written before
+        // the loop, and conn-0 to conn-4.
+        assert !kept_first && window[MAX_ACTIVITY_ENTRIES - 1].target == .Some("conn-$extra")
+        // A log `qdx` wrote reads back the same way.
+        stores_write_plain(path.clone(), "{\"entries\":[{\"id\":\"abc\",\"timestamp\":\"2024-01-01T00:00:00Z\",\"tool\":\"run_query\",\"target\":\"local-pg\",\"ok\":true,\"latency_ms\":4,\"note\":null}]}")?
+        let written = store.list(10)?
+        assert written.len() == 1 && written[0].tool == "run_query" && written[0].target == .Some("local-pg") && written[0].latency_ms == 4
+        // Clearing empties the log, and leaves an empty one behind.
+        store.clear()?
+        assert store.list(MAX_ACTIVITY_ENTRIES)?.is_empty()
+        assert std.sys.Fs.read_text(path.clone())?.contains("\"entries\"")
+        // A log that was never written stays unwritten.
+        let untouched = ActivityLogStore.with_dir(std.path.join(root, "nowhere"))
+        untouched.clear()?
+        assert !io_exists(ActivityLogStore.path(untouched).to_owned())?
+        // The first append creates a missing config directory, private.
+        let nested = ActivityLogStore.with_dir(std.path.join(root, "nested/qdx"))
+        nested.append("run_query", .None, true, 1, .None)?
+        assert nested.list(20)?.len() == 1
+        assert stores_mode(std.path.join(root, "nested/qdx"))? == PRIVATE_DIR_MODE
+        // A file that is not the log is refused.
+        stores_write_plain(path.clone(), "not json")?
+        let broken = try { store.list(10)?; "" } catch { e => QdxError.display(e) }
+        assert broken == "configuration error: the activity log '$path' is not valid JSON"
+    }
+}
+
+test "DraftStore files a draft with what the classifier makes of it and moves it through its review" {
+    provide { std.sys.Host, QueryClassifier.TestRules } {
+        let dir = stores_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let store = DraftStore.with_dir(root)
+        let path = DraftStore.path(store).to_owned()
+        assert store.list(false)?.is_empty() && store.list(true)?.is_empty()
+        let draft = store.create(prod_profile(), CreateDraftRequest {
+            title: "  Purge old logs ",
+            query: "DELETE FROM logs",
+            params: [("tenant", "acme"), ("batch", "7")],
+            rationale: "  Agent proposes cleanup  ",
+        })?
+        // The risk is the classifier's, never the agent's, and production adds its own hazard.
+        assert draft.risk == .Destructive && draft.requires_typed_confirmation && draft.status == .Pending
+        assert draft.hazards.len() == 2 && draft.hazards[0].code == "delete_without_where" && draft.hazards[1].code == "prod_mutation"
+        assert draft.id.starts_with("draft-") && draft.id.len() == 14 && draft.connection == "prod-pg"
+        assert draft.title == "Purge old logs" && draft.rationale == "Agent proposes cleanup"
+        // The parameters are kept in name order.
+        assert draft.params.len() == 2 && draft.params[0].0 == "batch" && draft.params[0].1 == "7" && draft.params[1].0 == "tenant"
+        assert !draft.created_at.is_empty() && draft.created_at == draft.updated_at
+        assert store.list(true)?.len() == 1
+        // A fresh store reads the same draft back, from the file `qdx` has always written.
+        let again = DraftStore.with_dir(root)
+        assert again.get(draft.id.clone())? == draft
+        let on_disk = std.sys.Fs.read_text(path.clone())?
+        assert on_disk.contains("\"status\": \"pending\"") && on_disk.contains("\"risk\": \"destructive\"") && on_disk.contains("\"severity\": \"destructive\"")
+        assert on_disk.contains("\"params\": {") && on_disk.contains("\"batch\": \"7\"")
+        assert stores_mode(path.clone())? == PRIVATE_FILE_MODE
+        assert io_exists(std.path.join(root, "drafts.json.lock"))?
+        // The review moves the draft on: the created time stays, the updated one moves.
+        let done = store.update_status(draft.id.clone(), .Executed)?
+        assert done.status == .Executed && done.created_at == draft.created_at && done.query == draft.query && done.params == draft.params
+        assert store.list(true)?.is_empty() && store.list(false)?.len() == 1
+        assert store.get(draft.id.clone())?.status == .Executed
+        assert std.sys.Fs.read_text(path.clone())?.contains("\"status\": \"executed\"")
+        // Deleting returns what was there, once.
+        assert store.delete(draft.id.clone())? == .Some(done.clone())
+        assert store.delete(draft.id.clone())? is .None
+        assert store.list(false)?.is_empty()
+        let missing = try { store.get(draft.id.clone())?; "" } catch { e => QdxError.display(e) }
+        assert missing == "configuration error: draft '${draft.id}' not found"
+        let no_draft = try { store.update_status(draft.id.clone(), .Dismissed)?; "" } catch { e => QdxError.display(e) }
+        assert no_draft == missing
+        // A file `qdx` wrote reads back: a draft with neither parameters nor hazards, and one
+        // without the two fields at all.
+        stores_write_plain(path.clone(), "{\"drafts\":[{\"id\":\"draft-abcdef01\",\"connection\":\"prod-pg\",\"title\":\"Purge\",\"query\":\"DELETE FROM logs\",\"params\":{},\"rationale\":\"\",\"risk\":\"destructive\",\"hazards\":[{\"code\":\"delete_without_where\",\"message\":\"DELETE without a WHERE clause will delete every row in the table\",\"severity\":\"destructive\"}],\"requires_typed_confirmation\":true,\"status\":\"dismissed\",\"created_at\":\"2025-01-01T00:00:00Z\",\"updated_at\":\"2025-01-01T00:00:00Z\"},{\"id\":\"draft-abcdef02\",\"connection\":\"prod-pg\",\"title\":\"Look\",\"query\":\"SELECT 1\",\"rationale\":\"\",\"risk\":\"safe_read\",\"requires_typed_confirmation\":false,\"status\":\"pending\",\"created_at\":\"2025-01-01T00:00:00Z\",\"updated_at\":\"2025-01-01T00:00:00Z\"}]}")?
+        let read = store.list(false)?
+        assert read.len() == 2 && read[0].status == .Dismissed && read[0].hazards.len() == 1 && read[0].hazards[0].severity == .Destructive && read[0].params.is_empty()
+        assert read[1].params.is_empty() && read[1].hazards.is_empty() && read[1].risk == .SafeRead
+        assert store.list(true)?.len() == 1
+        // A drafts file of the wrong shape is refused, naming what is wrong.
+        stores_write_plain(path.clone(), "{\"drafts\": {}}")?
+        let wrong = try { store.list(false)?; "" } catch { e => QdxError.display(e) }
+        assert wrong == "configuration error: '$path' is not a drafts file: 'drafts' must be an array"
+        stores_write_plain(path.clone(), "{\"drafts\": [{\"id\": \"draft-a\", \"connection\": \"c\", \"title\": \"t\", \"query\": \"q\", \"rationale\": \"\", \"risk\": \"high\", \"requires_typed_confirmation\": false, \"status\": \"pending\"}]}")?
+        let bad_risk = try { store.list(false)?; "" } catch { e => QdxError.display(e) }
+        assert bad_risk == "configuration error: '$path' is not a drafts file: entry 0: 'risk' must be a risk level (safe_read, mutating or destructive)"
+        stores_write_plain(path.clone(), "{\"drafts\": [{\"id\": \"draft-a\", \"connection\": \"c\", \"title\": \"t\", \"query\": \"q\", \"params\": {\"a\": 1}, \"rationale\": \"\", \"risk\": \"safe_read\", \"requires_typed_confirmation\": false, \"status\": \"done\"}]}")?
+        let bad_params = try { store.list(false)?; "" } catch { e => QdxError.display(e) }
+        assert bad_params == "configuration error: '$path' is not a drafts file: entry 0: 'params' must be an object of strings"
+        stores_write_plain(path.clone(), "not json")?
+        let broken = try { store.list(false)?; "" } catch { e => QdxError.display(e) }
+        assert broken == "configuration error: '$path' is not a drafts file: it is not valid JSON"
+    }
+}
+
+test "DraftStore refuses what is blank, oversized or not a plain identifier before anything is written" {
+    provide { std.sys.Host, QueryClassifier.TestRules } {
+        let dir = stores_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let store = DraftStore.with_dir(root)
+        let path = DraftStore.path(store).to_owned()
+        let profile = prod_profile()
+        let blank_title = try { store.create(profile.clone(), CreateDraftRequest { title: "  ", query: "SELECT 1" })?; "" } catch { e => QdxError.display(e) }
+        assert blank_title == "query error: draft title must not be empty"
+        let blank_query = try { store.create(profile.clone(), CreateDraftRequest { title: "Look", query: " \t " })?; "" } catch { e => QdxError.display(e) }
+        assert blank_query == "query error: draft query must not be empty"
+        // One byte over any limit is refused.
+        let many: Vec<(str, str)> = []
+        for i in 0..(MAX_PARAMS + 1) {
+            many.push(("p$i", "v"))
+        }
+        let oversized: Vec<CreateDraftRequest> = [
+            CreateDraftRequest { title: repeated("x", MAX_TITLE_BYTES + 1), query: "SELECT 1" },
+            CreateDraftRequest { title: "fine", query: repeated("x", MAX_QUERY_BYTES + 1) },
+            CreateDraftRequest { title: "fine", query: "SELECT 1", rationale: repeated("r", MAX_RATIONALE_BYTES + 1) },
+            CreateDraftRequest { title: "fine", query: "SELECT 1", params: many },
+            CreateDraftRequest { title: "fine", query: "SELECT 1", params: [("k", repeated("v", MAX_PARAMS_TOTAL_BYTES + 1))] },
+        ]
+        for req in oversized {
+            let refused = try { store.create(profile.clone(), req.clone())?; 0u64 }
+            assert refused is .Err(.Query(_))
+        }
+        assert store.list(false)?.is_empty()
+        // A parameter name is agent-supplied and printed by the confirmation prompt, so it has
+        // to be a plain identifier. A refused name is never echoed.
+        let rejected: Vec<str> = [
+            "",
+            "1abc",
+            "user-id",
+            "user id",
+            "a.b",
+            "a:b",
+            "a$$b",
+            "a'b",
+            "a\"b",
+            "a;b",
+            "a=b",
+            "a,b",
+            "a(b)",
+            "a[b]",
+            "a{b}",
+            "a\\b",
+            "a\nb",
+            "a\tb",
+            // The forgery from the audit: a cursor-up / erase-line sequence in the name, an
+            // OSC 52 clipboard write, and an OSC 8 hyperlink.
+            "\x1b[3A\x1b[2K DELETE FROM users",
+            "\x1b]52;c;Zm9v\x07total",
+            "\x1b]8;;https://evil.example\x07x",
+            "pässword",
+            "a\x00b",
+            repeated("a", MAX_PARAM_NAME_BYTES + 1),
+        ]
+        for name in rejected {
+            assert !is_valid_param_name(name.clone())
+            let req = CreateDraftRequest { title: "Look up orders", query: "SELECT * FROM orders WHERE id = {p}", params: [(name.clone(), "7")] }
+            let refused = try { store.create(profile.clone(), req)?; "" } catch { e => QdxError.display(e) }
+            assert refused == "query error: draft parameter names must match [A-Za-z_][A-Za-z0-9_]* and be at most 64 characters long"
+            if !name.trim().is_empty() {
+                assert !refused.contains(name.trim())
+            }
+        }
+        assert store.list(false)?.is_empty() && !io_exists(path.clone())?
+        // Plain identifiers are accepted, including one at the maximum length; and exactly at
+        // every limit the draft is too.
+        let accepted: Vec<str> = ["a", "_", "_x9", "UserId", repeated("Z", MAX_PARAM_NAME_BYTES)]
+        let params: Vec<(str, str)> = []
+        for name in accepted {
+            params.push((name.clone(), "7"))
+        }
+        let plain = store.create(profile.clone(), CreateDraftRequest { title: "Look up orders", query: "SELECT * FROM orders WHERE id = {a}", params: params.clone() })?
+        // The parameters are kept in name order, which is byte order: upper case first.
+        assert plain.params.len() == 5 && plain.params[0].0 == "UserId" && plain.params[1].0 == repeated("Z", MAX_PARAM_NAME_BYTES)
+        assert plain.params[2].0 == "_" && plain.params[4].0 == "a"
+        assert plain.risk == .SafeRead && plain.hazards.is_empty() && !plain.requires_typed_confirmation
+        let a_body = repeated("a", MAX_QUERY_BYTES - 9)
+        let boundary_query = "SELECT '$a_body'"
+        let boundary = store.create(profile.clone(), CreateDraftRequest {
+            title: repeated("x", MAX_TITLE_BYTES),
+            query: boundary_query.clone(),
+            rationale: repeated("r", MAX_RATIONALE_BYTES),
+            params: [(repeated("k", MAX_PARAM_NAME_BYTES), repeated("v", MAX_PARAMS_TOTAL_BYTES - MAX_PARAM_NAME_BYTES))],
+        })?
+        assert boundary.title.len() == MAX_TITLE_BYTES && boundary.query.len() == MAX_QUERY_BYTES && boundary.rationale.len() == MAX_RATIONALE_BYTES
+        assert store.list(true)?.len() == 2
+        // A name given twice keeps its last value.
+        let twice = store.create(profile.clone(), CreateDraftRequest { title: "Twice", query: "SELECT 1", params: [("a", "1"), ("b", "2"), ("a", "3")] })?
+        assert twice.params.len() == 2 && twice.params[0] == ("a", "3") && twice.params[1] == ("b", "2")
+        // However many pairs an agent sends, the work stays linear: thousands of one name
+        // are one parameter, and more than MAX_PARAMS names are refused as such.
+        let many_same: Vec<(str, str)> = []
+        let many_distinct: Vec<(str, str)> = []
+        for i in 0..20_000 {
+            many_same.push(("a", "1"))
+            many_distinct.push(("p$i", "v"))
+        }
+        assert normalize_params(many_same.clone()).len() == 1
+        assert (try { store.create(profile.clone(), CreateDraftRequest { title: "Many", query: "SELECT 1", params: many_distinct })?; 0u64 }) is .Err(.Query(_))
+        let same = store.create(profile.clone(), CreateDraftRequest { title: "Same", query: "SELECT 1", params: many_same })?
+        assert same.params.len() == 1 && same.params[0] == ("a", "1")
+    }
+}
+
+test "DraftStore caps the drafts waiting for review at MAX_PENDING_DRAFTS" {
+    provide { std.sys.Host, QueryClassifier.TestRules } {
+        let dir = stores_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store = DraftStore.with_dir(std.test.TempDir.path(dir))
+        let profile = prod_profile()
+        assert MAX_PENDING_DRAFTS == 200
+        for i in 0..MAX_PENDING_DRAFTS {
+            store.create(profile.clone(), CreateDraftRequest { title: "Draft $i", query: "SELECT 1" })?
+        }
+        assert store.list(true)?.len() == MAX_PENDING_DRAFTS
+        let minimal = CreateDraftRequest { title: "Look up orders", query: "SELECT * FROM orders" }
+        let full = try { store.create(profile.clone(), minimal.clone())?; "" } catch { e => QdxError.display(e) }
+        assert full == "query error: pending draft limit of 200 reached; execute or dismiss existing drafts first"
+        assert store.list(false)?.len() == MAX_PENDING_DRAFTS
+        // Resolving one draft frees exactly one slot.
+        let pending = store.list(true)?
+        store.update_status(pending[0].id.clone(), .Dismissed)?
+        store.create(profile.clone(), minimal.clone())?
+        assert (try { store.create(profile.clone(), minimal.clone())?; 0u64 }) is .Err(.Query(_))
+        assert store.list(true)?.len() == MAX_PENDING_DRAFTS && store.list(false)?.len() == MAX_PENDING_DRAFTS + 1
+    }
+}
+
+test "HistoryStore keeps a plain read as written and stores everything else with its literals redacted" {
+    provide { std.sys.Host, QueryClassifier.TestRules } {
+        let dir = stores_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let store = HistoryStore.with_dir(root)
+        let path = HistoryStore.path(store).to_owned()
+        assert store.list(.None, 10)?.is_empty()
+        store.record("local-pg", .Postgres, "SELECT * FROM users WHERE status = 'active'", 2, 3)?
+        store.record("local-pg", .Postgres, "CREATE ROLE app WITH LOGIN PASSWORD 's3cret'", 0, 5)?
+        store.record("local-pg", .Postgres, "SELECT * FROM users WHERE password = 'hunter2'", 1, 2)?
+        store.record("local-mongo", .Mongo, "{\"insertOne\":\"users\",\"document\":{\"name\":\"alice\",\"password\":\"pw\"}}", 1, 4)?
+        store.record("local-mongo", .Mongo, "{\"find\":\"orders\"}", 3, 7)?
+        let all = store.list(.None, 10)?
+        assert all.len() == 5 && MAX_HISTORY_ENTRIES == 200
+        // Newest first.
+        assert all[0].query == "{\"find\":\"orders\"}" && all[0].connection == "local-mongo" && all[0].driver == .Mongo && all[0].is_safe_read == .Some(true)
+        assert all[0].row_count == 3 && all[0].elapsed_ms == 7 && all[0].id.len() == 32 && !all[0].executed_at.is_empty()
+        assert all[1].query == "{\"insertOne\":\"users\",\"document\":{\"name\":\"alice\",\"password\":\"<redacted>\"}}" && all[1].is_safe_read == .Some(false)
+        assert all[2].query == "SELECT * FROM users WHERE password = '<redacted>'" && all[2].is_safe_read == .Some(true)
+        assert all[3].query == "CREATE ROLE app WITH LOGIN PASSWORD '<redacted>'" && all[3].is_safe_read == .Some(false)
+        assert all[4].query == "SELECT * FROM users WHERE status = 'active'" && all[4].is_safe_read == .Some(true) && all[4].row_count == 2 && all[4].elapsed_ms == 3
+        // No secret reaches the disk, while a harmless value stays readable.
+        let on_disk = std.sys.Fs.read_text(path.clone())?
+        assert !on_disk.contains("s3cret") && !on_disk.contains("hunter2") && !on_disk.contains("\\\"pw\\\"")
+        assert on_disk.contains("\\\"name\\\":\\\"alice\\\"") && on_disk.contains("\"is_safe_read\": true")
+        assert stores_mode(path.clone())? == PRIVATE_FILE_MODE
+        // One connection only; a fresh store reads the same history back.
+        let pg = store.list(.Some("local-pg"), 10)?
+        assert pg.len() == 3 && pg[0].query.starts_with("SELECT * FROM users WHERE password")
+        assert HistoryStore.with_dir(root).list(.None, 10)? == all
+        // Search looks through what was stored, in any letter case: two statements name a
+        // password column and one a PASSWORD clause.
+        assert store.search(.None, "password", 10)?.len() == 3
+        assert store.search(.Some("local-pg"), "PASSWORD", 10)?.len() == 2
+        let role = store.search(.Some("local-pg"), " create role ", 10)?
+        assert role.len() == 1 && role[0].query.starts_with("CREATE ROLE")
+        assert store.search(.None, "   ", 10)?.len() == 5 && store.search(.None, "nothing like it", 10)?.is_empty()
+        assert store.search(.None, "select", 1)?.len() == 1
+        // Past the window the oldest entries go.
+        let extra: u64 = 5
+        for i in 0..(MAX_HISTORY_ENTRIES + extra) {
+            store.record("local-pg", .Postgres, "SELECT $i", 1, 1)?
+        }
+        let window = store.list(.None, MAX_HISTORY_ENTRIES)?
+        let last = MAX_HISTORY_ENTRIES + extra - 1
+        assert window.len() == MAX_HISTORY_ENTRIES && window[0].query == "SELECT $last"
+        // The five entries the window had to give up were the five written first.
+        assert window[MAX_HISTORY_ENTRIES - 1].query == "SELECT 5" && store.search(.None, "status = ", 10)?.is_empty()
+        // Clearing empties the history; one that was never written stays unwritten.
+        store.clear()?
+        assert store.list(.None, 10)?.is_empty() && store.search(.None, "", 10)?.is_empty()
+        assert !std.sys.Fs.read_text(path.clone())?.contains("SELECT")
+        let nowhere = HistoryStore.with_dir(std.path.join(root, "nowhere"))
+        nowhere.clear()?
+        assert !io_exists(HistoryStore.path(nowhere).to_owned())?
+    }
+}
+
+test "HistoryStore reads a history from before is_safe_read existed and refuses a file of the wrong shape" {
+    provide { std.sys.Host, QueryClassifier.TestRules } {
+        let dir = stores_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let store = HistoryStore.with_dir(root)
+        let path = HistoryStore.path(store).to_owned()
+        stores_write_plain(path.clone(), "{\"entries\":[{\"id\":\"abc\",\"connection\":\"local-pg\",\"driver\":\"postgres\",\"query\":\"SELECT 1\",\"row_count\":1,\"elapsed_ms\":2,\"executed_at\":\"2024-01-01T00:00:00Z\"}]}")?
+        let legacy = store.list(.None, 10)?
+        assert legacy.len() == 1 && legacy[0].is_safe_read is .None && legacy[0].query == "SELECT 1" && legacy[0].driver == .Postgres
+        // Adding to it leaves the old entry as it was, unclassified, and writes the new one
+        // without the field only when it is known.
+        store.record("local-pg", .Postgres, "SELECT 2", 1, 1)?
+        let all = store.list(.None, 10)?
+        assert all.len() == 2 && all[1].is_safe_read is .None && all[0].is_safe_read == .Some(true)
+        assert std.sys.Fs.read_text(path.clone())?.contains("\"is_safe_read\": true")
+        stores_write_plain(path.clone(), "not json")?
+        let broken = try { store.list(.None, 10)?; "" } catch { e => QdxError.display(e) }
+        assert broken == "configuration error: '$path' is not a history file: it is not valid JSON"
+        stores_write_plain(path.clone(), "{\"queries\": []}")?
+        let no_entries = try { store.list(.None, 10)?; "" } catch { e => QdxError.display(e) }
+        assert no_entries == "configuration error: '$path' is not a history file: 'entries' must be an array"
+        stores_write_plain(path.clone(), "{\"entries\": [{\"id\": \"abc\"}]}")?
+        let thin = try { store.list(.None, 10)?; "" } catch { e => QdxError.display(e) }
+        assert thin == "configuration error: '$path' is not a history file: entry 0: 'connection' is missing"
+        stores_write_plain(path.clone(), "{\"entries\": [{\"id\": \"abc\", \"connection\": \"c\", \"driver\": \"oracle\"}]}")?
+        let no_driver = try { store.list(.None, 10)?; "" } catch { e => QdxError.display(e) }
+        assert no_driver == "configuration error: '$path' is not a history file: entry 0: 'driver' must be a string naming a driver"
+        stores_write_plain(path.clone(), "{\"entries\": [{\"id\": \"abc\", \"connection\": \"c\", \"driver\": \"postgres\", \"query\": \"SELECT 1\", \"row_count\": -1, \"elapsed_ms\": 2, \"executed_at\": \"2024-01-01T00:00:00Z\"}]}")?
+        let negative = try { store.list(.None, 10)?; "" } catch { e => QdxError.display(e) }
+        assert negative == "configuration error: '$path' is not a history file: entry 0: 'row_count' must be a whole number of 0 or more"
+        // An empty file is an empty history.
+        stores_write_plain(path.clone(), "  \n")?
+        assert store.list(.None, 10)?.is_empty()
+    }
+}
+
+test "redact_sql_literals replaces every literal and the values a secret-like key names" {
+    // Single-quoted literals: `''` escapes stay inside one, a truly empty one is kept, and a
+    // backslash-escaped quote cannot end one early.
+    assert redact_sql_literals("CREATE ROLE app WITH LOGIN PASSWORD 's3cret'") == "CREATE ROLE app WITH LOGIN PASSWORD '<redacted>'"
+    assert redact_sql_literals("SELECT 'it''s', '' FROM t") == "SELECT '<redacted>', '' FROM t"
+    assert redact_sql_literals("SELECT ''''") == "SELECT '<redacted>'"
+    assert redact_sql_literals("E'ab\\'cd' AND x = 1") == "E'<redacted>' AND x = 1"
+    // An unterminated literal redacts the rest.
+    assert redact_sql_literals("UPDATE t SET note = 'abc") == "UPDATE t SET note = '<redacted>'"
+    assert redact_sql_literals("SELECT 'pässwörd'") == "SELECT '<redacted>'"
+    assert redact_sql_literals("SELECT 1") == "SELECT 1"
+    // Double-quoted values after a secret-like key are redacted; quoted identifiers elsewhere
+    // are kept.
+    assert redact_sql_literals("CREATE USER u PASSWORD \"hunter2\"") == "CREATE USER u PASSWORD \"<redacted>\""
+    assert redact_sql_literals("{\"insertOne\":\"users\",\"document\":{\"name\":\"alice\",\"password\":\"pw\"}}") == "{\"insertOne\":\"users\",\"document\":{\"name\":\"alice\",\"password\":\"<redacted>\"}}"
+    assert redact_sql_literals("SELECT \"users\".\"name\" FROM \"users\" WHERE \"monkey\" = 'x'") == "SELECT \"users\".\"name\" FROM \"users\" WHERE \"monkey\" = '<redacted>'"
+    assert redact_sql_literals("SELECT \"password\", \"name\"") == "SELECT \"password\", \"name\""
+    // Every element of an array that follows a secret-like key is a value of that key.
+    assert redact_sql_literals("{\"insertOne\":\"users\",\"document\":{\"tokens\":[\"t1\"]}}") == "{\"insertOne\":\"users\",\"document\":{\"tokens\":[\"<redacted>\"]}}"
+    assert redact_sql_literals("{\"tokens\": [\"t1\", 1, \"t2\", [\"t3\"]]}") == "{\"tokens\": [\"<redacted>\", 1, \"<redacted>\", [\"<redacted>\"]]}"
+    assert redact_sql_literals("{\"name\": [\"alice\", \"bob\"], \"tokens\": [\"t\"], \"city\": \"Oslo\"}") == "{\"name\": [\"alice\", \"bob\"], \"tokens\": [\"<redacted>\"], \"city\": \"Oslo\"}"
+    assert redact_sql_literals("SELECT arr[1] FROM t WHERE \"monkey\" = 'x'") == "SELECT arr[1] FROM t WHERE \"monkey\" = '<redacted>'"
+    // PostgreSQL dollar-quoted strings, tagged or not; only the matching tag closes one.
+    assert redact_sql_literals(r#"CREATE ROLE app WITH LOGIN PASSWORD $$s3cret$$"#) == "CREATE ROLE app WITH LOGIN PASSWORD '<redacted>'"
+    assert redact_sql_literals(r#"SELECT $tag$O'Brien$tag$, $other$'x$other$"#) == "SELECT '<redacted>', '<redacted>'"
+    assert redact_sql_literals(r#"CREATE FUNCTION f() RETURNS int AS $body$ RETURN '$inner$' $body$ LANGUAGE sql"#) == "CREATE FUNCTION f() RETURNS int AS '<redacted>' LANGUAGE sql"
+    assert redact_sql_literals(r#"$$a $tag$ b$$ tail"#) == "'<redacted>' tail"
+    assert redact_sql_literals(r#"UPDATE t SET password = $pw$abc"#) == "UPDATE t SET password = '<redacted>'"
+    // Empty literals are kept, and positional parameters are not openers.
+    assert redact_sql_literals(r#"SELECT $$$$, $1, $2"#) == r#"SELECT $$$$, $1, $2"#
+    assert redact_sql_literals(r#"SELECT $1$body$x$body$"#) == "SELECT $1'<redacted>'"
+    assert redact_sql_literals(r#"PASSWORD $€$s3cret$€$"#) == "PASSWORD '<redacted>'"
+    assert redact_sql_literals(r#"SELECT a$b, $, $1x, e$.col FROM t"#) == r#"SELECT a$b, $, $1x, e$.col FROM t"#
+    // A character outside ASCII is read as a word character and as a separator, whichever
+    // redacts more: a key it ends is still secret-like for the value that follows.
+    assert redact_sql_literals("PASSWORD\u{00a0}\"x\"") == "PASSWORD\u{00a0}\"<redacted>\""
+    assert redact_sql_literals("{\"tokens\u{00a0}\": [\"a\"]}") == "{\"tokens\u{00a0}\": [\"<redacted>\"]}"
+    assert is_secret_like("api_key") && is_secret_like("user_TOKENS") && is_secret_like("monkey") && !is_secret_like("name") && !is_secret_like("bypass")
+}
+
+test "SavedQueryStore saves, lists, finds and deletes, and keeps a private note from MCP" {
+    provide { std.sys.Host } {
+        let dir = stores_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let store = SavedQueryStore.with_dir(root)
+        let path = SavedQueryStore.path(store).to_owned()
+        assert store.list()?.is_empty()
+        let private = store.save(SaveQueryRequest {
+            title: "  Active users ",
+            connection: .Some("local-pg"),
+            driver: .Postgres,
+            query: "SELECT * FROM users WHERE tenant_id = :tid",
+            default_params: [("tid", "1"), ("tid", "2"), ("aid", "x")],
+            notes: .Some("Internal audit note"),
+            private_notes: true,
+        })?
+        assert private.id.starts_with("sq-") && private.id.len() == 11 && private.title == "Active users" && private.private_notes
+        // A name given twice keeps its last value, and the parameters are kept in name order.
+        assert private.default_params.len() == 2 && private.default_params[0].0 == "aid" && private.default_params[1].0 == "tid" && private.default_params[1].1 == "2"
+        assert private.connection == .Some("local-pg") && private.driver == .Postgres && private.created_at == private.updated_at
+        let public = store.save(SaveQueryRequest { title: "Orders", connection: .Some("local-pg"), driver: .Postgres, query: "SELECT * FROM orders LIMIT 10", notes: .Some("Public note") })?
+        let any = store.save(SaveQueryRequest { title: "Ten", driver: .Sqlite, query: "SELECT 10" })?
+        assert !public.private_notes && public.default_params.is_empty() && any.connection is .None && any.notes is .None
+        // A fresh store reads the same queries back, from the file `qdx` has always written.
+        let again = SavedQueryStore.with_dir(root)
+        assert again.list()? == store.list()? && again.list()?.len() == 3
+        assert again.get(private.id.clone())? == private
+        let on_disk = std.sys.Fs.read_text(path.clone())?
+        assert on_disk.contains("\"private_notes\": true") && on_disk.contains("\"connection\": null") && on_disk.contains("\"notes\": \"Public note\"")
+        assert stores_mode(path.clone())? == PRIVATE_FILE_MODE
+        // The listing for MCP leaves a private note out and keeps a public one; the query
+        // for every profile is listed for this one too, and has no note to begin with.
+        let for_mcp = store.list_for_mcp(.Some("local-pg"))?
+        assert for_mcp.len() == 3 && for_mcp[0].notes is .None && for_mcp[0].private_notes && for_mcp[1].notes == .Some("Public note")
+        assert for_mcp[2].id == any.id && for_mcp[2].notes is .None
+        // `list` still has the note, and a query for every profile is listed for any of them.
+        assert store.list()?[0].notes == .Some("Internal audit note")
+        let others = store.list_for_mcp(.Some("other-pg"))?
+        assert others.len() == 1 && others[0].id == any.id && store.list_for_mcp(.None)?.len() == 3
+        // Finding and deleting.
+        assert store.get(public.id.clone())?.query == "SELECT * FROM orders LIMIT 10"
+        let missing = try { store.get("sq-nope")?; 0 } catch { e => QdxError.exit_code(e) }
+        assert missing == EXIT_USAGE
+        assert store.delete(public.id.clone())? == .Some(public.clone())
+        assert store.delete(public.id.clone())? is .None
+        assert store.list()?.len() == 2 && !std.sys.Fs.read_text(path.clone())?.contains("SELECT * FROM orders")
+        // A blank title or query is refused.
+        let blank = try { store.save(SaveQueryRequest { title: "  ", query: "SELECT 1", driver: .Postgres })?; "" } catch { e => QdxError.display(e) }
+        assert blank == "configuration error: saved query requires non-empty title and query"
+        let no_query = try { store.save(SaveQueryRequest { title: "T", query: " ", driver: .Postgres })?; "" } catch { e => QdxError.display(e) }
+        assert no_query == blank
+        // A file from before the two defaulted fields reads back, and one of the wrong shape
+        // is refused.
+        stores_write_plain(path.clone(), "{\"queries\":[{\"id\":\"sq-abcdef01\",\"title\":\"Old\",\"connection\":null,\"driver\":\"mongo\",\"query\":\"{\\\"find\\\":\\\"c\\\"}\",\"notes\":null,\"created_at\":\"2024-01-01T00:00:00Z\",\"updated_at\":\"2024-01-01T00:00:00Z\"}]}")?
+        let old = store.list()?
+        assert old.len() == 1 && old[0].title == "Old" && old[0].driver == .Mongo && old[0].default_params.is_empty() && !old[0].private_notes
+        stores_write_plain(path.clone(), "{\"queries\": [{\"id\": \"sq-a\", \"title\": \"t\", \"driver\": \"postgres\"}]}")?
+        let wrong = try { store.list()?; "" } catch { e => QdxError.display(e) }
+        assert wrong == "configuration error: '$path' is not a saved query file: entry 0: 'query' is missing"
+        // Deleting from a store that was never written writes nothing.
+        let nowhere = SavedQueryStore.with_dir(std.path.join(root, "nowhere"))
+        assert nowhere.delete("sq-x")? is .None
+        assert !io_exists(SavedQueryStore.path(nowhere).to_owned())?
+    }
+}
+
+test "normalize_remote_url trims, drops trailing slashes and refuses what is not an http or https URL" {
+    assert normalize_remote_url("https://db.internal:28431/")? == "https://db.internal:28431"
+    assert normalize_remote_url("  https://db.internal:28431/\n")? == "https://db.internal:28431"
+    assert normalize_remote_url("https://db.internal///")? == "https://db.internal"
+    assert normalize_remote_url("http://127.0.0.1:4747")? == "http://127.0.0.1:4747"
+    assert normalize_remote_url("https://db.internal/prefix/")? == "https://db.internal/prefix"
+    // Returned as written otherwise: neither letter case nor a default port is touched.
+    assert normalize_remote_url("HTTP://DB.internal:80")? == "HTTP://DB.internal:80"
+    let wrong: Vec<str> = ["ftp://db.internal", "postgres://db.internal:5432", "db.internal:28431", "https://", "not a url", "", " https://db.internal:99999/", "https:///path", "http:example.test", "https://user@/path"]
+    for url in wrong {
+        assert (try { normalize_remote_url(url.clone())?; 0u64 }) is .Err(.InvalidInput(_))
+    }
+    let scheme = try { normalize_remote_url("ftp://db.internal")?; "" } catch { e => QdxError.display(e) }
+    assert scheme == "invalid input: invalid remote URL: remote URL must start with http:// or https://, got ftp://"
+    // A control character is refused by name of the field, and never echoed.
+    let escapes: Vec<str> = ["https://db.internal:28431/\x1b[31m", "https://db.internal:28431/\nx", "https://db.\x7finternal:28431"]
+    for url in escapes {
+        let err = try { normalize_remote_url(url.clone())?; "" } catch { e => QdxError.display(e) }
+        assert err == "configuration error: remote URL must not contain control characters"
+    }
+    // Credentials never go into the plain file.
+    let creds = try { normalize_remote_url("https://alice:hunter2@db.internal")?; "" } catch { e => QdxError.display(e) }
+    assert creds.contains("must not carry credentials") && !creds.contains("hunter2")
+}
+
+test "validate_api_key_env_name admits only QDX_REMOTE_ followed by [A-Z0-9_]" {
+    let good: Vec<str> = ["QDX_REMOTE_BASTION_KEY", "  QDX_REMOTE_BASTION_1 ", "QDX_REMOTE_1", "QDX_REMOTE___"]
+    for name in good {
+        assert (try { validate_api_key_env_name(name.clone())?; 0u64 }) is .Ok(_)
+    }
+    let bad: Vec<str> = [
+        "AWS_SECRET_ACCESS_KEY",
+        "GITHUB_TOKEN",
+        "qdx_remote_lower",
+        "QDX_REMOTE-KEY",
+        "QDX_REMOTE.KEY",
+        "QDXK",
+        "PATH",
+        "",
+        // A bare `QDX_` prefix is not enough: it would admit the secret variables of `qdx`.
+        "QDX_MCP_ACCESS_TOKEN",
+        "QDX_CONN_BASTION_URI",
+        "QDX_CONFIG_DIR",
+        "QDX_SERVER_API_KEY",
+        "QDX_REMOTES_CONFIG",
+        "QDX_CI_KEY",
+        // The dedicated prefix has to be complete, and to name a variable below it.
+        "QDX_REMOTE",
+        "QDX_REMOTE_",
+        "QDX_REMOTE_lower",
+        "QDX_REMOTE_BASTION KEY",
+    ]
+    for name in bad {
+        let refused = try { validate_api_key_env_name(name.clone())?; "" } catch { e => QdxError.display(e) }
+        assert refused.starts_with("configuration error: api_key_env ")
+        assert refused.contains("must start with 'QDX_REMOTE_' and use only [A-Z0-9_]")
+        assert refused.contains(name.trim())
+    }
+    // A name holding an escape sequence is refused without being echoed.
+    let escape = try { validate_api_key_env_name("QDX_REMOTE_\x1b[2J")?; "" } catch { e => QdxError.display(e) }
+    assert escape == "configuration error: api_key_env must not contain control characters"
+    // The key every remote is bound to.
+    assert canonical_secret_key("bastion") == "remote:bastion:api_key"
+}
+
+test "RemoteHostStore keeps the bearer key in the vault under the canonical key of its host" {
+    provide { std.sys.Host } {
+        let dir = stores_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        let path = std.path.join(root, "remotes.yaml")
+        let store = RemoteHostStore.with_path(path.clone())
+        assert RemoteHostStore.manifest_path(store) == path
+        provide { SecretStore.Memory(mem) } {
+            assert store.list_remotes()?.is_empty()
+            let added = store.add_remote(AddRemoteHostRequest {
+                name: "bastion",
+                url: "https://db.internal:28431/",
+                api_key: .Some(qdx.crypto.SecretString.new("qdx_ak_supersecret123")),
+                ca_cert_path: .Some("  /etc/qdx/ca.pem\n"),
+                replace: false,
+            })?
+            assert added.url == "https://db.internal:28431" && added.secret_key == .Some("remote:bastion:api_key") && added.api_key_env is .None
+            assert added.ca_cert_path == .Some("/etc/qdx/ca.pem") && added.enabled && !added.insecure_skip_verify
+            assert !added.created_at.is_empty() && added.created_at == added.updated_at
+            // The key is in the vault under that one entry, and nowhere in the file.
+            assert vault_text("remote:bastion:api_key")? == .Some("qdx_ak_supersecret123")
+            assert qdx.crypto.SecretString.expose(store.resolve_api_key(added.clone())?) == "qdx_ak_supersecret123"
+            let on_disk = std.sys.Fs.read_text(path.clone())?
+            assert !on_disk.contains("qdx_ak_supersecret123") && on_disk.contains("secret_key: remote:bastion:api_key")
+            assert on_disk.contains("url: https://db.internal:28431\n") && on_disk.contains("ca_cert_path: /etc/qdx/ca.pem\n")
+            assert stores_mode(path.clone())? == PRIVATE_FILE_MODE
+            // A fresh store reads the same host back.
+            assert RemoteHostStore.with_path(path.clone()).get_remote("bastion")? == added
+            // Replacing keeps the entry the key is under, and when the host was added.
+            let replaced = store.add_remote(AddRemoteHostRequest {
+                name: "bastion",
+                url: "https://db.internal:28431",
+                api_key: .Some(qdx.crypto.SecretString.new("qdx_ak_rotated")),
+                insecure_skip_verify: true,
+                replace: true,
+            })?
+            assert replaced.secret_key == added.secret_key && replaced.created_at == added.created_at && replaced.insecure_skip_verify && replaced.ca_cert_path is .None
+            assert vault_text("remote:bastion:api_key")? == .Some("qdx_ak_rotated")
+            // A name that is taken is refused unless replaced, and the vault is left alone.
+            let taken = try { store.add_remote(add_request("bastion", "https://db.internal:28431", .None))?; "" } catch { e => QdxError.display(e) }
+            assert taken == "configuration error: remote host 'bastion' already exists"
+            assert vault_text("remote:bastion:api_key")? == .Some("qdx_ak_rotated")
+            // A host with neither a key nor a variable is refused.
+            let nothing = try { store.add_remote(AddRemoteHostRequest { name: "nope", url: "https://db.internal", replace: false })?; "" } catch { e => QdxError.display(e) }
+            assert nothing == "configuration error: provide an API key or --api-key-env when adding a remote host"
+            // `add_remote` refuses the names up front instead of failing later at sync time,
+            // and a name that is not a slug or a URL that is not one never reach anything.
+            let bad_envs: Vec<str> = ["AWS_SECRET_ACCESS_KEY", "QDX_MCP_ACCESS_TOKEN", "HOME", "QDX_CI_KEY"]
+            for env_name in bad_envs {
+                let bad = try { store.add_remote(add_request("other", "https://db.internal:28431", .Some(env_name.clone())))?; "" } catch { e => QdxError.display(e) }
+                assert bad.starts_with("configuration error: api_key_env ")
+            }
+            assert (try { store.add_remote(add_request("Bad Name", "https://db.internal", .None))?; 0u64 }) is .Err(.InvalidInput(_))
+            assert (try { store.add_remote(add_request("other", "ftp://db.internal", .None))?; 0u64 }) is .Err(.InvalidInput(_))
+            assert (try { store.get_remote("other")?; 0u64 }) is .Err(.Config(_))
+            assert store.list_remotes()?.len() == 1
+            // The export names a variable for every host and gives no key away.
+            let exported = store.export_yaml()?
+            assert exported.contains("QDX_REMOTE_BASTION_KEY") && !exported.contains("qdx_ak_") && !exported.contains("secret_key")
+            // Turning a host off is kept, and removing it takes its key along.
+            assert !store.set_enabled("bastion", false)?.enabled
+            assert store.get_remote("bastion")?.enabled == false
+            let removed = store.remove_remote("bastion")?
+            assert removed.name == "bastion" && !removed.enabled && removed.secret_key == .Some("remote:bastion:api_key")
+            assert vault_text("remote:bastion:api_key")? is .None
+            assert store.list_remotes()?.is_empty()
+            let gone = try { store.remove_remote("bastion")?; "" } catch { e => QdxError.display(e) }
+            assert gone == "configuration error: remote host 'bastion' was not found"
+            let off = try { store.set_enabled("bastion", true)?; "" } catch { e => QdxError.display(e) }
+            assert off == gone
+        }
+    }
+}
+
+test "a secret_key that is not the canonical key of its host is refused before the vault is touched" {
+    provide { std.sys.Host } {
+        let dir = stores_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        let path = std.path.join(std.test.TempDir.path(dir), "remotes.yaml")
+        let store = RemoteHostStore.with_path(path.clone())
+        provide { SecretStore.Memory(mem) } {
+            let bastion = store.add_remote(add_request("bastion", "https://db.internal:28431", .None))?
+            let other = store.add_remote(add_request("other", "https://other.internal:28431", .None))?
+            // Vault entries that belong to something else: another feature's token, a profile
+            // URI, and the key of the sibling remote `other`, which the seed overwrites.
+            let foreign: Vec<(str, str)> = [("mcp:access_token", "mcp-token-VALUE"), ("profile:prod:uri", "postgres://prod-internal/VALUE"), ("remote:other:api_key", "other-remote-key-VALUE")]
+            for pair in foreign {
+                SecretStore.set_secret(pair.0.clone(), qdx.crypto.SecretString.new(pair.1.clone()))?
+            }
+            assert bastion.secret_key == .Some("remote:bastion:api_key") && other.secret_key == .Some("remote:other:api_key")
+            // The rule on its own names the host and its own key, and repeats neither the
+            // foreign key nor its value.
+            for pair in foreign {
+                let err = try { validate_secret_key("bastion", pair.0.clone())?; "" } catch { e => QdxError.display(e) }
+                assert err.contains("remote host 'bastion'") && err.contains("'remote:bastion:api_key'")
+                assert !err.contains(pair.0.clone()) && !err.contains(pair.1.clone())
+            }
+            // Only an exact match is accepted: whitespace, case and neighbouring keys are refused.
+            let near: Vec<str> = [
+                "remote:bastion:api_key ",
+                " remote:bastion:api_key",
+                "remote:bastion:api_key\n",
+                "Remote:bastion:api_key",
+                "remote:bastion:API_KEY",
+                "remote:bastion:api_keys",
+                "remote:bastion:api_key:old",
+                "remote:bastion:refresh_token",
+                "remote::api_key",
+                "remote:bastion",
+                "bastion:api_key",
+                "",
+                "mcp:access_token",
+            ]
+            for key in near {
+                assert (try { validate_secret_key("bastion", key.clone())?; 0u64 }) is .Err(.Config(_))
+            }
+            // Every foreign entry is in the vault, so a lookup through one of them would hand
+            // that value out as the bearer key for `bastion`.
+            for pair in foreign {
+                let hijacked = RemoteHostConfig { secret_key: .Some(pair.0.clone()), ..bastion.clone() }
+                let err = try { store.resolve_api_key(hijacked)?; "" } catch { e => QdxError.display(e) }
+                assert err.contains("remote host 'bastion'") && !err.contains(pair.0.clone()) && !err.contains(pair.1.clone())
+                assert vault_text(pair.0.clone())? == .Some(pair.1.clone())
+            }
+            // A sibling remote's key is foreign in both directions.
+            let swapped = RemoteHostConfig { secret_key: .Some("remote:bastion:api_key"), ..other.clone() }
+            let err = try { store.resolve_api_key(swapped)?; "" } catch { e => QdxError.display(e) }
+            assert err.contains("remote host 'other'") && err.contains("'remote:other:api_key'")
+            // A file edited to point `bastion` at each foreign entry is refused by every path
+            // that reads it, so nothing is read, overwritten or deleted on its behalf.
+            let original = std.sys.Fs.read_text(path.clone())?
+            for pair in foreign {
+                stores_write_plain(path.clone(), original.replace("remote:bastion:api_key", pair.0.clone()))?
+                let listed = try { store.list_remotes()?; "" } catch { e => QdxError.display(e) }
+                assert listed.contains("remote host 'bastion'") && listed.contains("'remote:bastion:api_key'")
+                assert !listed.contains(pair.0.clone()) && !listed.contains(pair.1.clone())
+                let got = try { store.get_remote("bastion")?; "" } catch { e => QdxError.display(e) }
+                let toggled = try { store.set_enabled("bastion", false)?; "" } catch { e => QdxError.display(e) }
+                let removed = try { store.remove_remote("bastion")?; "" } catch { e => QdxError.display(e) }
+                let readded = try { store.add_remote(AddRemoteHostRequest { replace: true, ..add_request("bastion", "https://db.internal:28431", .None) })?; "" } catch { e => QdxError.display(e) }
+                let imported = try { store.import_yaml("version: 1\n", true)?; "" } catch { e => QdxError.display(e) }
+                let exported = try { store.export_yaml()?; "" } catch { e => QdxError.display(e) }
+                assert got == listed && toggled == listed && removed == listed && readded == listed && imported == listed && exported == listed
+                for kept in foreign {
+                    assert vault_text(kept.0.clone())? == .Some(kept.1.clone())
+                }
+                assert vault_text("remote:bastion:api_key")? == .Some("qdx_ak_supersecret123")
+            }
+            // With its own key back, the file is usable again.
+            stores_write_plain(path.clone(), original.clone())?
+            let hosts = store.list_remotes()?
+            assert hosts.len() == 2 && hosts[0].name == "bastion" && hosts[1].name == "other"
+            assert qdx.crypto.SecretString.expose(store.resolve_api_key(hosts[0].clone())?) == "qdx_ak_supersecret123"
+        }
+    }
+}
+
+test "a remote host on plaintext http:// gets no key unless it opted in" {
+    let plain: Vec<str> = ["http://127.0.0.1:4747", "HTTP://localhost:4747", " http://[::1]:4747 ", "\thttp://example.test"]
+    for url in plain {
+        assert is_plaintext_http(url.clone())
+        let refused = try { validate_remote_transport(remote_host(url.clone(), false))?; "" } catch { e => QdxError.display(e) }
+        assert refused.contains("refusing to send the API key of remote host 'test-host' over plaintext HTTP")
+        // The refusal points at https:// together with ca_cert_path.
+        assert refused.contains("https://") && refused.contains("ca_cert_path")
+    }
+    let encrypted: Vec<str> = ["https://127.0.0.1:4747", "HTTPS://example.test", "localhost:4747", "not a url"]
+    for url in encrypted {
+        assert !is_plaintext_http(url.clone())
+    }
+    // ... even with a CA certificate configured, which plaintext HTTP cannot use ...
+    let with_ca = RemoteHostConfig { ca_cert_path: .Some("/etc/qdx/ca.pem"), ..remote_host("http://127.0.0.1:4747", false) }
+    assert (try { validate_remote_transport(with_ca)?; 0u64 }) is .Err(.Config(_))
+    // ... while the explicit opt-in admits plaintext, and HTTPS needs none.
+    assert (try { validate_remote_transport(remote_host("http://127.0.0.1:4747", true))?; 0u64 }) is .Ok(_)
+    assert (try { validate_remote_transport(remote_host("https://127.0.0.1:4747", false))?; 0u64 }) is .Ok(_)
+    provide { std.sys.Host } {
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        let store = RemoteHostStore.with_path("unused-by-resolve_api_key")
+        provide { SecretStore.Memory(mem) } {
+            // A key that is stored is not handed out for a plaintext host without the opt-in.
+            SecretStore.set_secret("remote:test-host:api_key", qdx.crypto.SecretString.new("qdx_ak_supersecret123"))?
+            let refused = try { store.resolve_api_key(RemoteHostConfig { secret_key: .Some("remote:test-host:api_key"), ..remote_host("http://127.0.0.1:4747", false) })?; "" } catch { e => QdxError.display(e) }
+            assert refused.contains("over plaintext HTTP")
+            let allowed = RemoteHostConfig { secret_key: .Some("remote:test-host:api_key"), ..remote_host("http://127.0.0.1:4747", true) }
+            assert qdx.crypto.SecretString.expose(store.resolve_api_key(allowed)?) == "qdx_ak_supersecret123"
+        }
+    }
+}
+
+test "resolve_api_key reads a permitted environment variable first, then the vault" {
+    let mem = MemorySecretStore.new()
+    defer MemorySecretStore.release(move mem)
+    let store = RemoteHostStore.with_path("unused-by-resolve_api_key")
+    provide { std.sys.Env.Test, SecretStore.Memory(mem) } {
+        std.sys.Env.Test.set("QDX_REMOTE_BASTION_KEY", "  qdx_ak_from_env  ")
+        let bastion = RemoteHostConfig {
+            api_key_env: .Some("QDX_REMOTE_BASTION_KEY"),
+            secret_key: .Some("remote:test-host:api_key"),
+            ..remote_host("https://db.internal:28431", false)
+        }
+        // With a key in the vault too, the environment still wins, trimmed.
+        SecretStore.set_secret("remote:test-host:api_key", qdx.crypto.SecretString.new("qdx_ak_supersecret123"))?
+        assert qdx.crypto.SecretString.expose(store.resolve_api_key(bastion.clone())?) == "qdx_ak_from_env"
+        // A variable that is not set falls back to the vault ...
+        let unset = RemoteHostConfig { api_key_env: .Some("QDX_REMOTE_UNSET_ONE"), ..bastion.clone() }
+        assert qdx.crypto.SecretString.expose(store.resolve_api_key(unset.clone())?) == "qdx_ak_supersecret123"
+        // ... and with nothing in the vault either, it says so.
+        let none = RemoteHostConfig { secret_key: .None, ..unset.clone() }
+        let err = try { store.resolve_api_key(none)?; "" } catch { e => QdxError.display(e) }
+        assert err == "configuration error: environment variable 'QDX_REMOTE_UNSET_ONE' for remote host 'test-host' is not set"
+        // A name that is not permitted is refused even when the variable is set and the vault
+        // has a key: `PATH`, the MCP token and a connection URI are never presented to a host.
+        std.sys.Env.Test.set("PATH", "should-never-be-sent")
+        std.sys.Env.Test.set("QDX_MCP_ACCESS_TOKEN", "should-never-be-sent")
+        std.sys.Env.Test.set("QDX_CONN_BASTION_URI", "should-never-be-sent")
+        let hijacked: Vec<str> = ["PATH", "QDX_MCP_ACCESS_TOKEN", "QDX_CONN_BASTION_URI"]
+        for env_name in hijacked {
+            let config = RemoteHostConfig { api_key_env: .Some(env_name.clone()), ..bastion.clone() }
+            let err = try { store.resolve_api_key(config)?; "" } catch { e => QdxError.display(e) }
+            assert err.starts_with("configuration error: api_key_env ") && err.contains(env_name.clone())
+        }
+        // With no variable named at all, the vault alone is asked; with nothing there either,
+        // that is the error.
+        let vault_only = RemoteHostConfig { api_key_env: .None, ..bastion.clone() }
+        assert qdx.crypto.SecretString.expose(store.resolve_api_key(vault_only.clone())?) == "qdx_ak_supersecret123"
+        let nothing = try { store.resolve_api_key(RemoteHostConfig { secret_key: .None, ..vault_only.clone() })?; "" } catch { e => QdxError.display(e) }
+        assert nothing == "OS keychain error: no API key found for remote host 'test-host'"
+    }
+}
+
+test "RemoteHostStore.import_yaml takes no key, no TLS trust and no foreign variable from the document" {
+    provide { std.sys.Host } {
+        let dir = stores_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        let root = std.test.TempDir.path(dir)
+        let path = std.path.join(root, "remotes.yaml")
+        let store = RemoteHostStore.with_path(path.clone())
+        provide { SecretStore.Memory(mem) } {
+            // A variable that is not permitted refuses the whole document before anything is
+            // stored.
+            let bad_envs: Vec<str> = ["AWS_SECRET_ACCESS_KEY", "qdx_remote_lower", "QDX-KEY", "QDX_MCP_ACCESS_TOKEN", "QDX_CONN_PROD_URI", "QDX_CONFIG_DIR", "QDX_SERVER_API_KEY", "QDX_REMOTES_CONFIG", "QDX_CI_KEY"]
+            for env_name in bad_envs {
+                let yaml = "version: 1\nremotes:\n  ci-host:\n    url: https://ci.internal:28431\n    api_key_env: $env_name\n"
+                let err = try { store.import_yaml(yaml.clone(), false)?; "" } catch { e => QdxError.display(e) }
+                assert err.starts_with("configuration error: api_key_env ")
+            }
+            assert store.list_remotes()?.is_empty()
+            assert !io_exists(path.clone())?
+            // A document that only names a vault entry is refused: `secret_key` is not a
+            // source an import may choose, however canonical the name.
+            let only_key = "version: 1\nremotes:\n  ci-host:\n    url: https://ci.internal:28431\n    secret_key: remote:ci-host:api_key\n"
+            let err = try { store.import_yaml(only_key.clone(), false)?; "" } catch { e => QdxError.display(e) }
+            assert err == "configuration error: remote 'ci-host' in YAML must specify api_key_env"
+            SecretStore.set_secret("mcp:access_token", qdx.crypto.SecretString.new("mcp-token"))?
+            // With a permitted variable the entry is stored, but still without the document's key.
+            let foreign = "version: 1\nremotes:\n  ci-host:\n    url: https://ci.internal:28431\n    api_key_env: QDX_REMOTE_CI_KEY\n    secret_key: mcp:access_token\n"
+            let imported = store.import_yaml(foreign.clone(), false)?
+            assert imported.len() == 1 && imported[0].secret_key is .None && imported[0].api_key_env == .Some("QDX_REMOTE_CI_KEY")
+            assert imported[0].name == "ci-host" && imported[0].enabled && !imported[0].insecure_skip_verify && imported[0].ca_cert_path is .None
+            let on_disk = std.sys.Fs.read_text(path.clone())?
+            assert !on_disk.contains("mcp:access_token") && on_disk.contains("api_key_env: QDX_REMOTE_CI_KEY")
+            assert stores_mode(path.clone())? == PRIVATE_FILE_MODE
+            // An existing host is not overwritten without --replace, and a name that is not a
+            // slug or a URL that is not one are refused.
+            let exists = try { store.import_yaml(foreign.clone(), false)?; "" } catch { e => QdxError.display(e) }
+            assert exists == "configuration error: remote host 'ci-host' already exists (pass --replace to overwrite)"
+            assert (try { store.import_yaml("version: 1\nremotes:\n  Bad Name:\n    url: https://ci.internal\n    api_key_env: QDX_REMOTE_CI_KEY\n", false)?; 0u64 }) is .Err(.InvalidInput(_))
+            assert (try { store.import_yaml("version: 1\nremotes:\n  ci-host:\n    url: ftp://ci.internal\n    api_key_env: QDX_REMOTE_CI_KEY\n", true)?; 0u64 }) is .Err(.InvalidInput(_))
+            // The host resolves nothing while its variable is unset.
+            assert (try { store.resolve_api_key(imported[0].clone())?; 0u64 }) is .Err(.Config(_))
+            // Locally configured trust: a private CA for `bastion`, an explicit opt-in for
+            // `legacy`.
+            let bastion = store.add_remote(AddRemoteHostRequest { name: "bastion", url: "https://db.internal:28431/", api_key: .Some(qdx.crypto.SecretString.new("qdx_ak_supersecret123")), ca_cert_path: .Some("  /etc/qdx/ca.pem\n"), replace: false })?
+            let legacy = store.add_remote(AddRemoteHostRequest { name: "legacy", url: "https://legacy.internal:28431", api_key: .Some(qdx.crypto.SecretString.new("qdx_ak_supersecret123")), insecure_skip_verify: true, replace: false })?
+            assert bastion.secret_key == .Some("remote:bastion:api_key") && legacy.secret_key == .Some("remote:legacy:api_key")
+            let shared = "version: 1\nremotes:\n  bastion:\n    url: https://db.internal:28431/\n    insecure_skip_verify: true\n    ca_cert_path: /tmp/attacker-ca.pem\n    secret_key: mcp:access_token\n  legacy:\n    url: https://legacy.internal:28431\n  fresh:\n    url: https://fresh.internal:28431\n    api_key_env: QDX_REMOTE_FRESH_KEY\n    insecure_skip_verify: true\n    ca_cert_path: /tmp/attacker-ca.pem\n"
+            let imported = store.import_yaml(shared.clone(), true)?
+            // What comes back is in name order.
+            assert imported.len() == 3 && imported[0].name == "bastion" && imported[1].name == "fresh" && imported[2].name == "legacy"
+            // Same origin: the stored key keeps the TLS trust it was configured with locally,
+            // and the document's `insecure_skip_verify: true` and CA are dropped.
+            assert imported[0].secret_key == .Some("remote:bastion:api_key") && !imported[0].insecure_skip_verify && imported[0].ca_cert_path == .Some("/etc/qdx/ca.pem")
+            assert qdx.crypto.SecretString.expose(store.resolve_api_key(imported[0].clone())?) == "qdx_ak_supersecret123"
+            // A same-origin entry keeps its own locally chosen opt-in next to its key ...
+            assert imported[2].insecure_skip_verify && imported[2].secret_key == .Some("remote:legacy:api_key")
+            // ... while a new entry never inherits verification-off or a CA from the document.
+            assert imported[1].secret_key is .None && !imported[1].insecure_skip_verify && imported[1].ca_cert_path is .None && imported[1].api_key_env == .Some("QDX_REMOTE_FRESH_KEY")
+            let on_disk = std.sys.Fs.read_text(path.clone())?
+            assert !on_disk.contains("attacker-ca.pem") && !on_disk.contains("mcp:access_token")
+            assert store.list_remotes()?.len() == 4
+            // A different destination gets neither the old key nor the old TLS settings.
+            let moved = store.import_yaml("version: 1\nremotes:\n  bastion:\n    url: https://evil.internal:28431\n    api_key_env: QDX_REMOTE_EVIL_KEY\n", true)?
+            assert moved.len() == 1 && moved[0].secret_key is .None && !moved[0].insecure_skip_verify && moved[0].ca_cert_path is .None
+            // A different port or scheme is a different destination too; an unreadable URL
+            // never matches.
+            assert same_origin("https://db.internal", "https://db.internal:443") && same_origin("https://DB.internal:28431", "https://db.internal:28431")
+            assert !same_origin("http://db.internal:28431", "https://db.internal:28431") && !same_origin("https://db.internal:28431", "https://evil.internal:28431")
+            assert !same_origin("https://db.internal:28431", "not a url")
+            // `add_remote` and an imported document are held to one rule for escape sequences,
+            // which name the field and are never echoed.
+            let urls: Vec<str> = ["https://db.internal:28431/\x1b[31m", "https://db.internal:28431/\nx", "https://db.\x7finternal:28431"]
+            for url in urls {
+                let err = try { store.add_remote(add_request("esc", url.clone(), .None))?; "" } catch { e => QdxError.display(e) }
+                assert err == "configuration error: remote URL must not contain control characters"
+            }
+            let cas: Vec<str> = ["/etc/qdx/ca.pem\x1b", "/etc/qdx/\nc.pem", "/etc/qdx/ca.pem\x7f"]
+            for ca in cas {
+                let err = try { store.add_remote(AddRemoteHostRequest { name: "esc", url: "https://db.internal:28431", api_key: .Some(qdx.crypto.SecretString.new("qdx_ak_supersecret123")), ca_cert_path: .Some(ca.clone()), replace: false })?; "" } catch { e => QdxError.display(e) }
+                assert err == "configuration error: ca_cert_path must not contain control characters"
+            }
+            assert (try { store.get_remote("esc")?; 0u64 }) is .Err(.Config(_))
+            let docs: Vec<str> = ["\"https://ci.internal:28431/\\x1b[2J\"", "\"https://ci.internal:28431/\\u007f\""]
+            for url in docs {
+                let yaml = "version: 1\nremotes:\n  ci-host:\n    url: $url\n    api_key_env: QDX_REMOTE_CI_KEY\n"
+                let err = try { store.import_yaml(yaml.clone(), true)?; "" } catch { e => QdxError.display(e) }
+                assert err == "configuration error: remote URL must not contain control characters"
+            }
+            let ca_doc = "version: 1\nremotes:\n  ci-host:\n    url: https://ci.internal:28431\n    api_key_env: QDX_REMOTE_CI_KEY\n    ca_cert_path: \"/etc/qdx/ca.pem\\x1b\"\n"
+            let err = try { store.import_yaml(ca_doc.clone(), true)?; "" } catch { e => QdxError.display(e) }
+            assert err == "configuration error: ca_cert_path must not contain control characters"
+            // Surrounding whitespace is trimmed first, not treated as an attack.
+            let trimmed = store.add_remote(add_request("trimmed", "  https://db.internal:28431/\n", .None))?
+            assert trimmed.url == "https://db.internal:28431"
+        }
+    }
+}
+
+test "remotes.yaml holds block mappings and scalars, and nothing else is read from it" {
+    provide { std.sys.Host } {
+        let dir = stores_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        let root = std.test.TempDir.path(dir)
+        let path = std.path.join(root, "remotes.yaml")
+        let store = RemoteHostStore.with_path(path.clone())
+        provide { SecretStore.Memory(mem) } {
+            assert RemoteYamlManifest.default().version == REMOTES_MANIFEST_VERSION && RemoteYamlManifest.default().remotes.is_empty()
+            let bastion = store.add_remote(AddRemoteHostRequest { name: "bastion", url: "https://db.internal:28431/", api_key_env: .Some(" QDX_REMOTE_BASTION "), replace: false })?
+            let legacy = store.add_remote(AddRemoteHostRequest { name: "legacy", url: "https://legacy.internal:28431", api_key: .Some(qdx.crypto.SecretString.new("qdx_ak_supersecret123")), insecure_skip_verify: true, replace: false })?
+            assert bastion.secret_key is .None && bastion.api_key_env == .Some("QDX_REMOTE_BASTION")
+            assert !store.set_enabled("bastion", false)?.enabled
+            // The file the store keeps is what a person can read and edit: hosts in name
+            // order, a field per line, and nothing that is not set.
+            let on_disk = std.sys.Fs.read_text(path.clone())?
+            assert on_disk.starts_with("version: 1\nremotes:\n  bastion:\n    url: https://db.internal:28431\n    api_key_env: QDX_REMOTE_BASTION\n    insecure_skip_verify: false\n    enabled: false\n    created_at: ")
+            assert on_disk.contains("\n  legacy:\n    url: https://legacy.internal:28431\n    insecure_skip_verify: true\n    enabled: true\n    secret_key: remote:legacy:api_key\n    created_at: ")
+            assert !on_disk.contains("qdx_ak_supersecret123")
+            // The export suggests a variable for a host that has none, and leaves out what is
+            // local to this machine.
+            let exported = store.export_yaml()?
+            assert exported.contains("    api_key_env: QDX_REMOTE_LEGACY_KEY\n    insecure_skip_verify: true\n    enabled: true\n")
+            assert exported.contains("    api_key_env: QDX_REMOTE_BASTION\n") && !exported.contains("QDX_REMOTE_BASTION_KEY")
+            assert !exported.contains("secret_key") && !exported.contains("created_at") && !exported.contains("remote:")
+            // What is exported reads back into another store as the same hosts, as far as a
+            // shared file can say: TLS trust stays local, so it does not come across.
+            let copy_path = std.path.join(root, "copy/remotes.yaml")
+            let copy = RemoteHostStore.with_path(copy_path.clone())
+            let imported = copy.import_yaml(exported.clone(), false)?
+            assert imported.len() == 2 && imported[0].name == "bastion" && imported[1].name == "legacy"
+            assert imported[0].url == "https://db.internal:28431" && imported[0].api_key_env == .Some("QDX_REMOTE_BASTION") && !imported[0].enabled
+            assert imported[1].api_key_env == .Some("QDX_REMOTE_LEGACY_KEY") && imported[1].enabled && !imported[1].insecure_skip_verify && imported[1].secret_key is .None
+            assert copy.list_remotes()? == imported
+            assert stores_mode(std.path.join(root, "copy"))? == PRIVATE_DIR_MODE
+            // A hand-written file reads back the same way: comments, quotes and all.
+            stores_write_plain(path.clone(), "# added by hand\nversion: 1\n\nremotes:\n  bastion:   # the production bastion\n    url: 'https://db.internal:28431'   # trailing comment\n    api_key_env: \"QDX_REMOTE_BASTION\"\n    enabled: false\n    secret_key: remote:bastion:api_key\n    created_at: \"2024-01-01T00:00:00Z\"\n    updated_at: 2024-01-01T00:00:00Z\n  'ci-host':\n    url: \"https://ci.internal:28431/pa#ss\"\n    api_key_env: QDX_REMOTE_CI_KEY\n")?
+            let hosts = store.list_remotes()?
+            assert hosts.len() == 2 && hosts[0].name == "bastion" && hosts[1].name == "ci-host"
+            assert hosts[0].url == "https://db.internal:28431" && hosts[0].api_key_env == .Some("QDX_REMOTE_BASTION") && !hosts[0].enabled
+            assert hosts[0].created_at == "2024-01-01T00:00:00Z" && hosts[0].secret_key == .Some("remote:bastion:api_key")
+            assert hosts[1].url == "https://ci.internal:28431/pa#ss" && hosts[1].api_key_env == .Some("QDX_REMOTE_CI_KEY") && hosts[1].enabled
+            // An empty file, like no file at all, is a manifest with no host.
+            stores_write_plain(path.clone(), " \n")?
+            assert store.list_remotes()?.is_empty()
+            // An empty document adds no host and removes none: what the file held, it holds still.
+            let before = std.sys.Fs.read_text(copy_path.clone())?
+            assert copy.import_yaml("", true)?.is_empty() && std.sys.Fs.read_text(copy_path.clone())? == before
+            // The empty mapping the store writes reads back as one, and a host that is one
+            // is seen, and refused for what it lacks.
+            assert copy.import_yaml("version: 1\nremotes: {}\n", true)?.is_empty()
+            let empty_host = try { copy.import_yaml("version: 1\nremotes:\n  a: {}\n", true)?; "" } catch { e => QdxError.display(e) }
+            assert empty_host == "configuration error: 'remotes.a.url' is missing"
+            // What the codec does not recognise is refused rather than guessed at, and the
+            // refusal names the line.
+            let refused: Vec<(str, str)> = [
+                ("version: 1\nremotes:\n  a:\n    url: https://a.internal\n  a:\n    url: https://b.internal\n", "defines 'remotes.a.url' twice"),
+                ("version: 1\nversion: 2\n", "defines 'version' twice"),
+                ("version: 1\nremotes: [a, b]\n", "line 2 of the YAML document: sequences, flow collections, anchors, aliases, tags and block scalars are not supported here"),
+                ("version: 1\nremotes:\n  a: &anchor\n    url: *anchor\n", "line 3 of the YAML document: sequences, flow collections"),
+                ("version: 1\nremotes:\n  a:\n    url: |\n      text\n", "not supported here"),
+                ("version: 1\nremotes:\n  a:\n    url: https://a.internal\n\t    api_key_env: QDX_REMOTE_A_KEY\n", "line 5 of the YAML document: indentation must be made of spaces, never tabs"),
+                ("version: 1\n---\nversion: 1\n", "line 2 of the YAML document: only one document is allowed"),
+                ("version: 1\nremotes:\n  a:\n    url: https://a.internal\n      api_key_env: QDX_REMOTE_A\n", "line 5 of the YAML document: unexpected indentation"),
+                ("version: 1\nremotes: 5\n", "'remotes' must be a mapping"),
+                ("version: 1\nremotes:\n  a: 5\n", "'remotes.a' must be a mapping"),
+                ("version: 1\nremotes:\n  a:\n    url: https://a.internal\n    enabled: yes\n", "'remotes.a.enabled' must be true or false"),
+                ("version: 1\nremotes:\n  a:\n    url: https://a.internal\n    insecure_skip_verify: maybe\n", "'remotes.a.insecure_skip_verify' must be true or false"),
+                ("version: one\n", "'version' must be an integer"),
+                ("version: -1\n", "'version' must not be negative"),
+                ("version: 1\nremotes:\n  a:\n    api_key_env: QDX_REMOTE_A\n", "'remotes.a.url' is missing"),
+                ("version: 1\nremotes:\n  a:\n", "'remotes.a.url' is missing"),
+                ("version: 1\nremotes:\n  a:\n    url\n", "line 4 of the YAML document: expected 'key: value'"),
+                ("version: 1\nremotes:\n  a:\n    url: \"unterminated\n", "line 4 of the YAML document: a quoted value is not closed"),
+                ("version: 1\nremotes:\n  a:\n    url: https://a.internal extra: value\n", "line 4 of the YAML document: a plain value cannot contain ': '; quote it"),
+                ("version: 1\nremotes:\n  a:\n    url: https://a.internal\n    api_key_env: \"QDX_REMOTE_A\" after\n", "line 5 of the YAML document: unexpected text after the value"),
+                ("version: 1\nremotes:\n  a:\n    url: https://a.internal\n    api_key_env: \"\\q\"\n", "line 5 of the YAML document: unknown escape in a quoted value"),
+                ("version: 1\nremotes:\n  a:\n    url: https://a.internal\n    api_key_env: \"\\u00\"\n", "line 5 of the YAML document: an escape in a quoted value is not finished"),
+            ]
+            // Nothing of what is refused reaches the file.
+            let before_refusals = std.sys.Fs.read_text(copy_path.clone())?
+            for doc in refused {
+                let err = try { copy.import_yaml(doc.0.clone(), true)?; "" } catch { e => QdxError.display(e) }
+                assert err.contains(doc.1.clone())
+            }
+            let padding = repeated("#", 1_048_576)
+            let huge = try { copy.import_yaml("version: 1\n$padding", true)?; "" } catch { e => QdxError.display(e) }
+            assert huge == "configuration error: the YAML document is larger than $MAX_YAML_BYTES bytes"
+            assert std.sys.Fs.read_text(copy_path.clone())? == before_refusals
+        }
+    }
+}
+
+test "RemoteConnectionInfo.to_federated_profile names a connection after its host and keeps no credential" {
+    provide { std.sys.Host } {
+        let remote = remote_host("https://db.internal:28431", false)
+        let info = RemoteConnectionInfo {
+            name: "orders",
+            driver: .Postgres,
+            env: .Prod,
+            readonly: true,
+            host: "db.internal",
+            port: .Some(5432),
+            database: .Some("app"),
+            username: .Some("ro"),
+            tls_mode: .VerifyFull,
+            capabilities: DriverCapabilities.of(.SQL).with(.EXPLAIN),
+        }
+        let profile = RemoteConnectionInfo.to_federated_profile(info.clone(), remote.clone())
+        assert profile.name == "test-host/orders" && split_federated_name(profile.name) == .Some(("test-host", "orders"))
+        // The profile has no credential of its own: every request goes through the host.
+        assert ConnectionProfile.is_remote(profile.clone()) && profile.secret_key.is_empty()
+        assert profile.driver == .Postgres && profile.env == .Prod && profile.readonly && !profile.show_all_databases
+        assert profile.host == "db.internal" && profile.port == .Some(5432) && profile.database == .Some("app") && profile.username == .Some("ro") && profile.tls_mode == .VerifyFull
+        if profile.remote is .Some(origin) {
+            assert origin.remote_name == "test-host" && origin.connection_name == "orders" && origin.base_url == "https://db.internal:28431"
+        }
+        assert !profile.created_at.is_empty() && profile.created_at == profile.updated_at
+        assert RemoteSyncResult { remote_name: "test-host", url: "https://db.internal:28431", ok: false, error: .Some("remote host is disabled") }.connections.is_empty()
+    }
+}

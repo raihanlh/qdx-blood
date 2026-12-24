@@ -1,0 +1,646 @@
+/// The query history: what one execution leaves behind, and the store that keeps the last two
+/// hundred of them in `history.json` for the GUI, the CLI and the MCP clients to read.
+///
+/// Statement text is kept as it was written only for a statement the classifier proves to be a
+/// read that mentions no secret-like keyword. Everything else (a `CREATE ROLE ... PASSWORD`, or
+/// a filter on a `password` / `token` / `key` column) is stored with its literals replaced by
+/// `redact_sql_literals`, so a credential the operator typed never reaches `history.json`, nor
+/// an agent that reads it.
+///
+/// The JSON helpers at the end are the ones every manifest of `qdx` that is JSON is read and
+/// written with here.
+namespace qdx.core
+
+/// Most entries the history keeps. The oldest are dropped first.
+pub const MAX_HISTORY_ENTRIES: u64 = 200
+
+/// The keywords that make a statement's literals sensitive however harmless its verb looks,
+/// as a read-only filter on a plaintext credential column is.
+priv const SECRET_KEYWORDS: [str; 4] = ["PASSWORD", "SECRET", "TOKEN", "KEY"]
+
+/// One execution of a query, as the history keeps it.
+@derive(Eq)
+pub struct QueryHistoryRecord {
+    /// A random id, as 32 hex digits.
+    pub id: str
+    pub connection: str
+    pub driver: DriverKind
+    /// The statement as it was stored: as written for a plain read, with its literals
+    /// redacted otherwise.
+    pub query: str
+    pub row_count: u64
+    pub elapsed_ms: u64
+    /// When the statement ran, as RFC 3339 text.
+    pub executed_at: str
+    /// `Some(true)` only when the statement was classified as a pure read when it was
+    /// recorded; `.None` for an entry written before this field existed. A consumer that
+    /// exposes the history to agents drops every entry where this is not `Some(true)`.
+    pub is_safe_read: Option<bool> = .None
+}
+
+/// The persistent query history, `history.json` in the `qdx` config directory.
+pub struct HistoryStore {
+    priv file: str
+}
+
+/// The history of `history.json` in `dir`.
+pub fn HistoryStore.with_dir(dir: str) -> HistoryStore {
+    HistoryStore { file: std.path.join(dir, "history.json") }
+}
+
+/// The history of `history.json` in the `qdx` config directory.
+pub fn HistoryStore.default_store() -> HistoryStore needs { std.sys.Env } fails { QdxError } {
+    HistoryStore.with_dir(default_config_dir()?)
+}
+
+/// The file the store reads and writes.
+pub fn HistoryStore.path(s: HistoryStore) -> view str from { s } {
+    s.file
+}
+
+/// Appends an execution to the history.
+///
+/// The statement is kept as written only when the classifier says it is a safe read and it
+/// mentions no secret-like keyword; otherwise every literal in it is redacted first. Past
+/// `MAX_HISTORY_ENTRIES` the oldest entry goes.
+pub fn HistoryStore.record(s: HistoryStore, connection: str, driver: DriverKind, query: str, row_count: u64, elapsed_ms: u64) needs { QueryClassifier, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { QdxError } {
+    // The risk of a query does not depend on the environment, which only adds a confirmation
+    // hazard, so the environment of the profile is not needed here.
+    let is_safe_read = QueryClassifier.classify(driver, query, .Local).risk == .SafeRead
+    let stored_query = if is_safe_read && !is_secret_like(query) { query.clone() } else { redact_sql_literals(query) }
+    let entries = history_load(s)?
+    entries.push(QueryHistoryRecord {
+        id: uuid_text()?.replace("-", ""),
+        connection: connection.clone(),
+        driver: driver,
+        query: stored_query,
+        row_count: row_count,
+        elapsed_ms: elapsed_ms,
+        executed_at: now_rfc3339(),
+        is_safe_read: .Some(is_safe_read),
+    })
+    // A full history loses exactly as many of its oldest entries as this one needs.
+    let keep_from = if entries.len() > MAX_HISTORY_ENTRIES { entries.len() - MAX_HISTORY_ENTRIES } else { 0 }
+    history_save(s, entries.slice(keep_from, entries.len()))?
+}
+
+/// The `limit` most recent entries, newest first, for `connection` or for every connection
+/// when it is `.None`. `limit` counts at least one and at most `MAX_HISTORY_ENTRIES`.
+pub fn HistoryStore.list(s: HistoryStore, connection: Option<str>, limit: u64) -> Vec<QueryHistoryRecord> needs { std.sys.Fs } fails { QdxError } {
+    let cap = std.num.clamp(limit, 1, MAX_HISTORY_ENTRIES)
+    history_recent(history_load(s)?, connection, "", cap)
+}
+
+/// The `limit` most recent entries, newest first, for `connection` (or every connection when
+/// it is `.None`) whose stored statement contains `text`, compared without regard to letter
+/// case. A blank `text` matches every statement. `limit` counts at least one and at most
+/// `MAX_HISTORY_ENTRIES`. What is searched is what was stored, so a redacted statement is
+/// found by its shape and never by a literal it no longer has.
+pub fn HistoryStore.search(s: HistoryStore, connection: Option<str>, text: str, limit: u64) -> Vec<QueryHistoryRecord> needs { std.sys.Fs } fails { QdxError } {
+    let cap = std.num.clamp(limit, 1, MAX_HISTORY_ENTRIES)
+    history_recent(history_load(s)?, connection, std.text.ascii_lower_str(text.trim()), cap)
+}
+
+/// Empties the history. A history that was never written is left unwritten.
+pub fn HistoryStore.clear(s: HistoryStore) needs { std.sys.Fs } fails { QdxError } {
+    if !io_exists(s.file)? {
+        return
+    }
+    history_save(s, [])?
+}
+
+/// The `cap` most recent entries, newest first, that are for `connection` (every one when it
+/// is `.None`) and whose stored statement contains `needle`, already in lower case. A blank
+/// `needle` matches every statement.
+priv fn history_recent(entries: Vec<QueryHistoryRecord>, connection: Option<str>, needle: str, cap: u64) -> Vec<QueryHistoryRecord> {
+    let out: Vec<QueryHistoryRecord> = []
+    let i = entries.len()
+    while i > 0 && out.len() < cap {
+        i -= 1
+        let for_connection = if connection is .Some(c) { entries[i].connection == c } else { true }
+        if for_connection && (needle.is_empty() || std.text.ascii_lower_str(entries[i].query).contains(needle)) {
+            out.push(entries[i].clone())
+        }
+    }
+    out
+}
+
+priv fn history_load(s: HistoryStore) -> Vec<QueryHistoryRecord> needs { std.sys.Fs } fails { QdxError } {
+    if !io_exists(s.file)? {
+        return []
+    }
+    let raw = io_read_text(s.file)?
+    if raw.trim().is_empty() {
+        return []
+    }
+    let doc = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => fail .Config("'${s.file}' is not a history file: it is not valid JSON") }
+    let list = json_field(doc, "entries")
+    if list is .None || list is .Some(v) && !v.is_array() {
+        fail .Config("'${s.file}' is not a history file: 'entries' must be an array")
+    }
+    let out: Vec<QueryHistoryRecord> = []
+    if list is .Some(list_value) {
+        let items = json_items(list_value)
+        for i in 0..items.len() {
+            let record = try { history_record_from_json(items[i])? } catch { e => fail .Config("'${s.file}' is not a history file: entry $i: ${json_shape_text(e)}") }
+            out.push(record)
+        }
+    }
+    out
+}
+
+priv fn history_save(s: HistoryStore, entries: Vec<QueryHistoryRecord>) needs { std.sys.Fs } fails { QdxError } {
+    let items: Vec<std.json.Value> = []
+    for entry in entries {
+        items.push(history_record_to_json(entry))
+    }
+    let out = std.json.object()
+    out.push("entries", json_array(items))
+    write_private_file(s.file, json_pretty(out.finish()))?
+}
+
+/// `e` as the JSON object `history.json` keeps, its fields in the order `qdx` has always
+/// written them. `is_safe_read` is left out when it is not known.
+priv fn history_record_to_json(e: QueryHistoryRecord) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", json_str(e.id))
+    out.push("connection", json_str(e.connection))
+    out.push("driver", json_str(DriverKind.label(e.driver)))
+    out.push("query", json_str(e.query))
+    out.push("row_count", std.json.Value.from_u64(e.row_count))
+    out.push("elapsed_ms", std.json.Value.from_u64(e.elapsed_ms))
+    out.push("executed_at", json_str(e.executed_at))
+    if e.is_safe_read is .Some(safe) {
+        out.push("is_safe_read", .Bool { value: safe })
+    }
+    out.finish()
+}
+
+/// The entry `v` holds: every field but `is_safe_read` has to be there, as `qdx` reads the
+/// file. `is_safe_read` is absent in an entry written before it existed, and `null` counts
+/// as absent.
+priv fn history_record_from_json(v: std.json.Value) -> QueryHistoryRecord fails { JsonShape } {
+    if !v.is_object() {
+        fail .NotObject
+    }
+    let is_safe_read: Option<bool> = if v.get_view("is_safe_read") is .Some(found) {
+        if found is .Null {
+            .None
+        } else if found is .Bool { value: safe } {
+            .Some(safe)
+        } else {
+            fail .NotBool("is_safe_read")
+        }
+    } else {
+        .None
+    }
+    QueryHistoryRecord {
+        id: json_req_str(v, "id")?,
+        connection: json_req_str(v, "connection")?,
+        driver: json_req_driver(v, "driver")?,
+        query: json_req_str(v, "query")?,
+        row_count: json_req_count(v, "row_count")?,
+        elapsed_ms: json_req_count(v, "elapsed_ms")?,
+        executed_at: json_req_str(v, "executed_at")?,
+        is_safe_read: is_safe_read,
+    }
+}
+
+/// True when `text` mentions a secret-like keyword (`PASSWORD`, `SECRET`, `TOKEN`, `KEY`), in
+/// any letter case.
+pub fn is_secret_like(text: str) -> bool {
+    let upper = std.text.ascii_upper_str(text)
+    for keyword in SECRET_KEYWORDS {
+        if upper.contains(keyword) {
+            return true
+        }
+    }
+    false
+}
+
+/// What one literal or quoted identifier the scanner is looking at ended as: whether anything
+/// was inside it, whether it was closed, and where the text continues.
+priv struct Scanned {
+    priv has_content: bool
+    priv closed: bool
+    priv end: u64
+}
+
+/// Where the statement read so far leaves the next double-quoted token: the word being read,
+/// the word before the cursor, and whether the cursor sits in the value position that follows
+/// a secret-like key.
+priv struct LiteralScanner {
+    priv word: str
+    priv last_word: str
+    /// True when the previous complete token was an identifier rather than a literal value.
+    priv last_token_is_identifier: bool
+    /// True when the cursor is inside a run of value separators (`=`, `:`, whitespace, `(`, `{`, `[`).
+    priv in_separator: bool
+    /// Nesting depth inside an array that is the value of a secret-like key. While it is
+    /// positive every double-quoted string is a value of that key, whatever precedes it.
+    priv secret_array_depth: u64
+    /// True when the word being read holds a character outside ASCII.
+    priv word_has_wide: bool
+}
+
+/// Replaces the literal values of a SQL or MongoDB command with `<redacted>` placeholders, so
+/// the statement can be kept without its secrets.
+///
+/// Every non-empty single-quoted string literal becomes `'<redacted>'` (`''` escapes and
+/// backslash-escaped quotes honoured), and so does every non-empty PostgreSQL dollar-quoted
+/// string (`$$…$$` or `$tag$…$tag$`). A double-quoted value that directly follows a
+/// secret-like keyword (`PASSWORD "..."`, `{"api_key": "..."}`), or that sits anywhere inside
+/// an array following one (`{"tokens": ["a", "b"]}`), becomes `"<redacted>"`. Double-quoted
+/// identifiers elsewhere are kept, so the shape of the statement stays readable.
+///
+/// A character outside ASCII is read as both a word character and a separator, since this
+/// scanner cannot tell which it is: that can only redact more.
+pub fn redact_sql_literals(query: str) -> str {
+    let out = ""
+    let st = LiteralScanner { word: "", last_word: "", last_token_is_identifier: false, in_separator: false, secret_array_depth: 0, word_has_wide: false }
+    let i: u64 = 0
+    while i < query.len() {
+        let b = query.byte(i)
+        if b == '\'' {
+            LiteralScanner.finish_word(mut st)
+            let scanned = skip_single_quoted(query, i + 1)
+            if scanned.has_content {
+                out.push("'<redacted>'")
+            } else {
+                out.push("'")
+                if scanned.closed {
+                    out.push("'")
+                }
+            }
+            i = scanned.end
+            LiteralScanner.after_value(mut st)
+        } else if b == '"' {
+            LiteralScanner.finish_word(mut st)
+            i = redact_double_quoted(query, i, mut st, mut out)
+        } else if b == '$' && dollar_quote_delimiter(query, i + 1) is .Some(delimiter) {
+            LiteralScanner.finish_word(mut st)
+            let scanned = skip_dollar_quoted(query, i + delimiter.len(), delimiter)
+            if scanned.has_content {
+                out.push("'<redacted>'")
+            } else {
+                // An empty literal (`$$$$`) carries nothing to redact and is kept as written.
+                out.push(delimiter)
+                if scanned.closed {
+                    out.push(delimiter)
+                }
+            }
+            i = scanned.end
+            LiteralScanner.after_value(mut st)
+        } else if is_word_byte(b) {
+            st.word.push(query[i..i + char_step(query, i)])
+            st.word_has_wide = st.word_has_wide || b >= 0x80
+            out.push(query[i..i + char_step(query, i)])
+            i += char_step(query, i)
+        } else {
+            LiteralScanner.finish_word(mut st)
+            if is_value_separator(b) {
+                st.in_separator = true
+            } else {
+                LiteralScanner.after_value(mut st)
+            }
+            if b == '[' {
+                LiteralScanner.enter_array(mut st)
+            } else if b == ']' {
+                LiteralScanner.leave_array(mut st)
+            }
+            out.push(query[i..i + char_step(query, i)])
+            i += char_step(query, i)
+        }
+    }
+    out
+}
+
+/// Completes the identifier being read, making it the identifier before the cursor.
+priv fn LiteralScanner.finish_word(mut st: LiteralScanner) {
+    if !st.word.is_empty() {
+        st.last_word = st.word.clone()
+        st.word = ""
+        st.last_token_is_identifier = true
+        // A word with a character outside ASCII may end in a separator, as Unicode reads it,
+        // so the cursor counts as in one: that can only redact more.
+        st.in_separator = st.word_has_wide
+        st.word_has_wide = false
+    }
+}
+
+/// True when a double-quoted token at the cursor is the value of a secret-like key.
+priv fn LiteralScanner.expects_secret_value(st: LiteralScanner) -> bool {
+    st.secret_array_depth > 0 || (st.in_separator && st.last_token_is_identifier && is_secret_like(st.last_word))
+}
+
+/// Records that a complete value (a literal) was consumed.
+priv fn LiteralScanner.after_value(mut st: LiteralScanner) {
+    st.last_token_is_identifier = false
+    st.in_separator = false
+}
+
+/// Records that the quoted identifier `ident` was consumed as written.
+priv fn LiteralScanner.after_identifier(mut st: LiteralScanner, ident: str) {
+    st.last_word = ident.clone()
+    st.last_token_is_identifier = true
+    st.in_separator = false
+}
+
+/// Records that `[` was consumed: an array opened in the value position of a secret-like key
+/// is entered, so all of its elements are treated as values of that key.
+priv fn LiteralScanner.enter_array(mut st: LiteralScanner) {
+    if LiteralScanner.expects_secret_value(st) {
+        st.secret_array_depth += 1
+    }
+}
+
+/// Records that `]` was consumed, leaving the innermost secret-valued array.
+priv fn LiteralScanner.leave_array(mut st: LiteralScanner) {
+    if st.secret_array_depth > 0 {
+        st.secret_array_depth -= 1
+    }
+}
+
+/// Reads the double-quoted token that opens at `at`, appending to `out` either
+/// `"<redacted>"`, when it is the value of a secret-like key, or the token as written.
+/// Returns where the text continues.
+priv fn redact_double_quoted(query: str, at: u64, mut st: LiteralScanner, mut out: str) -> u64 {
+    let redact = LiteralScanner.expects_secret_value(st)
+    let inner = ""
+    let closed = false
+    let i = at + 1
+    loop {
+        if i >= query.len() {
+            break
+        }
+        let b = query.byte(i)
+        if b == '"' {
+            if i + 1 < query.len() && query.byte(i + 1) == '"' {
+                i += 2
+                if !redact {
+                    inner.push("\"")
+                }
+                continue
+            }
+            closed = true
+            i += 1
+            break
+        }
+        if !redact {
+            inner.push(query[i..i + char_step(query, i)])
+        }
+        i += char_step(query, i)
+    }
+    if redact {
+        out.push("\"<redacted>\"")
+        LiteralScanner.after_value(mut st)
+    } else {
+        out.push("\"")
+        out.push(inner)
+        if closed {
+            out.push("\"")
+        }
+        LiteralScanner.after_identifier(mut st, inner)
+    }
+    i
+}
+
+/// The body of a single-quoted literal whose opening quote is at `from - 1`.
+priv fn skip_single_quoted(text: str, from: u64) -> Scanned {
+    let scanned = Scanned { has_content: false, closed: false, end: from }
+    let i = from
+    loop {
+        if i >= text.len() {
+            // Unterminated: everything after the opening quote belongs to the literal.
+            scanned.end = i
+            return scanned
+        }
+        let b = text.byte(i)
+        // A backslash escape (E'...' / MySQL) must not end the literal early.
+        if b == '\\' {
+            scanned.has_content = true
+            i += 1 + char_step(text, i + 1)
+            continue
+        }
+        if b == '\'' {
+            if i + 1 < text.len() && text.byte(i + 1) == '\'' {
+                scanned.has_content = true
+                i += 2
+                continue
+            }
+            scanned.closed = true
+            scanned.end = i + 1
+            return scanned
+        }
+        scanned.has_content = true
+        i += char_step(text, i)
+    }
+}
+
+/// The body of a dollar-quoted literal whose opening `delimiter` ends at `from`. The closing
+/// delimiter is its first occurrence, which is exact because `$tag$` never overlaps itself:
+/// the tag cannot hold `$`, so no occurrence can start inside a partly matched one.
+priv fn skip_dollar_quoted(text: str, from: u64, delimiter: str) -> Scanned {
+    let closing = try { text.find_from(delimiter, from)? } catch { std.NotFound { .. } => text.len() }
+    if closing == text.len() {
+        // Unterminated: everything after the opening delimiter belongs to the literal.
+        return Scanned { has_content: from < text.len(), closed: false, end: text.len() }
+    }
+    Scanned { has_content: closing > from, closed: true, end: closing + delimiter.len() }
+}
+
+/// When the text after a `$` at `at - 1` continues as a PostgreSQL dollar-quote opening
+/// delimiter (`$$`, or `$tag$` whose tag is an unquoted identifier and so cannot start with a
+/// digit), the delimiter. Otherwise `.None`, and the `$` is an ordinary word character (as in
+/// `$1`).
+priv fn dollar_quote_delimiter(text: str, at: u64) -> Option<str> {
+    if at >= text.len() {
+        return .None
+    }
+    let first = text.byte(at)
+    if first == '$' {
+        return .Some(r#"$$"#)
+    }
+    if !is_tag_start(first) {
+        return .None
+    }
+    let i = at + char_step(text, at)
+    loop {
+        if i >= text.len() {
+            return .None
+        }
+        let b = text.byte(i)
+        if b == '$' {
+            return .Some(text[at - 1..i + 1].clone())
+        }
+        if !is_tag_char(b) {
+            return .None
+        }
+        i += char_step(text, i)
+    }
+}
+
+/// A dollar-quote tag follows unquoted-identifier rules: it starts with a letter or `_` and
+/// continues with letters, digits or `_`. Any character outside ASCII is accepted as well, so
+/// a tag this scanner cannot classify is still treated as a delimiter; over-redacting is
+/// harmless.
+priv fn is_tag_start(b: u8) -> bool {
+    b == '_' || b >= 0x80 || std.text.is_ascii_alpha(b)
+}
+
+priv fn is_tag_char(b: u8) -> bool {
+    b == '_' || b >= 0x80 || std.text.is_ascii_alnum(b)
+}
+
+/// True for the bytes that continue a word: an ASCII letter, digit, `_` or `$`, and anything
+/// outside ASCII.
+priv fn is_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '$' || b >= 0x80
+}
+
+/// True for the bytes that put the cursor in the value position after an identifier: `=`,
+/// `:`, the opening brackets `(`, `{`, `[`, and ASCII whitespace.
+priv fn is_value_separator(b: u8) -> bool {
+    b == '=' || b == ':' || b == '(' || b == '{' || b == '[' || b == ' ' || b == '\t' || b == '\n' || b == 0x0c || b == '\r'
+}
+
+/// How many bytes the character starting at `at` takes. At the end of `text`, where there is
+/// no character, one: the caller has already stopped there.
+priv fn char_step(text: str, at: u64) -> u64 {
+    if at >= text.len() {
+        return 1
+    }
+    if text.byte(at) < 0x80 {
+        return 1
+    }
+    std.text.decode_char(text, at).len
+}
+
+/// Why a JSON value could not be read as the record it should be. The message of a refusal
+/// names the field and what it should have been, never what it found.
+priv enum JsonShape {
+    NotObject
+    /// The field is not there.
+    Missing(str)
+    /// The field is there but is not a string.
+    NotString(str)
+    /// The field is there but is not a whole number of 0 or more.
+    NotCount(str)
+    /// The field is there but is neither `true` nor `false`.
+    NotBool(str)
+    /// The field is there but is not an array.
+    NotArray(str)
+    /// The field is a string, but one that names no driver.
+    NotDriver(str)
+    /// The field is a string, but not the name of a risk level.
+    NotRisk(str)
+    /// The field is a string, but not the name of a draft status.
+    NotStatus(str)
+    /// The field is not an object holding nothing but strings, as parameters have to be.
+    NotParams(str)
+}
+
+/// What `e` says is wrong with a record, for the refusal of the file it came from.
+priv fn json_shape_text(e: JsonShape) -> str {
+    match e {
+        .NotObject => "it is not an object"
+        .Missing(key) => "'$key' is missing"
+        .NotString(key) => "'$key' must be a string"
+        .NotCount(key) => "'$key' must be a whole number of 0 or more"
+        .NotBool(key) => "'$key' must be true or false"
+        .NotArray(key) => "'$key' must be an array"
+        .NotDriver(key) => "'$key' must be a string naming a driver"
+        .NotRisk(key) => "'$key' must be a risk level (safe_read, mutating or destructive)"
+        .NotStatus(key) => "'$key' must be a draft status (pending, executed or dismissed)"
+        .NotParams(key) => "'$key' must be an object of strings"
+    }
+}
+
+/// The field `key` of the JSON object `v`, or `.None` when `v` is no object or has no such
+/// field.
+priv fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+/// `values` as a JSON array.
+priv fn json_array(values: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for value in values {
+        out.push(value.clone())
+    }
+    .List { items: out }
+}
+
+/// The string at `key` of the JSON object `v`, or `.None` when there is none or it is not a
+/// string.
+priv fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
+    let found = json_field(v, key)
+    if found is .Some(.Str { value: text }) {
+        return .Some(text)
+    }
+    .None
+}
+
+/// The whole number of 0 or more at `key` of the JSON object `v`, or `.None` when there is
+/// none or it is not one.
+priv fn json_u64_field(v: std.json.Value, key: str) -> Option<u64> {
+    let found = json_field(v, key)
+    if found is .Some(number) {
+        if number.is_number() {
+            return number.as_u64()
+        }
+    }
+    .None
+}
+
+priv fn json_req_str(v: std.json.Value, key: str) -> str fails { JsonShape } {
+    if json_str_field(v, key) is .Some(text) {
+        return text
+    }
+    if json_field(v, key) is .Some(_) {
+        fail .NotString(key.clone())
+    }
+    fail .Missing(key.clone())
+}
+
+priv fn json_req_count(v: std.json.Value, key: str) -> u64 fails { JsonShape } {
+    if json_u64_field(v, key) is .Some(n) {
+        return n
+    }
+    if json_field(v, key) is .Some(_) {
+        fail .NotCount(key.clone())
+    }
+    fail .Missing(key.clone())
+}
+
+priv fn json_req_driver(v: std.json.Value, key: str) -> DriverKind fails { JsonShape } {
+    let found = json_req_str(v, key)?
+    let parsed = try { driver_from_label(found)? }
+    if parsed is .Ok(kind) {
+        return kind
+    }
+    fail .NotDriver(key.clone())
+}
+
+/// The elements of the JSON array `v`, in order.
+priv fn json_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(item) {
+            out.push(item.to_owned())
+        }
+    }
+    out
+}
+
+priv fn json_str(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+/// `v` as JSON laid out for a person to read, the way every manifest of `qdx` is written.
+priv fn json_pretty(v: std.json.Value) -> str fails { QdxError } {
+    try { std.json.format_pretty(std.json.Value.encode(v))? } catch { std.json.Bad { .. } => fail .Serialization("could not lay out a manifest as JSON") }
+}

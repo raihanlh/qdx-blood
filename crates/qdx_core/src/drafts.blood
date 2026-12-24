@@ -1,0 +1,555 @@
+/// The drafts an agent proposes and a person reviews: the risk vocabulary a draft is filed
+/// under, what a draft is, and the store that keeps them in `drafts.json`.
+///
+/// An MCP agent can add a draft for a person to look at, never run one. The store judges the
+/// risk of a draft itself, so the agent never gets to pick it; it bounds every field of a draft
+/// and the number waiting at once; and it refuses a parameter name that is anything but a
+/// plain identifier, since the confirmation prompt prints those names back to the person.
+/// Every change runs under an exclusive lock on `drafts.json.lock`, so a concurrent `create`
+/// can never save a stale copy over an `Executed` or `Dismissed` mark.
+namespace qdx.core
+
+/// Most drafts that may wait for review at once. `DraftStore.create` refuses a new one beyond
+/// it, so an agent cannot grow `drafts.json`, and the review queue, without bound.
+pub const MAX_PENDING_DRAFTS: u64 = 200
+
+/// Largest draft title, in bytes.
+pub const MAX_TITLE_BYTES: u64 = 256
+
+/// Largest draft rationale, in bytes.
+pub const MAX_RATIONALE_BYTES: u64 = 4096
+
+/// Largest draft query, in bytes.
+pub const MAX_QUERY_BYTES: u64 = 65536
+
+/// Most named parameters of a draft.
+pub const MAX_PARAMS: u64 = 64
+
+/// Most that every parameter name and value of a draft add up to, in bytes.
+pub const MAX_PARAMS_TOTAL_BYTES: u64 = 16384
+
+/// Longest draft parameter name, in bytes.
+pub const MAX_PARAM_NAME_BYTES: u64 = 64
+
+/// Risk assigned to a query before anything is stored or run. Ordered: `SafeRead` is below
+/// `Mutating`, which is below `Destructive`.
+@derive(Copy, Eq, Show, Ord)
+pub enum QueryRiskLevel {
+    SafeRead
+    Mutating
+    Destructive
+}
+
+/// The badge text of a risk level.
+pub fn QueryRiskLevel.label(r: QueryRiskLevel) -> str {
+    match r {
+        .SafeRead => "Safe Read"
+        .Mutating => "Mutating"
+        .Destructive => "⚠ Destructive"
+    }
+}
+
+/// The name of `r` as every manifest writes it.
+pub fn QueryRiskLevel.name(r: QueryRiskLevel) -> str {
+    match r {
+        .SafeRead => "safe_read"
+        .Mutating => "mutating"
+        .Destructive => "destructive"
+    }
+}
+
+/// One hazard found in a query.
+@derive(Eq)
+pub struct QueryHazard {
+    /// What was found, a short stable code (`drop`, `delete_without_where`, ...).
+    pub code: str
+    /// What it does, for a confirmation dialog.
+    pub message: str
+    /// How bad it is.
+    pub severity: QueryRiskLevel
+}
+
+/// All that classifying a query found.
+@derive(Eq)
+pub struct QueryClassification {
+    /// The highest risk found, raised to `Destructive` by any `Destructive` hazard.
+    pub risk: QueryRiskLevel
+    /// What the riskiest statement does (`SELECT`, `DROP`, `DELETE`, ...).
+    pub verb: str
+    /// Everything found, in order.
+    pub hazards: Vec<QueryHazard>
+    /// True when running the query asks the user to type a confirmation.
+    pub requires_typed_confirmation: bool
+}
+
+/// What a query may do to the database, judged before anything is stored or run.
+///
+/// `policy` is not part of this package yet, so the judgement is a service rather than a
+/// function: a store that keeps a query asks the classifier a program provides, and an agent
+/// never gets to pick the risk of its own draft. A layer answers for every driver and fails
+/// closed, as `classify_query` always has: SQL that does not parse or calls a function outside
+/// the allow-list, a MongoDB command that is not a recognised read, and a Redis batch holding
+/// anything but a read command are never `SafeRead`, so history redacts them. A root wires
+/// the layer, as in `provide { QueryClassifier.Policy }`.
+pub service QueryClassifier {
+    /// Classifies a SQL, MongoDB or Redis query into `SafeRead`, `Mutating` or `Destructive`
+    /// and lists every hazard found in it. A production environment adds a hazard to
+    /// everything that is not a safe read.
+    fn classify(driver: DriverKind, query: str, env: EnvironmentTag) -> QueryClassification
+}
+
+/// Where a draft stands in its review.
+@derive(Copy, Eq, Show)
+pub enum DraftStatus {
+    /// Waiting for the person.
+    Pending
+    /// Run by the person.
+    Executed
+    /// Put away by the person.
+    Dismissed
+}
+
+/// The name of `d` as every manifest writes it.
+pub fn DraftStatus.name(d: DraftStatus) -> str {
+    match d {
+        .Pending => "pending"
+        .Executed => "executed"
+        .Dismissed => "dismissed"
+    }
+}
+
+/// One query an agent proposed, as `drafts.json` keeps it.
+@derive(Eq)
+pub struct QueryDraft {
+    /// `draft-` and the first 8 hex digits of a random id.
+    pub id: str
+    /// The profile the query is for.
+    pub connection: str
+    pub title: str
+    /// The named parameters of `query`, a string per name, in name order.
+    pub params: Vec<(str, str)>
+    pub query: str
+    pub rationale: str
+    /// What the classifier made of `query` when the draft was created.
+    pub risk: QueryRiskLevel
+    pub hazards: Vec<QueryHazard>
+    pub requires_typed_confirmation: bool
+    pub status: DraftStatus
+    /// When the draft was created and last changed, as RFC 3339 text.
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// What an agent gives for a draft. The store adds everything about its risk.
+pub struct CreateDraftRequest {
+    pub title: str
+    pub query: str
+    /// The values of the named parameters of `query`. A name given twice keeps its last value.
+    pub params: Vec<(str, str)> = []
+    pub rationale: str = ""
+}
+
+/// The persistent store of agent-created drafts, `drafts.json` in the `qdx` config directory.
+pub struct DraftStore {
+    priv file: str
+    priv lock_file: str
+}
+
+/// The store of `drafts.json` in `dir`.
+pub fn DraftStore.with_dir(dir: str) -> DraftStore {
+    DraftStore {
+        file: std.path.join(dir, "drafts.json"),
+        lock_file: std.path.join(dir, "drafts.json.lock"),
+    }
+}
+
+/// The store of `drafts.json` in the `qdx` config directory.
+pub fn DraftStore.default_store() -> DraftStore needs { std.sys.Env } fails { QdxError } {
+    DraftStore.with_dir(default_config_dir()?)
+}
+
+/// The file the store reads and writes.
+pub fn DraftStore.path(s: DraftStore) -> view str from { s } {
+    s.file
+}
+
+/// Every draft, in the order they were created; only those still waiting when `pending_only`.
+pub fn DraftStore.list(s: DraftStore, pending_only: bool) -> Vec<QueryDraft> needs { std.sys.Fs } fails { QdxError } {
+    let out: Vec<QueryDraft> = []
+    for draft in draft_load(s)? {
+        if !pending_only || draft.status == .Pending {
+            out.push(draft.clone())
+        }
+    }
+    out
+}
+
+/// The draft `id`.
+pub fn DraftStore.get(s: DraftStore, id: str) -> QueryDraft needs { std.sys.Fs } fails { QdxError } {
+    draft_at(draft_load(s)?, id)?
+}
+
+/// Adds a draft for `profile`.
+///
+/// A blank title or query, a field over its limit, or a parameter name that is not a plain
+/// identifier is refused before anything is written; the refused name is never repeated in
+/// the error. The draft is filed with what the classifier makes of its query, and the
+/// returned draft is the one that was stored.
+pub fn DraftStore.create(s: DraftStore, profile: ConnectionProfile, req: CreateDraftRequest) -> QueryDraft needs { QueryClassifier, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { QdxError } {
+    if req.title.trim().is_empty() {
+        fail .Query("draft title must not be empty")
+    }
+    if req.query.trim().is_empty() {
+        fail .Query("draft query must not be empty")
+    }
+    let params = draft_params(req)?
+    try {
+        ensure_lock_dir(s.lock_file)?
+        std.sys.Fs.with_lock(s.lock_file, std.os.FlockMode.Exclusive) { => draft_create_locked(s, profile, req, params)? }?
+    } catch {
+        std.sys.IoError { .. } => fail .Config("could not lock the drafts file '${s.lock_file}'"),
+        e => fail e,
+    }
+}
+
+/// Moves the draft `id` to `status` and returns it as it is now.
+pub fn DraftStore.update_status(s: DraftStore, id: str, status: DraftStatus) -> QueryDraft needs { std.sys.Fs, std.sys.Clock } fails { QdxError } {
+    try {
+        ensure_lock_dir(s.lock_file)?
+        std.sys.Fs.with_lock(s.lock_file, std.os.FlockMode.Exclusive) { => draft_update_status_locked(s, id, status)? }?
+    } catch {
+        std.sys.IoError { .. } => fail .Config("could not lock the drafts file '${s.lock_file}'"),
+        e => fail e,
+    }
+}
+
+/// Removes the draft `id` and returns it, or `.None` when there is no such draft and nothing
+/// is written.
+pub fn DraftStore.delete(s: DraftStore, id: str) -> Option<QueryDraft> needs { std.sys.Fs } fails { QdxError } {
+    if !io_exists(s.file)? {
+        return .None
+    }
+    try {
+        ensure_lock_dir(s.lock_file)?
+        std.sys.Fs.with_lock(s.lock_file, std.os.FlockMode.Exclusive) { => draft_delete_locked(s, id)? }?
+    } catch {
+        std.sys.IoError { .. } => fail .Config("could not lock the drafts file '${s.lock_file}'"),
+        e => fail e,
+    }
+}
+
+/// The parameters of `req` as they are stored, after every field of `req` is found within its
+/// limit.
+priv fn draft_params(req: CreateDraftRequest) -> Vec<(str, str)> fails { QdxError } {
+    if req.title.len() > MAX_TITLE_BYTES {
+        fail .Query("draft title must not exceed $MAX_TITLE_BYTES bytes")
+    }
+    if req.rationale.len() > MAX_RATIONALE_BYTES {
+        fail .Query("draft rationale must not exceed $MAX_RATIONALE_BYTES bytes")
+    }
+    if req.query.len() > MAX_QUERY_BYTES {
+        fail .Query("draft query must not exceed $MAX_QUERY_BYTES bytes")
+    }
+    let params = normalize_params(req.params)
+    if params.len() > MAX_PARAMS {
+        fail .Query("draft must not define more than $MAX_PARAMS parameters")
+    }
+    let bytes: u64 = 0
+    for pair in params {
+        bytes += pair.0.len() + pair.1.len()
+    }
+    if bytes > MAX_PARAMS_TOTAL_BYTES {
+        fail .Query("draft parameters must not exceed $MAX_PARAMS_TOTAL_BYTES bytes in total")
+    }
+    for pair in params {
+        // The name is untrusted input that may itself hold terminal control sequences, so a
+        // refused one is never echoed.
+        if !is_valid_param_name(pair.0) {
+            fail .Query("draft parameter names must match [A-Za-z_][A-Za-z0-9_]* and be at most $MAX_PARAM_NAME_BYTES characters long")
+        }
+    }
+    params
+}
+
+/// True when `name` is a plain parameter identifier: an ASCII letter or `_`, then up to
+/// `MAX_PARAM_NAME_BYTES` - 1 further ASCII letters, digits or `_`.
+pub fn is_valid_param_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_PARAM_NAME_BYTES {
+        return false
+    }
+    let first = name.byte(0)
+    if !(std.text.is_ascii_alpha(first) || first == '_') {
+        return false
+    }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+/// `pairs` as the parameters a manifest keeps: one value per name, the last one given for a
+/// name, in name order.
+///
+/// The pairs are agent-supplied and may be many, so this never compares each with every
+/// other: a stable sort by name puts every spelling of one name together, the last one
+/// given last, and the last of each run is kept.
+pub fn normalize_params(pairs: Vec<(str, str)>) -> Vec<(str, str)> {
+    let sorted: Vec<(str, str)> = []
+    for pair in pairs {
+        sorted.push((pair.0.clone(), pair.1.clone()))
+    }
+    sorted.sort_by { (a, b) -> Ordering => std.text.cmp(a.0, b.0) }
+    let out: Vec<(str, str)> = []
+    for i in 0..sorted.len() {
+        let last_of_name = i + 1 == sorted.len() || sorted[i + 1].0 != sorted[i].0
+        if last_of_name {
+            out.push(sorted[i].clone())
+        }
+    }
+    out
+}
+
+priv fn draft_index(drafts: Vec<QueryDraft>, id: str) -> Option<u64> {
+    for i in 0..drafts.len() {
+        if drafts[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn draft_at(drafts: Vec<QueryDraft>, id: str) -> QueryDraft fails { QdxError } {
+    let found = draft_index(drafts, id)
+    if found is .Some(i) {
+        return drafts[i].clone()
+    }
+    fail .Config("draft '$id' not found")
+}
+
+priv fn draft_create_locked(s: DraftStore, profile: ConnectionProfile, req: CreateDraftRequest, params: Vec<(str, str)>) -> QueryDraft needs { QueryClassifier, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { QdxError } {
+    let drafts = draft_load(s)?
+    let pending: u64 = 0
+    for draft in drafts {
+        if draft.status == .Pending {
+            pending += 1
+        }
+    }
+    if pending >= MAX_PENDING_DRAFTS {
+        fail .Query("pending draft limit of $MAX_PENDING_DRAFTS reached; execute or dismiss existing drafts first")
+    }
+    // The store judges the risk itself: an agent only ever supplies the text.
+    let classification = QueryClassifier.classify(profile.driver, req.query, profile.env)
+    let now = now_rfc3339()
+    let simple = uuid_text()?.replace("-", "")
+    let draft = QueryDraft {
+        id: "draft-${simple[..8]}",
+        connection: profile.name.clone(),
+        title: req.title.trim().clone(),
+        params: params.clone(),
+        query: req.query.clone(),
+        rationale: req.rationale.trim().clone(),
+        risk: classification.risk,
+        hazards: classification.hazards,
+        requires_typed_confirmation: classification.requires_typed_confirmation,
+        status: .Pending,
+        created_at: now.clone(),
+        updated_at: now,
+    }
+    let all: Vec<QueryDraft> = []
+    all.append_move(drafts)
+    all.push(draft.clone())
+    draft_save(s, all)?
+    draft
+}
+
+priv fn draft_update_status_locked(s: DraftStore, id: str, status: DraftStatus) -> QueryDraft needs { std.sys.Fs, std.sys.Clock } fails { QdxError } {
+    let drafts = draft_load(s)?
+    let index = match draft_index(drafts, id) {
+        .Some(i) => i,
+        .None => fail .Config("draft '$id' not found"),
+    }
+    drafts[index].status = status
+    drafts[index].updated_at = now_rfc3339()
+    draft_save(s, drafts)?
+    drafts[index].clone()
+}
+
+priv fn draft_delete_locked(s: DraftStore, id: str) -> Option<QueryDraft> needs { std.sys.Fs } fails { QdxError } {
+    let drafts = draft_load(s)?
+    let found = draft_index(drafts, id)
+    if found is .Some(i) {
+        let removed = drafts.try_remove(i)
+        draft_save(s, drafts)?
+        return removed
+    }
+    .None
+}
+
+priv fn draft_load(s: DraftStore) -> Vec<QueryDraft> needs { std.sys.Fs } fails { QdxError } {
+    if !io_exists(s.file)? {
+        return []
+    }
+    let raw = io_read_text(s.file)?
+    if raw.trim().is_empty() {
+        return []
+    }
+    let doc = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => fail .Config("'${s.file}' is not a drafts file: it is not valid JSON") }
+    let out: Vec<QueryDraft> = []
+    let list = json_field(doc, "drafts")
+    if list is .Some(items) {
+        if !items.is_array() {
+            fail .Config("'${s.file}' is not a drafts file: 'drafts' must be an array")
+        }
+        let values = json_items(items)
+        for i in 0..values.len() {
+            let draft = try { draft_from_json(values[i])? } catch { e => fail .Config("'${s.file}' is not a drafts file: entry $i: ${json_shape_text(e)}") }
+            out.push(draft)
+        }
+    }
+    out
+}
+
+priv fn draft_save(s: DraftStore, drafts: Vec<QueryDraft>) needs { std.sys.Fs } fails { QdxError } {
+    let items: Vec<std.json.Value> = []
+    for draft in drafts {
+        items.push(draft_to_json(draft))
+    }
+    let out = std.json.object()
+    out.push("drafts", json_array(items))
+    write_private_file(s.file, json_pretty(out.finish()))?
+}
+
+/// `d` as the JSON object `drafts.json` keeps, its fields in the order `qdx` has always
+/// written them.
+priv fn draft_to_json(d: QueryDraft) -> std.json.Value {
+    let hazards: Vec<std.json.Value> = []
+    for hazard in d.hazards {
+        hazards.push(hazard_to_json(hazard))
+    }
+    let out = std.json.object()
+    out.push("id", json_str(d.id))
+    out.push("connection", json_str(d.connection))
+    out.push("title", json_str(d.title))
+    out.push("query", json_str(d.query))
+    out.push("params", params_to_json(d.params))
+    out.push("rationale", json_str(d.rationale))
+    out.push("risk", json_str(QueryRiskLevel.name(d.risk)))
+    out.push("hazards", json_array(hazards))
+    out.push("requires_typed_confirmation", .Bool { value: d.requires_typed_confirmation })
+    out.push("status", json_str(DraftStatus.name(d.status)))
+    out.push("created_at", json_str(d.created_at))
+    out.push("updated_at", json_str(d.updated_at))
+    out.finish()
+}
+
+/// The draft `v` holds. `params` and `hazards` are absent in a draft without any; every
+/// other field has to be there, as `qdx` reads the file.
+priv fn draft_from_json(v: std.json.Value) -> QueryDraft fails { JsonShape } {
+    if !v.is_object() {
+        fail .NotObject
+    }
+    let hazards: Vec<QueryHazard> = []
+    let list = json_field(v, "hazards")
+    if list is .Some(items) {
+        if !items.is_array() {
+            fail .NotArray("hazards")
+        }
+        for item in json_items(items) {
+            hazards.push(hazard_from_json(item)?)
+        }
+    }
+    QueryDraft {
+        id: json_req_str(v, "id")?,
+        connection: json_req_str(v, "connection")?,
+        title: json_req_str(v, "title")?,
+        params: params_from_json(v, "params")?,
+        query: json_req_str(v, "query")?,
+        rationale: json_req_str(v, "rationale")?,
+        risk: json_req_risk(v, "risk")?,
+        hazards: hazards,
+        requires_typed_confirmation: json_req_bool(v, "requires_typed_confirmation")?,
+        status: json_req_status(v, "status")?,
+        created_at: json_req_str(v, "created_at")?,
+        updated_at: json_req_str(v, "updated_at")?,
+    }
+}
+
+priv fn hazard_to_json(h: QueryHazard) -> std.json.Value {
+    let out = std.json.object()
+    out.push("code", json_str(h.code))
+    out.push("message", json_str(h.message))
+    out.push("severity", json_str(QueryRiskLevel.name(h.severity)))
+    out.finish()
+}
+
+priv fn hazard_from_json(v: std.json.Value) -> QueryHazard fails { JsonShape } {
+    if !v.is_object() {
+        fail .NotObject
+    }
+    QueryHazard {
+        code: json_req_str(v, "code")?,
+        message: json_req_str(v, "message")?,
+        severity: json_req_risk(v, "severity")?,
+    }
+}
+
+/// `params` as the JSON object a manifest keeps them in: a string per name.
+priv fn params_to_json(params: Vec<(str, str)>) -> std.json.Value {
+    let out = std.json.object()
+    for pair in params {
+        out.push(pair.0.clone(), .Str { value: pair.1.clone() })
+    }
+    out.finish()
+}
+
+/// The parameters at `key` of `v`: none when the field is absent, otherwise an object whose
+/// every value is a string. They come back as they are stored, in name order.
+priv fn params_from_json(v: std.json.Value, key: str) -> Vec<(str, str)> fails { JsonShape } {
+    let found = json_field(v, key)
+    if found is .None {
+        return []
+    }
+    let object = if found is .Some(o) { o.clone() } else { fail .NotParams(key.clone()) }
+    let out: Vec<(str, str)> = []
+    match object {
+        .Object { keys: keys, values: values } => {
+            for i in 0..std.buf.len(keys) {
+                let item = std.buf.get(values, i)
+                if item is .Str { value: text } {
+                    out.push((std.buf.get(keys, i).clone(), text.clone()))
+                } else {
+                    fail .NotParams(key.clone())
+                }
+            }
+        }
+        _ => fail .NotParams(key.clone()),
+    }
+    normalize_params(out)
+}
+
+priv fn json_req_bool(v: std.json.Value, key: str) -> bool fails { JsonShape } {
+    let found = json_field(v, key)
+    if found is .None {
+        fail .Missing(key.clone())
+    }
+    if found is .Some(.Bool { value: b }) {
+        return b
+    }
+    fail .NotBool(key.clone())
+}
+
+/// The risk level at `key` of `v`: one of the three names a manifest writes, exactly.
+priv fn json_req_risk(v: std.json.Value, key: str) -> QueryRiskLevel fails { JsonShape } {
+    let found = json_req_str(v, key)?
+    let risk = if found == "safe_read" { .SafeRead } else if found == "mutating" { .Mutating } else if found == "destructive" { .Destructive } else { fail .NotRisk(key.clone()) }
+    risk
+}
+
+priv fn json_req_status(v: std.json.Value, key: str) -> DraftStatus fails { JsonShape } {
+    let found = json_req_str(v, key)?
+    let status = if found == "pending" { .Pending } else if found == "executed" { .Executed } else if found == "dismissed" { .Dismissed } else { fail .NotStatus(key.clone()) }
+    status
+}

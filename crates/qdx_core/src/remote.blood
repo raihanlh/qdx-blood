@@ -1,0 +1,1285 @@
+/// Remote `qdx` hosts: what a host exposes, how one is registered, kept in `remotes.yaml` and
+/// reached, and the rules that keep its bearer key where it belongs.
+///
+/// Two references can name a secret from a plain file, and both are locked down here. An
+/// `api_key_env` may only be `QDX_REMOTE_` and then `[A-Z0-9_]`, so an imported document
+/// cannot have `AWS_SECRET_ACCESS_KEY`, or the MCP token of this `qdx`, sent to the URL the
+/// same document names. A `secret_key` may only be the canonical vault key of its own host
+/// (`remote:<name>:api_key`), so no file can have the token of another feature, of a profile
+/// or of another remote read, overwritten or deleted on its behalf: every path that reads the
+/// manifest refuses the whole document when one key is not its host's own.
+///
+/// Every request carries the bearer key, so none is ever sent over plaintext `http://` unless
+/// the host opted in with `insecure_skip_verify`, not even to loopback.
+///
+/// `remotes.yaml` is read and written by the small YAML codec at the end of this file: block
+/// mappings and scalars, which is all the file has ever held. Anything else, an anchor, an
+/// alias, a tag or a sequence, is refused rather than guessed at.
+namespace qdx.core
+
+/// The current version of `remotes.yaml`.
+pub const REMOTES_MANIFEST_VERSION: u64 = 1
+
+/// Dedicated prefix of the environment variables a `remotes.yaml` may name as the source of a
+/// remote's bearer key.
+///
+/// `qdx`'s own secret-bearing variables use other `QDX_` prefixes (`QDX_MCP_ACCESS_TOKEN`,
+/// `QDX_CONN_<NAME>_URI`, ...), so a bare `QDX_` allow-list would let a document that also
+/// names the URL have one of those values sent there.
+pub const API_KEY_ENV_PREFIX: str = "QDX_REMOTE_"
+
+/// Largest `remotes.yaml` that is read, in bytes.
+priv const MAX_YAML_BYTES: u64 = 1_048_576
+
+/// Deepest nesting that is read in a YAML document.
+priv const MAX_YAML_DEPTH: u64 = 8
+
+/// Most values that are read from one YAML document.
+priv const MAX_YAML_LEAVES: u64 = 20_000
+
+/// What one connection of a remote `qdx` host exposes: the non-secret half of a profile, as
+/// the host publishes it.
+@derive(Eq)
+pub struct RemoteConnectionInfo {
+    pub name: str
+    pub driver: DriverKind
+    pub env: EnvironmentTag
+    pub readonly: bool
+    pub show_all_databases: bool = false
+    pub host: str
+    pub port: Option<u16>
+    pub database: Option<str>
+    pub username: Option<str>
+    pub tls_mode: TlsMode
+    pub capabilities: DriverCapabilities
+}
+
+/// The federated profile this connection is used through here: named
+/// `<remote.name>/<connection>`, with the remote host remembered in `remote`, and with no
+/// credential of its own, since every request goes through the remote host with its key.
+pub fn RemoteConnectionInfo.to_federated_profile(info: RemoteConnectionInfo, remote: RemoteHostConfig) -> ConnectionProfile needs { std.sys.Clock } {
+    let now = now_rfc3339()
+    ConnectionProfile {
+        name: "${remote.name}/${info.name}",
+        driver: info.driver,
+        env: info.env,
+        readonly: info.readonly,
+        show_all_databases: info.show_all_databases,
+        host: info.host.clone(),
+        port: info.port,
+        database: info.database.clone(),
+        username: info.username.clone(),
+        tls_mode: info.tls_mode,
+        secret_key: "",
+        remote: .Some(RemoteOrigin {
+            remote_name: remote.name.clone(),
+            connection_name: info.name.clone(),
+            base_url: remote.url.clone(),
+        }),
+        created_at: now.clone(),
+        updated_at: now,
+    }
+}
+
+/// A remote `qdx` host as this `qdx` is configured to reach it.
+@derive(Eq)
+pub struct RemoteHostConfig {
+    pub name: str
+    pub url: str
+    /// The environment variable holding the bearer key, for CI and headless runs.
+    pub api_key_env: Option<str> = .None
+    /// The vault entry holding the bearer key. Only ever the canonical key of this host,
+    /// `remote:<name>:api_key`.
+    pub secret_key: Option<str> = .None
+    /// A PEM file holding the CA to trust the certificate of the host with.
+    pub ca_cert_path: Option<str> = .None
+    /// The explicit opt-in to skip certificate verification, and the only thing that lets the
+    /// key travel over plaintext `http://`.
+    pub insecure_skip_verify: bool = false
+    pub enabled: bool = true
+    /// When the host was added and last changed, as RFC 3339 text.
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// Request payload for registering a remote `qdx` host, or replacing one.
+pub struct AddRemoteHostRequest {
+    pub name: str
+    pub url: str
+    /// The bearer key, for the vault.
+    pub api_key: Option<qdx.crypto.SecretString> = .None
+    /// The environment variable holding the bearer key, for CI and headless runs.
+    pub api_key_env: Option<str> = .None
+    pub ca_cert_path: Option<str> = .None
+    pub insecure_skip_verify: bool = false
+    pub replace: bool = false
+}
+
+/// What syncing with a remote host found.
+@derive(Eq)
+pub struct RemoteSyncResult {
+    pub remote_name: str
+    pub url: str
+    pub ok: bool
+    pub connections: Vec<RemoteConnectionInfo> = []
+    pub latency_ms: u64 = 0
+    /// Why it failed, when it did.
+    pub error: Option<str> = .None
+}
+
+/// One remote host as `remotes.yaml` keeps it.
+///
+/// No secret is ever in it: the bearer key comes from the environment variable `api_key_env`
+/// names, or from the vault entry `secret_key` names. A `secret_key` coming from an imported
+/// document is ignored, and a manifest carrying any other value than the canonical key of its
+/// host is refused.
+@derive(Eq)
+pub struct RemoteYamlEntry {
+    pub url: str
+    pub api_key_env: Option<str> = .None
+    pub ca_cert_path: Option<str> = .None
+    pub insecure_skip_verify: bool = false
+    pub enabled: bool = true
+    pub secret_key: Option<str> = .None
+    pub created_at: Option<str> = .None
+    pub updated_at: Option<str> = .None
+}
+
+/// The whole of `remotes.yaml`: its version, and one entry per host in name order.
+pub struct RemoteYamlManifest {
+    pub version: u64 = REMOTES_MANIFEST_VERSION
+    pub remotes: Vec<(str, RemoteYamlEntry)> = []
+}
+
+/// A manifest of the current version with no host.
+pub fn RemoteYamlManifest.default() -> RemoteYamlManifest {
+    RemoteYamlManifest {}
+}
+
+/// Transport to the remote `qdx` hosts, so a connection manager can discover what a host
+/// exposes without the HTTP client being part of this package.
+///
+/// Blood has no trait objects, so the contract is a `service`: the remote package gives a
+/// layer over its client, and a program provides it. Opening a connection is not part of it,
+/// for the reason it is not part of `DriverFactory`: the layer would have to hand back a
+/// `DatabaseDriver`, which is a service and not a value. The remote package has its own
+/// `connect`, which returns its connection for the program's `ConnectionManager` to pool, as
+/// a driver package does for a local profile.
+///
+/// Every operation carries the bearer key of `remote`. A layer therefore starts with
+/// `validate_remote_transport`, which refuses plaintext `http://` unless the host opted in,
+/// and never follows a redirect: a remote host must not be able to point the client, and its
+/// bearer token, at an origin of its choosing.
+pub service RemoteConnector {
+    /// The connections the host exposes, and how long one round trip took, in milliseconds.
+    fn discover_connections(remote: RemoteHostConfig, api_key: qdx.crypto.SecretString) -> (Vec<RemoteConnectionInfo>, u64) fails { QdxError }
+}
+
+/// Normalizes and validates a remote `qdx` base URL (`http://` or `https://`).
+///
+/// Surrounding whitespace and trailing slashes come off; the rest is returned as written. A
+/// URL that is not one, that names another scheme or no host, or that carries a control
+/// character, is refused. So is one that carries credentials (`user:password@`): the file is
+/// plain, and the key of a host has its own place.
+pub fn normalize_remote_url(raw: str) -> str fails { QdxError } {
+    let trimmed = trim_trailing(raw.trim(), '/')
+    reject_control_characters(trimmed, "remote URL")?
+    let u = try { std.url.parse(trimmed)? } catch { std.Malformed { at } => fail .InvalidInput("invalid remote URL: malformed at byte $at") }
+    let scheme = std.text.ascii_lower_str(u.scheme)
+    if scheme != "http" && scheme != "https" {
+        fail .InvalidInput("invalid remote URL: remote URL must start with http:// or https://, got ${scheme}://")
+    }
+    // The authority has to be spelled out. A URL the parser reads leniently, such as
+    // `https:///path` or `http:host`, names no host a request could be sent to as written.
+    let authority_at = scheme.len() + 3
+    let spells_authority = trimmed.len() > authority_at && std.text.eq_ignore_ascii_case(trimmed[..authority_at], "$scheme://")
+    let no_authority = !spells_authority || trimmed.byte(authority_at) == '/' || trimmed.byte(authority_at) == '\\' || trimmed.byte(authority_at) == '?' || trimmed.byte(authority_at) == '#'
+    if no_authority || u.host.is_empty() {
+        fail .InvalidInput("invalid remote URL: remote URL is missing a host")
+    }
+    if !u.userinfo.is_empty() {
+        fail .InvalidInput("invalid remote URL: it must not carry credentials (user:password@); the API key has its own place")
+    }
+    trimmed
+}
+
+/// True when `url` addresses its host over plaintext HTTP.
+///
+/// The scheme is read the way a request would send it, in any letter case and with
+/// surrounding whitespace ignored. A URL that cannot be parsed is not plaintext: no request
+/// can ever leave on it.
+pub fn is_plaintext_http(url: str) -> bool {
+    let parsed = try { std.url.parse(url.trim())? }
+    if parsed is .Ok(u) {
+        return std.text.eq_ignore_ascii_case(u.scheme, "http")
+    }
+    false
+}
+
+/// The check every request to a remote host makes before its bearer key leaves: `remote` must
+/// not address its host over plaintext `http://` unless `insecure_skip_verify` explicitly
+/// allows it, not even on loopback. A CA certificate does not help there, since plaintext HTTP
+/// cannot use one.
+pub fn validate_remote_transport(remote: RemoteHostConfig) fails { QdxError } {
+    if is_plaintext_http(remote.url) && !remote.insecure_skip_verify {
+        fail .Config("refusing to send the API key of remote host '${remote.name}' over plaintext HTTP (${remote.url.trim()}): use an https:// URL and trust its certificate with ca_cert_path, or set insecure_skip_verify to allow plaintext")
+    }
+}
+
+/// Validates an `api_key_env` reference: trimmed, the name must be `QDX_REMOTE_` and then at
+/// least one more character, every one of `[A-Z0-9_]`.
+///
+/// Restricting the name keeps an imported `remotes.yaml` from selecting an arbitrary process
+/// environment variable (such as `AWS_SECRET_ACCESS_KEY` or `GITHUB_TOKEN`), or one of the
+/// secret variables of `qdx` itself, and having its value sent as a bearer token to the URL
+/// named in the same document.
+pub fn validate_api_key_env_name(name: str) fails { QdxError } {
+    let trimmed = name.trim()
+    // The name is echoed in the refusal, so an escape sequence in it is stopped here.
+    reject_control_characters(trimmed, "api_key_env")?
+    if is_permitted_api_key_env(trimmed) {
+        return
+    }
+    fail .Config("api_key_env '$trimmed' is not permitted: environment variable names must start with 'QDX_REMOTE_' and use only [A-Z0-9_]")
+}
+
+/// The `^QDX_REMOTE_[A-Z0-9_]+$` a permitted name matches.
+priv fn is_permitted_api_key_env(name: str) -> bool {
+    if name.len() <= API_KEY_ENV_PREFIX.len() || !name.starts_with(API_KEY_ENV_PREFIX) {
+        return false
+    }
+    for i in API_KEY_ENV_PREFIX.len()..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_upper(b) || std.text.is_ascii_digit(b) || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+/// The canonical vault key holding the bearer key of the remote host `name`. It is written
+/// only by `RemoteHostStore.add_remote`, and it is the only vault entry a remote may name in
+/// its `secret_key`.
+pub fn canonical_secret_key(name: str) -> str {
+    "remote:$name:api_key"
+}
+
+/// Fails unless `secret_key` is exactly the canonical vault key of the remote host `name`.
+/// The comparison is exact: no trimming, case folding or prefix match applies.
+///
+/// The vault also holds secrets that belong to other features (`mcp:access_token`), to
+/// connection profiles (`profile:<name>:<id>`) and to other remotes (`remote:<other>:api_key`).
+/// A `secret_key` naming any of those would have that value read and sent as a bearer token
+/// to the URL in the same document, or overwritten or deleted through `add_remote` and
+/// `remove_remote`. A key that is not the host's own is therefore refused everywhere a
+/// manifest is read, before the vault is consulted. The offending value is deliberately not
+/// repeated in the error.
+pub fn validate_secret_key(name: str, secret_key: str) fails { QdxError } {
+    let expected = canonical_secret_key(name)
+    if secret_key == expected {
+        return
+    }
+    fail .Config("remote host '$name' may only use its own vault key '$expected' (as written by `qdx remotes add`); its secret_key names a different vault entry. Remove the secret_key field from remotes.yaml and re-add the remote host")
+}
+
+/// Returns an error when `value` carries an ASCII control character (including DEL). Remote
+/// URLs and CA paths arrive in shared documents and are echoed back in table output, so an
+/// escape sequence must be refused at the boundary rather than reach the operator's terminal.
+/// The offending value is deliberately not repeated in the error.
+priv fn reject_control_characters(value: str, field: str) fails { QdxError } {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 0x20 || b == 0x7f {
+            fail .Config("$field must not contain control characters")
+        }
+    }
+}
+
+/// True when both URLs name the same `(scheme, host, port)` destination, comparing default
+/// ports (so `https://h` and `https://h:443` match) and failing closed on input that cannot
+/// be read.
+priv fn same_origin(a: str, b: str) -> bool {
+    let origin_a = url_origin(a)
+    let origin_b = url_origin(b)
+    if origin_a is .Some(x) && origin_b is .Some(y) {
+        return x == y
+    }
+    false
+}
+
+/// The `(scheme, host, port)` a URL addresses, its scheme and host in lower case and its
+/// port the effective one; `.None` for a URL that cannot be read or names no host.
+priv fn url_origin(raw: str) -> Option<(str, str, Option<u16>)> {
+    let parsed = try { std.url.parse(raw.trim())? }
+    if parsed is .Err(_) {
+        return .None
+    }
+    if parsed is .Ok(u) {
+        if u.host.is_empty() {
+            return .None
+        }
+        let scheme = std.text.ascii_lower_str(u.scheme)
+        let port: Option<u16> = if u.port is .Some(p) {
+            .Some(p)
+        } else if scheme == "https" {
+            .Some(443)
+        } else if scheme == "http" {
+            .Some(80)
+        } else {
+            .None
+        }
+        return .Some((scheme, std.text.ascii_lower_str(u.host), port))
+    }
+    .None
+}
+
+/// `text` without every trailing `cut`.
+priv fn trim_trailing(text: str, cut: u8) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == cut {
+        end -= 1
+    }
+    text[..end].clone()
+}
+
+/// The persistent store of remote hosts, `remotes.yaml` in the `qdx` config directory, or
+/// the file `QDX_REMOTES_CONFIG` names.
+///
+/// The store holds no credential itself: a bearer key goes through the `SecretStore`, which a
+/// root provides as in `provide { SecretStore.Vault(vault), SecretStore.Memory(mem) }`.
+pub struct RemoteHostStore {
+    priv manifest_file: str
+}
+
+/// The store of the manifest at `manifest_path`.
+pub fn RemoteHostStore.with_path(manifest_path: str) -> RemoteHostStore {
+    RemoteHostStore { manifest_file: manifest_path.clone() }
+}
+
+/// The store of the `remotes.yaml` a program uses: `$QDX_REMOTES_CONFIG` when it names a
+/// file, else `remotes.yaml` in the `qdx` config directory.
+pub fn RemoteHostStore.default_store() -> RemoteHostStore needs { std.sys.Env } fails { QdxError } {
+    if std.sys.Env.var("QDX_REMOTES_CONFIG") is .Some(custom) {
+        if !custom.trim().is_empty() {
+            return RemoteHostStore.with_path(custom.clone())
+        }
+    }
+    RemoteHostStore.with_path(std.path.join(default_config_dir()?, "remotes.yaml"))
+}
+
+/// The file the store reads and writes.
+pub fn RemoteHostStore.manifest_path(s: RemoteHostStore) -> view str from { s } {
+    s.manifest_file
+}
+
+/// Every remote host, in name order.
+pub fn RemoteHostStore.list_remotes(s: RemoteHostStore) -> Vec<RemoteHostConfig> needs { std.sys.Fs, std.sys.Clock } fails { QdxError } {
+    let manifest = remotes_load(s)?
+    let out: Vec<RemoteHostConfig> = []
+    for pair in manifest.remotes {
+        out.push(entry_to_config(pair.0, pair.1.clone())?)
+    }
+    out
+}
+
+/// The remote host `name`.
+pub fn RemoteHostStore.get_remote(s: RemoteHostStore, name: str) -> RemoteHostConfig needs { std.sys.Fs, std.sys.Clock } fails { QdxError } {
+    let found = remotes_get(remotes_load(s)?, name)
+    if found is .Some(entry) {
+        return entry_to_config(name, entry)?
+    }
+    fail .Config("remote host '$name' was not found")
+}
+
+/// Registers a remote host, or replaces one when `req.replace` is true.
+///
+/// The name has to be a slug, the URL an `http://` or `https://` one, and an `api_key_env` a
+/// permitted `QDX_REMOTE_` name. One of the two has to be given. A key is written to the
+/// vault under the canonical key of the host, never under any other, before the manifest is;
+/// and a key stored for a new host is removed again when the manifest cannot be written, so
+/// nothing ever points at a credential without a host.
+pub fn RemoteHostStore.add_remote(s: RemoteHostStore, req: AddRemoteHostRequest) -> RemoteHostConfig needs { SecretStore, std.sys.Fs, std.sys.Clock } fails { QdxError } {
+    validate_profile_name(req.name)?
+    let url = normalize_remote_url(req.url)?
+    let api_key_env = blank_to_none(req.api_key_env.clone())
+    if api_key_env is .Some(env_name) {
+        validate_api_key_env_name(env_name)?
+    }
+    let ca_cert_path = blank_to_none(req.ca_cert_path.clone())
+    if ca_cert_path is .Some(path) {
+        reject_control_characters(path, "ca_cert_path")?
+    }
+    let has_key = if req.api_key is .Some(key) { !qdx.crypto.SecretString.is_empty(key) } else { false }
+    if !has_key && api_key_env is .None {
+        fail .Config("provide an API key or --api-key-env when adding a remote host")
+    }
+    let manifest = remotes_load(s)?
+    if !req.replace && remotes_get(manifest, req.name) is .Some(_) {
+        fail .Config("remote host '${req.name}' already exists")
+    }
+    // The key a replaced host already has is canonical, since the manifest was just read
+    // through `remotes_load`: a new key can only ever be written to the host's own entry.
+    let old_secret_key: Option<str> = if remotes_get(manifest, req.name) is .Some(old) { old.secret_key.clone() } else { .None }
+    let old_created_at: Option<str> = if remotes_get(manifest, req.name) is .Some(old) { old.created_at.clone() } else { .None }
+    let secret_key: Option<str> = if has_key && req.api_key is .Some(key) {
+        let sk = if old_secret_key is .Some(existing) { existing.clone() } else { canonical_secret_key(req.name) }
+        SecretStore.set_secret(sk.clone(), key)?
+        .Some(sk)
+    } else {
+        .None
+    }
+    let now = now_rfc3339()
+    let entry = RemoteYamlEntry {
+        url: url,
+        api_key_env: api_key_env,
+        ca_cert_path: ca_cert_path,
+        insecure_skip_verify: req.insecure_skip_verify,
+        enabled: true,
+        secret_key: secret_key,
+        created_at: .Some(if old_created_at is .Some(created) { created.clone() } else { now.clone() }),
+        updated_at: .Some(now),
+    }
+    remotes_upsert(mut manifest, req.name.clone(), entry.clone())
+    if (try { remotes_save(s, manifest)? }) is .Err(e) {
+        if old_secret_key is .None && entry.secret_key is .Some(sk) {
+            let _ = try { SecretStore.delete_secret(sk)? }
+        }
+        fail e.clone()
+    }
+    entry_to_config(req.name, entry)?
+}
+
+/// Removes a remote host together with the key stored for it.
+pub fn RemoteHostStore.remove_remote(s: RemoteHostStore, name: str) -> RemoteHostConfig needs { SecretStore, std.sys.Fs, std.sys.Clock } fails { QdxError } {
+    let manifest = remotes_load(s)?
+    let removed = remotes_remove(mut manifest, name)
+    if removed is .Some(entry) {
+        // Only ever the host's own canonical entry, since the manifest was refused otherwise.
+        if entry.secret_key is .Some(sk) {
+            let _ = try { SecretStore.delete_secret(sk)? }
+        }
+        remotes_save(s, manifest)?
+        return entry_to_config(name, entry)?
+    }
+    fail .Config("remote host '$name' was not found")
+}
+
+/// Turns a remote host on or off. One that is off is skipped by every sync.
+pub fn RemoteHostStore.set_enabled(s: RemoteHostStore, name: str, enabled: bool) -> RemoteHostConfig needs { std.sys.Fs, std.sys.Clock } fails { QdxError } {
+    let manifest = remotes_load(s)?
+    let found = remotes_get(manifest, name)
+    if found is .Some(entry) {
+        entry.enabled = enabled
+        entry.updated_at = .Some(now_rfc3339())
+        remotes_upsert(mut manifest, name.clone(), entry.clone())
+        remotes_save(s, manifest)?
+        return entry_to_config(name, entry)?
+    }
+    fail .Config("remote host '$name' was not found")
+}
+
+/// Resolves the bearer API key of `remote`, from `api_key_env` first (CI and headless runs)
+/// and then from the vault.
+///
+/// Nothing is looked up before the whole configuration of the host has been found sound. A
+/// `secret_key` that is not the canonical vault key of the host is refused even when a
+/// permitted environment variable could have supplied the key, and an `api_key_env` that is
+/// not a permitted `QDX_REMOTE_` name is refused even when a vault key exists: a tampered
+/// `remotes.yaml` can never select an arbitrary environment variable, and a vault entry of
+/// another feature, profile or remote is never read for this host. A host addressed over
+/// plaintext `http://` without the opt-in gets no key at all.
+pub fn RemoteHostStore.resolve_api_key(s: RemoteHostStore, remote: RemoteHostConfig) -> qdx.crypto.SecretString needs { SecretStore, std.sys.Env } fails { QdxError } {
+    if remote.secret_key is .Some(sk) {
+        validate_secret_key(remote.name, sk)?
+    }
+    let env_name = blank_to_none(remote.api_key_env.clone())
+    if env_name is .Some(name) {
+        validate_api_key_env_name(name)?
+    }
+    validate_remote_transport(remote)?
+    if env_name is .Some(name) {
+        let found = std.sys.Env.var(name)
+        let usable = if found is .Some(value) { !value.trim().is_empty() } else { false }
+        if usable && found is .Some(value) {
+            return qdx.crypto.SecretString.new(value.trim())
+        }
+        if remote.secret_key is .None {
+            fail .Config("environment variable '$name' for remote host '${remote.name}' is not set")
+        }
+    }
+    if remote.secret_key is .Some(sk) {
+        if SecretStore.get_secret(sk)? is .Some(secret) {
+            if !qdx.crypto.SecretString.is_empty(secret) {
+                return secret.clone()
+            }
+        }
+    }
+    fail .Keychain("no API key found for remote host '${remote.name}'")
+}
+
+/// Imports remote hosts from a YAML document, never storing a plaintext key in the manifest.
+///
+/// The document is not trusted:
+/// - `api_key_env` has to be a permitted `QDX_REMOTE_` name.
+/// - A `secret_key` the document gives is always ignored, so a file can never bind an
+///   arbitrary vault entry (say `mcp:access_token`) to the URL it names.
+/// - A key already stored for an existing host is kept only when the imported URL has the
+///   same `(scheme, host, port)`; otherwise the entry has to name a `QDX_REMOTE_` variable.
+/// - `insecure_skip_verify` and `ca_cert_path` are never taken from the document: TLS trust is
+///   local state that only the operator may weaken, never a shared file.
+/// - A URL or CA path must not carry a control character.
+///
+/// Nothing is stored unless every host of the document is accepted.
+pub fn RemoteHostStore.import_yaml(s: RemoteHostStore, yaml_text: str, replace: bool) -> Vec<RemoteHostConfig> needs { std.sys.Fs, std.sys.Clock } fails { QdxError } {
+    let parsed = remotes_from_yaml(yaml_text)?
+    let manifest = remotes_load(s)?
+    let imported: Vec<RemoteHostConfig> = []
+    let now = now_rfc3339()
+    for pair in parsed.remotes {
+        let name = pair.0
+        let entry = pair.1
+        validate_profile_name(name)?
+        let url = normalize_remote_url(entry.url)?
+        if entry.ca_cert_path is .Some(path) {
+            reject_control_characters(path.trim(), "ca_cert_path")?
+        }
+        if !replace && remotes_get(manifest, name) is .Some(_) {
+            fail .Config("remote host '$name' already exists (pass --replace to overwrite)")
+        }
+        let api_key_env = blank_to_none(entry.api_key_env.clone())
+        if api_key_env is .Some(env_name) {
+            validate_api_key_env_name(env_name)?
+        }
+        // Never trust `secret_key` from the document: a vault key belongs to the host it was
+        // issued for, so it survives a re-import only while the destination is the same.
+        let same_host = if remotes_get(manifest, name) is .Some(old) { same_origin(old.url, url) } else { false }
+        let existing: Option<RemoteYamlEntry> = if same_host { remotes_get(manifest, name) } else { .None }
+        let existing_sk: Option<str> = if existing is .Some(old) { old.secret_key.clone() } else { .None }
+        if api_key_env is .None && existing_sk is .None {
+            fail .Config("remote '$name' in YAML must specify api_key_env")
+        }
+        // TLS trust is never imported: a new entry verifies the certificate against the system
+        // roots, and a replaced one keeps what was configured locally next to its stored key,
+        // so the document can never turn verification off for a key that was not re-entered.
+        let ca_cert_path: Option<str> = if existing is .Some(old) { old.ca_cert_path.clone() } else { .None }
+        let insecure_skip_verify = if existing is .Some(old) { old.insecure_skip_verify } else { false }
+        let next = RemoteYamlEntry {
+            url: url,
+            api_key_env: api_key_env,
+            ca_cert_path: ca_cert_path,
+            insecure_skip_verify: insecure_skip_verify,
+            enabled: entry.enabled,
+            secret_key: existing_sk,
+            created_at: .Some(if entry.created_at is .Some(created) { created.clone() } else { now.clone() }),
+            updated_at: .Some(now.clone()),
+        }
+        remotes_upsert(mut manifest, name.clone(), next.clone())
+        imported.push(entry_to_config(name, next)?)
+    }
+    remotes_save(s, manifest)?
+    imported
+}
+
+/// Exports the remote hosts as YAML for sharing: every host with an `api_key_env` to set, and
+/// without a vault key, a timestamp, or anything else that is local to this machine.
+pub fn RemoteHostStore.export_yaml(s: RemoteHostStore) -> str needs { std.sys.Fs } fails { QdxError } {
+    let manifest = remotes_load(s)?
+    let out = RemoteYamlManifest.default()
+    for pair in manifest.remotes {
+        let name = pair.0
+        let entry = pair.1
+        let suggested = if entry.api_key_env is .Some(env_name) { env_name.clone() } else { suggested_api_key_env(name) }
+        remotes_upsert(mut out, name.clone(), RemoteYamlEntry {
+            url: entry.url.clone(),
+            api_key_env: .Some(suggested),
+            ca_cert_path: entry.ca_cert_path.clone(),
+            insecure_skip_verify: entry.insecure_skip_verify,
+            enabled: entry.enabled,
+            secret_key: .None,
+            created_at: .None,
+            updated_at: .None,
+        })
+    }
+    remotes_to_yaml(out)
+}
+
+/// The environment variable a host without one suggests for its key: `QDX_REMOTE_`, the name
+/// in upper case with everything but letters and digits turned into `_`, then `_KEY`.
+priv fn suggested_api_key_env(name: str) -> str {
+    let upper = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_alnum(b) {
+            upper.push_byte(std.text.ascii_upper(b))
+        } else {
+            upper.push_byte('_')
+        }
+    }
+    "QDX_REMOTE_${upper}_KEY"
+}
+
+/// Reads the manifest, refusing the whole document when the `secret_key` of any remote is not
+/// that remote's own canonical vault key.
+///
+/// The manifest is a plain file, so an edited `secret_key` must not reach any caller: beyond
+/// being read by `resolve_api_key`, `add_remote` writes to, and `remove_remote` deletes from,
+/// the entry a remote names, and a foreign vault entry must never be that target.
+priv fn remotes_load(s: RemoteHostStore) -> RemoteYamlManifest needs { std.sys.Fs } fails { QdxError } {
+    if !io_exists(s.manifest_file)? {
+        return RemoteYamlManifest.default()
+    }
+    let raw = io_read_text(s.manifest_file)?
+    if raw.trim().is_empty() {
+        return RemoteYamlManifest.default()
+    }
+    let manifest = remotes_from_yaml(raw)?
+    for pair in manifest.remotes {
+        if pair.1.secret_key is .Some(sk) {
+            validate_secret_key(pair.0, sk)?
+        }
+    }
+    manifest
+}
+
+priv fn remotes_save(s: RemoteHostStore, manifest: RemoteYamlManifest) needs { std.sys.Fs } fails { QdxError } {
+    write_private_file(s.manifest_file, remotes_to_yaml(manifest))?
+}
+
+/// The entry filed under `name`, or `.None` when there is none.
+priv fn remotes_get(manifest: RemoteYamlManifest, name: str) -> Option<RemoteYamlEntry> {
+    for pair in manifest.remotes {
+        if pair.0 == name {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// Files `entry` under `name` in name order, replacing the entry of that name in place.
+priv fn remotes_upsert(mut m: RemoteYamlManifest, name: str, entry: RemoteYamlEntry) {
+    for i in 0..m.remotes.len() {
+        if m.remotes[i].0 == name {
+            m.remotes[i] = (name.clone(), entry.clone())
+            return
+        }
+    }
+    let at: u64 = 0
+    while at < m.remotes.len() && m.remotes[at].0 < name {
+        at += 1
+    }
+    let _ = try { m.remotes.insert(at, (name.clone(), entry.clone()))? }
+}
+
+/// Takes out the entry filed under `name`.
+priv fn remotes_remove(mut m: RemoteYamlManifest, name: str) -> Option<RemoteYamlEntry> {
+    for i in 0..m.remotes.len() {
+        if m.remotes[i].0 == name {
+            let removed = m.remotes.try_remove(i)
+            if removed is .Some(pair) {
+                return .Some(pair.1.clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// A manifest entry as it is used, which refuses an entry whose `secret_key` is not the
+/// canonical vault key of `name`, so that a `RemoteHostConfig` built here never carries a
+/// foreign vault key.
+priv fn entry_to_config(name: str, entry: RemoteYamlEntry) -> RemoteHostConfig needs { std.sys.Clock } fails { QdxError } {
+    if entry.secret_key is .Some(sk) {
+        validate_secret_key(name, sk)?
+    }
+    let now = now_rfc3339()
+    RemoteHostConfig {
+        name: name.clone(),
+        url: entry.url.clone(),
+        api_key_env: entry.api_key_env.clone(),
+        secret_key: entry.secret_key.clone(),
+        ca_cert_path: entry.ca_cert_path.clone(),
+        insecure_skip_verify: entry.insecure_skip_verify,
+        enabled: entry.enabled,
+        created_at: if entry.created_at is .Some(created) { created.clone() } else { now.clone() },
+        updated_at: if entry.updated_at is .Some(updated) { updated.clone() } else { now },
+    }
+}
+
+/// One value of the YAML `qdx` reads from `remotes.yaml`.
+priv enum YamlValue {
+    Str(str)
+    Int(i64)
+    Bool(bool)
+    Null
+}
+
+/// A YAML document as `qdx` keeps it: every value with the full path of its key
+/// (`["remotes", "bastion", "url"]`). A mapping that holds nothing, a host with no field
+/// under it, is one `Null` value under its own key, so that it is still seen.
+priv struct YamlDoc {
+    priv leaves: Vec<(Vec<str>, YamlValue)>
+}
+
+priv struct YamlParser {
+    priv lines: Vec<str>
+    priv at: u64
+}
+
+/// A scalar read from one line: its text, and where the line continues after it.
+priv struct YamlScalar {
+    priv text: str
+    priv end: u64
+}
+
+priv fn yaml_error(p: YamlParser, detail: str) -> QdxError {
+    let line = p.at + 1
+    .Config("line $line of the YAML document: $detail")
+}
+
+/// Reads the simple YAML `qdx` writes to `remotes.yaml`: block mappings of scalars, plain,
+/// single-quoted or double-quoted, with comments, and an empty `{}` where a mapping would be.
+/// A key defined twice, a tab in the indentation, a sequence, any other flow collection, an
+/// anchor, an alias, a tag, a block scalar, a scalar over several lines, a second document
+/// and anything deeper or larger than its bound is refused, so a value is never silently
+/// read as another one.
+priv fn yaml_parse(text: str) -> YamlDoc fails { QdxError } {
+    if text.len() > MAX_YAML_BYTES {
+        fail .Config("the YAML document is larger than $MAX_YAML_BYTES bytes")
+    }
+    let lines: Vec<str> = []
+    for line in text.lines() {
+        lines.push(trim_trailing(line, '\r'))
+    }
+    let doc = YamlDoc { leaves: [] }
+    let p = YamlParser { lines: lines, at: 0 }
+    yaml_skip_blank(mut p)
+    // One document, which may open with an explicit marker.
+    if p.at < p.lines.len() && p.lines[p.at] == "---" {
+        p.at += 1
+    }
+    yaml_mapping(mut p, mut doc, 0, [])?
+    yaml_skip_blank(mut p)
+    if p.at < p.lines.len() {
+        fail yaml_error(p, "only one document is allowed")
+    }
+    doc
+}
+
+/// Past every line that is blank or holds nothing but a comment.
+priv fn yaml_skip_blank(mut p: YamlParser) {
+    while p.at < p.lines.len() && (p.lines[p.at].trim().is_empty() || p.lines[p.at].trim().starts_with("#")) {
+        p.at += 1
+    }
+}
+
+/// How many spaces `line` starts with, or `.None` when a tab comes before anything else.
+priv fn yaml_leading_spaces(line: str) -> Option<u64> {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == ' ' {
+        n += 1
+    }
+    if n < line.len() && line.byte(n) == '\t' {
+        return .None
+    }
+    .Some(n)
+}
+
+/// Reads the mapping whose keys sit at `indent`, filing every value under `path`.
+priv fn yaml_mapping(mut p: YamlParser, mut doc: YamlDoc, indent: u64, path: Vec<str>) fails { QdxError } {
+    loop {
+        yaml_skip_blank(mut p)
+        if p.at >= p.lines.len() {
+            return
+        }
+        let line = p.lines[p.at]
+        let found = yaml_leading_spaces(line)
+        if found is .None {
+            fail yaml_error(p, "indentation must be made of spaces, never tabs")
+        }
+        let line_indent = if found is .Some(n) { n } else { 0 }
+        // Less indented is the mapping above; more indented is a value without a key.
+        if line_indent < indent {
+            return
+        }
+        if line_indent > indent {
+            fail yaml_error(p, "unexpected indentation")
+        }
+        if line == "---" || line == "..." {
+            fail yaml_error(p, "only one document is allowed")
+        }
+        if path.len() >= MAX_YAML_DEPTH {
+            fail yaml_error(p, "the document is nested more than $MAX_YAML_DEPTH levels deep")
+        }
+        let split = yaml_split_key(p, line, line_indent)?
+        let key = split.0
+        let value_at = split.1
+        let key_path: Vec<str> = []
+        for part in path {
+            key_path.push(part.clone())
+        }
+        key_path.push(key)
+        // The value starts at the first character after the `:` and the spaces behind it.
+        let vs = value_at
+        while vs < line.len() && line.byte(vs) == ' ' {
+            vs += 1
+        }
+        if vs >= line.len() || line.byte(vs) == '#' {
+            // Nothing on this line: a mapping follows, or the key holds nothing.
+            p.at += 1
+            yaml_skip_blank(mut p)
+            let child_indent: Option<u64> = .None
+            if p.at < p.lines.len() {
+                let child = yaml_leading_spaces(p.lines[p.at])
+                if child is .None {
+                    fail yaml_error(p, "indentation must be made of spaces, never tabs")
+                }
+                child_indent = child
+            }
+            if child_indent is .Some(n) && n > indent {
+                yaml_mapping(mut p, mut doc, n, key_path)?
+            } else {
+                yaml_add_leaf(mut doc, key_path, .Null)?
+            }
+        } else {
+            // Read while the parser still names this line, so a refusal names it too.
+            let value = yaml_value(p, line, vs)?
+            p.at += 1
+            yaml_add_leaf(mut doc, key_path, value)?
+        }
+    }
+}
+
+/// Splits the line `line`, whose key starts at `from`, into its key and where its value
+/// starts: right after the `:` that follows the key.
+priv fn yaml_split_key(p: YamlParser, line: str, from: u64) -> (str, u64) fails { QdxError } {
+    let first = line.byte(from)
+    if first == '\'' || first == '"' {
+        let quoted = yaml_quoted(p, line, from)?
+        if quoted.end < line.len() && line.byte(quoted.end) == ':' {
+            return (quoted.text, quoted.end + 1)
+        }
+        fail yaml_error(p, "expected ':' after a quoted key")
+    }
+    let i = from
+    loop {
+        if i >= line.len() {
+            fail yaml_error(p, "expected 'key: value'")
+        }
+        // A plain key ends at a `:` that is followed by a space or by the end of the line.
+        let at_end = i + 1 == line.len()
+        let key_ends = line.byte(i) == ':' && (at_end || line.byte(i + 1) == ' ' || line.byte(i + 1) == '\t')
+        if key_ends {
+            let key = line[from..i].trim_end()
+            if key.is_empty() {
+                fail yaml_error(p, "a key must not be empty")
+            }
+            return (key, i + 1)
+        }
+        i += 1
+    }
+}
+
+/// The scalar that starts at `at` of `line`, which has nothing else behind it but spaces and
+/// a comment.
+priv fn yaml_value(p: YamlParser, line: str, at: u64) -> YamlValue fails { QdxError } {
+    let b = line.byte(at)
+    if b == '\'' || b == '"' {
+        let quoted = yaml_quoted(p, line, at)?
+        let rest = line[quoted.end..].trim_start()
+        if !rest.is_empty() && !rest.starts_with("#") {
+            fail yaml_error(p, "unexpected text after the value")
+        }
+        return .Str(quoted.text)
+    }
+    let text = line[at..yaml_comment_start(line, at)].trim_end()
+    // An empty mapping, `{}`, holds nothing: it is kept as a key with no value under it.
+    if text == "{}" || text == "{ }" {
+        return .Null
+    }
+    let alone = at + 1 == line.len() || line.byte(at + 1) == ' '
+    let indicator = b == '[' || b == ']' || b == '{' || b == '}' || b == ',' || b == '&' || b == '*' || b == '!' || b == '|' || b == '>' || b == '%' || b == '@' || b == '`'
+    if indicator || ((b == '-' || b == '?' || b == ':') && alone) {
+        fail yaml_error(p, "sequences, flow collections, anchors, aliases, tags and block scalars are not supported here")
+    }
+    if text.contains("\t") {
+        fail yaml_error(p, "a tab is only allowed inside a quoted value")
+    }
+    if text.contains(": ") {
+        fail yaml_error(p, "a plain value cannot contain ': '; quote it")
+    }
+    yaml_resolve(text)
+}
+
+/// Where a trailing comment starts on `line` at or after `from`: at a `#` that follows
+/// whitespace, since anywhere else a `#` is part of the value. The end of the line when
+/// there is none.
+priv fn yaml_comment_start(line: str, from: u64) -> u64 {
+    let i = from
+    while i < line.len() {
+        if line.byte(i) == '#' && (line.byte(i - 1) == ' ' || line.byte(i - 1) == '\t') {
+            return i
+        }
+        i += 1
+    }
+    line.len()
+}
+
+/// The quoted scalar that starts at `at` of `line`, closed on the same line.
+priv fn yaml_quoted(p: YamlParser, line: str, at: u64) -> YamlScalar fails { QdxError } {
+    if line.byte(at) == '\'' {
+        return yaml_single_quoted(p, line, at)?
+    }
+    yaml_double_quoted(p, line, at)?
+}
+
+/// A `'...'` scalar, in which a single quote is written twice.
+priv fn yaml_single_quoted(p: YamlParser, line: str, at: u64) -> YamlScalar fails { QdxError } {
+    let out = ""
+    let i = at + 1
+    loop {
+        if i >= line.len() {
+            fail yaml_error(p, "a quoted value is not closed")
+        }
+        if line.byte(i) == '\'' {
+            if i + 1 < line.len() && line.byte(i + 1) == '\'' {
+                out.push("'")
+                i += 2
+                continue
+            }
+            return YamlScalar { text: out, end: i + 1 }
+        }
+        out.push(line[i..i + char_step_at(line, i)])
+        i += char_step_at(line, i)
+    }
+}
+
+/// A `"..."` scalar with the escapes YAML defines for it (`\xXX`, `\uXXXX`, `\n`, ...), read
+/// as bytes, since an escaped control character has to come through as what it is.
+priv fn yaml_double_quoted(p: YamlParser, line: str, at: u64) -> YamlScalar fails { QdxError } {
+    let out: Vec<u8> = []
+    let i = at + 1
+    loop {
+        if i >= line.len() {
+            fail yaml_error(p, "a quoted value is not closed")
+        }
+        let b = line.byte(i)
+        if b == '"' {
+            let text = try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => fail yaml_error(p, "an escape in a quoted value is not a character") }
+            return YamlScalar { text: text, end: i + 1 }
+        }
+        if b == '\\' {
+            i += 1
+            if i >= line.len() {
+                fail yaml_error(p, "an escape in a quoted value is not finished")
+            }
+            i = yaml_escape(p, line, i, mut out)?
+            continue
+        }
+        out.push(b)
+        i += 1
+    }
+}
+
+/// Reads the escape whose character is at `i` of `line` into `out`, and returns where the
+/// line continues.
+priv fn yaml_escape(p: YamlParser, line: str, i: u64, mut out: Vec<u8>) -> u64 fails { QdxError } {
+    let e = line.byte(i)
+    let simple: Option<u8> = if e == 'n' { .Some(0x0a) } else if e == 't' { .Some(0x09) } else if e == 'r' { .Some(0x0d) } else if e == '0' { .Some(0x00) } else if e == 'a' { .Some(0x07) } else if e == 'b' { .Some(0x08) } else if e == 'e' { .Some(0x1b) } else if e == 'f' { .Some(0x0c) } else if e == 'v' { .Some(0x0b) } else if e == ' ' { .Some(0x20) } else { .None }
+    if simple is .Some(byte) {
+        out.push(byte)
+        return i + 1
+    }
+    if e == '"' || e == '/' || e == '\\' {
+        out.push(e)
+        return i + 1
+    }
+    if e == '_' || e == 'N' || e == 'L' || e == 'P' {
+        // The escapes YAML has for the characters YAML treats as line breaks or spaces.
+        let scalar: u32 = if e == '_' { 0xa0 } else if e == 'N' { 0x85 } else if e == 'L' { 0x2028 } else { 0x2029 }
+        let _ = std.Vec.push_scalar(mut out, scalar)
+        return i + 1
+    }
+    let width: u64 = if e == 'x' { 2 } else if e == 'u' { 4 } else if e == 'U' { 8 } else { 0 }
+    if width == 0 {
+        fail yaml_error(p, "unknown escape in a quoted value")
+    }
+    if i + width >= line.len() {
+        fail yaml_error(p, "an escape in a quoted value is not finished")
+    }
+    let digits = line[i + 1..i + 1 + width]
+    let value: u32 = 0
+    for k in 0..width {
+        let digit = std.enc.hex_nibble(digits.byte(k))
+        if digit is .None {
+            fail yaml_error(p, "an escape in a quoted value holds a character that is not a hex digit")
+        }
+        if digit is .Some(d) {
+            value = value * 16 + d.to_u32()
+        }
+    }
+    if value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) {
+        fail yaml_error(p, "an escape in a quoted value is not a Unicode scalar value")
+    }
+    // `\xXX` is the code point U+00XX, as `\uXXXX` is its own: an escaped control character
+    // comes through as exactly that byte.
+    let _ = std.Vec.push_scalar(mut out, value)
+    i + 1 + width
+}
+
+/// How many bytes the character at `at` of `text` takes; one past the end.
+priv fn char_step_at(text: str, at: u64) -> u64 {
+    if at >= text.len() || text.byte(at) < 0x80 {
+        return 1
+    }
+    std.text.decode_char(text, at).len
+}
+
+/// What an unquoted scalar means: `null` and its spellings, the booleans of YAML, a whole
+/// decimal number, or a string.
+priv fn yaml_resolve(text: str) -> YamlValue {
+    if text == "~" || text == "null" || text == "Null" || text == "NULL" {
+        return .Null
+    }
+    if text == "true" || text == "True" || text == "TRUE" {
+        return .Bool(true)
+    }
+    if text == "false" || text == "False" || text == "FALSE" {
+        return .Bool(false)
+    }
+    let int: Option<i64> = try { std.num.parse_i64(text.replace("_", ""))? }
+    if int is .Some(n) {
+        return .Int(n)
+    }
+    .Str(text.clone())
+}
+
+/// Files `value` under `path`, refusing a second definition of the same key.
+priv fn yaml_add_leaf(mut doc: YamlDoc, path: Vec<str>, value: YamlValue) fails { QdxError } {
+    if doc.leaves.len() >= MAX_YAML_LEAVES {
+        fail .Config("the YAML document holds more than $MAX_YAML_LEAVES values")
+    }
+    for leaf in doc.leaves {
+        if leaf.0 == path {
+            fail .Config("the YAML document defines '${yaml_path_text(path)}' twice")
+        }
+    }
+    doc.leaves.push((path.clone(), value.clone()))
+}
+
+priv fn yaml_path_text(path: Vec<str>) -> str {
+    std.text.join(path, ".")
+}
+
+priv fn yaml_get(doc: YamlDoc, path: Vec<str>) -> Option<YamlValue> {
+    for leaf in doc.leaves {
+        if leaf.0 == path {
+            return .Some(leaf.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn yaml_starts_with(path: Vec<str>, prefix: Vec<str>) -> bool {
+    if path.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if path[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// The names of the mappings directly under `prefix`, each once, in the order they first
+/// appear.
+priv fn yaml_mapping_names(doc: YamlDoc, prefix: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for leaf in doc.leaves {
+        if leaf.0.len() >= prefix.len() + 1 && yaml_starts_with(leaf.0, prefix) {
+            let name = leaf.0[prefix.len()]
+            if !names.contains(name) {
+                names.push(name.clone())
+            }
+        }
+    }
+    names
+}
+
+/// The string at `path`, or `default` when it is not there.
+priv fn yaml_str_at(doc: YamlDoc, path: Vec<str>, default: str) -> str fails { QdxError } {
+    let found = yaml_get(doc, path)
+    if found is .None {
+        return default.clone()
+    }
+    if found is .Some(.Str(text)) {
+        return text
+    }
+    fail .Config("'${yaml_path_text(path)}' must be a string")
+}
+
+/// The string at `path`, or `.None` when it is not there or is `null`.
+priv fn yaml_opt_str_at(doc: YamlDoc, path: Vec<str>) -> Option<str> fails { QdxError } {
+    let found = yaml_get(doc, path)
+    if found is .None || found is .Some(.Null) {
+        return .None
+    }
+    if found is .Some(.Str(text)) {
+        return .Some(text)
+    }
+    fail .Config("'${yaml_path_text(path)}' must be a string")
+}
+
+/// The switch at `path`, or `default` when it is not there.
+priv fn yaml_bool_at(doc: YamlDoc, path: Vec<str>, default: bool) -> bool fails { QdxError } {
+    let found = yaml_get(doc, path)
+    if found is .None {
+        return default
+    }
+    if found is .Some(.Bool(on)) {
+        return on
+    }
+    fail .Config("'${yaml_path_text(path)}' must be true or false")
+}
+
+/// The whole number of 0 or more at `path`, or `default` when it is not there.
+priv fn yaml_count_at(doc: YamlDoc, path: Vec<str>, default: u64) -> u64 fails { QdxError } {
+    let found = yaml_get(doc, path)
+    if found is .None {
+        return default
+    }
+    if found is .Some(.Int(n)) {
+        if n < 0 {
+            fail .Config("'${yaml_path_text(path)}' must not be negative")
+        }
+        return n.to_u64()
+    }
+    fail .Config("'${yaml_path_text(path)}' must be an integer")
+}
+
+/// The manifest a `remotes.yaml` holds, read from its text and trusting none of it: every
+/// field is only read here, and judged by the caller that stores or uses it.
+priv fn remotes_from_yaml(raw: str) -> RemoteYamlManifest fails { QdxError } {
+    let doc = yaml_parse(raw)?
+    let manifest = RemoteYamlManifest { version: yaml_count_at(doc, ["version"], REMOTES_MANIFEST_VERSION)? }
+    let found = yaml_get(doc, ["remotes"])
+    if found is .Some(.Str(_)) || found is .Some(.Int(_)) || found is .Some(.Bool(_)) {
+        fail .Config("'remotes' must be a mapping of remote hosts")
+    }
+    let names = yaml_mapping_names(doc, ["remotes"])
+    names.sort()
+    for name in names {
+        let entry = yaml_get(doc, ["remotes", name.clone()])
+        if entry is .Some(.Str(_)) || entry is .Some(.Int(_)) || entry is .Some(.Bool(_)) {
+            fail .Config("'remotes.$name' must be a mapping")
+        }
+        if yaml_get(doc, ["remotes", name.clone(), "url"]) is .None {
+            fail .Config("'remotes.$name.url' is missing")
+        }
+        manifest.remotes.push((name.clone(), RemoteYamlEntry {
+            url: yaml_str_at(doc, ["remotes", name.clone(), "url"], "")?,
+            api_key_env: yaml_opt_str_at(doc, ["remotes", name.clone(), "api_key_env"])?,
+            ca_cert_path: yaml_opt_str_at(doc, ["remotes", name.clone(), "ca_cert_path"])?,
+            insecure_skip_verify: yaml_bool_at(doc, ["remotes", name.clone(), "insecure_skip_verify"], false)?,
+            enabled: yaml_bool_at(doc, ["remotes", name.clone(), "enabled"], true)?,
+            secret_key: yaml_opt_str_at(doc, ["remotes", name.clone(), "secret_key"])?,
+            created_at: yaml_opt_str_at(doc, ["remotes", name.clone(), "created_at"])?,
+            updated_at: yaml_opt_str_at(doc, ["remotes", name.clone(), "updated_at"])?,
+        }))
+    }
+    manifest
+}
+
+/// The manifest as the `remotes.yaml` text that is written: a host per block, in name order,
+/// with a field per line and nothing that is not set.
+priv fn remotes_to_yaml(m: RemoteYamlManifest) -> str {
+    let out = "version: ${m.version}\n"
+    if m.remotes.is_empty() {
+        out.push("remotes: {}\n")
+        return out
+    }
+    out.push("remotes:\n")
+    for pair in m.remotes {
+        let entry = pair.1
+        out.push("  ${yaml_scalar(pair.0)}:\n")
+        out.push("    url: ${yaml_scalar(entry.url)}\n")
+        if entry.api_key_env is .Some(text) {
+            out.push("    api_key_env: ${yaml_scalar(text)}\n")
+        }
+        if entry.ca_cert_path is .Some(text) {
+            out.push("    ca_cert_path: ${yaml_scalar(text)}\n")
+        }
+        out.push("    insecure_skip_verify: ${entry.insecure_skip_verify}\n")
+        out.push("    enabled: ${entry.enabled}\n")
+        if entry.secret_key is .Some(text) {
+            out.push("    secret_key: ${yaml_scalar(text)}\n")
+        }
+        if entry.created_at is .Some(text) {
+            out.push("    created_at: ${yaml_scalar(text)}\n")
+        }
+        if entry.updated_at is .Some(text) {
+            out.push("    updated_at: ${yaml_scalar(text)}\n")
+        }
+    }
+    out
+}
+
+/// `text` as the YAML scalar that reads back as exactly `text`: plain when nothing could read
+/// it as anything but the text, double-quoted otherwise.
+priv fn yaml_scalar(text: str) -> str {
+    if yaml_plain_safe(text) {
+        return text.clone()
+    }
+    let out = "\""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b < 0x20 || b == 0x7f {
+            out.push("\\x")
+            out.push(hex_byte(b))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// True when `text` written unquoted reads back as the string `text`: it starts with no
+/// character YAML gives a meaning to, holds nothing a document is structured by, is ASCII, and
+/// is not the spelling of a null, a boolean or a number.
+priv fn yaml_plain_safe(text: str) -> bool {
+    if text.is_empty() || !std.text.is_ascii(text) {
+        return false
+    }
+    let first = text.byte(0)
+    let indicator = first == '-' || first == '?' || first == ':' || first == ',' || first == '[' || first == ']' || first == '{' || first == '}' || first == '#' || first == '&' || first == '*' || first == '!' || first == '|' || first == '>' || first == '\'' || first == '"' || first == '%' || first == '@' || first == '`' || first == ' '
+    if indicator {
+        return false
+    }
+    let last = text.len() - 1
+    if text.byte(last) == ' ' || text.byte(last) == ':' {
+        return false
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return false
+        }
+        let next = if i < last { text.byte(i + 1) } else { 0 }
+        // A plain scalar holds neither `: ` nor ` #`, which would end it.
+        if (b == ':' && next == ' ') || (b == ' ' && next == '#') {
+            return false
+        }
+    }
+    yaml_resolve(text) is .Str(_)
+}

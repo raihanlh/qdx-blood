@@ -1,0 +1,234 @@
+/// Saved queries: the snippets and named-parameter templates a person keeps for later, and
+/// the store that holds them in `saved_queries.json`.
+///
+/// A saved query is something a person chose to keep, so nothing is judged here beyond a title
+/// and a query being present. What is kept private is the note: the listing for MCP agents
+/// leaves the note out of every query whose note is marked private.
+namespace qdx.core
+
+/// One saved query, as `saved_queries.json` keeps it.
+@derive(Eq)
+pub struct SavedQuery {
+    /// `sq-` and the first 8 hex digits of a random id.
+    pub id: str
+    pub title: str
+    /// The profile the query is for. `.None` for a query that goes with any profile of its
+    /// driver.
+    pub connection: Option<str>
+    pub driver: DriverKind
+    pub query: str
+    /// The default values of the named parameters of `query`, a string per name, in name
+    /// order.
+    pub default_params: Vec<(str, str)>
+    /// What is worth remembering about the query. Left out of the listing for MCP when
+    /// `private_notes` is set.
+    pub notes: Option<str>
+    pub private_notes: bool
+    /// When the query was saved and last changed, as RFC 3339 text.
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// What is saved: a title, a query, and what goes with them.
+pub struct SaveQueryRequest {
+    pub title: str
+    /// The profile the query is for; `.None` for any profile of its driver.
+    pub connection: Option<str> = .None
+    pub driver: DriverKind
+    pub query: str
+    /// The default values of the named parameters of `query`. A name given twice keeps its
+    /// last value.
+    pub default_params: Vec<(str, str)> = []
+    pub notes: Option<str> = .None
+    pub private_notes: bool = false
+}
+
+/// The persistent store of saved queries, `saved_queries.json` in the `qdx` config directory.
+pub struct SavedQueryStore {
+    priv file: str
+}
+
+/// The store of `saved_queries.json` in `dir`.
+pub fn SavedQueryStore.with_dir(dir: str) -> SavedQueryStore {
+    SavedQueryStore { file: std.path.join(dir, "saved_queries.json") }
+}
+
+/// The store of `saved_queries.json` in the `qdx` config directory.
+pub fn SavedQueryStore.default_store() -> SavedQueryStore needs { std.sys.Env } fails { QdxError } {
+    SavedQueryStore.with_dir(default_config_dir()?)
+}
+
+/// The file the store reads and writes.
+pub fn SavedQueryStore.path(s: SavedQueryStore) -> view str from { s } {
+    s.file
+}
+
+/// Saves `req` and returns the query that was stored. A blank title or query is refused.
+pub fn SavedQueryStore.save(s: SavedQueryStore, req: SaveQueryRequest) -> SavedQuery needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { QdxError } {
+    if req.title.trim().is_empty() || req.query.trim().is_empty() {
+        fail .Config("saved query requires non-empty title and query")
+    }
+    let now = now_rfc3339()
+    let simple = uuid_text()?.replace("-", "")
+    let saved = SavedQuery {
+        id: "sq-${simple[..8]}",
+        title: req.title.trim().clone(),
+        connection: req.connection.clone(),
+        driver: req.driver,
+        query: req.query.clone(),
+        default_params: normalize_params(req.default_params),
+        notes: req.notes.clone(),
+        private_notes: req.private_notes,
+        created_at: now.clone(),
+        updated_at: now,
+    }
+    let all = saved_query_load(s)?
+    all.push(saved.clone())
+    saved_query_save(s, all)?
+    saved
+}
+
+/// Every saved query, in the order they were saved.
+pub fn SavedQueryStore.list(s: SavedQueryStore) -> Vec<SavedQuery> needs { std.sys.Fs } fails { QdxError } {
+    saved_query_load(s)?
+}
+
+/// The saved queries for MCP callers: those for `connection_filter`, or for every profile
+/// when it is `.None`. A query saved without a profile goes with any profile. The note of a
+/// query whose note is private is left out.
+pub fn SavedQueryStore.list_for_mcp(s: SavedQueryStore, connection_filter: Option<str>) -> Vec<SavedQuery> needs { std.sys.Fs } fails { QdxError } {
+    let out: Vec<SavedQuery> = []
+    for saved in move saved_query_load(s)? {
+        let for_connection = if connection_filter is .Some(c) { saved.connection is .None || saved.connection == .Some(c.clone()) } else { true }
+        if for_connection {
+            if saved.private_notes {
+                saved.notes = .None
+            }
+            out.push(saved)
+        }
+    }
+    out
+}
+
+/// The saved query `id`.
+pub fn SavedQueryStore.get(s: SavedQueryStore, id: str) -> SavedQuery needs { std.sys.Fs } fails { QdxError } {
+    for saved in saved_query_load(s)? {
+        if saved.id == id {
+            return saved.clone()
+        }
+    }
+    fail .NotFound("saved query '$id'")
+}
+
+/// Removes the saved query `id` and returns it, or `.None` when there is no such query and
+/// nothing is written.
+pub fn SavedQueryStore.delete(s: SavedQueryStore, id: str) -> Option<SavedQuery> needs { std.sys.Fs } fails { QdxError } {
+    if !io_exists(s.file)? {
+        return .None
+    }
+    let all = saved_query_load(s)?
+    let found: Option<u64> = .None
+    for i in 0..all.len() {
+        if all[i].id == id {
+            found = .Some(i)
+        }
+    }
+    let removed: Option<SavedQuery> = .None
+    if found is .Some(i) {
+        removed = all.try_remove(i)
+        saved_query_save(s, all)?
+    }
+    removed
+}
+
+priv fn saved_query_load(s: SavedQueryStore) -> Vec<SavedQuery> needs { std.sys.Fs } fails { QdxError } {
+    if !io_exists(s.file)? {
+        return []
+    }
+    let raw = io_read_text(s.file)?
+    if raw.trim().is_empty() {
+        return []
+    }
+    let doc = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => fail .Config("'${s.file}' is not a saved query file: it is not valid JSON") }
+    let out: Vec<SavedQuery> = []
+    let list = json_field(doc, "queries")
+    if list is .Some(items) {
+        if !items.is_array() {
+            fail .Config("'${s.file}' is not a saved query file: 'queries' must be an array")
+        }
+        let values = json_items(items)
+        for i in 0..values.len() {
+            let saved = try { saved_query_from_json(values[i])? } catch { e => fail .Config("'${s.file}' is not a saved query file: entry $i: ${json_shape_text(e)}") }
+            out.push(saved)
+        }
+    }
+    out
+}
+
+priv fn saved_query_save(s: SavedQueryStore, queries: Vec<SavedQuery>) needs { std.sys.Fs } fails { QdxError } {
+    let items: Vec<std.json.Value> = []
+    for saved in queries {
+        items.push(saved_query_to_json(saved))
+    }
+    let out = std.json.object()
+    out.push("queries", json_array(items))
+    write_private_file(s.file, json_pretty(out.finish()))?
+}
+
+/// `q` as the JSON object `saved_queries.json` keeps, its fields in the order `qdx` has
+/// always written them.
+priv fn saved_query_to_json(q: SavedQuery) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", json_str(q.id))
+    out.push("title", json_str(q.title))
+    out.push("connection", json_opt_str(q.connection))
+    out.push("driver", json_str(DriverKind.label(q.driver)))
+    out.push("query", json_str(q.query))
+    out.push("default_params", params_to_json(q.default_params))
+    out.push("notes", json_opt_str(q.notes))
+    out.push("private_notes", .Bool { value: q.private_notes })
+    out.push("created_at", json_str(q.created_at))
+    out.push("updated_at", json_str(q.updated_at))
+    out.finish()
+}
+
+/// The saved query `v` holds. `default_params` and `private_notes` are absent in a query
+/// saved without them; every other field has to be there, as `qdx` reads the file.
+priv fn saved_query_from_json(v: std.json.Value) -> SavedQuery fails { JsonShape } {
+    if !v.is_object() {
+        fail .NotObject
+    }
+    SavedQuery {
+        id: json_req_str(v, "id")?,
+        title: json_req_str(v, "title")?,
+        connection: json_opt_str_field(v, "connection")?,
+        driver: json_req_driver(v, "driver")?,
+        query: json_req_str(v, "query")?,
+        default_params: params_from_json(v, "default_params")?,
+        notes: json_opt_str_field(v, "notes")?,
+        private_notes: if json_field(v, "private_notes") is .None { false } else { json_req_bool(v, "private_notes")? },
+        created_at: json_req_str(v, "created_at")?,
+        updated_at: json_req_str(v, "updated_at")?,
+    }
+}
+
+/// `value` as JSON: the text, or `null`.
+priv fn json_opt_str(value: Option<str>) -> std.json.Value {
+    if value is .Some(text) {
+        return .Str { value: text.clone() }
+    }
+    .Null
+}
+
+/// The string at `key` of `v`: `.None` when the field is absent or `null`, and the refusal
+/// when it is there and not a string.
+priv fn json_opt_str_field(v: std.json.Value, key: str) -> Option<str> fails { JsonShape } {
+    let found = json_field(v, key)
+    if found is .None || found is .Some(.Null) {
+        return .None
+    }
+    if json_str_field(v, key) is .Some(text) {
+        return .Some(text)
+    }
+    fail .NotString(key.clone())
+}

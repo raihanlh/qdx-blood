@@ -1,0 +1,177 @@
+/// The activity log of the MCP server: what one tool call leaves behind, and the store that
+/// keeps the last few hundred of those in `mcp_activity.json`.
+///
+/// Every field of an entry comes from the caller: the tool name, the connection, an error
+/// text. Each is therefore cut to a fixed length before it can reach disk, and a blank tool
+/// name is dropped without touching the log. The load, change and save of a call runs under an
+/// exclusive lock on `mcp_activity.json.lock`, so two `qdx` processes, or two handlers in one,
+/// can never replace each other's entry.
+namespace qdx.core
+
+/// Most entries the log keeps. The oldest are dropped first.
+pub const MAX_ACTIVITY_ENTRIES: u64 = 200
+
+/// Longest recorded tool name, in characters.
+pub const MAX_TOOL_CHARS: u64 = 128
+
+/// Longest recorded connection or target name, in characters.
+pub const MAX_TARGET_CHARS: u64 = 256
+
+/// Longest recorded note, in characters.
+pub const MAX_NOTE_CHARS: u64 = 1024
+
+/// One call of an MCP tool, as the log keeps it: which tool, on which connection, whether it
+/// worked and how long it took. Nothing here is a secret: a note is an error text or a key
+/// name the caller has already made safe.
+@derive(std.Json, Eq)
+pub struct McpActivityEntry {
+    /// A random id, as 32 hex digits.
+    pub id: str
+    /// When the tool was called, as RFC 3339 text.
+    pub timestamp: str
+    pub tool: str
+    /// The connection the tool was used on, when it named one.
+    pub target: Option<str>
+    pub ok: bool
+    pub latency_ms: u64
+    pub note: Option<str>
+}
+
+/// The file the log keeps: its entries, oldest first.
+@derive(std.Json)
+priv struct ActivityManifest {
+    entries: Vec<McpActivityEntry> = []
+}
+
+/// The persistent activity log, `mcp_activity.json` in the `qdx` config directory.
+pub struct ActivityLogStore {
+    priv file: str
+    priv lock_file: str
+}
+
+/// The log of `mcp_activity.json` in `dir`.
+pub fn ActivityLogStore.with_dir(dir: str) -> ActivityLogStore {
+    ActivityLogStore {
+        file: std.path.join(dir, "mcp_activity.json"),
+        lock_file: std.path.join(dir, "mcp_activity.json.lock"),
+    }
+}
+
+/// The log of `mcp_activity.json` in the `qdx` config directory.
+pub fn ActivityLogStore.default_store() -> ActivityLogStore needs { std.sys.Env } fails { QdxError } {
+    ActivityLogStore.with_dir(default_config_dir()?)
+}
+
+/// The file the store reads and writes.
+pub fn ActivityLogStore.path(s: ActivityLogStore) -> view str from { s } {
+    s.file
+}
+
+/// Appends one call.
+///
+/// A tool name that is blank once trimmed is dropped, and nothing is written. Otherwise the
+/// name is trimmed, every field is cut to its fixed length, and the entry is added under the
+/// lock. Past `MAX_ACTIVITY_ENTRIES` the oldest entry goes.
+pub fn ActivityLogStore.append(s: ActivityLogStore, tool: str, target: Option<str>, ok: bool, latency_ms: u64, note: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { QdxError } {
+    let name = tool.trim()
+    if name.is_empty() {
+        return
+    }
+    let entry = McpActivityEntry {
+        id: uuid_text()?.replace("-", ""),
+        timestamp: now_rfc3339(),
+        tool: truncate_chars(name, MAX_TOOL_CHARS),
+        target: truncate_opt_chars(target, MAX_TARGET_CHARS),
+        ok: ok,
+        latency_ms: latency_ms,
+        note: truncate_opt_chars(note, MAX_NOTE_CHARS),
+    }
+    try {
+        ensure_lock_dir(s.lock_file)?
+        std.sys.Fs.with_lock(s.lock_file, std.os.FlockMode.Exclusive) { => activity_append_locked(s, entry)? }?
+    } catch {
+        std.sys.IoError { .. } => fail .Config("could not lock the activity log '${s.lock_file}'"),
+        e => fail e,
+    }
+}
+
+/// The `limit` most recent entries, newest first. `limit` counts at least one and at most
+/// `MAX_ACTIVITY_ENTRIES`.
+pub fn ActivityLogStore.list(s: ActivityLogStore, limit: u64) -> Vec<McpActivityEntry> needs { std.sys.Fs } fails { QdxError } {
+    let cap = std.num.clamp(limit, 1, MAX_ACTIVITY_ENTRIES)
+    let entries = activity_load(s)?
+    let out: Vec<McpActivityEntry> = []
+    let i = entries.len()
+    while i > 0 && out.len() < cap {
+        i -= 1
+        out.push(entries[i].clone())
+    }
+    out
+}
+
+/// Empties the log under its lock. A log that was never written is left unwritten.
+pub fn ActivityLogStore.clear(s: ActivityLogStore) needs { std.sys.Fs } fails { QdxError } {
+    if !io_exists(s.file)? {
+        return
+    }
+    try {
+        std.sys.Fs.with_lock(s.lock_file, std.os.FlockMode.Exclusive) { => activity_save(s, ActivityManifest {})? }?
+    } catch {
+        std.sys.IoError { .. } => fail .Config("could not lock the activity log '${s.lock_file}'"),
+        e => fail e,
+    }
+}
+
+/// `text` cut to its first `max_chars` characters, never splitting one.
+priv fn truncate_chars(text: str, max_chars: u64) -> str {
+    if std.text.char_count(text) <= max_chars {
+        return text.clone()
+    }
+    let end: u64 = 0
+    for _ in 0..max_chars {
+        end += std.text.decode_char(text, end).len
+    }
+    text[..end].clone()
+}
+
+/// `value` with `truncate_chars` applied to its text.
+priv fn truncate_opt_chars(value: Option<str>, max_chars: u64) -> Option<str> {
+    if value is .Some(text) {
+        return .Some(truncate_chars(text, max_chars))
+    }
+    .None
+}
+
+/// Makes sure the directory of `lock_file` is there before a lock is taken on it, since the
+/// config directory is only created by the first write. It is created private, as every
+/// directory of a file `qdx` writes is.
+priv fn ensure_lock_dir(lock_file: str) needs { std.sys.Fs } fails { QdxError } {
+    let parent = try { std.path.parent(lock_file)? } catch { std.NotFound { .. } => fail .Config("invalid config path '$lock_file'") }
+    let dir = if parent.is_empty() { "." } else { parent.clone() }
+    ensure_private_dir(dir)?
+}
+
+priv fn activity_append_locked(s: ActivityLogStore, entry: McpActivityEntry) needs { std.sys.Fs } fails { QdxError } {
+    let entries = activity_load(s)?
+    entries.push(entry.clone())
+    // A full log loses exactly as many of its oldest entries as this one needs.
+    let keep_from = if entries.len() > MAX_ACTIVITY_ENTRIES { entries.len() - MAX_ACTIVITY_ENTRIES } else { 0 }
+    activity_save(s, ActivityManifest { entries: entries.slice(keep_from, entries.len()) })?
+}
+
+/// The entries of the log file, oldest first. No file yet, or an empty one, means no entries.
+priv fn activity_load(s: ActivityLogStore) -> Vec<McpActivityEntry> needs { std.sys.Fs } fails { QdxError } {
+    if !io_exists(s.file)? {
+        return []
+    }
+    let raw = io_read_text(s.file)?
+    if raw.trim().is_empty() {
+        return []
+    }
+    let manifest = try { std.json.decode<ActivityManifest>(raw)? } catch { std.json.Bad { .. } => fail .Config("the activity log '${s.file}' is not valid JSON") }
+    manifest.entries
+}
+
+priv fn activity_save(s: ActivityLogStore, manifest: ActivityManifest) needs { std.sys.Fs } fails { QdxError } {
+    write_private_file(s.file, std.json.encode_pretty(manifest))?
+}
