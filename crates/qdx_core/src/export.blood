@@ -1,0 +1,710 @@
+/// Exporting a result set to text or to a file: CSV, JSON, JSON lines, SQL, Markdown and
+/// HTML.
+///
+/// Every format is written from the same projection of the result: the columns a person
+/// selected, and at most as many rows as asked for. Text a database returned is never
+/// trusted as markup. A CSV cell a spreadsheet would read as a formula is made literal, an
+/// HTML or Markdown cell is escaped so nothing in it becomes a tag, a link or an image, and
+/// a SQL string with a backslash is a PostgreSQL escape string, so the statement reads the
+/// same whatever the server's `standard_conforming_strings` is.
+namespace qdx.core
+
+/// The layout an export is written in.
+@derive(Copy, Eq)
+pub enum ExportFormat {
+    Csv
+    Json
+    /// One JSON object per row, one row per line.
+    Jsonl
+    Sql
+    Markdown
+    Html
+}
+
+/// Field delimiter used when exporting CSV.
+@derive(Copy, Eq)
+pub enum CsvDelimiter {
+    Comma
+    Semicolon
+    Pipe
+    Tab
+}
+
+/// The byte `d` puts between the fields of a CSV record.
+pub fn CsvDelimiter.as_byte(d: CsvDelimiter) -> u8 {
+    match d {
+        .Comma => ','
+        .Semicolon => ';'
+        .Pipe => '|'
+        .Tab => '\t'
+    }
+}
+
+/// Quoting rule for the cells of a CSV record.
+@derive(Copy, Eq)
+pub enum CsvQuoteStyle {
+    /// Only the cells that need it: a delimiter, a quote or a line break in them.
+    Necessary
+    Always
+}
+
+/// Line ending style for exported text files.
+@derive(Copy, Eq)
+pub enum LineEnding {
+    Lf
+    Crlf
+}
+
+/// The line ending as text.
+pub fn LineEnding.as_str(e: LineEnding) -> str {
+    match e {
+        .Lf => "\n"
+        .Crlf => "\r\n"
+    }
+}
+
+/// How a NULL cell is rendered in the text and table formats (CSV, HTML, Markdown).
+@derive(Copy, Eq)
+pub enum NullRepresentation {
+    Empty
+    UpperNull
+    LowerNull
+    Dash
+}
+
+/// The NULL marker as text.
+pub fn NullRepresentation.as_str(n: NullRepresentation) -> str {
+    match n {
+        .Empty => ""
+        .UpperNull => "NULL"
+        .LowerNull => "null"
+        .Dash => "-"
+    }
+}
+
+/// How a result is exported. `ExportOptions {}` is the default: a CSV with headers, commas,
+/// quotes only where needed, LF line breaks and empty NULLs.
+pub struct ExportOptions {
+    pub format: ExportFormat = .Csv
+    pub include_headers: bool = true
+    pub delimiter: CsvDelimiter = .Comma
+    pub quote_style: CsvQuoteStyle = .Necessary
+    /// Starts a CSV file with the UTF-8 byte order mark, so that Excel reads it as UTF-8.
+    pub include_bom: bool = false
+    pub line_ending: LineEnding = .Lf
+    pub null_repr: NullRepresentation = .Empty
+    /// Indents a JSON export. JSON lines are always written compact.
+    pub pretty_json: bool = true
+    /// Wraps an HTML table in a standalone document that carries `html_title` as heading.
+    pub html_standalone: bool = true
+    pub html_title: str = ""
+    /// The table the INSERT statements of a SQL export name, possibly schema-qualified.
+    pub sql_table_name: str = "export_table"
+    /// How many rows one INSERT statement of a SQL export writes; at least 1.
+    pub sql_batch_size: u64 = 1
+    /// The columns to export, by their index in the result and in this order. Every column
+    /// when `None`.
+    pub selected_columns: Option<Vec<u64>> = .None
+    /// The most rows to export. Every row when `None`.
+    pub max_rows: Option<u64> = .None
+}
+
+/// The default options.
+pub fn ExportOptions.default() -> ExportOptions {
+    ExportOptions {}
+}
+
+/// What writing an export file produced.
+pub struct ExportFileSummary {
+    pub path: str
+    pub bytes_written: u64
+    pub rows_exported: u64
+    pub columns_exported: u64
+}
+
+/// Replaces every character of `name` that is not safe in a file name with `_`, and trims
+/// the dots and underscores off both ends. What is left is empty for `export`.
+pub fn sanitize_export_filename(name: str) -> str {
+    let cleaned = ""
+    let trimmed = name.trim()
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' {
+            cleaned.push_byte(b)
+        } else {
+            // One underscore per character, not per byte.
+            cleaned.push("_")
+        }
+        i += std.text.scalar_len(b)
+    }
+    let stem = std.text.trim_bytes(cleaned, { b => b == '.' || b == '_' })
+    if stem.is_empty() {
+        return "export"
+    }
+    stem
+}
+
+/// Neutralises spreadsheet formula injection and row smuggling in a CSV cell.
+///
+/// A cell whose first character is a tab or a carriage return, or whose first character that
+/// is not whitespace is `=`, `+`, `-` or `@`, is prefixed with an apostrophe, so Excel, Sheets
+/// and LibreOffice read it as text. A carriage return that is not part of a `\r\n` pair is
+/// replaced with a space, so a cell cannot smuggle in an extra spreadsheet row; the pairs are
+/// kept. A cell that needs none of this comes back as it is.
+pub fn neutralize_spreadsheet_cell(value: str) -> str {
+    let prefix = leads_with_formula_trigger(value)
+    if !prefix && !has_bare_carriage_return(value) {
+        return value.clone()
+    }
+    let out = ""
+    if prefix {
+        out.push("'")
+    }
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == '\r' && (i + 1 == value.len() || value.byte(i + 1) != '\n') {
+            out.push(" ")
+            i += 1
+        } else {
+            let len = std.text.scalar_len(b)
+            let piece: view str = value[i..i + len]
+            out.push(piece)
+            i += len
+        }
+    }
+    out
+}
+
+/// True when a spreadsheet would evaluate `value` as a formula: it starts with a tab or a
+/// carriage return, or its first character that is not whitespace is `=`, `+`, `-` or `@`.
+priv fn leads_with_formula_trigger(value: str) -> bool {
+    if value.is_empty() {
+        return false
+    }
+    let first = value.byte(0)
+    if first == '\t' || first == '\r' {
+        return true
+    }
+    let i: u64 = 0
+    while i < value.len() && is_spreadsheet_space(value.byte(i)) {
+        i += 1
+    }
+    if i == value.len() {
+        return false
+    }
+    let trigger = value.byte(i)
+    trigger == '=' || trigger == '+' || trigger == '-' || trigger == '@'
+}
+
+/// The whitespace a spreadsheet skips before the first character of a cell.
+priv fn is_spreadsheet_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0c
+}
+
+/// True when `value` holds a carriage return that is not part of a `\r\n` pair.
+priv fn has_bare_carriage_return(value: str) -> bool {
+    let i: u64 = 0
+    while i < value.len() {
+        if value.byte(i) == '\r' && (i + 1 == value.len() || value.byte(i + 1) != '\n') {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// True when `s` is a strict plain decimal number: an optional leading `-`, one or more ASCII
+/// digits, and an optional `.` followed by one or more ASCII digits, nothing else.
+priv fn is_plain_decimal(s: str) -> bool {
+    let body: view str = if s.starts_with("-") { s[1..] } else { s }
+    let dot = body.find(".") ?? body.len()
+    let whole: view str = body[..dot]
+    let fraction: view str = body[dot..]
+    if fraction.starts_with(".") {
+        fraction = fraction[1..]
+    }
+    all_ascii_digits(whole) && (dot == body.len() || all_ascii_digits(fraction))
+}
+
+/// True for one or more ASCII digits, and nothing else.
+priv fn all_ascii_digits(part: str) -> bool {
+    if part.is_empty() {
+        return false
+    }
+    for i in 0..part.len() {
+        if !std.text.is_ascii_digit(part.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Formats `result` as `options` says, as text.
+pub fn export_result_to_string(result: QueryResult, options: ExportOptions) -> str fails { QdxError } {
+    export_body(project_tabular(export_tabular(result)?, options)?, options)
+}
+
+/// A bounded preview of the export of `result`: at most `max_preview_rows` rows, or fewer
+/// when `options` already asks for fewer.
+pub fn export_result_preview(result: QueryResult, options: ExportOptions, max_preview_rows: u64) -> str fails { QdxError } {
+    let limit = options.max_rows ?? max_preview_rows
+    let preview = options.clone()
+    preview.max_rows = .Some(std.num.min(limit, max_preview_rows))
+    export_result_to_string(result, preview)?
+}
+
+/// Formats the rows of `result` and writes them to `path`, in one piece and as a file only
+/// its owner may read or write.
+///
+/// A path that names no file is refused. The directories on the way that do not exist yet
+/// are created `0700`; the ones that do are left as they are, since an export may go anywhere.
+/// A CSV file starts with the byte order mark when `include_bom` is set.
+pub fn write_export_file(path: str, result: QueryResult, options: ExportOptions) -> ExportFileSummary needs { std.sys.Fs } fails { QdxError } {
+    if path.is_empty() {
+        fail .Config("Destination file path is required")
+    }
+    let projected = project_tabular(export_tabular(result)?, options)?
+    let body = export_body(projected, options)
+    let bytes: Vec<u8> = []
+    if options.include_bom && options.format == .Csv {
+        bytes.push_byte(0xef)
+        bytes.push_byte(0xbb)
+        bytes.push_byte(0xbf)
+    }
+    bytes.push_str(body)
+    write_export_bytes(path, bytes)?
+    ExportFileSummary {
+        path: path.clone(),
+        bytes_written: bytes.len(),
+        rows_exported: projected.rows.len(),
+        columns_exported: projected.columns.len(),
+    }
+}
+
+/// `result` as rows and columns, or the refusal for a result that holds none.
+priv fn export_tabular(result: QueryResult) -> TabularResult fails { QdxError } {
+    if QueryResult.as_tabular(result) is .Some(tab) {
+        return tab
+    }
+    fail .Config("Active result has no rows to export")
+}
+
+/// `tab` reduced to what `options` exports: the selected columns, in their order, and at most
+/// `max_rows` rows. A row too short for a column has `Null` there.
+priv fn project_tabular(tab: TabularResult, options: ExportOptions) -> TabularResult fails { QdxError } {
+    let indices = selected_columns(tab, options)?
+    let columns: Vec<ColumnMeta> = []
+    for ix in indices {
+        columns.push(tab.columns[ix].clone())
+    }
+    let count = std.num.min(options.max_rows ?? tab.rows.len(), tab.rows.len())
+    let rows: Vec<Vec<DataValue>> = []
+    for i in 0..count {
+        let source = tab.rows[i]
+        let cells: Vec<DataValue> = []
+        for ix in indices {
+            if source.get_view(ix) is .Some(cell) {
+                cells.push(cell.to_owned())
+            } else {
+                cells.push(.Null)
+            }
+        }
+        rows.push(cells)
+    }
+    TabularResult { columns: columns, rows: rows }
+}
+
+/// The indices of the columns `options` exports, in their order: every column unless a
+/// selection is given, and of a selection only the columns that exist. A selection that names
+/// nothing that exists is refused while there is something to export.
+priv fn selected_columns(tab: TabularResult, options: ExportOptions) -> Vec<u64> fails { QdxError } {
+    let indices: Vec<u64> = []
+    if options.selected_columns is .Some(selected) {
+        for ix in selected {
+            if ix < tab.columns.len() {
+                indices.push(ix)
+            }
+        }
+        if indices.is_empty() && !tab.columns.is_empty() {
+            fail .Config("Select at least one column to export")
+        }
+        return indices
+    }
+    for i in 0..tab.columns.len() {
+        indices.push(i)
+    }
+    indices
+}
+
+/// `projected` in the format `options` names.
+priv fn export_body(projected: TabularResult, options: ExportOptions) -> str {
+    match options.format {
+        .Csv => format_delimited(projected, options.delimiter.as_byte(), options),
+        .Json | .Jsonl => format_json(projected, options),
+        .Html => format_html(projected, options),
+        .Markdown => format_markdown(projected, options),
+        .Sql => format_sql(projected, options),
+    }
+}
+
+/// `v` as a person reads it, with `null_repr` in place of a NULL.
+priv fn format_cell_text(v: DataValue, null_repr: NullRepresentation) -> str {
+    if v is .Null {
+        return null_repr.as_str()
+    }
+    DataValue.to_display_string(v)
+}
+
+/// Writes one CSV record: `cells` joined by `delimiter`, each ended by `line_ending`.
+priv fn format_delimited(projected: TabularResult, delimiter: u8, options: ExportOptions) -> str {
+    let line_ending = options.line_ending.as_str()
+    let always = options.quote_style == .Always
+    let out = ""
+    if options.include_headers {
+        let headers: Vec<str> = []
+        for col in projected.columns {
+            headers.push(neutralize_spreadsheet_cell(col.name))
+        }
+        out.push(delimited_record(headers, delimiter, always))
+        out.push(line_ending)
+    }
+    for row in projected.rows {
+        let cells: Vec<str> = []
+        for cell in row {
+            cells.push(format_delimited_cell(cell, options.null_repr))
+        }
+        out.push(delimited_record(cells, delimiter, always))
+        out.push(line_ending)
+    }
+    out
+}
+
+/// A CSV cell. Text a driver reported is neutralised against spreadsheet formulas; NULLs,
+/// booleans, numbers, binary blobs and JSON are written as they display, since that form is
+/// fixed (so a negative number and the `-` NULL marker stay numeric). A `Decimal` carries a
+/// driver-supplied string, so it is only written as it is when it is a strict plain decimal
+/// number; anything else is neutralised like text.
+priv fn format_delimited_cell(v: DataValue, null_repr: NullRepresentation) -> str {
+    match v {
+        .String(s) => neutralize_spreadsheet_cell(s),
+        .Timestamp(s) => neutralize_spreadsheet_cell(s),
+        .Uuid(s) => neutralize_spreadsheet_cell(s),
+        .ObjectId(s) => neutralize_spreadsheet_cell(s),
+        .Decimal(s) => if is_plain_decimal(s) { s.clone() } else { neutralize_spreadsheet_cell(s) },
+        _ => format_cell_text(v, null_repr),
+    }
+}
+
+/// `cells` as one delimited record. A cell is quoted, with every quote in it doubled, when
+/// `always` is true, when it holds the delimiter, a quote or a line break, and when it is the
+/// one empty cell of its record, so that the record never reads as an empty line.
+priv fn delimited_record(cells: [str], delimiter: u8, always: bool) -> str {
+    let out = ""
+    for i in 0..cells.len() {
+        if i > 0 {
+            out.push_byte(delimiter)
+        }
+        let alone_and_empty = cells.len() == 1 && cells[i].is_empty()
+        if always || alone_and_empty || delimited_cell_needs_quotes(cells[i], delimiter) {
+            out.push("\"")
+            out.push(quoted_cell(cells[i]))
+            out.push("\"")
+        } else {
+            out.push(cells[i])
+        }
+    }
+    out
+}
+
+/// A delimited cell as it goes between quotes, with every quote in it doubled.
+priv fn quoted_cell(cell: str) -> str {
+    cell.replace("\"", "\"\"")
+}
+
+/// True when a delimited cell has to be quoted to survive being read back as one cell.
+priv fn delimited_cell_needs_quotes(cell: str, delimiter: u8) -> bool {
+    cell.contains("\"") || cell.contains("\r") || cell.contains("\n") || std.text.find_byte_in(cell, 0, cell.len(), delimiter) < cell.len()
+}
+
+/// `projected` as a JSON array of objects, or as one object per line.
+priv fn format_json(projected: TabularResult, options: ExportOptions) -> str {
+    if options.format == .Json {
+        let records = tabular_records(projected)
+        let out = if options.pretty_json { std.json.encode_pretty(records) } else { std.json.encode(records) }
+        if options.line_ending == .Crlf {
+            return out.replace("\n", "\r\n")
+        }
+        return out
+    }
+    let records = tabular_records(projected)
+    let lines: Vec<str> = []
+    for record in records {
+        lines.push(std.json.Value.encode(record))
+    }
+    std.text.join(lines, options.line_ending.as_str())
+}
+
+/// `text` with the five characters HTML reads as markup written as entities.
+priv fn escape_html(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+/// `projected` as an HTML table, or as a standalone document around one.
+priv fn format_html(projected: TabularResult, options: ExportOptions) -> str {
+    let le = options.line_ending.as_str()
+    let table = "<table>$le"
+    if options.include_headers {
+        table.push("  <thead>$le    <tr>")
+        for col in projected.columns {
+            table.push("<th>${escape_html(col.name)}</th>")
+        }
+        table.push("</tr>$le  </thead>$le")
+    }
+    table.push("  <tbody>$le")
+    for row in projected.rows {
+        table.push("    <tr>")
+        for cell in row {
+            if cell is .Null {
+                table.push("<td class=\"null\">${escape_html(format_cell_text(cell, options.null_repr))}</td>")
+            } else {
+                table.push("<td>${escape_html(format_cell_text(cell, options.null_repr))}</td>")
+            }
+        }
+        table.push("</tr>$le")
+    }
+    table.push("  </tbody>$le</table>")
+    if !options.html_standalone {
+        return table
+    }
+    let trimmed_title = options.html_title.trim()
+    let title = if trimmed_title.is_empty() { "qdx Export" } else { trimmed_title }
+    let escaped_title = escape_html(title)
+    let lines: Vec<str> = [
+        "<!DOCTYPE html>",
+        "<html lang=\"en\">",
+        "<head>",
+        "  <meta charset=\"utf-8\">",
+        "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+        "  <title>$escaped_title</title>",
+        "  <style>",
+        "    body { font-family: system-ui, -apple-system, sans-serif; margin: 24px; color: #18181b; background: #ffffff; }",
+        "    h1 { font-size: 1.125rem; font-weight: 600; margin: 0 0 6px; }",
+        "    .meta { font-size: 0.8125rem; color: #71717a; margin: 0 0 16px; }",
+        "    .wrap { overflow-x: auto; border: 1px solid #e4e4e7; border-radius: 8px; }",
+        "    table { width: 100%; border-collapse: collapse; font-size: 0.875rem; }",
+        "    th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid #e4e4e7; white-space: nowrap; }",
+        "    th { background: #f4f4f5; font-weight: 600; color: #27272a; }",
+        "    tr:last-child td { border-bottom: none; }",
+        "    tr:hover td { background: #fafafa; }",
+        "    td.null { color: #a1a1aa; font-style: italic; }",
+        "  </style>",
+        "</head>",
+        "<body>",
+        "  <h1>$escaped_title</h1>",
+        "  <p class=\"meta\">${projected.rows.len()} rows · ${projected.columns.len()} columns</p>",
+        "  <div class=\"wrap\">$le$table$le  </div>",
+        "</body>",
+        "</html>",
+    ]
+    std.text.join(lines, le)
+}
+
+/// Escapes a Markdown table cell so database text renders as literal content instead of
+/// markup. `&` is escaped first so the entities introduced for `<` and `>` are not
+/// double-escaped; backslashes are escaped before any backslash escape is introduced; a lone
+/// carriage return becomes `<br>` once `\r\n` pairs are handled. The link and image
+/// characters (`!`, `[`, `]`, `(`, `)`) are escaped, so database text can never form a
+/// `[text](url)` link or an `![alt](url)` image that a viewer's renderer would follow or fetch.
+priv fn escape_markdown_cell(text: str) -> str {
+    text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("!", "\\!")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .replace("(", "\\(")
+        .replace(")", "\\)")
+        .replace("\r\n", "<br>")
+        .replace("\r", "<br>")
+        .replace("\n", "<br>")
+}
+
+/// `projected` as a GitHub-flavored Markdown table.
+priv fn format_markdown(projected: TabularResult, options: ExportOptions) -> str {
+    let lines: Vec<str> = []
+    if options.include_headers {
+        let headers: Vec<str> = []
+        let separators: Vec<str> = []
+        for col in projected.columns {
+            headers.push(escape_markdown_cell(col.name))
+            separators.push("---")
+        }
+        lines.push("| ${std.text.join(headers, " | ")} |")
+        lines.push("| ${std.text.join(separators, " | ")} |")
+    }
+    for row in projected.rows {
+        let cells: Vec<str> = []
+        for cell in row {
+            cells.push(escape_markdown_cell(format_cell_text(cell, options.null_repr)))
+        }
+        lines.push("| ${std.text.join(cells, " | ")} |")
+    }
+    std.text.join(lines, options.line_ending.as_str())
+}
+
+/// `ident` with every quote in it doubled, ready to go between quotes: a doubled quote can
+/// never end the identifier and let the rest of the text be read as SQL.
+priv fn quote_sql_identifier(ident: str) -> str {
+    let doubled = ident.replace("\"", "\"\"")
+    "\"$doubled\""
+}
+
+/// `table` as a quoted SQL table name: each dot-separated part trimmed and quoted, and
+/// `export_table` when nothing is left of it.
+priv fn quote_sql_table(table: str) -> str {
+    let trimmed = table.trim()
+    let effective = if trimmed.is_empty() { "export_table" } else { trimmed }
+    let pieces = effective.split(".")
+    let parts: Vec<str> = []
+    for piece in pieces {
+        let name = piece.trim()
+        if !name.is_empty() {
+            parts.push(quote_sql_identifier(name))
+        }
+    }
+    std.text.join(parts, ".")
+}
+
+/// `v` as a SQL literal: `NULL`, a boolean, a number, or its text as a string literal.
+///
+/// Every text-like value goes through `sql_string`, so a string with a backslash is the
+/// PostgreSQL escape form `E'...'`. Bytes are the exception: they are written as the hex text
+/// PostgreSQL's `bytea` input reads, in a standard literal, because in an escape string `\x61`
+/// would be read as the escape of one byte instead of as the start of the hex. A `Decimal` is
+/// written as it is only when it is nothing but digits, a sign and a dot.
+priv fn quote_sql_literal(v: DataValue) -> str {
+    match v {
+        .Null => "NULL"
+        .Bool(b) => if b { "TRUE" } else { "FALSE" }
+        .Int(i) => "$i"
+        .Float(f) => if f.is_finite() { "$f" } else { sql_string(odd_float_text(f)) }
+        .Decimal(d) => {
+            let trimmed = d.trim()
+            if is_numeric_literal_text(trimmed) {
+                trimmed
+            } else {
+                sql_string(trimmed)
+            }
+        }
+        .String(s) => sql_string(s)
+        .Timestamp(s) => sql_string(s)
+        .Uuid(s) => sql_string(s)
+        .ObjectId(s) => sql_string(s)
+        .Bytes(bytes) => "'\\x${std.enc.hex_str(bytes)}'"
+        .Json(value) => sql_string(std.json.Value.encode(value)),
+    }
+}
+
+/// The text a float that JSON and SQL cannot write as a number is quoted as.
+priv fn odd_float_text(f: f64) -> str {
+    if f.is_nan() {
+        return "NaN"
+    }
+    if f > 0.0 {
+        return "inf"
+    }
+    "-inf"
+}
+
+/// True when every character of `s` is a digit, a sign or a dot, and there is at least one.
+priv fn is_numeric_literal_text(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) && b != '-' && b != '+' && b != '.' {
+            return false
+        }
+    }
+    true
+}
+
+/// `projected` as INSERT statements of `sql_batch_size` rows each, or as a comment when there
+/// are no rows.
+priv fn format_sql(projected: TabularResult, options: ExportOptions) -> str {
+    let le = options.line_ending.as_str()
+    if projected.rows.is_empty() {
+        return "-- No rows to export"
+    }
+    let table = quote_sql_table(options.sql_table_name)
+    let names: Vec<str> = []
+    for col in projected.columns {
+        names.push(quote_sql_identifier(col.name))
+    }
+    let cols = std.text.join(names, ", ")
+    let batch_size = std.num.max(options.sql_batch_size, 1)
+    let statements: Vec<str> = []
+    let start: u64 = 0
+    while start < projected.rows.len() {
+        let rest = projected.rows.len() - start
+        let end = if batch_size > rest { projected.rows.len() } else { start + batch_size }
+        let tuples: Vec<str> = []
+        for i in start..end {
+            let vals: Vec<str> = []
+            for cell in projected.rows[i] {
+                vals.push(quote_sql_literal(cell))
+            }
+            tuples.push("(${std.text.join(vals, ", ")})")
+        }
+        let tuple_separator = ",$le  "
+        statements.push("INSERT INTO $table ($cols) VALUES$le  ${std.text.join(tuples, tuple_separator)};")
+        start = end
+    }
+    std.text.join(statements, le)
+}
+
+/// Writes `bytes` to `path` in one piece, as a file only its owner may read or write
+/// (`0600`): through a private staging file renamed over `path`, so that no reader ever sees
+/// half of it. The directories on the way that do not exist yet are created `0700`.
+priv fn write_export_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { QdxError } {
+    let parent = try { std.path.parent(path)? }
+    if parent is .Ok(dir) {
+        if !dir.is_empty() && dir != "." {
+            make_export_dirs(dir.clone())?
+        }
+    }
+    let staged = try { std.sys.AtomicFile.create(path, PRIVATE_FILE_MODE)? } catch { e => fail io_error(e) }
+    let written: std.Result<(), std.sys.IoError> = try { std.sys.AtomicFile.write_all(staged, bytes)? }
+    if written is .Err(e) {
+        std.sys.AtomicFile.abort(move staged)
+        fail io_error(e)
+    }
+    try { std.sys.AtomicFile.commit_durable(move staged, std.os.SyncMode.Stable)? } catch { e => fail io_error(e) }
+    tighten_mode(path, PRIVATE_FILE_MODE)?
+}
+
+/// Creates every directory of `dir` that does not exist yet, `0700`, and leaves the ones that
+/// do as they are: an export may go anywhere, and a directory a person already has is not
+/// `qdx`'s to tighten.
+priv fn make_export_dirs(dir: str) needs { std.sys.Fs } fails { QdxError } {
+    let at: u64 = 0
+    if dir.starts_with("/") {
+        at = 1
+    }
+    loop {
+        let cut = std.text.find_byte_in(dir, at, dir.len(), '/')
+        let prefix: view str = dir[..cut]
+        if !prefix.is_empty() {
+            ensure_private_dir_at(prefix)?
+        }
+        if cut == dir.len() {
+            break
+        }
+        at = cut + 1
+    }
+}

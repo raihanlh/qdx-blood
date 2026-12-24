@@ -1,0 +1,874 @@
+/// Tests for the four I/O modules: named `:param` placeholders, query formatting, result
+/// export, and the DBeaver import.
+///
+/// The tests that read or write a file run on a scratch directory of their own, removed on
+/// every exit. The ones that decrypt a credential wire `qdx.crypto.Openssl`, and a profile
+/// store is exercised through `SecretStore.Memory`, the way a program root provides it. The
+/// scratch-directory and row helpers are the ones the other two test files define.
+namespace qdx.core
+
+/// The bindings `pairs` as a parameter map.
+priv fn bindings(pairs: [(str, str)]) -> Map<str, str> {
+    let params = Map.new<str, str>()
+    for pair in pairs {
+        params.insert(pair.0.clone(), pair.1.clone())
+    }
+    params
+}
+
+/// Why `r` failed, as the CLI prints it, or `ok` when it did not fail.
+priv fn refusal(move r: Result<str, QdxError>, ok: str) -> str {
+    match move r {
+        .Err(e) => QdxError.display(e),
+        .Ok(_) => ok,
+    }
+}
+
+/// The three-column, two-row result the export tests share: a number, a text and a NULL.
+priv fn export_sample() -> QueryResult {
+    QueryResult {
+        result: .Tabular(TabularResult {
+            columns: [
+                ColumnMeta { name: "id", data_type: "int4", nullable: false, is_primary_key: true },
+                ColumnMeta { name: "name", data_type: "text", nullable: false, is_primary_key: false },
+                ColumnMeta { name: "note", data_type: "text", nullable: true, is_primary_key: false },
+            ],
+            rows: [
+                row([.Int(1), .String("O'Brien"), .Null]),
+                row([.Int(2), .String("<script>a|b</script>"), .String("line1\nline2")]),
+            ],
+            total_rows: .Some(2),
+        }),
+    }
+}
+
+/// A one-row result with one column `c0`, `c1`, ... per cell, in the order of `cells`.
+priv fn cells_result(cells: [DataValue]) -> QueryResult {
+    let columns: Vec<ColumnMeta> = []
+    for i in 0..cells.len() {
+        columns.push(ColumnMeta { name: "c$i", data_type: "text", nullable: true, is_primary_key: false })
+    }
+    QueryResult {
+        result: .Tabular(TabularResult { columns: columns, rows: [row(cells)] }),
+    }
+}
+
+/// The `data-sources.json` of the workspace the discovery and import tests share: a
+/// PostgreSQL, a MongoDB and a MySQL connection. Only the first two name a user.
+priv fn sample_data_sources() -> str {
+    std.text.join([
+        "{",
+        "  \"connections\": {",
+        "    \"pg-1\": {",
+        "      \"provider\": \"postgresql\",",
+        "      \"driver\": \"postgres-jdbc\",",
+        "      \"name\": \"app-stg\",",
+        "      \"configuration\": {",
+        "        \"type\": \"dev\",",
+        "        \"host\": \"localhost\",",
+        "        \"port\": \"5432\",",
+        "        \"database\": \"app\",",
+        "        \"provider-properties\": {",
+        "          \"@dbeaver-show-non-default-db@\": \"true\",",
+        "          \"@dbeaver-show-template-db@\": \"false\"",
+        "        }",
+        "      }",
+        "    },",
+        "    \"mongo-1\": {",
+        "      \"provider\": \"mongodb\",",
+        "      \"driver\": \"mongo-jdbc\",",
+        "      \"name\": \"Analytics Mongo\",",
+        "      \"type\": \"prod\",",
+        "      \"configuration\": {",
+        "        \"host\": \"mongo.example.com\",",
+        "        \"port\": 27017,",
+        "        \"database\": \"events\",",
+        "        \"user\": \"ro\"",
+        "      }",
+        "    },",
+        "    \"mysql-1\": {",
+        "      \"provider\": \"mysql\",",
+        "      \"driver\": \"mysql8\",",
+        "      \"name\": \"Legacy MySQL\",",
+        "      \"configuration\": { \"host\": \"mysql.example.com\", \"port\": \"3306\", \"database\": \"shop\" }",
+        "    }",
+        "  }",
+        "}",
+    ], "\n")
+}
+
+/// A `data-sources.json` whose connections carry every kind of SSL setting DBeaver writes,
+/// and one that names its server only in a JDBC URL.
+priv fn ssl_data_sources() -> str {
+    std.text.join([
+        "{",
+        "  \"connections\": {",
+        "    \"prod-default\": {\"provider\": \"postgresql\", \"driver\": \"postgres-jdbc\", \"name\": \"prod-default\", \"configuration\": {\"type\": \"prod\", \"host\": \"db.internal\", \"database\": \"app\"}},",
+        "    \"prod-ssl-verify\": {\"provider\": \"postgresql\", \"driver\": \"postgres-jdbc\", \"name\": \"prod-ssl-verify\", \"configuration\": {\"type\": \"prod\", \"host\": \"db.internal\", \"database\": \"app\", \"handlers\": {\"postgre_ssl\": {\"enabled\": true, \"properties\": {\"ssl.mode\": \"verify-full\"}}}}},",
+        "    \"prod-ssl-verify-ca\": {\"provider\": \"postgresql\", \"driver\": \"postgres-jdbc\", \"name\": \"prod-ssl-verify-ca\", \"configuration\": {\"type\": \"prod\", \"host\": \"db.internal\", \"database\": \"app\", \"handlers\": {\"ssl\": {\"enabled\": true, \"properties\": {\"sslmode\": \"verify-ca\"}}}}},",
+        "    \"prod-ssl-enabled\": {\"provider\": \"postgresql\", \"driver\": \"postgres-jdbc\", \"name\": \"prod-ssl-enabled\", \"configuration\": {\"type\": \"prod\", \"host\": \"db.internal\", \"database\": \"app\", \"handlers\": {\"ssl\": {\"enabled\": true}}}},",
+        "    \"prod-ssl-prefer\": {\"provider\": \"postgresql\", \"driver\": \"postgres-jdbc\", \"name\": \"prod-ssl-prefer\", \"configuration\": {\"type\": \"prod\", \"host\": \"db.internal\", \"database\": \"app\", \"properties\": {\"sslmode\": \"prefer\"}}},",
+        "    \"dev-default\": {\"provider\": \"postgresql\", \"driver\": \"postgres-jdbc\", \"name\": \"dev-default\", \"configuration\": {\"type\": \"dev\", \"host\": \"db.internal\", \"database\": \"app\"}},",
+        "    \"dev-ssl-disabled\": {\"provider\": \"postgresql\", \"driver\": \"postgres-jdbc\", \"name\": \"dev-ssl-disabled\", \"configuration\": {\"type\": \"dev\", \"host\": \"db.internal\", \"database\": \"app\", \"properties\": {\"ssl\": false}}},",
+        "    \"disabled-handler\": {\"provider\": \"postgresql\", \"driver\": \"postgres-jdbc\", \"name\": \"disabled-handler\", \"configuration\": {\"type\": \"prod\", \"host\": \"db.internal\", \"database\": \"app\", \"handlers\": {\"ssl\": {\"enabled\": false, \"properties\": {\"sslmode\": \"verify-full\"}}}}},",
+        "    \"off-handler\": {\"provider\": \"postgresql\", \"driver\": \"postgres-jdbc\", \"name\": \"off-handler\", \"configuration\": {\"type\": \"prod\", \"host\": \"db.internal\", \"database\": \"app\", \"handlers\": {\"mongo_ssl\": {\"enabled\": true, \"properties\": {\"sslMode\": \"Disable\"}}}}},",
+        "    \"url-only\": {\"provider\": \"postgresql\", \"driver\": \"postgres-jdbc\", \"name\": \"url-only\", \"configuration\": {\"url\": \"jdbc:postgresql://db.example.com:6543/analytics\"}}",
+        "  }",
+        "}",
+    ], "\n")
+}
+
+/// The credentials the encrypted fixture holds: a PostgreSQL and a MongoDB connection, each
+/// with a saved user and password.
+priv const SAVED_CREDENTIALS: str = r##"{"pg-1":{"#connection":{"user":"postgres","password":"db_secret_pw"}},"mongo-1":{"#connection":{"user":"ro","password":"mongo_secret_pw"}}}"##
+
+/// The AES-128-CBC ciphertext of `SAVED_CREDENTIALS` under the DBeaver Community key and the
+/// IV of `encrypted_credentials_file`, with PKCS#7 padding.
+priv const SAVED_CREDENTIALS_CIPHERTEXT: [u8; 144] = b"\x47\x6d\x00\x72\x5c\xd0\xb8\x35\x3e\xc0\x56\xab\x2e\x78\xeb\xd0\x7d\xad\x92\x81\x37\x6c\x74\x70\x40\xde\xa8\xa8\x1f\x30\x61\xd8\xf0\x04\x53\xf7\xd3\xf4\x4c\xee\xeb\xc4\x39\x5b\x03\xe9\xcb\xd1\xc0\x4b\xfa\x38\xd9\xbf\x17\x3a\x69\x62\x97\x6c\x04\xd1\x56\xa3\xe0\x33\xd6\x5c\x1e\x74\x5f\xcf\x7f\x40\x85\x49\xd8\x45\x13\xa6\x10\xcc\x77\xea\x7b\x4c\xc2\x2d\x91\x96\x0c\xf3\x45\xa2\xe8\x9a\x98\xc3\x39\xcc\xa4\xe7\x1e\xa0\xfa\x34\x0b\x80\xa7\x58\x40\x98\x5f\x72\x2b\x60\xe3\x4e\xd7\x5b\x1c\x79\xb2\x79\xc1\xfc\xb5\x9f\xb2\xb2\xa4\xc8\x16\x6e\x45\xa5\x02\x37\x62\x17\xf4\x84\x94\x7e"
+
+/// A `credentials-config.json` as DBeaver Community writes it: a 16-byte IV, then the
+/// AES-128-CBC ciphertext of `SAVED_CREDENTIALS`.
+priv fn encrypted_credentials_file() -> Vec<u8> {
+    let file: Vec<u8> = std.bytes.of_str(std.text.repeat("\x01", 16))
+    file.append_move(std.slice.to_vec(SAVED_CREDENTIALS_CIPHERTEXT))
+    file
+}
+
+/// Writes a DBeaver workspace under `root`: its `data-sources.json`, and a
+/// `credentials-config.json` holding `credentials` when that is not empty. Returns the
+/// directory of the workspace.
+priv fn write_dbeaver_workspace(root: str, data_sources: str, credentials: Vec<u8>) -> str needs { std.sys.Fs } fails { QdxError } {
+    let general = std.path.join(root, "General")
+    let workspace = std.path.join(general, ".dbeaver")
+    let _ = try { std.sys.Fs.make_dir_all(workspace)? } catch { e => fail io_error(e) }
+    write_plain(std.path.join(workspace, "data-sources.json"), data_sources)?
+    if !credentials.is_empty() {
+        let _ = try { std.sys.Fs.write(std.path.join(workspace, "credentials-config.json"), credentials)? } catch { e => fail io_error(e) }
+    }
+    workspace
+}
+
+/// The environment, the TLS mode and whether DBeaver set it, of the connection `id` as
+/// `discovery` lists it.
+priv fn tls_summary(discovery: DbeaverDiscoveryResult, id: str) -> str {
+    for candidate in discovery.candidates {
+        if candidate.id == id {
+            return "${EnvironmentTag.label(candidate.env)}/${TlsMode.label(candidate.tls_mode)}/${candidate.tls_mode_explicit}"
+        }
+    }
+    "missing"
+}
+
+test "extract_named_params lists each placeholder once and skips casts, literals, identifiers and comments" {
+    let sql = "SELECT id::text, ':ignored' FROM users WHERE org_id = :org_id AND status = :status AND note != ':also_ignored' -- :comment_param"
+    assert std.text.join(extract_named_params(sql), " ") == "org_id status"
+    // A block comment, a quoted identifier and a doubled quote inside a literal hide theirs;
+    // a cast, a name and a time are no placeholders; the second `:d` is not listed again.
+    let mixed = "/* :a */ SELECT \"x:b\", 'it''s :c', :d::text, e:f, 12:30, :_e, :d, é:f"
+    assert std.text.join(extract_named_params(mixed), " ") == "d _e f"
+    // A JSON command: a key in double quotes is left alone, a backslash-escaped quote does
+    // not end a string, and the value is a placeholder.
+    let mql = r#"{"collection": "us\"ers :x", "limit": :limit, "skip": :skip}"#
+    assert std.text.join(extract_named_params(mql), " ") == "limit skip"
+    // Nothing to find in a colon that starts no name, an unterminated literal or no text.
+    assert extract_named_params("a = : b = :1 ::int 'open :still").is_empty()
+    assert extract_named_params("").is_empty()
+}
+
+test "substitute_named_params writes each known placeholder's value and copies the rest as it is" {
+    let params = bindings([("org_id", "42"), ("role", "'admin'")])
+    let sql = "SELECT ':kept'::text, \"k:kept\", :org_id, :role -- :ignored\n, :missing /* :x */"
+    assert substitute_named_params(sql, params) == "SELECT ':kept'::text, \"k:kept\", 42, 'admin' -- :ignored\n, :missing /* :x */"
+    // Without bindings nothing is looked at and the query comes back unchanged.
+    assert substitute_named_params("WHERE id = :id", bindings([])) == "WHERE id = :id"
+    // A value is text and is written as given, whatever it holds.
+    let tricky = bindings([("v", "a:b"), ("w", "$$not_interpolated :v")])
+    assert substitute_named_params(":v :w", tricky) == "a:b $$not_interpolated :v"
+    // A multi-byte character before a placeholder is copied whole.
+    let accents = bindings([("p", "é")])
+    assert substitute_named_params("é:p", accents) == "éé"
+}
+
+test "substitute_named_params_bounded matches the unbounded result and counts bytes" {
+    let sql = "SELECT ':kept'::text, \"k:kept\", :org_id, :role -- :ignored\n, :missing /* :x */"
+    let params = bindings([("org_id", "42"), ("role", "'admin'")])
+    let expected = substitute_named_params(sql, params)
+    assert substitute_named_params_bounded(sql, params, 64, 4096, 1_000_000)? == expected
+    // The limit is inclusive, and it also bounds the raw input before any substitution: the
+    // output here is shorter than the input, since the values are shorter than the names.
+    let least = std.num.max(expected.len(), sql.len())
+    assert substitute_named_params_bounded(sql, params, 64, 4096, least)? == expected
+    let over = try { substitute_named_params_bounded(sql, params, 64, 4096, least - 1)? }
+    assert refusal(over, "not refused") == "query error: named parameter substitution exceeds the limit of ${least - 1} bytes"
+    // Without bindings the query comes back unchanged, within the limit only.
+    let none = bindings([])
+    assert substitute_named_params_bounded(sql, none, 64, 4096, sql.len())? == sql
+    let copied = try { substitute_named_params_bounded(sql, none, 64, 4096, sql.len() - 1)? }
+    assert refusal(copied, "not refused") == "query error: named parameter substitution exceeds the limit of ${sql.len() - 1} bytes"
+    assert substitute_named_params_bounded("", params, 64, 4096, 0)? == ""
+    // An unknown placeholder is copied as it is and counts like any other text.
+    assert substitute_named_params_bounded(":q;", params, 64, 4096, 3)? == ":q;"
+    let unknown = try { substitute_named_params_bounded(":q;", params, 64, 4096, 2)? }
+    assert refusal(unknown, "not refused") == "query error: named parameter substitution exceeds the limit of 2 bytes"
+    // Limits count bytes, so a multi-byte character never splits a run of text.
+    let accents = bindings([("p", "é")])
+    assert substitute_named_params_bounded("é:p", accents, 1, 4, 4)? == "éé"
+    let split = try { substitute_named_params_bounded("é:p", accents, 1, 4, 3)? }
+    assert refusal(split, "not refused") == "query error: named parameter substitution exceeds the limit of 3 bytes"
+}
+
+test "substitute_named_params_bounded refuses too many bindings and a name or a value past the byte limit" {
+    let params = bindings([("p", "x"), ("q", "y")])
+    assert substitute_named_params_bounded(":p :q", params, 2, 8, 100)? == "x y"
+    let crowded = try { substitute_named_params_bounded(":p :q", params, 1, 8, 100)? }
+    assert refusal(crowded, "not refused") == "query error: named parameter substitution has 2 parameters; the limit is 1"
+    // A name longer than the limit is refused before anything is substituted.
+    let long_name = bindings([("very_long_name", "x")])
+    let named = try { substitute_named_params_bounded(":very_long_name", long_name, 1, 8, 100)? }
+    assert refusal(named, "not refused") == "query error: a parameter name is 14 bytes long; the limit is 8"
+    // So is a value, naming the parameter; a value exactly at the limit passes.
+    let long_value = bindings([("p", "0123456789")])
+    let valued = try { substitute_named_params_bounded(":p", long_value, 1, 8, 100)? }
+    assert refusal(valued, "not refused") == "query error: the value of parameter 'p' is 10 bytes long; the limit is 8"
+    // A binding that is never used is refused all the same.
+    let unused = try { substitute_named_params_bounded("SELECT 1", long_value, 1, 8, 100)? }
+    assert refusal(unused, "not refused") == "query error: the value of parameter 'p' is 10 bytes long; the limit is 8"
+    let exact = bindings([("p", "01234567")])
+    assert substitute_named_params_bounded(":p", exact, 1, 8, 8)? == "01234567"
+    // A query past the limit is refused before its bindings are looked at.
+    let oversized = try { substitute_named_params_bounded(":p", long_value, 0, 0, 0)? }
+    assert refusal(oversized, "not refused") == "query error: named parameter substitution exceeds the limit of 0 bytes"
+}
+
+test "substitute_named_params_bounded stops a repeated placeholder at the output limit" {
+    // Each two-byte `:p` becomes a 4 KiB value, so n placeholders expand to about n x 4 KiB.
+    let params = bindings([("p", std.text.repeat("x", 4096))])
+    let many = std.text.repeat(":p ", 200)
+    assert many.len() == 600 && substitute_named_params(many, params).len() == 200 * (4096 + 1)
+    let ceiling = 16 * 1024
+    let refused = try { substitute_named_params_bounded(many, params, 1, 4096, ceiling)? }
+    assert refusal(refused, "not refused") == "query error: named parameter substitution exceeds the limit of 16384 bytes"
+    // Exactly four expansions fit, and a fifth is refused.
+    let four = std.text.repeat(":p ", 4)
+    let out = substitute_named_params_bounded(four, params, 1, 4096, ceiling + 4)?
+    assert out.len() == ceiling + 4
+    let five = std.text.repeat(":p ", 5)
+    let sixth = try { substitute_named_params_bounded(five, params, 1, 4096, ceiling + 4)? }
+    assert refusal(sixth, "not refused") == "query error: named parameter substitution exceeds the limit of ${ceiling + 4} bytes"
+}
+
+test "format_query re-flows the clauses of a query onto lines of their own and leaves the rest as written" {
+    let sql = format_query(.Postgres, "select id, ' from where ' as txt from users where tenant_id = :tenant_id order by created_at desc")?
+    assert sql == "SELECT id, ' from where ' as txt\nFROM users\nWHERE tenant_id = :tenant_id\nORDER BY created_at desc"
+    // Runs of whitespace collapse and statements end on a line of their own. Only a clause at
+    // the start of a word is one, so `selection`, `from_date` and `in` stay where they are.
+    let tidy = format_query(.Postgres, "  select   selection,\n\n from_date,   a  from   t  where  x=1  and y in (select 1)  limit    10;  select 2 ;  ")?
+    assert tidy == "SELECT selection, from_date, a\nFROM t\nWHERE x=1 and y in (SELECT 1)\nLIMIT 10;\nSELECT 2;"
+    // The longest clause is taken first, and one right after `(` needs no line break. Only
+    // the clauses themselves are re-cased and re-flowed: `on` stays as it was written, and
+    // nothing is added between the values of a list.
+    let joins = format_query(.Postgres, "select * from a left outer join b on true left join c on true join d on true union all (select 3) values (1),(2) returning id")?
+    assert joins == "SELECT *\nFROM a\nLEFT OUTER JOIN b on true\nLEFT JOIN c on true\nJOIN d on true\nUNION ALL (SELECT 3)\nVALUES (1),(2)\nRETURNING id"
+    // Comments stay whole, and so do an identifier and a literal that read like clauses.
+    let kept = format_query(.Postgres, "select a -- from here\nfrom t /* where x */ where b = \"select\" and c = 'from t'")?
+    assert kept == "SELECT a -- from here\nFROM t /* where x */\nWHERE b = \"select\" and c = 'from t'"
+}
+
+test "format_query keeps the extra quotes of SQLite whole and hands a Redis batch back as written" {
+    let sql = format_query(.Sqlite, "select `from here`, [select  me], `a``b`, \"c d\" from t where x = '`['")?
+    assert sql == "SELECT `from here`, [select  me], `a``b`, \"c d\"\nFROM t\nWHERE x = '`['"
+    // PostgreSQL quotes names with double quotes only: a backtick is an ordinary character
+    // there, and a bracket opens an array whose contents are formatted like any other text.
+    let array = format_query(.Postgres, "select `from`, arr[1  +  2], [select  me] from t")?
+    assert array == "SELECT `from`, arr[1 + 2], [select me]\nFROM t"
+    assert format_query(.Redis, "  SET   k v\r\nGET k \n")? == "SET   k v\r\nGET k"
+}
+
+test "format_query indents a MongoDB command as JSON without changing a value" {
+    let compact = r#"{"find":"orders","filter":{"status":"paid","tags":["a","b"]},"limit":10,"skip":0}"#
+    let mql = format_query(.Mongo, compact)?
+    assert mql == "{\n  \"find\": \"orders\",\n  \"filter\": {\n    \"status\": \"paid\",\n    \"tags\": [\n      \"a\",\n      \"b\"\n    ]\n  },\n  \"limit\": 10,\n  \"skip\": 0\n}"
+    // Whatever the indentation, the command reads back as the same value.
+    assert std.json.Value.encode(std.json.Value.parse(mql)?) == compact
+    assert format_query(.Mongo, " [ 1 , 2 ] ")? == "[\n  1,\n  2\n]"
+}
+
+test "format_query refuses an empty query and a MongoDB command that is not JSON" {
+    let blank = try { format_query(.Postgres, "   \n\r\n")? }
+    assert refusal(blank, "formatted") == "query error: query must not be empty"
+    let blank_mongo = try { format_query(.Mongo, " ")? }
+    assert refusal(blank_mongo, "formatted") == "query error: query must not be empty"
+    let broken = refusal(try { format_query(.Mongo, "{not json")? }, "formatted")
+    assert broken.starts_with("query error: invalid MongoDB JSON command: malformed at byte ")
+    let trailing = refusal(try { format_query(.Mongo, "{\"find\": 1} x")? }, "formatted")
+    assert trailing.starts_with("query error: invalid MongoDB JSON command: malformed at byte ")
+}
+
+test "CSV export quotes only what needs it and follows the delimiter, the quoting, the line ending and the NULL marker" {
+    let res = export_sample()
+    assert export_result_to_string(res, ExportOptions.default())? == "id,name,note\n1,O'Brien,\n2,<script>a|b</script>,\"line1\nline2\"\n"
+    let custom = ExportOptions { delimiter: .Semicolon, quote_style: .Always, line_ending: .Crlf, null_repr: .UpperNull, selected_columns: .Some([0, 2]), ..ExportOptions.default() }
+    assert export_result_to_string(res, custom)? == "\"id\";\"note\"\r\n\"1\";\"NULL\"\r\n\"2\";\"line1\nline2\"\r\n"
+    // A pipe delimiter only quotes a cell that holds one.
+    let piped = ExportOptions { delimiter: .Pipe, null_repr: .LowerNull, ..ExportOptions.default() }
+    assert export_result_to_string(res, piped)? == "id|name|note\n1|O'Brien|null\n2|\"<script>a|b</script>\"|\"line1\nline2\"\n"
+    // A record of one empty cell is quoted, so that it never reads as an empty line.
+    assert export_result_to_string(cells_result([.Null]), ExportOptions.default())? == "c0\n\"\"\n"
+    // No headers and no rows is no text at all.
+    let silent = ExportOptions { include_headers: false, max_rows: .Some(0), ..ExportOptions.default() }
+    assert export_result_to_string(res, silent)? == ""
+}
+
+test "export_result_preview shows at most the given rows, or fewer when the options already ask for fewer" {
+    let res = export_sample()
+    assert export_result_preview(res, ExportOptions.default(), 5)? == "id,name,note\n1,O'Brien,\n2,<script>a|b</script>,\"line1\nline2\"\n"
+    assert export_result_preview(res, ExportOptions.default(), 1)? == "id,name,note\n1,O'Brien,\n"
+    let one = ExportOptions { max_rows: .Some(1), ..ExportOptions.default() }
+    assert export_result_preview(res, one, 5)? == "id,name,note\n1,O'Brien,\n"
+    // The options themselves are not changed by a preview.
+    assert one.max_rows == .Some(1)
+    // A selection in another order exports the columns in that order.
+    let reordered = ExportOptions { delimiter: .Tab, include_headers: false, null_repr: .Dash, selected_columns: .Some([2, 1]), max_rows: .Some(1), ..ExportOptions.default() }
+    assert export_result_to_string(res, reordered)? == "-\tO'Brien\n"
+    // A row too short for its columns has an empty cell where a cell is missing.
+    let short = QueryResult {
+        result: .Tabular(TabularResult {
+            columns: [
+                ColumnMeta { name: "a", data_type: "int4", nullable: true, is_primary_key: false },
+                ColumnMeta { name: "b", data_type: "text", nullable: true, is_primary_key: false },
+            ],
+            rows: [row([.Int(1)])],
+        }),
+    }
+    assert export_result_to_string(short, ExportOptions.default())? == "a,b\n1,\n"
+}
+
+test "CSV export makes formula-like text literal and keeps numbers numeric" {
+    let csv = export_result_to_string(cells_result([.String("=1+1"), .String(" =cmd"), .String("+1"), .String("@sum(A1)"), .String("a\rb"), .Int(-42), .Float(-1.5), .Decimal("-3.25")]), ExportOptions.default())?
+    assert csv == "c0,c1,c2,c3,c4,c5,c6,c7\n'=1+1,' =cmd,'+1,'@sum(A1),a b,-42,-1.5,-3.25\n"
+    // A leading tab is quoted by the delimited writer, and the `-` NULL marker stays numeric.
+    let tsv = ExportOptions { delimiter: .Tab, null_repr: .Dash, ..ExportOptions.default() }
+    assert export_result_to_string(cells_result([.String("\t=1+1"), .Null]), tsv)? == "c0\tc1\n\"'\t=1+1\"\t-\n"
+    // Column names are spreadsheet cells too.
+    let header = QueryResult {
+        result: .Tabular(TabularResult {
+            columns: [ColumnMeta { name: "=HYPERLINK(\"http://evil.example\")", data_type: "text", nullable: true, is_primary_key: false }],
+            rows: [row([.Int(1)])],
+        }),
+    }
+    assert export_result_to_string(header, ExportOptions.default())? == "\"'=HYPERLINK(\"\"http://evil.example\"\")\"\n1\n"
+    // A decimal a driver reported is only written as it is when it is a plain number.
+    let decimals = export_result_to_string(cells_result([.Decimal("=1+1"), .Decimal("-42.5"), .Decimal(" +1"), .Decimal("1\r2"), .Decimal("1\r\n2"), .Decimal("1e5")]), ExportOptions.default())?
+    assert decimals == "c0,c1,c2,c3,c4,c5\n'=1+1,-42.5,' +1,1 2,\"1\r\n2\",1e5\n"
+    // A timestamp, a UUID and an object id are text like any other.
+    let ids = export_result_to_string(cells_result([.Timestamp("=today()"), .Uuid("@id"), .ObjectId("+1")]), ExportOptions.default())?
+    assert ids == "c0,c1,c2\n'=today(),'@id,'+1\n"
+}
+
+test "neutralize_spreadsheet_cell prefixes formula triggers and flattens a bare carriage return" {
+    assert neutralize_spreadsheet_cell("=1+1") == "'=1+1"
+    assert neutralize_spreadsheet_cell(" =cmd") == "' =cmd"
+    assert neutralize_spreadsheet_cell("+1") == "'+1"
+    assert neutralize_spreadsheet_cell("-1") == "'-1"
+    assert neutralize_spreadsheet_cell("@sum(A1)") == "'@sum(A1)"
+    assert neutralize_spreadsheet_cell("\t=1+1") == "'\t=1+1"
+    assert neutralize_spreadsheet_cell("\r=1+1") == "' =1+1"
+    // A bare CR is replaced by a space; a CRLF pair is kept as it is.
+    assert neutralize_spreadsheet_cell("a\rb") == "a b"
+    assert neutralize_spreadsheet_cell("a\r\nb") == "a\r\nb"
+    assert neutralize_spreadsheet_cell("a\r") == "a "
+    // Harmless values come back untouched, multi-byte characters included.
+    assert neutralize_spreadsheet_cell("Tom & Jerry") == "Tom & Jerry"
+    assert neutralize_spreadsheet_cell("a - b") == "a - b"
+    assert neutralize_spreadsheet_cell("résumé\r\nligne 2") == "résumé\r\nligne 2"
+    assert neutralize_spreadsheet_cell("") == ""
+    assert neutralize_spreadsheet_cell("   ") == "   "
+}
+
+test "HTML export escapes every cell and wraps the table in a standalone document, or not" {
+    let res = export_sample()
+    let standalone = ExportOptions { format: .Html, html_title: "Orders & <Report>", null_repr: .Dash, ..ExportOptions.default() }
+    let html = export_result_to_string(res, standalone)?
+    assert html.starts_with("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n")
+    assert html.contains("<title>Orders &amp; &lt;Report&gt;</title>")
+    assert html.contains("  <h1>Orders &amp; &lt;Report&gt;</h1>\n  <p class=\"meta\">2 rows · 3 columns</p>")
+    assert html.contains("<table>\n  <thead>\n    <tr><th>id</th><th>name</th><th>note</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>1</td><td>O&#39;Brien</td><td class=\"null\">-</td></tr>\n    <tr><td>2</td><td>&lt;script&gt;a|b&lt;/script&gt;</td><td>line1\nline2</td></tr>\n  </tbody>\n</table>")
+    assert html.ends_with("</table>\n  </div>\n</body>\n</html>")
+    // A fragment is the table alone, without the headers when they are not asked for.
+    let fragment = ExportOptions { format: .Html, html_standalone: false, include_headers: false, ..ExportOptions.default() }
+    let frag = export_result_to_string(res, fragment)?
+    assert frag == "<table>\n  <tbody>\n    <tr><td>1</td><td>O&#39;Brien</td><td class=\"null\"></td></tr>\n    <tr><td>2</td><td>&lt;script&gt;a|b&lt;/script&gt;</td><td>line1\nline2</td></tr>\n  </tbody>\n</table>"
+    // A blank title is the default one, and the line ending runs through the document.
+    let untitled = export_result_to_string(cells_result([.Int(1)]), ExportOptions { format: .Html, line_ending: .Crlf, ..ExportOptions.default() })?
+    assert untitled.starts_with("<!DOCTYPE html>\r\n<html lang=\"en\">\r\n<head>\r\n")
+    assert untitled.contains("<title>qdx Export</title>") && untitled.contains("<table>\r\n  <thead>\r\n")
+}
+
+test "JSON and JSON lines export each row as an object with its columns in order" {
+    let res = export_sample()
+    let compact = ExportOptions { format: .Json, pretty_json: false, max_rows: .Some(1), ..ExportOptions.default() }
+    assert export_result_to_string(res, compact)? == "[{\"id\":1,\"name\":\"O'Brien\",\"note\":null}]"
+    let lines = ExportOptions { format: .Jsonl, ..ExportOptions.default() }
+    assert export_result_to_string(res, lines)? == "{\"id\":1,\"name\":\"O'Brien\",\"note\":null}\n{\"id\":2,\"name\":\"<script>a|b</script>\",\"note\":\"line1\\nline2\"}"
+    // The line ending runs between the lines, and inside an indented export.
+    let crlf = ExportOptions { format: .Jsonl, line_ending: .Crlf, ..ExportOptions.default() }
+    assert export_result_to_string(res, crlf)?.starts_with("{\"id\":1,\"name\":\"O'Brien\",\"note\":null}\r\n{\"id\":2")
+    let pretty = export_result_to_string(res, ExportOptions { format: .Json, line_ending: .Crlf, ..ExportOptions.default() })?
+    assert pretty.starts_with("[\r\n  {\r\n    \"id\": 1,\r\n")
+    // Whatever the layout, both read back as the same records.
+    let records = "[{\"id\":1,\"name\":\"O'Brien\",\"note\":null},{\"id\":2,\"name\":\"<script>a|b</script>\",\"note\":\"line1\\nline2\"}]"
+    assert std.json.Value.encode(std.json.Value.parse(pretty)?) == records
+    // A nested value stays nested and an exact decimal stays text.
+    let nested = export_result_to_string(cells_result([.Json(json("{\"a\": [1, null]}")?), .Decimal("1.50"), .Bool(true), .Bytes([0xde, 0xad])]), ExportOptions { format: .Json, pretty_json: false, ..ExportOptions.default() })?
+    assert nested == "[{\"c0\":{\"a\":[1,null]},\"c1\":\"1.50\",\"c2\":true,\"c3\":\"0xdead\"}]"
+    // A selection changes the fields of the objects, and no rows is an empty array.
+    let chosen = ExportOptions { format: .Json, pretty_json: false, selected_columns: .Some([2]), max_rows: .Some(0), ..ExportOptions.default() }
+    assert export_result_to_string(res, chosen)? == "[]"
+    let only_notes = ExportOptions { format: .Jsonl, selected_columns: .Some([2]), ..ExportOptions.default() }
+    assert export_result_to_string(res, only_notes)? == "{\"note\":null}\n{\"note\":\"line1\\nline2\"}"
+}
+
+test "Markdown export escapes a cell so nothing in it becomes markup" {
+    let res = export_sample()
+    let md = export_result_to_string(res, ExportOptions { format: .Markdown, null_repr: .UpperNull, ..ExportOptions.default() })?
+    assert md == "| id | name | note |\n| --- | --- | --- |\n| 1 | O'Brien | NULL |\n| 2 | &lt;script&gt;a\\|b&lt;/script&gt; | line1<br>line2 |"
+    // An image makes every viewer's renderer fetch the URL and a link shows attacker-chosen
+    // text: neither markup can survive the cell escaping.
+    let tricky = export_result_to_string(cells_result([.String("<b>&|x</b>\ry"), .String("![x](https://evil.example/t.png)"), .String("[docs](javascript:alert(1))"), .String(r"\[x](y)"), .String("c\r\nd")]), ExportOptions { format: .Markdown, ..ExportOptions.default() })?
+    let expected: Vec<str> = [
+        "| c0 | c1 | c2 | c3 | c4 |",
+        "| --- | --- | --- | --- | --- |",
+        r#"| &lt;b&gt;&amp;\|x&lt;/b&gt;<br>y | \!\[x\]\(https://evil.example/t.png\) | \[docs\]\(javascript:alert\(1\)\) | \\\[x\]\(y\) | c<br>d |"#,
+    ]
+    assert tricky == std.text.join(expected, "\n")
+    // Without headers there is only the rows.
+    let bare = ExportOptions { format: .Markdown, include_headers: false, ..ExportOptions.default() }
+    assert export_result_to_string(cells_result([.Int(1), .String("a b")]), bare)? == "| 1 | a b |"
+}
+
+test "SQL export writes INSERT statements with quoted identifiers and literals" {
+    let res = export_sample()
+    let batched = ExportOptions { format: .Sql, sql_table_name: " public.accounts ", sql_batch_size: 50, ..ExportOptions.default() }
+    assert export_result_to_string(res, batched)? == "INSERT INTO \"public\".\"accounts\" (\"id\", \"name\", \"note\") VALUES\n  (1, 'O''Brien', NULL),\n  (2, '<script>a|b</script>', 'line1\nline2');"
+    // One statement per row by default, for the bare table name trimmed and quoted.
+    let each = export_result_to_string(res, ExportOptions { format: .Sql, ..ExportOptions.default() })?
+    assert each == "INSERT INTO \"export_table\" (\"id\", \"name\", \"note\") VALUES\n  (1, 'O''Brien', NULL);\nINSERT INTO \"export_table\" (\"id\", \"name\", \"note\") VALUES\n  (2, '<script>a|b</script>', 'line1\nline2');"
+    // Two rows per statement, a batch size of zero still one, and no rows a comment.
+    let pairs = ExportOptions { format: .Sql, sql_batch_size: 2, line_ending: .Crlf, ..ExportOptions.default() }
+    assert export_result_to_string(res, pairs)? == "INSERT INTO \"export_table\" (\"id\", \"name\", \"note\") VALUES\r\n  (1, 'O''Brien', NULL),\r\n  (2, '<script>a|b</script>', 'line1\nline2');"
+    let zero = export_result_to_string(cells_result([.Int(7)]), ExportOptions { format: .Sql, sql_batch_size: 0, sql_table_name: "  ", ..ExportOptions.default() })?
+    assert zero == "INSERT INTO \"export_table\" (\"c0\") VALUES\n  (7);"
+    let none = ExportOptions { format: .Sql, max_rows: .Some(0), ..ExportOptions.default() }
+    assert export_result_to_string(res, none)? == "-- No rows to export"
+    // An identifier with a quote in it is doubled, and so is a dot-separated name with blanks.
+    let odd = QueryResult {
+        result: .Tabular(TabularResult {
+            columns: [ColumnMeta { name: "a\"b", data_type: "int4", nullable: false, is_primary_key: true }],
+            rows: [row([.Int(1)])],
+        }),
+    }
+    let dotted = ExportOptions { format: .Sql, sql_table_name: " report .. weekly ", ..ExportOptions.default() }
+    assert export_result_to_string(odd, dotted)? == "INSERT INTO \"report\".\"weekly\" (\"a\"\"b\") VALUES\n  (1);"
+}
+
+test "SQL export writes a string with a backslash as a PostgreSQL escape string and other strings in standard quotes" {
+    // A trailing backslash would otherwise escape the closing quote when the server has
+    // `standard_conforming_strings` off, so the literal could never terminate cleanly.
+    let sql = export_result_to_string(cells_result([.String("C:\\dir\\"), .String("\\'"), .String("O'Brien")]), ExportOptions { format: .Sql, ..ExportOptions.default() })?
+    let expected: Vec<str> = [
+        "INSERT INTO \"export_table\" (\"c0\", \"c1\", \"c2\") VALUES",
+        r#"  (E'C:\\dir\\', E'\\''', 'O''Brien');"#,
+    ]
+    assert sql == std.text.join(expected, "\n")
+    // Inside `E'...'` every backslash is doubled, quotes are doubled, and raw line breaks
+    // become the `\r` and `\n` escapes, so the literal always stays on one line. The same
+    // quoting covers every text-like kind, a decimal that is no number, and JSON.
+    let rest = export_result_to_string(cells_result([.String("\\"), .String("a\\b'c\r\nd"), .Uuid("\\'"), .ObjectId("\\'"), .Timestamp("2026-01-01"), .Decimal("1\\2"), .Decimal(" 1.50 "), .Decimal("-42.5"), .Decimal("1e5"), .Json(json("{\"path\": \"C:\\\\tmp\"}")?)]), ExportOptions { format: .Sql, ..ExportOptions.default() })?
+    let expected_rest: Vec<str> = [
+        "INSERT INTO \"export_table\" (\"c0\", \"c1\", \"c2\", \"c3\", \"c4\", \"c5\", \"c6\", \"c7\", \"c8\", \"c9\") VALUES",
+        r#"  (E'\\', E'a\\b''c\r\nd', E'\\''', E'\\''', '2026-01-01', E'1\\2', 1.50, -42.5, '1e5', E'{"path":"C:\\\\tmp"}');"#,
+    ]
+    assert rest == std.text.join(expected_rest, "\n")
+    // Text without a backslash keeps the standard quoting, line breaks included.
+    let plain = export_result_to_string(cells_result([.String(""), .String("it's"), .String("line1\nline2")]), ExportOptions { format: .Sql, ..ExportOptions.default() })?
+    assert plain == "INSERT INTO \"export_table\" (\"c0\", \"c1\", \"c2\") VALUES\n  ('', 'it''s', 'line1\nline2');"
+    // Every other kind of value as a literal. Bytes are the hex text PostgreSQL's `bytea`
+    // input reads, in a standard literal: an escape string would read `\x61` as an escape.
+    let kinds = export_result_to_string(cells_result([.Null, .Bool(true), .Bool(false), .Int(-7), .Float(1.5), .Float(std.f64.INFINITY), .Float(std.f64.NEG_INFINITY), .Bytes([0xde, 0xad]), .Decimal("")]), ExportOptions { format: .Sql, ..ExportOptions.default() })?
+    let expected_kinds: Vec<str> = [
+        "INSERT INTO \"export_table\" (\"c0\", \"c1\", \"c2\", \"c3\", \"c4\", \"c5\", \"c6\", \"c7\", \"c8\") VALUES",
+        "  (NULL, TRUE, FALSE, -7, 1.5, 'inf', '-inf', '\\xdead', '');",
+    ]
+    assert kinds == std.text.join(expected_kinds, "\n")
+}
+
+test "sanitize_export_filename keeps letters, digits, dots, dashes and underscores and trims the edges" {
+    assert sanitize_export_filename("  My Report (final).csv  ") == "My_Report__final_.csv"
+    assert sanitize_export_filename("../../etc/passwd") == "etc_passwd"
+    assert sanitize_export_filename(".hidden.") == "hidden"
+    // One underscore per character that is dropped, not per byte.
+    assert sanitize_export_filename("résumé 2024") == "r_sum__2024"
+    assert sanitize_export_filename("Report\nName\tQ3") == "Report_Name_Q3"
+    assert sanitize_export_filename("-lead-ing-") == "-lead-ing-"
+    assert sanitize_export_filename("...") == "export"
+    assert sanitize_export_filename("__") == "export"
+    assert sanitize_export_filename("") == "export"
+    assert sanitize_export_filename("   ") == "export"
+}
+
+test "write_export_file writes a private file with the byte order mark and reports what it wrote" {
+    provide { std.sys.Host } {
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let path = std.path.join(root, "nested/accounts.csv")
+        let res = export_sample()
+        let summary = write_export_file(path, res, ExportOptions { include_bom: true, ..ExportOptions.default() })?
+        let body = "id,name,note\n1,O'Brien,\n2,<script>a|b</script>,\"line1\nline2\"\n"
+        assert summary.path == path && summary.rows_exported == 2 && summary.columns_exported == 3
+        // The mark is only written for a CSV that asks for it.
+        let raw = std.sys.Fs.read(path)?
+        assert raw.len() == summary.bytes_written && raw.len() == body.len() + 3
+        assert raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf
+        assert std.text.from_utf8_slice(raw.view_of()[3..])? == body
+        // The file is only its owner's, and so is a directory created for it.
+        assert file_mode(path)? == PRIVATE_FILE_MODE
+        assert file_mode(std.path.join(root, "nested"))? == PRIVATE_DIR_MODE
+        // A directory that is already there is left as it is.
+        let shared = std.path.join(root, "shared")
+        std.sys.Fs.create_dir_mode(shared, 0o755)?
+        let into_shared = std.path.join(shared, "accounts.json")
+        let json = write_export_file(into_shared, res, ExportOptions { format: .Json, pretty_json: false, ..ExportOptions.default() })?
+        assert json.bytes_written == "[{\"id\":1,\"name\":\"O'Brien\",\"note\":null},{\"id\":2,\"name\":\"<script>a|b</script>\",\"note\":\"line1\\nline2\"}]".len()
+        assert file_mode(shared)? == 0o755
+        assert file_mode(into_shared)? == PRIVATE_FILE_MODE
+        // A result with no rows and an empty path are refused.
+        let mutation = QueryResult { result: .Mutation(MutationResult { affected_rows: 1, summary: "UPDATE 1" }) }
+        let no_rows = try { export_result_to_string(mutation, ExportOptions.default())? }
+        assert refusal(no_rows, "exported") == "configuration error: Active result has no rows to export"
+        let nothing = try { write_export_file("", res, ExportOptions.default())?; "" } catch { e => QdxError.display(e) }
+        assert nothing == "configuration error: Destination file path is required"
+        // A selection that names no column of the result is refused while there are columns.
+        let chosen = try { export_result_to_string(res, ExportOptions { selected_columns: .Some([9, 10]), ..ExportOptions.default() })? }
+        assert refusal(chosen, "exported") == "configuration error: Select at least one column to export"
+    }
+}
+
+test "DBeaver credentials decrypt in memory with the community key, and nothing else opens them" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        // The encrypted form: the IV prefix, then the ciphertext of the credentials.
+        let sealed = write_dbeaver_workspace(std.path.join(root, "sealed"), "{}", encrypted_credentials_file())?
+        let found = decrypt_dbeaver_credentials(sealed)?
+        assert found.len() == 2
+        assert found[0].0 == "pg-1" && found[1].0 == "mongo-1"
+        assert found[0].1.username == .Some("postgres") && found[1].1.username == .Some("ro")
+        if found[0].1.password is .Some(secret) {
+            assert qdx.crypto.SecretString.expose(secret) == "db_secret_pw"
+        } else {
+            assert false
+        }
+        if found[1].1.password is .Some(secret) {
+            assert qdx.crypto.SecretString.expose(secret) == "mongo_secret_pw"
+        } else {
+            assert false
+        }
+        wipe_credentials(move found)
+        // DBeaver also writes the file unencrypted: it is read as it is.
+        let plain = write_dbeaver_workspace(std.path.join(root, "plain"), "{}", std.bytes.of_str(SAVED_CREDENTIALS))?
+        let found_plain = decrypt_dbeaver_credentials(plain)?
+        assert found_plain.len() == 2 && found_plain[0].1.username == .Some("postgres")
+        wipe_credentials(move found_plain)
+        // A user may be saved on the connection itself or under `username`; a blank one is
+        // none; a connection with neither a user nor a password is not listed.
+        let loose: Vec<str> = [
+            "{",
+            "  \"pg-2\": {\"user\": \"  app  \", \"password\": \"  \"},",
+            "  \"m-2\": {\"#connection\": {\"username\": \"reader\"}},",
+            "  \"blank-1\": {\"#connection\": {\"user\": \"   \"}}",
+            "}",
+        ]
+        let loose_ws = write_dbeaver_workspace(std.path.join(root, "loose"), "{}", std.bytes.of_str(std.text.join(loose, "\n")))?
+        let found_loose = decrypt_dbeaver_credentials(loose_ws)?
+        assert found_loose.len() == 2
+        assert found_loose[0].0 == "pg-2" && found_loose[0].1.username == .Some("app") && found_loose[0].1.password is .Some(_)
+        assert found_loose[1].0 == "m-2" && found_loose[1].1.username == .Some("reader") && found_loose[1].1.password is .None
+        wipe_credentials(move found_loose)
+        // A custom master password (here: so many bytes of something else) refuses the file
+        // as a whole, and so does a file that is neither the encrypted form nor JSON.
+        let locked = write_dbeaver_workspace(std.path.join(root, "locked"), "{}", std.bytes.of_str(std.text.repeat("\t", 48)))?
+        let refused = try { decrypt_dbeaver_credentials(locked)?; "" } catch { e => QdxError.display(e) }
+        assert refused == "configuration error: master password or Enterprise encryption in use"
+        let short = write_dbeaver_workspace(std.path.join(root, "short"), "{}", std.bytes.of_str("abc"))?
+        let too_short = try { decrypt_dbeaver_credentials(short)?; "" } catch { e => QdxError.display(e) }
+        assert too_short == "configuration error: DBeaver credentials file too short or locked with a master password"
+        let ragged = write_dbeaver_workspace(std.path.join(root, "ragged"), "{}", std.bytes.of_str(std.text.repeat("x", 20)))?
+        let unaligned = try { decrypt_dbeaver_credentials(ragged)?; "" } catch { e => QdxError.display(e) }
+        assert unaligned == "configuration error: DBeaver credentials format unsupported (Enterprise or master-password protected)"
+        // Without the file there are no credentials, and a document that is not an object holds none.
+        let bare = write_dbeaver_workspace(std.path.join(root, "bare"), "{}", [])?
+        assert decrypt_dbeaver_credentials(bare)?.len() == 0
+        let string_doc = write_dbeaver_workspace(std.path.join(root, "string"), "{}", std.bytes.of_str("\"just a string\""))?
+        assert decrypt_dbeaver_credentials(string_doc)?.len() == 0
+    }
+}
+
+test "discover_dbeaver_workspace lists the connections by name with what the credentials file adds" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let workspace = write_dbeaver_workspace(root, sample_data_sources(), encrypted_credentials_file())?
+        // A path that names the file itself names its directory.
+        let discovery = discover_dbeaver_workspace(.Some(std.path.join(workspace, "data-sources.json")))?
+        assert discovery.workspace_dir == workspace
+        assert discovery.credentials_readable && discovery.credentials_note is .None
+        assert discovery.candidates.len() == 3
+        let pg = discovery.candidates[2]
+        assert pg.id == "pg-1" && pg.name == "app-stg" && pg.suggested_profile_name == "app-stg"
+        assert pg.driver_kind == .Some(.Postgres) && pg.catalog_id == "postgres" && pg.raw_driver == "postgres-jdbc"
+        assert pg.env == .Staging && pg.host == "localhost" && pg.port == .Some(5432) && pg.database == .Some("app")
+        // The user name comes from the credentials file, and the password is only counted.
+        assert pg.username == .Some("postgres") && pg.has_saved_password
+        assert pg.show_all_databases && pg.selected
+        // DBeaver saved no SSL setting: the fail-closed default of the environment.
+        assert pg.tls_mode == .Require && !pg.tls_mode_explicit
+        assert pg.uri_template == .Some("postgres://postgres@localhost:5432/app?sslmode=require")
+        let mongo = discovery.candidates[0]
+        assert mongo.id == "mongo-1" && mongo.name == "Analytics Mongo" && mongo.suggested_profile_name == "analytics-mongo"
+        assert mongo.driver_kind == .Some(.Mongo) && mongo.catalog_id == "mongo" && mongo.env == .Prod
+        assert mongo.host == "mongo.example.com" && mongo.port == .Some(27017) && mongo.database == .Some("events")
+        assert mongo.username == .Some("ro") && mongo.has_saved_password
+        assert mongo.tls_mode == .VerifyFull && !mongo.tls_mode_explicit
+        assert mongo.uri_template == .Some("mongodb://ro@mongo.example.com:27017/events?tls=true")
+        // A driver qdx cannot open stays unselected, whatever else is known about it.
+        let mysql = discovery.candidates[1]
+        assert mysql.id == "mysql-1" && mysql.catalog_id == "mysql" && mysql.driver_kind is .None
+        assert !mysql.selected && mysql.uri_template is .None && !mysql.has_saved_password
+        assert mysql.env == .Local && mysql.port == .Some(3306) && mysql.database == .Some("shop")
+        // A workspace without the file, or with one that is not JSON or has no connections.
+        let missing = try { discover_dbeaver_workspace(.Some(root.clone()))?; "" } catch { e => QdxError.display(e) }
+        assert missing == "configuration error: DBeaver data-sources.json not found in '$root'"
+        let broken = write_dbeaver_workspace(std.path.join(root, "broken"), "{not json", [])?
+        let invalid = try { discover_dbeaver_workspace(.Some(broken))?; "" } catch { e => QdxError.display(e) }
+        assert invalid.starts_with("configuration error: invalid DBeaver data-sources.json: malformed at byte ")
+        let none = write_dbeaver_workspace(std.path.join(root, "none"), "{\"connections\": []}", [])?
+        let empty = try { discover_dbeaver_workspace(.Some(none))?; "" } catch { e => QdxError.display(e) }
+        assert empty == "configuration error: DBeaver data-sources.json missing 'connections' object"
+    }
+}
+
+test "import_dbeaver_candidates writes the decrypted passwords into the secret store and skips what it cannot open" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let workspace = write_dbeaver_workspace(root, sample_data_sources(), encrypted_credentials_file())?
+        let discovery = discover_dbeaver_workspace(.Some(workspace))?
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        let store = ProfileStore.with_path(std.path.join(root, "connections.toml"))
+        provide { SecretStore.Memory(mem) } {
+            let report = import_dbeaver_candidates(mut store, discovery, ["mongo-1", "mysql-1", "pg-1", "not-there"], true, false)?
+            // In the order they were listed: Analytics Mongo, Legacy MySQL, app-stg.
+            assert std.text.join(report.imported, " ") == "analytics-mongo app-stg"
+            assert report.skipped.len() == 1
+            assert report.skipped[0].0 == "Legacy MySQL" && report.skipped[0].1 == "driver 'mysql8' is not supported for import"
+            assert report.warnings.len() == 2
+            assert report.warnings[0] == "analytics-mongo: no TLS setting found in DBeaver; imported with tls_mode 'verify-full' (edit the profile if this server does not support TLS)"
+            assert report.warnings[1] == "app-stg: no TLS setting found in DBeaver; imported with tls_mode 'require' (edit the profile if this server does not support TLS)"
+            // The decrypted password is in the credential of its profile, which a production
+            // connection starts out readonly.
+            let mongo = store.get_profile("analytics-mongo")?
+            assert mongo.driver == .Mongo && mongo.readonly && mongo.tls_mode == .VerifyFull && mongo.env == .Prod
+            assert mongo.host == "mongo.example.com" && mongo.port == .Some(27017) && mongo.username == .Some("ro")
+            let mongo_uri = store.resolve_secret("analytics-mongo")?
+            assert qdx.crypto.SecretString.expose(mongo_uri) == "mongodb://ro:mongo_secret_pw@mongo.example.com:27017/events?tls=true"
+            qdx.crypto.SecretString.wipe(mut mongo_uri)
+            let pg = store.get_profile("app-stg")?
+            assert pg.driver == .Postgres && pg.tls_mode == .Require && !pg.readonly && pg.show_all_databases
+            assert pg.username == .Some("postgres") && pg.secret_key.starts_with("profile:app-stg:")
+            let pg_uri = store.resolve_secret("app-stg")?
+            assert qdx.crypto.SecretString.expose(pg_uri) == "postgres://postgres:db_secret_pw@localhost:5432/app?sslmode=require"
+            qdx.crypto.SecretString.wipe(mut pg_uri)
+            // The manifest on disk holds everything but the passwords.
+            let on_disk = std.sys.Fs.read_text(std.path.join(root, "connections.toml"))?
+            assert !on_disk.contains("db_secret_pw") && !on_disk.contains("mongo_secret_pw")
+            assert on_disk.contains("username = \"postgres\"") && on_disk.contains("username = \"ro\"")
+            // Importing the same connection again is refused by the store; replacing takes it
+            // over, here without its password.
+            let again = import_dbeaver_candidates(mut store, discovery, ["pg-1"], true, false)?
+            assert again.imported.is_empty() && again.warnings.is_empty()
+            assert again.skipped.len() == 1 && again.skipped[0].0 == "app-stg"
+            assert again.skipped[0].1 == "configuration error: profile 'app-stg' already exists"
+            let replaced = import_dbeaver_candidates(mut store, discovery, ["pg-1"], false, true)?
+            assert std.text.join(replaced.imported, " ") == "app-stg" && replaced.skipped.is_empty()
+            assert replaced.warnings.len() == 1
+            let pg_after = store.resolve_secret("app-stg")?
+            assert qdx.crypto.SecretString.expose(pg_after) == "postgres://postgres@localhost:5432/app?sslmode=require"
+            qdx.crypto.SecretString.wipe(mut pg_after)
+            assert store.list_profiles()?.len() == 2
+        }
+    }
+}
+
+test "a workspace without readable credentials imports its metadata without passwords and says why" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        // No credentials file at all.
+        let bare = write_dbeaver_workspace(std.path.join(root, "bare"), sample_data_sources(), [])?
+        let discovery = discover_dbeaver_workspace(.Some(bare))?
+        assert !discovery.credentials_readable
+        assert discovery.credentials_note == .Some("No credentials-config.json found; importing metadata only.")
+        // The user name falls back to what data-sources.json says, and nothing else is known.
+        let mongo = discovery.candidates[0]
+        assert mongo.username == .Some("ro") && !mongo.has_saved_password
+        let pg = discovery.candidates[2]
+        assert pg.username is .None && !pg.has_saved_password
+        assert pg.uri_template == .Some("postgres://localhost:5432/app?sslmode=require")
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        let store = ProfileStore.in_memory()
+        provide { SecretStore.Memory(mem) } {
+            let report = import_dbeaver_candidates(mut store, discovery, ["pg-1", "mongo-1"], true, false)?
+            assert std.text.join(report.imported, " ") == "analytics-mongo app-stg"
+            // Asking for passwords that cannot be read is reported once, up front.
+            assert report.warnings.len() == 3
+            assert report.warnings[0] == "No credentials-config.json found; importing metadata only."
+            let pg_uri = store.resolve_secret("app-stg")?
+            assert qdx.crypto.SecretString.expose(pg_uri) == "postgres://localhost:5432/app?sslmode=require"
+            qdx.crypto.SecretString.wipe(mut pg_uri)
+            assert store.get_profile("analytics-mongo")?.username == .Some("ro")
+        }
+        // A file sealed with a master password: the metadata still imports, cleanly.
+        let locked = write_dbeaver_workspace(std.path.join(root, "locked"), sample_data_sources(), std.bytes.of_str(std.text.repeat("\t", 48)))?
+        let locked_discovery = discover_dbeaver_workspace(.Some(locked))?
+        assert !locked_discovery.credentials_readable
+        assert locked_discovery.credentials_note == .Some("Saved passwords could not be auto-decrypted (configuration error: master password or Enterprise encryption in use); metadata will still be imported cleanly.")
+        provide { SecretStore.Memory(mem) } {
+            let report = import_dbeaver_candidates(mut store, discovery, ["pg-1"], false, true)?
+            // Not asking for the passwords: nothing to warn about beyond the missing TLS setting.
+            assert report.warnings.len() == 1 && report.warnings[0].starts_with("app-stg: no TLS setting found in DBeaver")
+        }
+    }
+}
+
+test "a DBeaver SSL setting is imported as it is, never downgraded, and a missing one fails closed" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let workspace = write_dbeaver_workspace(std.test.TempDir.path(dir), ssl_data_sources(), [])?
+        let discovery = discover_dbeaver_workspace(.Some(workspace))?
+        // No SSL setting: the fail-closed default of the environment.
+        assert tls_summary(discovery, "prod-default") == "prod/verify-full/false"
+        assert tls_summary(discovery, "dev-default") == "staging/require/false"
+        // An explicit setting is reproduced, and a verifying one is never taken down to `require`.
+        assert tls_summary(discovery, "prod-ssl-verify") == "prod/verify-full/true"
+        assert tls_summary(discovery, "prod-ssl-verify-ca") == "prod/verify-full/true"
+        assert tls_summary(discovery, "prod-ssl-enabled") == "prod/require/true"
+        assert tls_summary(discovery, "prod-ssl-prefer") == "prod/prefer/true"
+        assert tls_summary(discovery, "dev-ssl-disabled") == "staging/disable/true"
+        // A disabled handler is no setting, whichever mode it carries; another driver's
+        // handler that is on counts.
+        assert tls_summary(discovery, "disabled-handler") == "prod/verify-full/false"
+        assert tls_summary(discovery, "off-handler") == "prod/disable/true"
+        // A connection that names its server only in a JDBC URL still gets a host, a port
+        // and a database, and the mode its URI carries.
+        let url_only = discovery.candidates[9]
+        assert url_only.id == "url-only" && url_only.host == "db.example.com" && url_only.port == .Some(6543)
+        assert url_only.database == .Some("analytics") && url_only.env == .Local
+        assert url_only.uri_template == .Some("postgres://db.example.com:6543/analytics?sslmode=require")
+    }
+}
+
+test "DBeaver drivers map to the two qdx can open, and the rest to nothing" {
+    let pg = map_dbeaver_driver("postgresql", "postgres-jdbc")
+    assert pg.0 == "postgres" && pg.1 == .Some(.Postgres)
+    let by_driver = map_dbeaver_driver("", "postgresql")
+    assert by_driver.0 == "postgres" && by_driver.1 == .Some(.Postgres)
+    let redshift = map_dbeaver_driver("", "redshift-jdbc")
+    assert redshift.1 == .Some(.Postgres)
+    let mongo = map_dbeaver_driver("MongoDB", "MongoDB")
+    assert mongo.0 == "mongo" && mongo.1 == .Some(.Mongo)
+    // MariaDB is matched before MySQL: its driver names both.
+    let mariadb = map_dbeaver_driver("mariadb", "org.mariadb.jdbc.Driver")
+    assert mariadb.0 == "mariadb" && mariadb.1 is .None
+    let mysql = map_dbeaver_driver("MySQL", "com.mysql.cj.jdbc.Driver")
+    assert mysql.0 == "mysql" && mysql.1 is .None
+    let sqlite = map_dbeaver_driver("sqlite", "sqlite_jdbc")
+    assert sqlite.0 == "sqlite" && sqlite.1 is .None
+    let redis = map_dbeaver_driver("redis", "redis")
+    assert redis.0 == "redis" && redis.1 is .None
+    let clickhouse = map_dbeaver_driver("clickhouse", "com.clickhouse.jdbc")
+    assert clickhouse.0 == "clickhouse" && clickhouse.1 is .None
+    let duckdb = map_dbeaver_driver("duckdb", "duckdb_jdbc")
+    assert duckdb.0 == "duckdb" && duckdb.1 is .None
+    let unknown = map_dbeaver_driver("some-new-db", "some-new-db")
+    assert unknown.0 == "unknown" && unknown.1 is .None
+}
+
+test "DBeaver SSL mode strings, environments, JDBC URLs and names are read as qdx spells them" {
+    assert parse_dbeaver_ssl_mode("verify-ca") == .Some(.VerifyFull)
+    assert parse_dbeaver_ssl_mode("verify_ca") == .Some(.VerifyFull)
+    assert parse_dbeaver_ssl_mode(" Verify-Full ") == .Some(.VerifyFull)
+    assert parse_dbeaver_ssl_mode("verify_full") == .Some(.VerifyFull)
+    assert parse_dbeaver_ssl_mode("require") == .Some(.Require)
+    assert parse_dbeaver_ssl_mode("prefer") == .Some(.Prefer)
+    assert parse_dbeaver_ssl_mode("allow") == .Some(.Prefer)
+    assert parse_dbeaver_ssl_mode("disable") == .Some(.Disable)
+    assert parse_dbeaver_ssl_mode("whatever") is .None
+    // A development server that is not on this machine counts as staging; one that is, as local.
+    assert detect_dbeaver_environment("dev", "docker-postgres", "127.0.0.1") == .Local
+    assert detect_dbeaver_environment("dev", "acme-app-dev", "dev.internal") == .Staging
+    assert detect_dbeaver_environment("development", "shared-db", "10.0.1.5") == .Staging
+    assert detect_dbeaver_environment("development", "shared-db", "localhost") == .Local
+    assert detect_dbeaver_environment("stg", "core_staging", "stg.internal") == .Staging
+    assert detect_dbeaver_environment("test", "main", "db.example.com") == .Staging
+    // `uat` is only recognised in a name, not as a type.
+    assert detect_dbeaver_environment("", "core_uat", "db.example.com") == .Staging
+    assert detect_dbeaver_environment("uat", "main", "db.example.com") == .Local
+    assert detect_dbeaver_environment("prod", "acme-app-prod", "prod.internal") == .Prod
+    assert detect_dbeaver_environment("production", "main", "db.example.com") == .Prod
+    assert detect_dbeaver_environment("", "", "") == .Local
+    // The host, the port and the database of a JDBC URL; a file path is no URL with a host.
+    if dbeaver_url_parts("jdbc:postgresql://db.internal:5432/app?sslmode=require") is .Some(parts) {
+        assert parts.0 == "db.internal" && parts.1 == .Some(5432) && parts.2 == .Some("app")
+    } else {
+        assert false
+    }
+    if dbeaver_url_parts("mongodb://cluster.example.net:27017/events") is .Some(parts) {
+        assert parts.0 == "cluster.example.net" && parts.1 == .Some(27017) && parts.2 == .Some("events")
+    } else {
+        assert false
+    }
+    assert dbeaver_url_parts("jdbc:sqlite:/data/app/db.sqlite3") is .None
+    assert dbeaver_url_parts("not a url") is .None
+    // The profile name a connection suggests is its display name as a slug, and the id when
+    // that is no valid name.
+    assert slugify_profile_name("Analytics Mongo", "mongo-1") == "analytics-mongo"
+    assert slugify_profile_name("Core _DB (read-only)", "x1") == "core-_db-read-only"
+    assert slugify_profile_name("   ", "Fall-Back_Id") == "fall-back_id"
+    assert slugify_profile_name("!!!", "???") == "dbeaver-conn"
+    assert slugify_profile_name("日本", "日本") == "dbeaver-conn"
+    assert slugify_profile_name(std.text.repeat("a", 70), "Conn-1") == "conn-1"
+    assert slugify_profile_name("!!!", std.text.repeat("B", 40)).len() == 32
+}
+
+test "default_dbeaver_workspace_paths names the standard workspaces under the home directory" {
+    provide { std.sys.Host } {
+        let paths = default_dbeaver_workspace_paths()
+        if std.sys.Env.var("HOME") is .Some(home) {
+            // The two macOS workspaces, then the one under the data directory.
+            assert paths.len() == 3
+            assert paths[0] == "$home/Library/DBeaverData/workspace6/General/.dbeaver"
+            assert paths[1] == "$home/Library/DBeaverData/workspace6/.metadata"
+            assert paths[2].contains("/DBeaverData/workspace6/General/.dbeaver")
+        } else {
+            assert paths.is_empty()
+        }
+    }
+}

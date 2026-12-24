@@ -1,0 +1,234 @@
+/// Named `:param` placeholders: the ones a query holds, and the query with values put in
+/// their place.
+///
+/// The scan is lexical and the same for every driver. A placeholder is a colon that starts a
+/// word (`:org_id`), not one that follows a name (`a:b`, `12:30`) or a PostgreSQL cast
+/// (`::text`), and nothing inside a string literal, a quoted identifier or a comment is ever
+/// looked at. Substituting is text replacement and no quoting: a value is written exactly as
+/// it is given, so a value has to be safe to run before it gets here. The bounded form
+/// refuses a query, a number of bindings, a binding or an output past its limit, before
+/// anything is built or at the first run of text that would cross it.
+namespace qdx.core
+
+/// One run of a query as the placeholder scan reads it.
+priv struct ParamSpan {
+    /// The byte the run starts at.
+    from: u64
+    /// The byte after the run.
+    to: u64
+    /// True when the run is a placeholder: its name is `query[from..to]` and its colon is
+    /// the byte just before.
+    is_param: bool
+}
+
+/// Extracts the named `:param` placeholders of `query`, each once, in the order they first
+/// appear, while ignoring PostgreSQL `::type` casts, string literals, quoted identifiers and
+/// comments.
+pub fn extract_named_params(query: str) -> Vec<str> {
+    let params: Vec<str> = []
+    let i: u64 = 0
+    while i < query.len() {
+        let span = next_param_span(query, i)
+        if span.is_param {
+            let name: view str = query[span.from..span.to]
+            if !has_name(params, name) {
+                params.push(name.to_owned())
+            }
+        }
+        i = span.to
+    }
+    params
+}
+
+/// Replaces every `:param` of `query` that `params` holds a value for with that value. A
+/// placeholder without one, and everything the scan leaves alone, is copied as it is.
+pub fn substitute_named_params(query: str, params: Map<str, str>) -> str {
+    if params.is_empty() {
+        return query.clone()
+    }
+    let out = ""
+    let _ = write_substituted(mut out, query, params, .None)
+    out
+}
+
+/// Bounded `substitute_named_params`. A value is written once per placeholder that names it,
+/// so a short query repeating one placeholder could otherwise expand far past what a caller
+/// may send; every limit is checked before anything is built, or at the first run of text
+/// that would cross it:
+///
+/// - `max_output_bytes` bounds the query before the scan and the output as it grows.
+/// - `max_params` bounds how many bindings `params` may hold.
+/// - `max_value_bytes` bounds the name and the value of every binding.
+pub fn substitute_named_params_bounded(query: str, params: Map<str, str>, max_params: u64, max_value_bytes: u64, max_output_bytes: u64) -> str fails { QdxError } {
+    if query.len() > max_output_bytes {
+        fail output_limit_error(max_output_bytes)
+    }
+    if params.is_empty() {
+        return query.clone()
+    }
+    if params.len() > max_params {
+        fail .Query("named parameter substitution has ${params.len()} parameters; the limit is $max_params")
+    }
+    for name in params.keys_view() {
+        if name.len() > max_value_bytes {
+            fail .Query("a parameter name is ${name.len()} bytes long; the limit is $max_value_bytes")
+        }
+        if params.get_view_str(name) is .Some(value) && value.len() > max_value_bytes {
+            fail .Query("the value of parameter '$name' is ${value.len()} bytes long; the limit is $max_value_bytes")
+        }
+    }
+    let out = ""
+    if !write_substituted(mut out, query, params, .Some(max_output_bytes)) {
+        fail output_limit_error(max_output_bytes)
+    }
+    out
+}
+
+/// The refusal of a query or an output past `max_output_bytes`.
+priv fn output_limit_error(max_output_bytes: u64) -> QdxError {
+    .Query("named parameter substitution exceeds the limit of $max_output_bytes bytes")
+}
+
+/// `query` with its placeholders replaced, written to `out`. Stops and returns `false` at
+/// the first run of text that would grow `out` past `limit`; without one, every run is written.
+priv fn write_substituted(mut out: str, query: str, params: Map<str, str>, limit: Option<u64>) -> bool {
+    let i: u64 = 0
+    while i < query.len() {
+        let span = next_param_span(query, i)
+        let text: view str = if span.is_param {
+            let name: view str = query[span.from..span.to]
+            if params.get_view_str(name) is .Some(value) {
+                value
+            } else {
+                query[span.from - 1..span.to]
+            }
+        } else {
+            query[span.from..span.to]
+        }
+        if limit is .Some(max) && out.len() + text.len() > max {
+            return false
+        }
+        out.push(text)
+        i = span.to
+    }
+    true
+}
+
+/// The next run of `query` that starts at byte `at`.
+priv fn next_param_span(query: str, at: u64) -> ParamSpan {
+    let b = query.byte(at)
+    if b == '\'' {
+        return ParamSpan { from: at, to: string_literal_end(query, at + 1), is_param: false }
+    }
+    if b == '"' {
+        return ParamSpan { from: at, to: escaped_quote_end(query, at + 1), is_param: false }
+    }
+    if b == '-' && at + 1 < query.len() && query.byte(at + 1) == '-' {
+        return ParamSpan { from: at, to: line_comment_end(query, at + 2), is_param: false }
+    }
+    if b == '/' && at + 1 < query.len() && query.byte(at + 1) == '*' {
+        return ParamSpan { from: at, to: block_comment_end(query, at + 2), is_param: false }
+    }
+    if b == ':' {
+        // A PostgreSQL cast, `::text`.
+        if at + 1 < query.len() && query.byte(at + 1) == ':' {
+            return ParamSpan { from: at, to: at + 2, is_param: false }
+        }
+        // A colon that follows a name is part of that name (`a:b`, `12:30`).
+        if at > 0 && is_name_byte(query.byte(at - 1)) {
+            return ParamSpan { from: at, to: at + 1, is_param: false }
+        }
+        if at + 1 < query.len() && is_name_start(query.byte(at + 1)) {
+            return ParamSpan { from: at + 1, to: name_end(query, at + 2), is_param: true }
+        }
+        return ParamSpan { from: at, to: at + 1, is_param: false }
+    }
+    ParamSpan { from: at, to: at + std.text.scalar_len(b), is_param: false }
+}
+
+/// True when `names` already holds `name`.
+priv fn has_name(names: Vec<str>, name: str) -> bool {
+    for existing in names {
+        if existing == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Where the string literal that opens just before `from` ends: the byte after its closing
+/// quote. Two single quotes in a row are one quote inside the literal, not its end, and a
+/// literal that never closes runs to the end of `sql`.
+priv fn string_literal_end(sql: str, from: u64) -> u64 {
+    let i = from
+    while i < sql.len() {
+        if sql.byte(i) == '\'' {
+            i += 1
+            if i < sql.len() && sql.byte(i) == '\'' {
+                i += 1
+            } else {
+                break
+            }
+        } else {
+            i += 1
+        }
+    }
+    i
+}
+
+/// Where the double-quoted text that opens just before `from` ends: the byte after its
+/// closing quote. A backslash hides the character after it, the way a JSON string reads
+/// `\"`: a quote inside the text, and not its end.
+priv fn escaped_quote_end(sql: str, from: u64) -> u64 {
+    let i = from
+    while i < sql.len() {
+        if sql.byte(i) == '\\' && i + 1 < sql.len() {
+            i += 2
+        } else if sql.byte(i) == '"' {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    i
+}
+
+/// Where the line comment that starts at `from` ends: at the line break, which is not part
+/// of the comment, or at the end of `sql`.
+priv fn line_comment_end(sql: str, from: u64) -> u64 {
+    let i = from
+    while i < sql.len() && sql.byte(i) != '\n' {
+        i += 1
+    }
+    i
+}
+
+/// Where the block comment that starts at `from` ends: the byte after its `*/`, or the end
+/// of `sql` when it never closes.
+priv fn block_comment_end(sql: str, from: u64) -> u64 {
+    let i = from
+    while i + 1 < sql.len() && !(sql.byte(i) == '*' && sql.byte(i + 1) == '/') {
+        i += 1
+    }
+    std.num.min(i + 2, sql.len())
+}
+
+/// True for the bytes that may follow the colon of a placeholder and start its name.
+priv fn is_name_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_'
+}
+
+/// True for the bytes a placeholder's name is made of after its first one.
+priv fn is_name_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+/// Where the name that starts at `from` ends: the first byte after its letters, digits and
+/// underscores.
+priv fn name_end(query: str, from: u64) -> u64 {
+    let i = from
+    while i < query.len() && is_name_byte(query.byte(i)) {
+        i += 1
+    }
+    i
+}

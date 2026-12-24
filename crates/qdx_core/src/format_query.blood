@@ -1,0 +1,213 @@
+/// Formatting a query for a person to read: SQL with its clauses on lines of their own, and a
+/// MongoDB command as indented JSON.
+///
+/// Formatting only moves whitespace and changes the letter case of a few clause keywords.
+/// It never rewords anything: string literals, quoted identifiers, comments and `:param`
+/// placeholders come back as they were written, so what is formatted runs as what was typed.
+/// The ends of a string literal and of a comment are the ones `params.blood` reads.
+namespace qdx.core
+
+/// The SQL clauses the formatter starts a new line before. A longer clause comes before the
+/// shorter one it ends with (`LEFT JOIN` before `JOIN`), since the first match wins.
+priv const SQL_CLAUSES: [str; 20] = [
+    "LEFT OUTER JOIN",
+    "RIGHT OUTER JOIN",
+    "FULL OUTER JOIN",
+    "INNER JOIN",
+    "LEFT JOIN",
+    "RIGHT JOIN",
+    "CROSS JOIN",
+    "ORDER BY",
+    "GROUP BY",
+    "RETURNING",
+    "VALUES",
+    "HAVING",
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "JOIN",
+    "UNION ALL",
+    "UNION",
+    "LIMIT",
+    "OFFSET",
+]
+
+/// Formats `query` for `driver`.
+///
+/// A SQL query gets its clauses re-flowed onto lines of their own, with runs of whitespace
+/// collapsed; SQLite keeps its backtick- and bracket-quoted names whole on top of that. A
+/// MongoDB command is parsed and printed as indented JSON, and refused when it is not JSON.
+/// A Redis batch has no clauses to re-flow and its arguments depend on the command-line
+/// parser, so it is handed back as written, trimmed. An empty query is refused.
+pub fn format_query(driver: DriverKind, query: str) -> str fails { QdxError } {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        fail .Query("query must not be empty")
+    }
+    match driver {
+        .Mongo => {
+            let value = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { at, .. } => fail .Query("invalid MongoDB JSON command: malformed at byte $at") }
+            std.json.encode_pretty(value)
+        }
+        .Postgres => format_sql_text(trimmed, false)
+        .Sqlite => format_sql_text(trimmed, true)
+        .Redis => trimmed
+    }
+}
+
+/// Re-flows the clauses of `sql` onto lines of their own. `sqlite_quotes` also keeps a
+/// backtick-quoted (`` `name` ``, with a doubled backtick for an escape) and a bracket-quoted
+/// (`[name]`) identifier whole: that is SQLite syntax, and elsewhere `[` opens an array
+/// subscript whose contents are formatted like any other text.
+priv fn format_sql_text(sql: str, sqlite_quotes: bool) -> str {
+    let out = ""
+    // Whether a space is waiting for the next piece of text. A line break, a `;` or a clause
+    // keyword takes its place instead, so nothing ends in a stray space.
+    let space_pending = false
+    let i: u64 = 0
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if b == '\'' {
+            let end = string_literal_end(sql, i + 1)
+            let piece: view str = sql[i..end]
+            put_piece(mut out, mut space_pending, piece)
+            i = end
+        } else if b == '"' {
+            let end = quote_end(sql, i + 1, '"')
+            let piece: view str = sql[i..end]
+            put_piece(mut out, mut space_pending, piece)
+            i = end
+        } else if sqlite_quotes && (b == '`' || b == '[') {
+            let end = if b == '`' { backtick_end(sql, i + 1) } else { quote_end(sql, i + 1, ']') }
+            let piece: view str = sql[i..end]
+            put_piece(mut out, mut space_pending, piece)
+            i = end
+        } else if b == '-' && i + 1 < sql.len() && sql.byte(i + 1) == '-' {
+            let end = line_comment_end(sql, i + 2)
+            let piece: view str = sql[i..end]
+            put_piece(mut out, mut space_pending, piece)
+            i = end
+        } else if b == '/' && i + 1 < sql.len() && sql.byte(i + 1) == '*' {
+            let end = block_comment_end(sql, i + 2)
+            let piece: view str = sql[i..end]
+            put_piece(mut out, mut space_pending, piece)
+            i = end
+        } else if is_sql_space(b) {
+            let end = spaces_end(sql, i)
+            if !out.is_empty() && !out.ends_with("\n") && !out.ends_with("(") {
+                space_pending = true
+            }
+            i = end
+        } else if b == ';' {
+            space_pending = false
+            out.push(";\n")
+            i = spaces_end(sql, i + 1)
+        } else {
+            let clause = clause_at(sql, i)
+            if clause is .Some(index) {
+                let keyword: view str = SQL_CLAUSES[index]
+                space_pending = false
+                if !out.is_empty() && !out.ends_with("\n") && !out.ends_with("(") {
+                    out.push("\n")
+                }
+                out.push(keyword)
+                i += keyword.len()
+            } else {
+                let len = std.text.scalar_len(b)
+                let piece: view str = sql[i..i + len]
+                put_piece(mut out, mut space_pending, piece)
+                i += len
+            }
+        }
+    }
+    out.trim()
+}
+
+/// Writes the space a run of whitespace left waiting, when there is one, then `piece`.
+priv fn put_piece(mut out: str, mut waiting: bool, piece: str) {
+    if waiting {
+        out.push(" ")
+        waiting = false
+    }
+    out.push(piece)
+}
+
+/// True for the bytes SQL treats as whitespace between tokens.
+priv fn is_sql_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0c
+}
+
+/// Where the run of whitespace that starts at `from` ends.
+priv fn spaces_end(sql: str, from: u64) -> u64 {
+    let i = from
+    while i < sql.len() && is_sql_space(sql.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+/// Where the quoted name that opens just before `from` ends: the byte after the first
+/// `closing` after it, or the end of `sql` when there is none.
+priv fn quote_end(sql: str, from: u64, closing: u8) -> u64 {
+    let i = from
+    while i < sql.len() {
+        if sql.byte(i) == closing {
+            return i + 1
+        }
+        i += 1
+    }
+    i
+}
+
+/// Where the backtick-quoted name that opens just before `from` ends. Two backticks in a row
+/// are one backtick inside the name, not its end.
+priv fn backtick_end(sql: str, from: u64) -> u64 {
+    let i = from
+    while i < sql.len() {
+        if sql.byte(i) == '`' {
+            i += 1
+            if i < sql.len() && sql.byte(i) == '`' {
+                i += 1
+            } else {
+                break
+            }
+        } else {
+            i += 1
+        }
+    }
+    i
+}
+
+/// The clause that starts at byte `at` of `sql`, as its index in `SQL_CLAUSES`, or `.None`.
+/// Only a clause at the start of a word counts: at the beginning, after whitespace or after
+/// `(`, and followed by whitespace, `(` or the end of `sql`.
+priv fn clause_at(sql: str, at: u64) -> Option<u64> {
+    if at > 0 {
+        let before = sql.byte(at - 1)
+        if !is_sql_space(before) && before != '(' {
+            return .None
+        }
+    }
+    for index in 0..SQL_CLAUSES.len() {
+        let keyword: view str = SQL_CLAUSES[index]
+        if keyword_at(sql, at, keyword) {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+/// True when the bytes of `sql` at `at` spell `keyword`, in any letter case, and a word
+/// boundary follows: whitespace, `(` or the end of `sql`.
+priv fn keyword_at(sql: str, at: u64, keyword: str) -> bool {
+    if at + keyword.len() > sql.len() {
+        return false
+    }
+    for k in 0..keyword.len() {
+        if std.text.ascii_upper(sql.byte(at + k)) != keyword.byte(k) {
+            return false
+        }
+    }
+    let after = at + keyword.len()
+    after == sql.len() || is_sql_space(sql.byte(after)) || sql.byte(after) == '('
+}
