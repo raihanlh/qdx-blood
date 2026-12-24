@@ -2,6 +2,7 @@ Workspace {
     members: [
         "deps/crypto",
         "deps/keychain",
+        "deps/mongo_wire",
         "deps/sql_parser",
     ]
 }

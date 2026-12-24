@@ -1,0 +1,386 @@
+/// The MongoDB connection string, as `qdx` reads it: which hosts, which credentials, which
+/// database, TLS on or off, and every other option as text.
+///
+/// This is the connection string specification kept to what `qdx` acts on. It percent-decodes
+/// the user information, the hosts and the option values. It does not resolve `mongodb+srv`
+/// names or read their TXT records, and it keeps the options it does not interpret as text. It
+/// refuses what it cannot read exactly: a second `@`, a port that is not a number, a `%` that
+/// escapes nothing, an SRV URI with a port, with several hosts or with TLS turned off, and an
+/// option given twice.
+namespace qdx.mongo_wire
+
+/// The scheme of a connection to listed hosts.
+pub const MONGO_SCHEME: str = "mongodb://"
+
+/// The scheme of a connection whose hosts and options come from DNS.
+pub const SRV_SCHEME: str = "mongodb+srv://"
+
+/// The port a host without one is reached on.
+pub const DEFAULT_PORT: u16 = 27017
+
+/// A parsed connection string.
+pub struct MongoUri {
+    /// True for `mongodb+srv://`: `hosts` holds one name to resolve, and TLS is on unless the
+    /// URI says otherwise, which it may not.
+    pub is_srv: bool
+    /// Each host with its port, in the order written, names in lowercase. The port is
+    /// `DEFAULT_PORT` where the URI gives none.
+    pub hosts: Vec<(str, u16)>
+    /// The percent-decoded user name, when the URI has user information.
+    pub username: Option<str>
+    /// The percent-decoded password, when the URI gives one (possibly empty).
+    pub password: Option<str>
+    /// The database after the hosts, percent-decoded.
+    pub database: Option<str>
+    /// The `authSource` option.
+    pub auth_source: Option<str>
+    /// The `tls` or `ssl` option; for an SRV URI, `true` unless the option says `false`,
+    /// which is refused, so always `true` there.
+    pub tls: Option<bool>
+    /// The `replicaSet` option.
+    pub replica_set: Option<str>
+    /// Every option in the order written, keys and values percent-decoded, the ones above
+    /// included.
+    pub options: Vec<(str, str)>
+}
+
+/// Parses a `mongodb://` or `mongodb+srv://` connection string.
+///
+/// The first `@` separates the user information from the hosts, so a host list that holds
+/// another is refused rather than read with part of a password in it. A `#` starts a fragment,
+/// which is dropped. Option names are case-insensitive, so `TLS` and `tls` are one option.
+pub fn parse_mongo_uri(uri: str) -> MongoUri fails { Error } {
+    if uri.len() > MAX_URI_BYTES {
+        fail .TooLarge { len: uri.len() }
+    }
+    let nul = index_or(uri, "\x00", NONE)
+    if nul != NONE {
+        fail .NulByte { at: nul }
+    }
+    let is_srv = uri.starts_with(SRV_SCHEME)
+    let scheme = if is_srv { SRV_SCHEME } else { MONGO_SCHEME }
+    if !uri.starts_with(scheme) {
+        fail .BadScheme { scheme: head(uri, 16) }
+    }
+    // The fragment names nothing a connection uses.
+    let rest = uri[scheme.len()..]
+    let body = rest[..index_or(rest, "#", rest.len())]
+
+    // The host list ends at the path or at the options.
+    let slash = index_or(body, "/", NONE)
+    let question = index_or(body, "?", NONE)
+    let first_of_both = std.num.min(slash, question)
+    let split = if first_of_both == NONE { body.len() } else { first_of_both }
+    let authority = body[..split]
+    // A path, when there is one, follows a slash.
+    let path_start = if body[split..].starts_with("/") { split + 1 } else { split }
+    let query_at = index_from_or(body, "?", path_start, NONE)
+    let db_end = if query_at == NONE { body.len() } else { query_at }
+    let db_raw = body[path_start..db_end]
+    let query_start = if query_at == NONE { body.len() } else { query_at + 1 }
+    let query = body[query_start..]
+
+    // User information, up to the first `@`; a second one in the hosts is not a separator.
+    let at = index_or(authority, "@", NONE)
+    let username: Option<str> = .None
+    let password: Option<str> = .None
+    let hosts_start: u64 = 0
+    if at != NONE {
+        let (user, secret) = parse_credentials(authority[..at])?
+        username = user
+        password = secret
+        hosts_start = at + 1
+    }
+    let hosts_text = authority[hosts_start..]
+    let hosts = parse_hosts(hosts_text, is_srv)?
+
+    let options = parse_options(query)?
+    let (tls, auth_source, replica_set) = typed_options(options)?
+    let database: Option<str> = .None
+    if !db_raw.is_empty() {
+        database = .Some(database_name(db_raw)?)
+    }
+    if is_srv {
+        if tls == .Some(false) {
+            fail .SrvTlsDisabled
+        }
+        if tls == .None {
+            tls = .Some(true)
+        }
+    }
+    MongoUri { is_srv, hosts, username, password, database, auth_source, tls, replica_set, options }
+}
+
+/// The host list, the part of the URI between the user information and the path: hosts
+/// separated by commas, each with the port the URI gives it or `DEFAULT_PORT`. An SRV URI
+/// names exactly one host, without a port, and by name rather than by address.
+priv fn parse_hosts(hosts_text: str, is_srv: bool) -> Vec<(str, u16)> fails { Error } {
+    if hosts_text.contains("@") {
+        fail .BadHost { host: head(hosts_text, 64) }
+    }
+    if hosts_text.is_empty() {
+        fail .MissingHost
+    }
+    let entries = hosts_text.split(",")
+    if is_srv {
+        if entries.len() > 1 {
+            fail .SrvMultipleHosts { count: entries.len() }
+        }
+        if entries[0].contains(":") {
+            fail .SrvPortNotAllowed
+        }
+    }
+    let hosts: Vec<(str, u16)> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        let (host, written) = parse_host(entry)?
+        let port = if written is .Some(p) { p } else { DEFAULT_PORT }
+        if is_srv && is_address_text(host) {
+            fail .SrvHostNotName { host: head(host, 64) }
+        }
+        hosts.push((host, port))
+    }
+    hosts
+}
+
+/// The credentials in `userinfo`, the part of the URI before the `@`: the user name and, after
+/// the first `:`, the password, both percent-decoded. A password needs a user, and the part
+/// must not be empty.
+priv fn parse_credentials(userinfo: str) -> (Option<str>, Option<str>) fails { Error } {
+    if userinfo.is_empty() {
+        fail .BadUserinfo
+    }
+    let colon = index_or(userinfo, ":", NONE)
+    if colon == NONE {
+        let user = percent_decode(userinfo)?
+        if user.is_empty() {
+            fail .BadUserinfo
+        }
+        return (.Some(user), .None)
+    }
+    let user = percent_decode(userinfo[..colon])?
+    let secret = percent_decode(userinfo[colon + 1..])?
+    if user.is_empty() {
+        fail .BadUserinfo
+    }
+    (.Some(user), .Some(secret))
+}
+
+/// One host of the list: a name with an optional port, or an IPv6 address in brackets with an
+/// optional port. The port is `.None` when none is written.
+priv fn parse_host(entry: str) -> (str, Option<u16>) fails { Error } {
+    if entry.starts_with("[") {
+        let close = index_or(entry, "]", NONE)
+        if close == NONE {
+            fail .BadHost { host: head(entry, 64) }
+        }
+        let addr: view str = entry[1..close]
+        check_ipv6(addr, entry)?
+        let after = entry[close + 1..]
+        if after.is_empty() {
+            return (addr.to_owned(), .None)
+        }
+        if !after.starts_with(":") {
+            fail .BadHost { host: head(entry, 64) }
+        }
+        return (addr.to_owned(), .Some(port(after[1..], entry)?))
+    }
+    // An IPv6 address must be bracketed: without them its colons would read as a port.
+    let colon = index_or(entry, ":", NONE)
+    let host_end = if colon == NONE { entry.len() } else { colon }
+    let raw_host = entry[..host_end]
+    let port_start = if colon == NONE { entry.len() } else { colon + 1 }
+    let raw_port = entry[port_start..]
+    let i: u64 = 0
+    while i < raw_host.len() {
+        let b = raw_host.byte(i)
+        // A percent escape stands for a byte a host cannot hold as written: the `/` of a
+        // socket path.
+        let plain = std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '%'
+        if !plain {
+            fail .BadHost { host: head(entry, 64) }
+        }
+        i += 1
+    }
+    let host = percent_decode(raw_host)?
+    if host.is_empty() {
+        fail .BadHost { host: head(entry, 64) }
+    }
+    // A name is case-insensitive; a percent-encoded host is a literal path, kept as written.
+    if !raw_host.contains("%") {
+        host = std.text.ascii_lower_str(host)
+    }
+    if colon == NONE || raw_port.is_empty() {
+        return (host, .None)
+    }
+    (host, .Some(port(raw_port, entry)?))
+}
+
+/// `addr`, the text inside `[...]`: an IPv6 address, with an optional `%zone` after it.
+priv fn check_ipv6(addr: str, entry: str) fails { Error } {
+    let zone = index_or(addr, "%", NONE)
+    let literal_end = if zone == NONE { addr.len() } else { zone }
+    let literal = addr[..literal_end]
+    let parsed = try std.sys.Ipv6Addr.parse(literal)
+    if parsed is .Err(_) {
+        fail .BadHost { host: head(entry, 64) }
+    }
+}
+
+/// `text` as a TCP port: decimal digits only, from 1 to 65535.
+priv fn port(text: str, entry: str) -> u16 fails { Error } {
+    if text.is_empty() {
+        fail .BadPort { port: head(entry, 64) }
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) {
+            fail .BadPort { port: head(entry, 64) }
+        }
+        i += 1
+    }
+    // `parse_u32` fails two ways, malformed and too large; to the caller it is one refusal.
+    let n = try {
+        std.num.parse_u32(text)?
+    } catch {
+        _ => fail .BadPort { port: head(entry, 64) }
+    }
+    if n == 0 || n > 65535 {
+        fail .BadPort { port: head(entry, 64) }
+    }
+    n.to_u16()
+}
+
+/// True when `host` is written like an IPv4 address. An SRV URI must name a host to look up,
+/// which an address is not.
+priv fn is_address_text(host: str) -> bool {
+    let dots: u64 = 0
+    let i: u64 = 0
+    while i < host.len() {
+        let b = host.byte(i)
+        if b == '.' {
+            dots += 1
+        } else if !std.text.is_ascii_digit(b) {
+            return false
+        }
+        i += 1
+    }
+    dots == 3
+}
+
+/// The options after `?`, as `(key, value)` in the order written. A key with no `=` has the
+/// value "". Keys are unique without regard to case.
+priv fn parse_options(query: str) -> Vec<(str, str)> fails { Error } {
+    let options: Vec<(str, str)> = []
+    if query.is_empty() {
+        return options
+    }
+    for item in query.split("&") {
+        if item.is_empty() {
+            continue
+        }
+        let eq = index_or(item, "=", NONE)
+        let key_end = if eq == NONE { item.len() } else { eq }
+        let raw_key = item[..key_end]
+        let value_start = if eq == NONE { item.len() } else { eq + 1 }
+        let raw_value = item[value_start..]
+        let key = percent_decode(raw_key)?
+        if key.is_empty() {
+            fail .BadOption { key }
+        }
+        for pair in options {
+            if std.text.eq_ignore_ascii_case(pair.0, key) {
+                fail .DuplicateOption { key }
+            }
+        }
+        let value = percent_decode(raw_value)?
+        options.push((key, value))
+    }
+    options
+}
+
+/// `(tls, auth_source, replica_set)` as the options give them. `tls` and `ssl` are the same
+/// option and may not both be written; each is `true` or `false` in any case, or `true` when
+/// written without a value.
+priv fn typed_options(options: Vec<(str, str)>) -> (Option<bool>, Option<str>, Option<str>) fails { Error } {
+    let tls: Option<bool> = .None
+    let auth_source: Option<str> = .None
+    let replica_set: Option<str> = .None
+    for pair in options {
+        let key = pair.0
+        let value = pair.1
+        if std.text.eq_ignore_ascii_case(key, "tls") || std.text.eq_ignore_ascii_case(key, "ssl") {
+            if tls.is_some() {
+                fail .ConflictingTlsOptions
+            }
+            tls = .Some(bool_option(key, value)?)
+        }
+        if std.text.eq_ignore_ascii_case(key, "authSource") {
+            auth_source = .Some(value.clone())
+        }
+        if std.text.eq_ignore_ascii_case(key, "replicaSet") {
+            replica_set = .Some(value.clone())
+        }
+    }
+    (tls, auth_source, replica_set)
+}
+
+/// A boolean option: `true` or `false` in any case, or `true` when written without a value.
+priv fn bool_option(key: str, value: str) -> bool fails { Error } {
+    if value.is_empty() {
+        return true
+    }
+    if std.text.eq_ignore_ascii_case(value, "true") {
+        return true
+    }
+    if std.text.eq_ignore_ascii_case(value, "false") {
+        return false
+    }
+    fail .BadBoolOption { key: key.clone(), value: head(value, 64) }
+}
+
+/// The database name `raw` percent-decodes to. MongoDB refuses a name with a space, a control
+/// character, or one of `/ \ . " $ * < > : | ?` in it.
+priv fn database_name(raw: str) -> str fails { Error } {
+    let name = percent_decode(raw)?
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let forbidden = b == '/' || b == '\\' || b == '.' || b == '"' || b == '$' || b == '*' || b == '<'
+            || b == '>' || b == ':' || b == '|' || b == '?' || b == ' '
+        if b < 0x20 || b == 0x7f || forbidden {
+            fail .BadDatabase { name }
+        }
+        i += 1
+    }
+    name
+}
+
+/// `s` with every `%XX` replaced by the byte it escapes; any other byte, `+` included, is
+/// itself. The result is an owned copy and must be UTF-8.
+priv fn percent_decode(s: view str) -> str fails { Error } {
+    if !s.contains("%") {
+        return s.to_owned()
+    }
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' {
+            // Two hex digits must follow, inside `s`.
+            if i + 2 >= s.len() {
+                fail .BadPercentEncoding { at: i }
+            }
+            let hi = hex_value(s.byte(i + 1))
+            let lo = hex_value(s.byte(i + 2))
+            if hi > 15 || lo > 15 {
+                fail .BadPercentEncoding { at: i }
+            }
+            out.push_byte(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    utf8_at(out.view_of(), 0, out.len())?
+}

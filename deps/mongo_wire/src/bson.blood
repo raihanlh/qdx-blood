@@ -1,0 +1,1084 @@
+/// BSON: the 14 element types `qdx` reads and writes, their encoding, and the conversion to
+/// and from JSON.
+///
+/// The codec is strict in both directions. It writes only what it can read back, and it reads
+/// a document only when every length header agrees with the bytes around it, every string
+/// ends where it says, and nothing follows the terminator. What it does not know is refused
+/// rather than guessed at: an element type outside the 14, a string holding a NUL byte, an
+/// array whose keys are not its indices, a document nested past `MAX_BSON_DEPTH`.
+namespace qdx.mongo_wire
+
+/// Element type bytes, as the BSON specification numbers them.
+pub const TYPE_DOUBLE: u8 = 0x01
+pub const TYPE_STRING: u8 = 0x02
+pub const TYPE_DOCUMENT: u8 = 0x03
+pub const TYPE_ARRAY: u8 = 0x04
+pub const TYPE_BINARY: u8 = 0x05
+pub const TYPE_OBJECT_ID: u8 = 0x07
+pub const TYPE_BOOLEAN: u8 = 0x08
+pub const TYPE_DATE_TIME: u8 = 0x09
+pub const TYPE_NULL: u8 = 0x0A
+pub const TYPE_REGEX: u8 = 0x0B
+pub const TYPE_INT32: u8 = 0x10
+pub const TYPE_TIMESTAMP: u8 = 0x11
+pub const TYPE_INT64: u8 = 0x12
+pub const TYPE_DECIMAL128: u8 = 0x13
+
+/// One BSON value: one of the 14 element types `qdx` uses.
+pub enum Bson {
+    /// 0x01, an IEEE-754 double.
+    Double(f64)
+    /// 0x02, UTF-8 text without a NUL byte.
+    String(str)
+    /// 0x03, a nested document.
+    Document(BsonDoc)
+    /// 0x04, stored on the wire as a document whose keys are "0", "1", ...
+    Array(Vec<Bson>)
+    /// 0x05, `bytes` under `subtype` (0x00 generic, 0x03 and 0x04 UUID, 0x80 and up
+    /// user-defined; 0x02 is the old form whose payload repeats its byte count).
+    Binary { subtype: u8, bytes: Vec<u8> }
+    /// 0x07, the 12-byte object identifier.
+    ObjectId([u8; 12])
+    /// 0x08.
+    Boolean(bool)
+    /// 0x09, milliseconds since the Unix epoch.
+    DateTime(i64)
+    /// 0x0A.
+    Null
+    /// 0x0B, a pattern and its option letters (`i`, `m`, `x`, `s`, `u`).
+    Regex { pattern: str, options: str }
+    /// 0x10.
+    Int32(i32)
+    /// 0x11, the internal timestamp: seconds in `time`, an ordinal in `increment`.
+    Timestamp { time: u32, increment: u32 }
+    /// 0x12.
+    Int64(i64)
+    /// 0x13, the 16 bytes of an IEEE 754-2008 decimal128, little-endian, as stored. The value
+    /// is kept as it came; nothing here computes with it.
+    Decimal128([u8; 16])
+}
+
+/// A BSON document: its fields in wire order.
+///
+/// BSON lets a document repeat a key, so the fields are a list and not a map: a decoded
+/// document keeps every pair the server sent, `push` appends without looking, and `insert` is
+/// the one write that replaces.
+pub struct BsonDoc {
+    /// The `(key, value)` pairs, in the order they are encoded.
+    pub fields: Vec<(str, Bson)>
+}
+
+/// An empty document.
+pub fn BsonDoc.new() -> BsonDoc {
+    BsonDoc { fields: [] }
+}
+
+/// A document with `pairs`, in their order.
+pub fn BsonDoc.of(pairs: [(str, Bson)]) -> BsonDoc {
+    let fields: Vec<(str, Bson)> = Vec.with_capacity(pairs.len())
+    for pair in pairs {
+        fields.push((pair.0.clone(), pair.1.clone()))
+    }
+    BsonDoc { fields }
+}
+
+/// Number of fields.
+pub fn BsonDoc.len(doc: BsonDoc) -> u64 {
+    doc.fields.len()
+}
+
+/// True when there is no field.
+pub fn BsonDoc.is_empty(doc: BsonDoc) -> bool {
+    doc.fields.is_empty()
+}
+
+/// The first value stored under `key`.
+pub fn BsonDoc.get(doc: BsonDoc, key: str) -> Option<view Bson> {
+    for field in doc.fields {
+        if field.0 == key {
+            return .Some(field.1)
+        }
+    }
+    .None
+}
+
+/// An owned copy of the first value stored under `key`.
+pub fn BsonDoc.get_cloned(doc: BsonDoc, key: str) -> Option<Bson> {
+    for field in doc.fields {
+        if field.0 == key {
+            return .Some(field.1.clone())
+        }
+    }
+    .None
+}
+
+/// True when a field is stored under `key`.
+pub fn BsonDoc.contains(doc: BsonDoc, key: str) -> bool {
+    for field in doc.fields {
+        if field.0 == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Appends `key` with `value`, even when `key` is already present.
+pub fn BsonDoc.push(mut doc: BsonDoc, key: str, move value: Bson) {
+    doc.fields.push((key.clone(), value))
+}
+
+/// Replaces the first value under `key`, or appends the pair when `key` is absent.
+pub fn BsonDoc.insert(mut doc: BsonDoc, key: str, move value: Bson) {
+    let i: u64 = 0
+    while i < doc.fields.len() {
+        if doc.fields[i].0 == key {
+            doc.fields[i] = (key.clone(), value)
+            return
+        }
+        i += 1
+    }
+    doc.fields.push((key.clone(), value))
+}
+
+/// Removes the first pair under `key` and returns its value.
+pub fn BsonDoc.remove(mut doc: BsonDoc, key: str) -> Option<Bson> {
+    let i: u64 = 0
+    while i < doc.fields.len() {
+        if doc.fields[i].0 == key {
+            let gone = doc.fields.try_remove(i)
+            let .Some(pair) = gone else { return .None }
+            return .Some(pair.1)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The text stored under `key`, when it is a string.
+pub fn BsonDoc.get_str(doc: BsonDoc, key: str) -> Option<view str> {
+    for field in doc.fields {
+        if field.0 == key {
+            if field.1 is .String(text) {
+                return .Some(text)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// The integer stored under `key`, whether the server sent it as an `Int32` or an `Int64`.
+pub fn BsonDoc.get_i64(doc: BsonDoc, key: str) -> Option<i64> {
+    if doc.get(key) is .Some(v) {
+        if v is .Int32(n) {
+            return .Some(n.to_i64())
+        }
+        if v is .Int64(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+/// The number stored under `key`, whatever numeric type the server sent.
+pub fn BsonDoc.get_f64(doc: BsonDoc, key: str) -> Option<f64> {
+    if doc.get(key) is .Some(v) {
+        if v is .Double(f) {
+            return .Some(f)
+        }
+        if v is .Int32(n) {
+            return .Some(n.to_f64())
+        }
+        if v is .Int64(n) {
+            return .Some(n.to_f64())
+        }
+    }
+    .None
+}
+
+/// The boolean stored under `key`.
+pub fn BsonDoc.get_bool(doc: BsonDoc, key: str) -> Option<bool> {
+    if doc.get(key) is .Some(v) {
+        if v is .Boolean(b) {
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+/// The document stored under `key`.
+pub fn BsonDoc.get_doc(doc: BsonDoc, key: str) -> Option<view BsonDoc> {
+    if doc.get(key) is .Some(v) {
+        if v is .Document(inner) {
+            return .Some(inner)
+        }
+    }
+    .None
+}
+
+/// True when the reply field `ok` says 1.0: the server sends it as a double, and an integer
+/// or a boolean means the same.
+pub fn BsonDoc.is_ok(doc: BsonDoc) -> bool {
+    if doc.get_f64("ok") is .Some(f) {
+        return f == 1.0
+    }
+    if doc.get_bool("ok") is .Some(b) {
+        return b
+    }
+    false
+}
+
+/// Structural equality. Doubles compare by their bits, so NaN equals NaN and `0.0` does not
+/// equal `-0.0`.
+pub fn Bson.eq(a: Bson, b: Bson) -> bool {
+    if a.type_byte() != b.type_byte() {
+        return false
+    }
+    match a {
+        .Double(x) => match b {
+            .Double(y) => x.to_bits() == y.to_bits(),
+            _ => false,
+        }
+        .String(s) => match b {
+            .String(t) => s == t,
+            _ => false,
+        }
+        .Document(d) => match b {
+            .Document(e) => d.eq(e),
+            _ => false,
+        }
+        .Array(x) => match b {
+            .Array(y) => bson_list_eq(x, y),
+            _ => false,
+        }
+        .Binary { subtype, bytes } => {
+            let a_subtype = subtype
+            let a_bytes = bytes
+            match b {
+                .Binary { subtype, bytes } => a_subtype == subtype && std.bytes.eq(a_bytes, bytes),
+                _ => false,
+            }
+        }
+        .ObjectId(x) => match b {
+            .ObjectId(y) => std.bytes.eq(x, y),
+            _ => false,
+        }
+        .Boolean(x) => match b {
+            .Boolean(y) => x == y,
+            _ => false,
+        }
+        .DateTime(x) => match b {
+            .DateTime(y) => x == y,
+            _ => false,
+        }
+        .Null => true
+        .Regex { pattern, options } => {
+            let a_pattern = pattern
+            let a_options = options
+            match b {
+                .Regex { pattern, options } => a_pattern == pattern && a_options == options,
+                _ => false,
+            }
+        }
+        .Int32(x) => match b {
+            .Int32(y) => x == y,
+            _ => false,
+        }
+        .Timestamp { time, increment } => {
+            let a_time = time
+            let a_increment = increment
+            match b {
+                .Timestamp { time, increment } => a_time == time && a_increment == increment,
+                _ => false,
+            }
+        }
+        .Int64(x) => match b {
+            .Int64(y) => x == y,
+            _ => false,
+        }
+        .Decimal128(x) => match b {
+            .Decimal128(y) => std.bytes.eq(x, y),
+            _ => false,
+        }
+    }
+}
+
+/// `Bson.eq` for every pair of two lists, in order.
+pub fn bson_list_eq(a: Vec<Bson>, b: Vec<Bson>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if !a[i].eq(b[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Structural equality of two documents, field by field in wire order.
+pub fn BsonDoc.eq(a: BsonDoc, b: BsonDoc) -> bool {
+    if a.fields.len() != b.fields.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.fields.len() {
+        let x = a.fields[i]
+        let y = b.fields[i]
+        if x.0 != y.0 || !x.1.eq(y.1) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// The element type byte of `v`.
+pub fn Bson.type_byte(v: Bson) -> u8 {
+    match v {
+        .Double(_) => TYPE_DOUBLE
+        .String(_) => TYPE_STRING
+        .Document(_) => TYPE_DOCUMENT
+        .Array(_) => TYPE_ARRAY
+        .Binary { .. } => TYPE_BINARY
+        .ObjectId(_) => TYPE_OBJECT_ID
+        .Boolean(_) => TYPE_BOOLEAN
+        .DateTime(_) => TYPE_DATE_TIME
+        .Null => TYPE_NULL
+        .Regex { .. } => TYPE_REGEX
+        .Int32(_) => TYPE_INT32
+        .Timestamp { .. } => TYPE_TIMESTAMP
+        .Int64(_) => TYPE_INT64
+        .Decimal128(_) => TYPE_DECIMAL128
+    }
+}
+
+/// Encodes `doc` as a BSON document, its length header first.
+///
+/// Fails `TooDeep` when a document or array sits deeper than `MAX_BSON_DEPTH`, `TooLarge`
+/// when the result would pass `MAX_BSON_DOC_BYTES`, and `NulByte` for a key or a string that
+/// holds a NUL byte: BSON terminates both with one and could not read the value back.
+pub fn encode_doc(doc: BsonDoc) -> Vec<u8> fails { Error } {
+    let body: Vec<u8> = Vec.with_capacity(64)
+    write_doc_body(mut body, doc, 1)?
+    frame_doc(body)?
+}
+
+/// Puts the length header in front of `body`, a document without it.
+priv fn frame_doc(body: Vec<u8>) -> Vec<u8> fails { Error } {
+    let len = body.len() + 4
+    if len > MAX_BSON_DOC_BYTES {
+        fail .TooLarge { len }
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    out.push_u32_le(len.to_u32())
+    out.push_bytes(body.view_of())
+    out
+}
+
+/// A document or array at `depth` must be within `MAX_BSON_DEPTH`, so that the decoder,
+/// which counts the same way, can read it back.
+priv fn check_depth(depth: u64) fails { Error } {
+    if depth > MAX_BSON_DEPTH {
+        fail .TooDeep { depth }
+    }
+}
+
+/// The elements of `doc` and its terminator, without the length header.
+priv fn write_doc_body(mut out: Vec<u8>, doc: BsonDoc, depth: u64) fails { Error } {
+    check_depth(depth)?
+    for field in doc.fields {
+        let key = field.0
+        if key.contains("\x00") {
+            fail .NulByte { at: out.len() }
+        }
+        out.push_byte(field.1.type_byte())
+        out.push_str(key)
+        out.push_byte(0)
+        write_value(mut out, field.1, depth)?
+        // Checked as the document grows, so a value that cannot fit is refused before the
+        // rest of it is written.
+        if out.len() + 5 > MAX_BSON_DOC_BYTES {
+            fail .TooLarge { len: out.len() + 5 }
+        }
+    }
+    out.push_byte(0)
+}
+
+/// The bytes of `value`, without its type byte or key. `depth` is that of the document the
+/// value sits in.
+priv fn write_value(mut out: Vec<u8>, value: Bson, depth: u64) fails { Error } {
+    match value {
+        .Double(f) => out.push_u64_le(f.to_bits())
+        .String(s) => write_string(mut out, s)?
+        .Document(inner) => {
+            let body: Vec<u8> = Vec.with_capacity(32)
+            write_doc_body(mut body, inner, depth + 1)?
+            out.push_bytes(frame_doc(body)?)
+        }
+        .Array(items) => {
+            // An array is a document whose keys are the indices, as decimal text, and it is a
+            // level of nesting like any document.
+            check_depth(depth + 1)?
+            let body: Vec<u8> = Vec.with_capacity(32)
+            let i: u64 = 0
+            for item in items {
+                body.push_byte(item.type_byte())
+                body.push_str("$i")
+                body.push_byte(0)
+                write_value(mut body, item, depth + 1)?
+                i += 1
+            }
+            body.push_byte(0)
+            out.push_bytes(frame_doc(body)?)
+        }
+        .Binary { subtype, bytes } => {
+            if bytes.len() + 5 > MAX_BSON_DOC_BYTES {
+                fail .TooLarge { len: bytes.len() + 5 }
+            }
+            out.push_u32_le(bytes.len().to_u32())
+            out.push_byte(subtype)
+            out.push_bytes(bytes.view_of())
+        }
+        .ObjectId(oid) => out.push_bytes(oid)
+        .Boolean(b) => out.push_byte(if b { 1 } else { 0 })
+        .DateTime(ms) => out.push_u64_le(ms.to_u64())
+        .Null => ()
+        .Regex { pattern, options } => {
+            write_cstring(mut out, pattern)?
+            write_cstring(mut out, options)?
+        }
+        .Int32(n) => out.push_u32_le(n.to_u32())
+        .Timestamp { time, increment } => out.push_u64_le((time.to_u64() << 32) | increment.to_u64())
+        .Int64(n) => out.push_u64_le(n.to_u64())
+        .Decimal128(raw) => out.push_bytes(raw)
+    }
+}
+
+/// A BSON string: its byte count with the terminator, the UTF-8 bytes, the terminator.
+priv fn write_string(mut out: Vec<u8>, s: str) fails { Error } {
+    if s.contains("\x00") {
+        fail .NulByte { at: out.len() }
+    }
+    let len = s.len() + 1
+    if len > MAX_BSON_DOC_BYTES {
+        fail .TooLarge { len }
+    }
+    out.push_u32_le(len.to_u32())
+    out.push_str(s)
+    out.push_byte(0)
+}
+
+/// A BSON C string, as a key or a regex part: the UTF-8 bytes and the terminator.
+priv fn write_cstring(mut out: Vec<u8>, s: str) fails { Error } {
+    if s.contains("\x00") {
+        fail .NulByte { at: out.len() }
+    }
+    out.push_str(s)
+    out.push_byte(0)
+}
+
+/// Decodes the one document in `bytes`, which must hold exactly it: a length header that
+/// disagrees with `bytes.len()`, in either direction, is an error.
+///
+/// Fails `TooLarge` and `TooDeep` on the two bounds; `Truncated` when the bytes end before
+/// the document does, `BadLength` when a header disagrees with what it encloses,
+/// `TrailingBytes` when something follows; `InvalidStringLength`, `InvalidCString`,
+/// `InvalidUtf8`, `InvalidBool`, `InvalidBinary` and `BadArrayIndex` for a value that is not
+/// what it says; `UnsupportedType` for an element of a type outside the 14.
+pub fn decode_doc(bytes: [u8]) -> BsonDoc fails { Error } {
+    let (doc, end) = read_document(bytes, 0, 1, bytes.len())?
+    if end != bytes.len() {
+        fail .TrailingBytes { count: bytes.len() - end }
+    }
+    doc
+}
+
+/// Reads the length-prefixed document that starts at `at` in `bytes`, which must end at or
+/// before `bound` (the terminator slot of the document that encloses it). `depth` counts the
+/// documents and arrays around it, the top-level one being 1. Returns the document and the
+/// position just past it.
+priv fn read_document(bytes: [u8], at: u64, depth: u64, bound: u64) -> (BsonDoc, u64) fails { Error } {
+    let (end, limit) = document_bounds(bytes, at, depth, bound)?
+    let fields: Vec<(str, Bson)> = []
+    let pos = at + 4
+    while pos < limit && bytes[pos] != 0 {
+        let (key, value, next) = read_element(bytes, pos, limit, depth)?
+        fields.push((key, value))
+        pos = next
+    }
+    check_terminator(bytes, at, end, limit, pos)?
+    (BsonDoc { fields }, end)
+}
+
+/// `read_document` for an array: the values in order, without their index keys, which must
+/// be "0", "1", ... or the array is `BadArrayIndex`.
+priv fn read_array(bytes: [u8], at: u64, depth: u64, bound: u64) -> (Vec<Bson>, u64) fails { Error } {
+    let (end, limit) = document_bounds(bytes, at, depth, bound)?
+    let items: Vec<Bson> = []
+    let i: u64 = 0
+    let pos = at + 4
+    while pos < limit && bytes[pos] != 0 {
+        let (key, value, next) = read_element(bytes, pos, limit, depth)?
+        if key != "$i" {
+            fail .BadArrayIndex { index: i, key }
+        }
+        items.push(value)
+        i += 1
+        pos = next
+    }
+    check_terminator(bytes, at, end, limit, pos)?
+    (items, end)
+}
+
+/// Checks the length header of the document that starts at `at` and returns `(end, limit)`:
+/// the end of the document and the slot of its terminator, which no element may reach.
+priv fn document_bounds(bytes: [u8], at: u64, depth: u64, bound: u64) -> (u64, u64) fails { Error } {
+    check_depth(depth)?
+    if at + 4 > bound {
+        fail .Truncated
+    }
+    let declared = std.bytes.load_i32_le(bytes, at)
+    if declared < 5 {
+        fail .BadLength { declared: declared.to_i64(), actual: bound - at }
+    }
+    let len = declared.to_u64()
+    // Judged on the header alone, so a length no document may have is refused before the
+    // bytes it asks for are waited for.
+    if len > MAX_BSON_DOC_BYTES {
+        fail .TooLarge { len }
+    }
+    // The header and one byte of terminator must both be here.
+    if at + len > bound {
+        fail .Truncated
+    }
+    (at + len, at + len - 1)
+}
+
+/// `pos`, where the elements stopped, must be the terminator at `limit`, and the byte there
+/// must be 0.
+priv fn check_terminator(bytes: [u8], at: u64, end: u64, limit: u64, pos: u64) fails { Error } {
+    if pos == limit {
+        // The last element filled the document up to its terminator slot, and the byte there
+        // is a type byte: the document runs on past its own length.
+        if bytes[limit] != 0 {
+            fail .Truncated
+        }
+        return
+    }
+    // The terminator came early: the header counts bytes that hold no element.
+    fail .BadLength { declared: (end - at).to_i64(), actual: pos + 1 - at }
+}
+
+/// Reads the element whose type byte is at `at`, bounded by `limit`, and appends nothing: it
+/// returns the key, the value and the position just past them.
+priv fn read_element(bytes: [u8], at: u64, limit: u64, depth: u64) -> (str, Bson, u64) fails { Error } {
+    let t = bytes[at]
+    // Refused before the key is read, so `at` names the element and not the value after it.
+    if !is_kept_type(t) {
+        fail .UnsupportedType { byte: t, at }
+    }
+    let (key, value_at) = read_cstring(bytes, at + 1, limit)?
+    let (value, next) = read_value(bytes, t, value_at, limit, depth)?
+    (key, value, next)
+}
+
+/// True for the type byte of one of the 14 element types this codec keeps.
+priv fn is_kept_type(t: u8) -> bool {
+    t == TYPE_DOUBLE || t == TYPE_STRING || t == TYPE_DOCUMENT || t == TYPE_ARRAY || t == TYPE_BINARY
+        || t == TYPE_OBJECT_ID || t == TYPE_BOOLEAN || t == TYPE_DATE_TIME || t == TYPE_NULL || t == TYPE_REGEX
+        || t == TYPE_INT32 || t == TYPE_TIMESTAMP || t == TYPE_INT64 || t == TYPE_DECIMAL128
+}
+
+/// The key or regex part that starts at `from` and ends at its NUL terminator, which must come
+/// before `limit`. Returns it and the position just past the terminator.
+priv fn read_cstring(bytes: [u8], from: u64, limit: u64) -> (str, u64) fails { Error } {
+    let end = from
+    while end < limit && bytes[end] != 0 {
+        end += 1
+    }
+    if end >= limit {
+        fail .Truncated
+    }
+    (utf8_at(bytes, from, end)?, end + 1)
+}
+
+/// `count` bytes at `at` must lie inside the document, before the terminator at `limit`.
+priv fn need(at: u64, count: u64, limit: u64) fails { Error } {
+    if at + count > limit {
+        fail .Truncated
+    }
+}
+
+/// The value of type `t` that starts at `at`, bounded by `limit`. Returns it and the position
+/// just past it.
+priv fn read_value(bytes: [u8], t: u8, at: u64, limit: u64, depth: u64) -> (Bson, u64) fails { Error } {
+    match t {
+        0x01 => {
+            need(at, 8, limit)?
+            (.Double(std.f64.from_bits(std.bytes.load_u64_le(bytes, at))), at + 8)
+        }
+        0x02 => {
+            need(at, 4, limit)?
+            let len = std.bytes.load_i32_le(bytes, at)
+            if len < 1 {
+                fail .InvalidStringLength { len }
+            }
+            let text_end = at + 4 + len.to_u64()
+            need(at + 4, len.to_u64(), limit)?
+            if bytes[text_end - 1] != 0 {
+                fail .InvalidCString { at: text_end - 1 }
+            }
+            // A NUL before the terminator would end the string early for anything that reads
+            // it as C text.
+            let scan = at + 4
+            while scan < text_end - 1 {
+                if bytes[scan] == 0 {
+                    fail .InvalidCString { at: scan }
+                }
+                scan += 1
+            }
+            (.String(utf8_at(bytes, at + 4, text_end - 1)?), text_end)
+        }
+        0x03 => {
+            let (doc, next) = read_document(bytes, at, depth + 1, limit)?
+            (.Document(doc), next)
+        }
+        0x04 => {
+            let (items, next) = read_array(bytes, at, depth + 1, limit)?
+            (.Array(items), next)
+        }
+        0x05 => {
+            need(at, 5, limit)?
+            let len = std.bytes.load_i32_le(bytes, at)
+            if len < 0 {
+                fail .InvalidBinary { at }
+            }
+            let subtype = bytes[at + 4]
+            let data_at = at + 5
+            let data_end = data_at + len.to_u64()
+            need(data_at, len.to_u64(), limit)?
+            if subtype == 0x02 {
+                // The old binary subtype repeats the byte count inside the payload.
+                if len < 4 || std.bytes.load_i32_le(bytes, data_at) != len - 4 {
+                    fail .InvalidBinary { at }
+                }
+            }
+            let data: Vec<u8> = Vec.with_capacity(len.to_u64())
+            data.push_bytes(bytes[data_at..data_end])
+            (.Binary { subtype, bytes: data }, data_end)
+        }
+        0x07 => {
+            need(at, 12, limit)?
+            let oid: [u8; 12] = [0; 12]
+            std.slice.copy_bytes(mut oid, bytes[at..at + 12])
+            (.ObjectId(oid), at + 12)
+        }
+        0x08 => {
+            need(at, 1, limit)?
+            let b = bytes[at]
+            if b > 1 {
+                fail .InvalidBool { byte: b, at }
+            }
+            (.Boolean(b == 1), at + 1)
+        }
+        0x09 => {
+            need(at, 8, limit)?
+            (.DateTime(std.bytes.load_i64_le(bytes, at)), at + 8)
+        }
+        0x0A => (.Null, at)
+        0x0B => {
+            let (pattern, after_pattern) = read_cstring(bytes, at, limit)?
+            let (options, next) = read_cstring(bytes, after_pattern, limit)?
+            (.Regex { pattern, options }, next)
+        }
+        0x10 => {
+            need(at, 4, limit)?
+            (.Int32(std.bytes.load_i32_le(bytes, at)), at + 4)
+        }
+        0x11 => {
+            need(at, 8, limit)?
+            let bits = std.bytes.load_u64_le(bytes, at)
+            (.Timestamp { time: (bits >> 32).to_u32(), increment: bits.to_u32() }, at + 8)
+        }
+        0x12 => {
+            need(at, 8, limit)?
+            (.Int64(std.bytes.load_i64_le(bytes, at)), at + 8)
+        }
+        0x13 => {
+            need(at, 16, limit)?
+            let raw: [u8; 16] = [0; 16]
+            std.slice.copy_bytes(mut raw, bytes[at..at + 16])
+            (.Decimal128(raw), at + 16)
+        }
+        _ => fail .UnsupportedType { byte: t, at }
+    }
+}
+
+/// The extended JSON markers this codec reads or refuses. Any other `$` key is a query
+/// operator or a pipeline stage, and the object is read as the document it is.
+const EXTENDED_MARKERS: [str; 15] = [
+    r"$oid", r"$numberInt", r"$numberLong", r"$numberDouble", r"$numberDecimal", r"$date", r"$binary",
+    r"$regex", r"$timestamp", r"$undefined", r"$minKey", r"$maxKey", r"$code", r"$symbol", r"$dbPointer",
+]
+
+/// `v` as a BSON value: the shape `bson::to_bson` gives it in the reference. An object whose
+/// first key is an extended JSON marker becomes that type, and the rest keep their shape.
+pub fn json_to_bson(v: std.json.Value) -> Bson fails { Error } {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Boolean(value)
+        .Number { value } => json_number(value)?
+        .Str { value } => .String(value.clone())
+        .List { items } => {
+            let out: Vec<Bson> = Vec.with_capacity(std.buf.len(items))
+            for item in std.buf.view_of(items) {
+                out.push(json_to_bson(item)?)
+            }
+            .Array(out)
+        }
+        .Object { keys, values } => json_object(std.buf.view_of(keys), std.buf.view_of(values))?
+    }
+}
+
+/// A JSON number: an `Int64` when it is an exact integer, a `Double` otherwise. One that is
+/// neither, such as an exponent too large for a double, is `BadNumber`.
+priv fn json_number(n: std.json.Number) -> Bson fails { Error } {
+    let whole: std.json.Value = .Number { value: n.clone() }
+    if whole.as_i64() is .Some(i) {
+        return .Int64(i)
+    }
+    if whole.as_f64() is .Some(f) {
+        return .Double(f)
+    }
+    fail .BadNumber
+}
+
+/// A JSON object: the typed value when its first key is an extended JSON marker, otherwise a
+/// document with the same fields in the same order.
+priv fn json_object(keys: [str], values: [std.json.Value]) -> Bson fails { Error } {
+    if keys.len() > 0 && keys[0].starts_with("$") {
+        return extended_json(keys, values)?
+    }
+    json_document(keys, values)?
+}
+
+/// A JSON object as a document, every key as it is.
+priv fn json_document(keys: [str], values: [std.json.Value]) -> Bson fails { Error } {
+    let fields: Vec<(str, Bson)> = Vec.with_capacity(keys.len())
+    let i: u64 = 0
+    while i < keys.len() {
+        fields.push((keys[i].clone(), json_to_bson(values[i])?))
+        i += 1
+    }
+    .Document(BsonDoc { fields })
+}
+
+/// The value behind an object whose first key is an extended JSON marker. A marker of a type
+/// this codec does not keep is refused rather than read as something else.
+priv fn extended_json(keys: [str], values: [std.json.Value]) -> Bson fails { Error } {
+    let key = keys[0]
+    if !is_marker(key) {
+        return json_document(keys, values)?
+    }
+    if !extended_keys_ok(key, keys) {
+        fail .BadExtendedJson { key: key.clone() }
+    }
+    let v = values[0]
+    if key == r"$oid" {
+        return object_id_from(v, key)?
+    }
+    if key == r"$numberInt" {
+        return int32_from(v, key)?
+    }
+    if key == r"$numberLong" {
+        return int64_from(v, key)?
+    }
+    if key == r"$numberDouble" {
+        return double_from(v, key)?
+    }
+    if key == r"$numberDecimal" {
+        return decimal128_from(v, key)?
+    }
+    if key == r"$date" {
+        return date_time_from(v, key)?
+    }
+    if key == r"$binary" {
+        return binary_from(v, key)?
+    }
+    if key == r"$regex" {
+        return regex_from(keys, values, key)?
+    }
+    if key == r"$timestamp" {
+        return timestamp_from(v, key)?
+    }
+    fail .UnsupportedExtendedJson { key: key.clone() }
+}
+
+/// True when `key` is one of the extended JSON markers.
+priv fn is_marker(key: str) -> bool {
+    for marker in EXTENDED_MARKERS {
+        if key == marker {
+            return true
+        }
+    }
+    false
+}
+
+/// True when the extended form `key` is followed by nothing but the keys it may have:
+/// `$options` after `$regex`, nothing after any other.
+priv fn extended_keys_ok(key: str, keys: [str]) -> bool {
+    if keys.len() == 1 {
+        return true
+    }
+    keys.len() == 2 && key == r"$regex" && keys[1] == r"$options"
+}
+
+/// The text of `v` when it is a string, else `BadExtendedJson`.
+priv fn extended_text(v: std.json.Value, key: str) -> str fails { Error } {
+    let found = v.as_str_view()
+    if found is .Some(text) {
+        return text.to_owned()
+    }
+    fail .BadExtendedJson { key: key.clone() }
+}
+
+/// The string `name` holds in the object `v`.
+priv fn extended_member_text(v: std.json.Value, name: str, key: str) -> str fails { Error } {
+    let member = v.get_view(name)
+    let .Some(item) = member else {
+        fail .BadExtendedJson { key: key.clone() }
+    }
+    extended_text(item, key)?
+}
+
+/// The unsigned 32-bit number `name` holds in the object `v`.
+priv fn extended_member_u32(v: std.json.Value, name: str, key: str) -> u32 fails { Error } {
+    let member = v.get_view(name)
+    let .Some(item) = member else {
+        fail .BadExtendedJson { key: key.clone() }
+    }
+    let number = item.as_u64()
+    let .Some(n) = number else {
+        fail .BadExtendedJson { key: key.clone() }
+    }
+    if n > 0xffff_ffff {
+        fail .BadExtendedJson { key: key.clone() }
+    }
+    n.to_u32()
+}
+
+/// The bytes of `text`, which must be `count` hex digits.
+priv fn hex_bytes(text: str, count: u64, key: str) -> Vec<u8> fails { Error } {
+    if text.len() != count {
+        fail .BadExtendedJson { key: key.clone() }
+    }
+    let decoded = try std.enc.hex_decode_vec(text)
+    match decoded {
+        .Ok(bytes) => bytes,
+        .Err(_) => fail .BadExtendedJson { key: key.clone() },
+    }
+}
+
+/// 24 hex digits as an object identifier.
+priv fn object_id_from(v: std.json.Value, key: str) -> Bson fails { Error } {
+    let bytes = hex_bytes(extended_text(v, key)?, 24, key)?
+    let oid: [u8; 12] = [0; 12]
+    std.slice.copy_bytes(mut oid, bytes.view_of())
+    .ObjectId(oid)
+}
+
+priv fn int32_from(v: std.json.Value, key: str) -> Bson fails { Error } {
+    let text = extended_text(v, key)?
+    // `parse_i32` fails two ways, malformed and out of range; to the caller it is one refusal.
+    let n = try {
+        std.num.parse_i32(text)?
+    } catch {
+        _ => fail .BadExtendedJson { key: key.clone() }
+    }
+    .Int32(n)
+}
+
+priv fn int64_from(v: std.json.Value, key: str) -> Bson fails { Error } {
+    let text = extended_text(v, key)?
+    let n = try {
+        std.num.parse_i64(text)?
+    } catch {
+        _ => fail .BadExtendedJson { key: key.clone() }
+    }
+    .Int64(n)
+}
+
+/// A double in the spellings the extended form uses, infinity and NaN included.
+priv fn double_from(v: std.json.Value, key: str) -> Bson fails { Error } {
+    let text = extended_text(v, key)?
+    if text == "Infinity" {
+        return .Double(std.f64.INFINITY)
+    }
+    if text == "-Infinity" {
+        return .Double(std.f64.NEG_INFINITY)
+    }
+    if text == "NaN" {
+        return .Double(std.f64.NAN)
+    }
+    let f = try std.num.parse_f64(text)
+    match f {
+        .Ok(f) => .Double(f),
+        .Err(_) => fail .BadExtendedJson { key: key.clone() },
+    }
+}
+
+/// 32 hex digits as the 16 stored bytes, the form `bson_to_json` writes for a decimal128.
+/// A decimal number is not read: this codec does not compute with the type.
+priv fn decimal128_from(v: std.json.Value, key: str) -> Bson fails { Error } {
+    let bytes = hex_bytes(extended_text(v, key)?, 32, key)?
+    let raw: [u8; 16] = [0; 16]
+    std.slice.copy_bytes(mut raw, bytes.view_of())
+    .Decimal128(raw)
+}
+
+/// Milliseconds since the epoch: an integer, a `$numberLong`, or RFC 3339 text kept to the
+/// millisecond.
+priv fn date_time_from(v: std.json.Value, key: str) -> Bson fails { Error } {
+    let inner = json_to_bson(v)?
+    if inner is .Int64(ms) {
+        return .DateTime(ms)
+    }
+    if inner is .String(text) {
+        let instant = try std.time.parse_rfc3339(text)
+        match instant {
+            .Ok(t) => return .DateTime(t.ns / 1_000_000),
+            .Err(_) => fail .BadExtendedJson { key: key.clone() },
+        }
+    }
+    fail .BadExtendedJson { key: key.clone() }
+}
+
+/// `{"base64": ..., "subType": "00"}` as binary.
+priv fn binary_from(v: std.json.Value, key: str) -> Bson fails { Error } {
+    let data_text = extended_member_text(v, "base64", key)?
+    let type_text = extended_member_text(v, "subType", key)?
+    let decoded = try std.enc.base64_decode_vec(data_text, .Standard)
+    let bytes = match decoded {
+        .Ok(bytes) => bytes,
+        .Err(_) => fail .BadExtendedJson { key: key.clone() },
+    }
+    if type_text.len() != 2 {
+        fail .BadExtendedJson { key: key.clone() }
+    }
+    let hi = hex_value(type_text.byte(0))
+    let lo = hex_value(type_text.byte(1))
+    if hi > 15 || lo > 15 {
+        fail .BadExtendedJson { key: key.clone() }
+    }
+    .Binary { subtype: hi * 16 + lo, bytes }
+}
+
+/// `{"$regex": pattern, "$options": letters}` as a regex. The options may only name the five
+/// flags BSON defines.
+priv fn regex_from(keys: [str], values: [std.json.Value], key: str) -> Bson fails { Error } {
+    let pattern = extended_text(values[0], key)?
+    let options = if keys.len() == 2 { extended_text(values[1], key)? } else { "" }
+    let i: u64 = 0
+    while i < options.len() {
+        let b = options.byte(i)
+        if b != 'i' && b != 'm' && b != 'x' && b != 's' && b != 'u' {
+            fail .BadExtendedJson { key: key.clone() }
+        }
+        i += 1
+    }
+    .Regex { pattern, options }
+}
+
+/// `{"t": seconds, "i": ordinal}` as a timestamp.
+priv fn timestamp_from(v: std.json.Value, key: str) -> Bson fails { Error } {
+    let time = extended_member_u32(v, "t", key)?
+    let increment = extended_member_u32(v, "i", key)?
+    .Timestamp { time, increment }
+}
+
+/// `v` as a BSON document. An object whose first key is an extended JSON marker is a value of
+/// that type rather than a document, and anything but an object is `ExpectedDocument`.
+pub fn json_to_bson_doc(v: std.json.Value) -> BsonDoc fails { Error } {
+    let b = json_to_bson(v)?
+    match move b {
+        .Document(d) => d,
+        _ => fail .ExpectedDocument,
+    }
+}
+
+/// The one JSON document in `text` as BSON, for a filter, a stage or a document to insert.
+/// The text is the caller's to bound before it is parsed.
+pub fn bson_doc_from_json(text: str) -> BsonDoc fails { Error } {
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { at, .. } => fail .BadJson { at }
+    }
+    json_to_bson_doc(parsed)?
+}
+
+/// `v` as the JSON `qdx` shows a document as: the types JSON has no syntax for become text.
+///
+/// An object identifier is its 24 hex digits, a date its RFC 3339 instant (or the
+/// milliseconds when the instant is out of range), binary `"<N bytes>"`, a regex
+/// `"/pattern/options"`, a decimal128 its 32 hex digits, and a timestamp the
+/// `{"$timestamp": {"t", "i"}}` that `json_to_bson` reads back. A double that is not finite
+/// is text too, since JSON has no way to write it.
+pub fn bson_to_json(v: Bson) -> std.json.Value {
+    match v {
+        .Double(f) => {
+            if f.is_finite() {
+                return std.json.Value.from_f64(f)
+            }
+            .Str { value: if f.is_nan() { "NaN" } else if f > 0.0 { "inf" } else { "-inf" } }
+        }
+        .String(s) => .Str { value: s.clone() }
+        .Document(d) => bson_doc_to_json(d)
+        .Array(items) => {
+            let out = std.buf.new<std.json.Value>()
+            for item in items {
+                out.push(bson_to_json(item))
+            }
+            .List { items: out }
+        }
+        .Binary { bytes, .. } => .Str { value: "<${bytes.len()} bytes>" }
+        .ObjectId(oid) => .Str { value: std.enc.hex_str(oid) }
+        .Boolean(b) => .Bool { value: b }
+        .DateTime(ms) => .Str { value: date_time_text(ms) }
+        .Null => .Null
+        .Regex { pattern, options } => .Str { value: "/$pattern/$options" }
+        .Int32(n) => std.json.Value.from_i64(n.to_i64())
+        .Timestamp { time, increment } => {
+            let parts = std.json.object()
+            parts.push("t", std.json.Value.from_u64(time.to_u64()))
+            parts.push("i", std.json.Value.from_u64(increment.to_u64()))
+            let outer = std.json.object()
+            outer.push(r"$timestamp", parts.finish())
+            outer.finish()
+        }
+        .Int64(n) => std.json.Value.from_i64(n)
+        .Decimal128(raw) => .Str { value: std.enc.hex_str(raw) }
+    }
+}
+
+/// `doc` as a JSON object, its fields in wire order (`bson_to_json` for each).
+pub fn bson_doc_to_json(doc: BsonDoc) -> std.json.Value {
+    let out = std.json.object()
+    for field in doc.fields {
+        out.push(field.0.clone(), bson_to_json(field.1))
+    }
+    out.finish()
+}
+
+/// A date as RFC 3339, or as its milliseconds when the instant is too far from the epoch for
+/// a nanosecond count.
+priv fn date_time_text(ms: i64) -> str {
+    // i64 nanoseconds span the years 1678 to 2261.
+    if ms < -9_223_372_036_854 || ms > 9_223_372_036_854 {
+        return "$ms"
+    }
+    std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 })
+}

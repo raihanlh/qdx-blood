@@ -1,0 +1,171 @@
+/// The MongoDB wire format `qdx` speaks: BSON documents, `OP_MSG` frames, the connection
+/// string and the SCRAM-SHA-256 calculations, in pure Blood over `qdx.crypto`.
+///
+/// Nothing here opens a socket. The package turns bytes into documents and back, judges every
+/// byte it reads, and refuses what it does not know: a document with an element type outside
+/// the 14 `qdx` uses, a frame that carries a checksum, a connection string with a host it
+/// cannot read. A driver is built on top of it: it sends what this package encodes, hands it
+/// the bytes it receives, and maps `Error` to its own connection and query failures.
+namespace qdx.mongo_wire
+
+/// Largest BSON document read or written: the server's own `maxBsonObjectSize`.
+pub const MAX_BSON_DOC_BYTES: u64 = 16 * 1024 * 1024
+
+/// Deepest document nesting read or written. A top-level document is depth 1; every document
+/// or array inside one is one deeper.
+pub const MAX_BSON_DEPTH: u64 = 64
+
+/// Longest connection string read.
+pub const MAX_URI_BYTES: u64 = 4096
+
+/// "No such position".
+priv const NONE: u64 = std.u64.MAX
+
+/// What refused an input. A variant names the cause; a payload is a count, a position, or a
+/// name the input spells (a host, a key, an option), never a password, a document value or a
+/// nonce. Text payloads are cut to a few bytes, so an error never echoes an input at length.
+@derive(Show, Eq)
+pub enum Error {
+    /// The input is `len` bytes, more than the cap for its kind.
+    TooLarge { len: u64 }
+    /// Nesting reaches `depth`, more than `MAX_BSON_DEPTH`.
+    TooDeep { depth: u64 }
+    /// The input ends before the value it declares is complete.
+    Truncated
+    /// A length header says `declared` bytes; the content around it is `actual`.
+    BadLength { declared: i64, actual: u64 }
+    /// `count` bytes follow the value that was asked for.
+    TrailingBytes { count: u64 }
+    /// A string's byte count is `len`, less than the one byte of its terminator.
+    InvalidStringLength { len: i32 }
+    /// The string or key that ends at `at` is not terminated by a NUL byte, or holds one
+    /// before its end.
+    InvalidCString { at: u64 }
+    /// The key or string written at `at` holds a NUL byte, which BSON cannot store.
+    NulByte { at: u64 }
+    /// The bytes at `at` are not UTF-8.
+    InvalidUtf8 { at: u64 }
+    /// The element at `at` has type `byte`, one of the types this codec does not keep.
+    UnsupportedType { byte: u8, at: u64 }
+    /// The boolean at `at` is `byte`, neither 0x00 nor 0x01.
+    InvalidBool { byte: u8, at: u64 }
+    /// The binary at `at` declares a negative byte count, or an old-style one that disagrees
+    /// with its payload.
+    InvalidBinary { at: u64 }
+    /// The element `index` of an array is keyed `key` rather than its index.
+    BadArrayIndex { index: u64, key: str }
+    /// A JSON value that is not an object was to become a document.
+    ExpectedDocument
+    /// A JSON number that is neither an exact 64-bit integer nor a finite double.
+    BadNumber
+    /// The JSON text is not valid at byte `at`.
+    BadJson { at: u64 }
+    /// The extended JSON form of `key` is malformed.
+    BadExtendedJson { key: str }
+    /// `key` marks a BSON type this codec does not keep.
+    UnsupportedExtendedJson { key: str }
+    /// The frame's opcode is `opcode`, not `OP_MSG`.
+    BadOpcode { opcode: i32 }
+    /// The flag bits `flags` ask for a checksum or for a flag this framing does not know.
+    UnsupportedFlags { flags: u32 }
+    /// The frame's section is of kind `kind`; only a kind 0 body is read.
+    UnsupportedSection { kind: u8 }
+    /// The URI starts with `scheme`, not `mongodb://` or `mongodb+srv://`.
+    BadScheme { scheme: str }
+    /// No host before the path.
+    MissingHost
+    /// `host` is not a host: empty, an IPv6 address without brackets, or holding a character
+    /// a host cannot.
+    BadHost { host: str }
+    /// `port` is not a number from 1 to 65535.
+    BadPort { port: str }
+    /// The user information is empty, or names a password without a user.
+    BadUserinfo
+    /// The `%` at `at` does not start a two-digit hex escape.
+    BadPercentEncoding { at: u64 }
+    /// `name` holds a character a database name cannot.
+    BadDatabase { name: str }
+    /// The option `key` is empty.
+    BadOption { key: str }
+    /// The option `key` appears twice; option names are case-insensitive.
+    DuplicateOption { key: str }
+    /// Both `tls` and `ssl` are given.
+    ConflictingTlsOptions
+    /// The option `key` has the value `value`, which is neither `true` nor `false`.
+    BadBoolOption { key: str, value: str }
+    /// A `mongodb+srv://` URI names `count` hosts.
+    SrvMultipleHosts { count: u64 }
+    /// A `mongodb+srv://` URI names a port.
+    SrvPortNotAllowed
+    /// A `mongodb+srv://` URI names the address `host`, which has no SRV records.
+    SrvHostNotName { host: str }
+    /// A `mongodb+srv://` URI turns TLS off.
+    SrvTlsDisabled
+    /// The system entropy source failed, so there is no nonce.
+    EntropyUnavailable
+    /// A client nonce is empty or holds a character SCRAM does not allow in one.
+    BadNonce
+    /// The username holds a control character.
+    BadUsername
+    /// The server's first message is malformed: an attribute missing or repeated, an unknown
+    /// one, or mandatory channel binding.
+    BadServerFirst
+    /// A base64 value (a salt, a signature) is not valid base64.
+    BadBase64
+    /// The server asks for `iterations` PBKDF2 rounds, outside the range accepted from a
+    /// server.
+    BadIterationCount { iterations: u32 }
+}
+
+/// First occurrence of `needle` in `s`, or `fallback` when there is none.
+priv fn index_or(s: str, needle: str, fallback: u64) -> u64 {
+    index_from_or(s, needle, 0, fallback)
+}
+
+/// First occurrence of `needle` in `s` at or after `from`, or `fallback` when there is none.
+priv fn index_from_or(s: str, needle: str, from: u64, fallback: u64) -> u64 {
+    if from > s.len() {
+        return fallback
+    }
+    try {
+        s.find_from(needle, from)?
+    } catch {
+        NotFound { .. } => fallback
+    }
+}
+
+/// `s` cut to its first `max` bytes, on a character boundary, so an error never echoes a long
+/// input. The copy is owned: an error payload must not keep a view of the input alive.
+priv fn head(s: view str, max: u64) -> str {
+    if s.len() <= max {
+        return s.to_owned()
+    }
+    let kept: view str = s[..s.floor_char_boundary(max)]
+    kept.to_owned()
+}
+
+/// The value of a hex digit, or 255 for any other byte.
+priv fn hex_value(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        return b - '0'
+    }
+    if b >= 'a' && b <= 'f' {
+        return b - 'a' + 10
+    }
+    if b >= 'A' && b <= 'F' {
+        return b - 'A' + 10
+    }
+    255
+}
+
+/// The UTF-8 text in `bytes[from..to]`. `InvalidUtf8` when the bytes are not UTF-8.
+priv fn utf8_at(bytes: [u8], from: u64, to: u64) -> str fails { Error } {
+    if !std.bytes.is_valid_utf8_range(bytes, from, to) {
+        fail .InvalidUtf8 { at: from }
+    }
+    try {
+        std.text.from_utf8_slice(bytes[from..to])?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at: from }
+    }
+}

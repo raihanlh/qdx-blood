@@ -1,0 +1,139 @@
+/// `OP_MSG` framing: the message header and the one body section `qdx` sends and receives.
+///
+/// A frame is a 16-byte header (total length, request id, the request it answers, the
+/// opcode), the 32 flag bits, and the sections. Only a single kind 0 section, a BSON document
+/// that ends exactly where the frame does, is read. Everything else is refused: another
+/// opcode, a length the bytes do not bear out, a checksum the driver cannot verify, a flag
+/// bit outside the two the specification defines, or a document sequence section.
+namespace qdx.mongo_wire
+
+/// The opcode of an `OP_MSG` message.
+pub const OP_MSG: i32 = 2013
+
+/// Bytes of the message header.
+pub const MSG_HEADER_BYTES: u64 = 16
+
+/// Smallest `OP_MSG` frame: the header, the flags, a section kind, an empty document.
+pub const MIN_OP_MSG_BYTES: u64 = 26
+
+/// Largest frame read or written: the header, the flags, a section kind and one body
+/// document of `MAX_BSON_DOC_BYTES`.
+pub const MAX_OP_MSG_BYTES: u64 = MAX_BSON_DOC_BYTES + MSG_HEADER_BYTES + 4 + 1
+
+/// The frame ends with a CRC-32C checksum. Never written, and refused on reading: nothing
+/// here can verify one.
+pub const FLAG_CHECKSUM_PRESENT: u32 = 1 << 0
+
+/// The sender will not read a reply (a request), or has another one to send (a reply).
+pub const FLAG_MORE_TO_COME: u32 = 1 << 1
+
+/// Set by a server that will answer `getMore` on its own, for a cursor read with exhaust.
+pub const FLAG_EXHAUST_ALLOWED: u32 = 1 << 16
+
+/// The flag bits this framing knows. Any other is refused: a reader that ignores a flag it
+/// does not know could be made to skip a checksum or misread the sections.
+const KNOWN_FLAGS: u32 = FLAG_MORE_TO_COME | FLAG_EXHAUST_ALLOWED
+
+/// A section that holds one BSON document, the command or its reply.
+pub const SECTION_BODY: u8 = 0
+
+/// A section that holds a named sequence of documents, which `qdx` never sends.
+pub const SECTION_SEQUENCE: u8 = 1
+
+/// A decoded `OP_MSG` frame.
+pub struct OpMsgFrame {
+    /// The sender's identifier for this message.
+    pub request_id: u32
+    /// The `request_id` of the message this one answers; 0 in a request.
+    pub response_to: u32
+    /// The flag bits, which the caller reads: `FLAG_MORE_TO_COME` in particular means another
+    /// frame follows without a request.
+    pub flags: u32
+    /// The command or reply document.
+    pub body: BsonDoc
+}
+
+/// Encodes a request with `request_id` and `body` under `flags`.
+///
+/// Fails `UnsupportedFlags` when `flags` holds `FLAG_CHECKSUM_PRESENT` (no checksum would be
+/// written) or any bit outside `FLAG_MORE_TO_COME` and `FLAG_EXHAUST_ALLOWED`, and whatever
+/// `encode_doc` fails with.
+pub fn encode_op_msg(request_id: u32, flags: u32, body: BsonDoc) -> Vec<u8> fails { Error } {
+    check_flags(flags)?
+    let doc = encode_doc(body)?
+    let len = MSG_HEADER_BYTES + 4 + 1 + doc.len()
+    // `encode_doc` has bounded the document, so the frame is bounded with it.
+    let out: Vec<u8> = Vec.with_capacity(len)
+    out.push_u32_le(len.to_u32())
+    out.push_u32_le(request_id)
+    out.push_u32_le(0)
+    out.push_u32_le(OP_MSG.to_u32())
+    out.push_u32_le(flags)
+    out.push_byte(SECTION_BODY)
+    out.push_bytes(doc.view_of())
+    out
+}
+
+/// `flags` must be a combination this framing can write and read back.
+priv fn check_flags(flags: u32) fails { Error } {
+    if flags & FLAG_CHECKSUM_PRESENT != 0 || flags & KNOWN_FLAGS != flags {
+        fail .UnsupportedFlags { flags }
+    }
+}
+
+/// Decodes the one `OP_MSG` frame in `frame`, which must hold exactly it.
+///
+/// Fails `Truncated` while `frame` is shorter than its header says, `TrailingBytes` when it
+/// is longer, `BadLength` and `TooLarge` on a length that is not a frame's, `BadOpcode` on
+/// another opcode, `UnsupportedFlags` on a checksum or an unknown bit, `UnsupportedSection`
+/// on a kind other than 0, and whatever `decode_doc` fails with.
+pub fn decode_op_msg(frame: [u8]) -> OpMsgFrame fails { Error } {
+    let len = exact_length(frame)?
+    let opcode = std.bytes.load_i32_le(frame, 12)
+    if opcode != OP_MSG {
+        fail .BadOpcode { opcode }
+    }
+    let flags = std.bytes.load_u32_le(frame, 16)
+    check_flags(flags)?
+    let kind = frame[20]
+    if kind != SECTION_BODY {
+        fail .UnsupportedSection { kind }
+    }
+    // The document must fill the rest of the frame; `decode_doc` checks that it does.
+    OpMsgFrame {
+        request_id: std.bytes.load_u32_le(frame, 4),
+        response_to: std.bytes.load_u32_le(frame, 8),
+        flags,
+        body: decode_doc(frame[21..len])?,
+    }
+}
+
+/// How many bytes the frame that starts with `frame` takes, to be read from the socket before
+/// `decode_op_msg`. `frame` must hold at least the header; the length must be a frame's.
+pub fn peek_op_msg_length(frame: [u8]) -> u64 fails { Error } {
+    if frame.len() < MSG_HEADER_BYTES {
+        fail .Truncated
+    }
+    let declared = std.bytes.load_i32_le(frame, 0)
+    // Less than `MIN_OP_MSG_BYTES`: not a frame, whatever follows.
+    if declared < 26 {
+        fail .BadLength { declared: declared.to_i64(), actual: frame.len() }
+    }
+    let len = declared.to_u64()
+    if len > MAX_OP_MSG_BYTES {
+        fail .TooLarge { len }
+    }
+    len
+}
+
+/// `peek_op_msg_length`, and `frame` must be exactly that long.
+priv fn exact_length(frame: [u8]) -> u64 fails { Error } {
+    let len = peek_op_msg_length(frame)?
+    if len > frame.len() {
+        fail .Truncated
+    }
+    if len < frame.len() {
+        fail .TrailingBytes { count: frame.len() - len }
+    }
+    len
+}

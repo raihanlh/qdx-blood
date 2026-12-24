@@ -1,0 +1,293 @@
+/// SCRAM-SHA-256 (RFC 5802 with RFC 7677), the mechanism MongoDB authenticates with, over the
+/// SHA-256 of `qdx.crypto`.
+///
+/// These are the calculations; the conversation with the server (the `saslStart` and
+/// `saslContinue` commands) is the driver's. The password is taken as the UTF-8 bytes of the
+/// percent-decoded connection string password, as MongoDB specifies for this mechanism: the
+/// `mongo` XOR of SCRAM-SHA-1 does not apply. The user name and password are not SASLprep'd:
+/// an ASCII one is sent exactly as written, and a non-ASCII one as it is, without
+/// normalization.
+namespace qdx.mongo_wire
+
+/// The GS2 header of a client that binds no channel and names no authorization identity. It
+/// precedes the first message in the `saslStart` payload: `"n,," + scram_client_first_message`.
+pub const SCRAM_GS2_HEADER: str = "n,,"
+
+/// The `c=` attribute of the client's final message: the GS2 header in base64.
+pub const SCRAM_CHANNEL_BINDING: str = "biws"
+
+/// Fewest PBKDF2 rounds accepted from a server, the floor RFC 7677 asks servers to stay above.
+pub const MIN_SCRAM_ITERATIONS: u32 = 4096
+
+/// Most PBKDF2 rounds accepted from a server, so a hostile one cannot hold the client at the
+/// derivation.
+pub const MAX_SCRAM_ITERATIONS: u32 = 1_000_000
+
+/// Most PBKDF2 rounds one call runs, whatever asks for them.
+pub const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000
+
+/// Random bytes behind a client nonce: 18, the 24 base64 characters the reference driver sends.
+pub const SCRAM_NONCE_BYTES: u64 = 18
+
+/// Longest SCRAM message read.
+const MAX_SCRAM_MESSAGE_BYTES: u64 = 4096
+
+/// HMAC-SHA-256 of `msg` under `key` (RFC 2104): the SHA-256 of the key padded to the 64-byte
+/// block, XORed with the outer pad, over the SHA-256 of the inner pad and `msg`. A key longer
+/// than the block is hashed first.
+pub fn hmac_sha256(key: [u8], msg: [u8]) -> [u8; 32] needs { qdx.crypto.Openssl } {
+    let (inner_pad, outer_pad) = hmac_pads(key)
+    let inner: Vec<u8> = inner_pad.clone()
+    inner.push_bytes(msg)
+    let outer: Vec<u8> = outer_pad.clone()
+    outer.push_bytes(qdx.crypto.sha256(inner.view_of()))
+    qdx.crypto.sha256(outer.view_of())
+}
+
+/// The HMAC key, cut to the 64-byte block (hashed first when longer) and XORed with the inner
+/// pad (0x36) and the outer pad (0x5c).
+priv fn hmac_pads(key: [u8]) -> (Vec<u8>, Vec<u8>) needs { qdx.crypto.Openssl } {
+    let short: Vec<u8> = if key.len() > 64 { std.slice.to_vec(qdx.crypto.sha256(key)) } else { std.slice.to_vec(key) }
+    let inner: Vec<u8> = Vec.with_capacity(64)
+    let outer: Vec<u8> = Vec.with_capacity(64)
+    let i: u64 = 0
+    while i < 64 {
+        let b = if i < short.len() { short[i] } else { 0 }
+        inner.push_byte(b ^ 0x36)
+        outer.push_byte(b ^ 0x5c)
+        i += 1
+    }
+    (inner, outer)
+}
+
+/// PBKDF2-HMAC-SHA-256 of `password` over `salt` (RFC 8018), one 32-byte block: the round
+/// count is `iterations`, so the work is bounded by what the caller accepts, and 0 rounds or
+/// more than `MAX_PBKDF2_ITERATIONS` is refused.
+pub fn pbkdf2_hmac_sha256(password: [u8], salt: [u8], iterations: u32) -> [u8; 32] needs { qdx.crypto.Openssl } fails { Error } {
+    if iterations == 0 || iterations > MAX_PBKDF2_ITERATIONS {
+        fail .BadIterationCount { iterations }
+    }
+    let (inner_pad, outer_pad) = hmac_pads(password)
+    // One buffer for the HMAC input of every round: the pads are written once per round and
+    // never allocated again.
+    let buf: Vec<u8> = Vec.with_capacity(96)
+    // U1 = PRF(P, S || INT_32_BE(1))
+    buf.push_bytes(inner_pad.view_of())
+    buf.push_bytes(salt)
+    buf.push_u32_be(1)
+    let digest = qdx.crypto.sha256(buf.view_of())
+    buf.clear()
+    buf.push_bytes(outer_pad.view_of())
+    buf.push_bytes(digest)
+    let u: [u8; 32] = qdx.crypto.sha256(buf.view_of())
+    let t: [u8; 32] = [0; 32]
+    std.slice.copy_bytes(mut t, u)
+    let i: u32 = 1
+    while i < iterations {
+        // U_j = PRF(P, U_{j-1})
+        buf.clear()
+        buf.push_bytes(inner_pad.view_of())
+        buf.push_bytes(u)
+        std.slice.copy_bytes(mut u, qdx.crypto.sha256(buf.view_of()))
+        buf.clear()
+        buf.push_bytes(outer_pad.view_of())
+        buf.push_bytes(u)
+        std.slice.copy_bytes(mut u, qdx.crypto.sha256(buf.view_of()))
+        for j in 0..32 {
+            t[j] ^= u[j]
+        }
+        i += 1
+    }
+    t
+}
+
+/// A fresh client nonce: `SCRAM_NONCE_BYTES` random bytes in base64.
+pub fn scram_generate_nonce() -> str needs { qdx.crypto.Openssl } fails { Error } {
+    // `random_bytes` fails for one reason only, which is named here rather than passed on.
+    let bytes = try {
+        qdx.crypto.random_bytes(SCRAM_NONCE_BYTES)?
+    } catch {
+        _ => fail .EntropyUnavailable
+    }
+    std.enc.base64_str(bytes.view_of(), .Standard)
+}
+
+/// The client's first message without the GS2 header, `n=<user>,r=<nonce>`, which is also the
+/// first third of the auth message. A `=` in the user name is written `=3D` and a `,` as `=2C`.
+pub fn scram_client_first_message(username: str, client_nonce: str) -> str fails { Error } {
+    check_nonce(client_nonce)?
+    let out = "n="
+    // The text between two escapes, copied as it is so UTF-8 user names survive.
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < username.len() {
+        let b = username.byte(i)
+        if b == '=' || b == ',' {
+            out.push(username[run..i])
+            out.push(if b == '=' { "=3D" } else { "=2C" })
+            run = i + 1
+        } else if b < 0x20 || b == 0x7f {
+            fail .BadUsername
+        }
+        i += 1
+    }
+    out.push(username[run..])
+    out.push(",r=")
+    out.push(client_nonce)
+    out
+}
+
+/// The client's final message for `server_first`, and the signature the server must prove in
+/// its own final message (`v=` in base64, to compare with `scram_server_signature_matches`).
+///
+/// `client_first_bare` is what `scram_client_first_message` returned and `client_nonce` the
+/// nonce it was built with; both are checked against the nonce the server echoes. The salt
+/// must be base64, the round count within what is accepted from a server, and the message must
+/// carry `r`, `s` and `i` and nothing else: `m` (mandatory channel binding) is refused.
+pub fn scram_client_final_message(password: str, client_first_bare: str, server_first: str, client_nonce: str) -> (str, [u8; 32]) needs { qdx.crypto.Openssl } fails { Error } {
+    check_nonce(client_nonce)?
+    // The first message must have announced the nonce the caller says it did.
+    let announced = scram_value(scram_pairs(client_first_bare)?, "r")
+    if announced is .Some(text) {
+        if text != client_nonce {
+            fail .BadNonce
+        }
+    } else {
+        fail .BadNonce
+    }
+    let pairs = server_first_pairs(server_first)?
+    let combined = scram_required(pairs, "r")?
+    // The server's nonce extends the client's; a replacement is an impersonation.
+    if combined.len() <= client_nonce.len() || !combined.starts_with(client_nonce) {
+        fail .BadNonce
+    }
+    let salt_text = scram_required(pairs, "s")?
+    let decoded_salt = try std.enc.base64_decode_vec(salt_text, .Standard)
+    let salt = match decoded_salt {
+        .Ok(salt) => salt,
+        .Err(_) => fail .BadBase64,
+    }
+    let iterations = scram_iterations(scram_required(pairs, "i")?)?
+    let salted_password = pbkdf2_hmac_sha256(password, salt, iterations)?
+    let client_key = hmac_sha256(salted_password, "Client Key")
+    let stored_key = qdx.crypto.sha256(client_key)
+    let client_final_bare = "c=$SCRAM_CHANNEL_BINDING,r=$combined"
+    let auth_message = "$client_first_bare,$server_first,$client_final_bare"
+    let client_signature = hmac_sha256(stored_key, auth_message)
+    let proof: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        proof[i] = client_key[i] ^ client_signature[i]
+        i += 1
+    }
+    let server_key = hmac_sha256(salted_password, "Server Key")
+    let server_signature = hmac_sha256(server_key, auth_message)
+    ("$client_final_bare,p=${std.enc.base64_str(proof, .Standard)}", server_signature)
+}
+
+/// True when `server_final`, the payload of the last `saslContinue` reply, carries in `v=` the
+/// base64 of `expected`. The comparison is in constant time. A reply that reports an error
+/// (`e=`), lacks `v=`, or holds a `v=` that is not base64 never matches.
+pub fn scram_server_signature_matches(expected: [u8; 32], server_final: str) -> bool needs { qdx.crypto.Openssl } {
+    let parsed = try scram_pairs(server_final)
+    let .Ok(pairs) = parsed else { return false }
+    let claimed = try scram_required(pairs, "v")
+    let .Ok(text) = claimed else { return false }
+    let decoded = try std.enc.base64_decode_vec(text, .Standard)
+    let .Ok(bytes) = decoded else { return false }
+    qdx.crypto.constant_time_eq(expected, bytes.view_of())
+}
+
+/// A SCRAM nonce: 1 to 256 printable ASCII characters other than `,` (the `printable`
+/// production of RFC 5802), so it cannot end an attribute or a message early.
+priv fn check_nonce(nonce: str) fails { Error } {
+    if nonce.is_empty() || nonce.len() > 256 {
+        fail .BadNonce
+    }
+    let i: u64 = 0
+    while i < nonce.len() {
+        let b = nonce.byte(i)
+        let printable = (b >= 0x21 && b <= 0x2b) || (b >= 0x2d && b <= 0x7e)
+        if !printable {
+            fail .BadNonce
+        }
+        i += 1
+    }
+}
+
+/// The `name=value` attributes of a SCRAM message. Every field must be `name=value` with a
+/// non-empty name, and each name must come once.
+priv fn scram_pairs(message: str) -> Vec<(str, str)> fails { Error } {
+    if message.len() > MAX_SCRAM_MESSAGE_BYTES {
+        fail .TooLarge { len: message.len() }
+    }
+    let pairs: Vec<(str, str)> = []
+    for field in message.split(",") {
+        let eq = index_or(field, "=", NONE)
+        if eq == NONE || eq == 0 {
+            fail .BadServerFirst
+        }
+        for pair in pairs {
+            if pair.0 == field[..eq] {
+                fail .BadServerFirst
+            }
+        }
+        pairs.push((field[..eq].clone(), field[eq + 1..].clone()))
+    }
+    pairs
+}
+
+/// The value of `name` in `pairs`, when it is there.
+priv fn scram_value(pairs: Vec<(str, str)>, name: str) -> Option<view str> {
+    for pair in pairs {
+        if pair.0 == name {
+            return .Some(pair.1)
+        }
+    }
+    .None
+}
+
+/// The value of `name` in `pairs`, which must be there and not empty.
+priv fn scram_required(pairs: Vec<(str, str)>, name: str) -> str fails { Error } {
+    for pair in pairs {
+        if pair.0 == name {
+            if pair.1.is_empty() {
+                fail .BadServerFirst
+            }
+            return pair.1.clone()
+        }
+    }
+    fail .BadServerFirst
+}
+
+/// The attributes of the server's first message: `r`, `s` and `i`, each once and nothing else.
+/// `m` (mandatory channel binding) is refused rather than ignored, since this client binds no
+/// channel.
+priv fn server_first_pairs(server_first: str) -> Vec<(str, str)> fails { Error } {
+    let pairs = scram_pairs(server_first)?
+    for pair in pairs {
+        let name = pair.0
+        if name == "r" || name == "s" || name == "i" {
+            continue
+        }
+        fail .BadServerFirst
+    }
+    if pairs.len() != 3 {
+        fail .BadServerFirst
+    }
+    pairs
+}
+
+/// The round count, a decimal number within the range accepted from a server.
+priv fn scram_iterations(text: str) -> u32 fails { Error } {
+    // `parse_u32` fails two ways, malformed and too large; to the caller it is one refusal.
+    let n = try {
+        std.num.parse_u32(text)?
+    } catch {
+        _ => fail .BadServerFirst
+    }
+    if n < MIN_SCRAM_ITERATIONS || n > MAX_SCRAM_ITERATIONS {
+        fail .BadIterationCount { iterations: n }
+    }
+    n
+}

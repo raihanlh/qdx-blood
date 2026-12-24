@@ -1,0 +1,812 @@
+/// Tests for the BSON codec, the OP_MSG framing, the connection string parser and the
+/// SCRAM-SHA-256 helpers. The ones that reach libcrypto wire `provide { qdx.crypto.Openssl }`,
+/// as a program root does.
+///
+/// JSON and other text that holds a `$` is written as a raw string, so no `$name` in it is
+/// read as an interpolation.
+namespace qdx.mongo_wire
+
+/// True when `r` refused its input with exactly `expected`.
+priv fn refused<T: ?Discard>(r: Result<T, Error>, expected: Error) -> bool {
+    match r {
+        .Err(e) => e == expected,
+        .Ok(_) => false,
+    }
+}
+
+/// A list of BSON values, for the array literals of these tests.
+priv fn items(list: [Bson]) -> Vec<Bson> {
+    std.slice.to_vec(list)
+}
+
+/// One field of each of the 14 types, with documents and arrays nested inside one another.
+priv fn every_type_doc() -> BsonDoc {
+    let oid: [u8; 12] = b"\x50\x7f\x1f\x77\xbc\xf8\x6c\xd7\x99\x43\x90\x11"
+    let decimal: [u8; 16] = b"\x46\x93\xd2\xb8\x0f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    let deep = BsonDoc.of([("deep", .Int64(-7))])
+    let middle = BsonDoc.of([("nested", .Document(deep)), ("flag", .Boolean(true))])
+    BsonDoc.of([
+        ("double", .Double(-1.5)),
+        ("string", .String("héllo wörld")),
+        ("document", .Document(middle)),
+        ("array", .Array(items([.Int32(1), .String("two"), .Null, .Array(items([])), .Document(BsonDoc.new())]))),
+        ("binary", .Binary { subtype: 0x80, bytes: b"\x01\x02\x03" }),
+        ("objectId", .ObjectId(oid)),
+        ("boolean", .Boolean(false)),
+        ("datetime", .DateTime(1700000000123)),
+        ("null", .Null),
+        ("regex", .Regex { pattern: "^a.*z$", options: "imx" }),
+        ("int32", .Int32(2147483647)),
+        ("timestamp", .Timestamp { time: 5, increment: 1 }),
+        ("int64", .Int64(-9_223_372_036_854_775_807)),
+        ("decimal128", .Decimal128(decimal)),
+    ])
+}
+
+/// A document nested `depth` deep, the innermost one empty.
+priv fn nested_doc(depth: u64) -> BsonDoc {
+    if depth <= 1 {
+        return BsonDoc.new()
+    }
+    BsonDoc.of([("a", .Document(nested_doc(depth - 1)))])
+}
+
+/// `inner` as the element `0` of an array, as a value.
+priv fn nested_array(depth: u64) -> Bson {
+    if depth <= 1 {
+        return .Array(items([]))
+    }
+    .Array(items([nested_array(depth - 1)]))
+}
+
+/// `inner` as the value of the one field `a` of a document.
+priv fn wrap_doc(inner: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(inner.len() + 8)
+    out.push_u32_le((inner.len() + 8).to_u32())
+    out.push_byte(0x03)
+    out.push_str("a")
+    out.push_byte(0)
+    out.push_bytes(inner.view_of())
+    out.push_byte(0)
+    out
+}
+
+/// The bytes of a document nested `depth` deep around an empty one.
+priv fn nested_bytes(depth: u64) -> Vec<u8> {
+    let doc: Vec<u8> = b"\x05\x00\x00\x00\x00"
+    let i: u64 = 1
+    while i < depth {
+        doc = wrap_doc(doc)
+        i += 1
+    }
+    doc
+}
+
+/// True when the first value under `key` of `doc` equals `want`.
+priv fn field_is(doc: BsonDoc, key: str, want: Bson) -> bool {
+    match doc.get(key) {
+        .Some(v) => v.eq(want),
+        .None => false,
+    }
+}
+
+/// `hosts` as `host:port` pairs separated by commas.
+priv fn hosts_text(hosts: Vec<(str, u16)>) -> str {
+    let out: Vec<str> = []
+    for pair in hosts {
+        out.push("${pair.0}:${pair.1}")
+    }
+    std.text.join(out, ",")
+}
+
+/// `options` as `key=value` pairs separated by commas.
+priv fn options_text(options: Vec<(str, str)>) -> str {
+    let out: Vec<str> = []
+    for pair in options {
+        out.push("${pair.0}=${pair.1}")
+    }
+    std.text.join(out, ",")
+}
+
+/// True when `o` holds `want`.
+priv fn is_str(o: Option<str>, want: str) -> bool {
+    match o {
+        .Some(s) => s == want,
+        .None => false,
+    }
+}
+
+/// The string `key` of the JSON object `v`, or "" when it is not a string.
+priv fn json_str(v: std.json.Value, key: str) -> str {
+    let found = v.get_view(key)
+    let .Some(item) = found else { return "" }
+    let text = item.as_str_view()
+    let .Some(s) = text else { return "" }
+    s.to_owned()
+}
+
+/// The JSON text of the member `key` of the JSON object `v`, or "" when there is none.
+priv fn json_member_text(v: std.json.Value, key: str) -> str {
+    let found = v.get_view(key)
+    let .Some(item) = found else { return "" }
+    item.encode()
+}
+
+/// `{"a": {"a": {"a": 1}}}` nested `depth` deep, as JSON text.
+priv fn deep_json(depth: u64) -> str {
+    let text = ""
+    let i: u64 = 0
+    while i < depth {
+        text.push(r#"{"a":"#)
+        i += 1
+    }
+    text.push("1")
+    i = 0
+    while i < depth {
+        text.push("}")
+        i += 1
+    }
+    text
+}
+
+test "encode_doc and decode_doc round-trip every type, with documents and arrays nested inside" {
+    let doc = every_type_doc()
+    let bytes = encode_doc(doc)?
+    let back = decode_doc(bytes.view_of())?
+    assert back.eq(doc)
+    assert back.len() == 14
+    // A second pass is byte for byte the same.
+    assert std.bytes.eq(encode_doc(back)?, bytes)
+    // The array came back as a list, the document as a document.
+    let list = back.get("array")
+    if list is .Some(v) {
+        if v is .Array(parts) {
+            assert parts.len() == 5
+            assert parts[0].eq(.Int32(1)) && parts[2].eq(.Null)
+            assert parts[4].eq(.Document(BsonDoc.new()))
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    // Values compare by type first: an Int32 is not the Int64 of the same number.
+    let small: Bson = .Int32(1)
+    let wide: Bson = .Int64(1)
+    let zero: Bson = .Double(0.0)
+    let negative_zero: Bson = .Double(-0.0)
+    let nan: Bson = .Double(std.f64.NAN)
+    let nothing: Bson = .Null
+    assert !small.eq(wide) && small.eq(.Int32(1)) && nothing.eq(.Null)
+    let text_a: Bson = .String("a")
+    let text_b: Bson = .String("b")
+    assert !text_a.eq(text_b)
+    // and a double by its bits, so 0.0 and -0.0 differ and NaN equals itself.
+    assert !zero.eq(negative_zero)
+    assert nan.eq(nan)
+}
+
+test "encode_doc writes the layout the specification shows" {
+    let small = encode_doc(BsonDoc.of([("x", .Int32(1)), ("y", .String("ab"))]))?
+    assert std.enc.hex_str(small.view_of()) == "16000000107800010000000279000300000061620000"
+    let empty = encode_doc(BsonDoc.new())?
+    assert std.enc.hex_str(empty.view_of()) == "0500000000"
+    // A timestamp is 64 bits: the ordinal first, then the seconds.
+    let stamp = encode_doc(BsonDoc.of([("t", .Timestamp { time: 5, increment: 1 })]))?
+    assert std.enc.hex_str(stamp.view_of()) == "10000000117400010000000500000000"
+    // An array is a document whose keys are the indices.
+    let list = encode_doc(BsonDoc.of([("l", .Array(items([.Boolean(true), .Null])))]))?
+    assert std.enc.hex_str(list.view_of()) == "14000000046c000c000000083000010a31000000"
+    // A double is its IEEE bits, a date its milliseconds, an object id its 12 bytes.
+    let mixed = encode_doc(BsonDoc.of([("f", .Double(1.5)), ("d", .DateTime(-1)), ("o", .ObjectId(b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b"))]))?
+    assert std.enc.hex_str(mixed.view_of()) == "2a000000016600000000000000f83f096400ffffffffffffffff076f00000102030405060708090a0b00"
+}
+
+test "decode_doc reads what the server lays out, the extremes included" {
+    // http://bsonspec.org: {"BSON": ["awesome", 5.0, 1986]}.
+    let spec = decode_doc(b"\x31\x00\x00\x00\x04BSON\x00\x26\x00\x00\x00\x02\x30\x00\x08\x00\x00\x00awesome\x00\x01\x31\x00\x00\x00\x00\x00\x00\x00\x14\x40\x10\x32\x00\xc2\x07\x00\x00\x00\x00")?
+    let bson = spec.get("BSON")
+    if bson is .Some(v) {
+        if v is .Array(list) {
+            assert list.len() == 3
+            assert list[0].eq(.String("awesome"))
+            assert list[1].eq(.Double(5.0))
+            assert list[2].eq(.Int32(1986))
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    // Every type as the server writes it, with i64::MIN and a regex.
+    let raw = decode_doc(b"\x5f\x00\x00\x00\x07\x5f\x69\x64\x00\x50\x7f\x1f\x77\xbc\xf8\x6c\xd7\x99\x43\x90\x11\x09\x64\x00\x7b\x68\xe5\xcf\x8b\x01\x00\x00\x13\x65\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x05\x62\x00\x04\x00\x00\x00\x80\xde\xad\xbe\xef\x0b\x72\x00\x61\x62\x63\x00\x69\x00\x01\x66\x00\x00\x00\x00\x00\x00\x00\xf8\x3f\x12\x6e\x00\x00\x00\x00\x00\x00\x00\x00\x80\x00")?
+    assert field_is(raw, "_id", .ObjectId(b"\x50\x7f\x1f\x77\xbc\xf8\x6c\xd7\x99\x43\x90\x11"))
+    assert field_is(raw, "d", .DateTime(1700000000123))
+    assert field_is(raw, "e", .Decimal128(b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f"))
+    assert field_is(raw, "b", .Binary { subtype: 0x80, bytes: b"\xde\xad\xbe\xef" })
+    assert field_is(raw, "r", .Regex { pattern: "abc", options: "i" })
+    assert field_is(raw, "f", .Double(1.5))
+    // i64::MIN, which has no decimal literal.
+    let least = raw.get_i64("n")
+    if least is .Some(n) {
+        assert n.to_u64() == 0x8000000000000000
+    } else {
+        assert false
+    }
+    // A document with a repeated key keeps both pairs; a lookup finds the first.
+    let twice = decode_doc(b"\x0b\x00\x00\x00\x0a\x61\x00\x0a\x61\x00\x00")?
+    assert twice.len() == 2 && twice.fields[1].0 == "a"
+    // The old binary subtype carries its byte count inside the payload, which must agree.
+    let old = decode_doc(b"\x13\x00\x00\x00\x05\x62\x00\x06\x00\x00\x00\x02\x02\x00\x00\x00\xbe\xef\x00")?
+    assert field_is(old, "b", .Binary { subtype: 0x02, bytes: b"\x02\x00\x00\x00\xbe\xef" })
+    // An array whose keys are its indices is a list; an empty key is allowed.
+    let ok_array = decode_doc(b"\x14\x00\x00\x00\x04\x61\x00\x0c\x00\x00\x00\x10\x30\x00\x07\x00\x00\x00\x00\x00")?
+    assert field_is(ok_array, "a", .Array(items([.Int32(7)])))
+    let nameless = decode_doc(b"\x08\x00\x00\x00\x08\x00\x01\x00")?
+    assert nameless.len() == 1 && nameless.get_bool("") is .Some(true)
+}
+
+test "decode_doc refuses a document that is cut short, lies about its length, or leaves bytes over" {
+    let good = encode_doc(BsonDoc.of([("x", .Int32(1)), ("y", .String("ab"))]))?
+    assert good.len() == 22
+    assert decode_doc(good.view_of())?.len() == 2
+    // Less than a header, a header alone, a string with no terminator.
+    assert refused(try decode_doc(good[0..4]), .Truncated)
+    assert refused(try decode_doc(good[0..5]), .Truncated)
+    assert refused(try decode_doc(good[0..21]), .Truncated)
+    // The header says 100 bytes; 22 are here.
+    let lies = good.clone()
+    lies.put_u32_le(0, 100)
+    assert refused(try decode_doc(lies.view_of()), .Truncated)
+    // Less than a document can be; or less than the content needs, so an element runs into
+    // the terminator slot.
+    let tiny = good.clone()
+    tiny.put_u32_le(0, 3)
+    assert refused(try decode_doc(tiny.view_of()), .BadLength { declared: 3, actual: 22 })
+    let short = good.clone()
+    short.put_u32_le(0, 20)
+    assert refused(try decode_doc(short.view_of()), .Truncated)
+    // The terminator comes before the header says: the length counts bytes that hold nothing.
+    let early: Vec<u8> = b"\x10\x00\x00\x00\x10\x61\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert refused(try decode_doc(early), .BadLength { declared: 16, actual: 12 })
+    // A byte too many.
+    let extra = good.clone()
+    extra.push_byte(0)
+    assert refused(try decode_doc(extra.view_of()), .TrailingBytes { count: 1 })
+    // A length no document may have, refused before anything is allocated for it.
+    assert refused(try decode_doc(b"\x01\x00\x00\x01"), .TooLarge { len: 16777217 })
+    // A nested document whose header reaches past the document around it.
+    let inflated: Vec<u8> = b"\x28\x00\x00\x00\x00"
+    assert refused(try decode_doc(wrap_doc(inflated)), .Truncated)
+}
+
+test "decode_doc refuses a key or string without its terminator, a NUL inside a string, and text that is not UTF-8" {
+    // The key runs into the terminator slot: it has no NUL of its own.
+    assert refused(try decode_doc(b"\x09\x00\x00\x00\x10\x61\x62\x63\x00"), .Truncated)
+    // The last byte of a string is not 0x00. `at` is where the string ends.
+    assert refused(try decode_doc(b"\x0f\x00\x00\x00\x02\x79\x00\x03\x00\x00\x00\x61\x62\x63\x00"), .InvalidCString { at: 13 })
+    // A NUL before the terminator, at the byte that holds it.
+    assert refused(try decode_doc(b"\x10\x00\x00\x00\x02\x79\x00\x04\x00\x00\x00\x61\x00\x62\x00\x00"), .InvalidCString { at: 12 })
+    // A byte count below the terminator's own byte.
+    assert refused(try decode_doc(b"\x0c\x00\x00\x00\x02\x79\x00\x00\x00\x00\x00\x00"), .InvalidStringLength { len: 0 })
+    // Not UTF-8: in a string value, in a key, and in a regex pattern.
+    assert refused(try decode_doc(b"\x0e\x00\x00\x00\x02\x79\x00\x02\x00\x00\x00\xff\x00\x00"), .InvalidUtf8 { at: 11 })
+    assert refused(try decode_doc(b"\x0c\x00\x00\x00\x10\xff\x00\x01\x00\x00\x00\x00"), .InvalidUtf8 { at: 5 })
+    assert refused(try decode_doc(b"\x0c\x00\x00\x00\x0b\x61\x00\xff\x00\x69\x00\x00"), .InvalidUtf8 { at: 7 })
+    // A regex whose options never end.
+    assert refused(try decode_doc(b"\x0a\x00\x00\x00\x0b\x61\x00\x69\x00\x00"), .Truncated)
+}
+
+test "decode_doc refuses the element types it does not keep and the values that are not what they say" {
+    // MaxKey, MinKey, the deprecated undefined, JavaScript code.
+    assert refused(try decode_doc(b"\x08\x00\x00\x00\x7f\x61\x00\x00"), .UnsupportedType { byte: 0x7f, at: 4 })
+    assert refused(try decode_doc(b"\x08\x00\x00\x00\xff\x61\x00\x00"), .UnsupportedType { byte: 0xff, at: 4 })
+    assert refused(try decode_doc(b"\x08\x00\x00\x00\x06\x61\x00\x00"), .UnsupportedType { byte: 0x06, at: 4 })
+    assert refused(try decode_doc(b"\x0d\x00\x00\x00\x0d\x61\x00\x01\x00\x00\x00\x00\x00"), .UnsupportedType { byte: 0x0d, at: 4 })
+    // A boolean that is neither 0x00 nor 0x01.
+    assert refused(try decode_doc(b"\x09\x00\x00\x00\x08\x61\x00\x02\x00"), .InvalidBool { byte: 2, at: 7 })
+    // A negative byte count, and an old binary whose inner count disagrees.
+    assert refused(try decode_doc(b"\x0d\x00\x00\x00\x05\x61\x00\xff\xff\xff\xff\x00\x00"), .InvalidBinary { at: 7 })
+    assert refused(try decode_doc(b"\x11\x00\x00\x00\x05\x61\x00\x04\x00\x00\x00\x02\x05\x00\x00\x00\x00"), .InvalidBinary { at: 7 })
+    // An array whose keys are not "0", "1", ...
+    assert refused(try decode_doc(b"\x14\x00\x00\x00\x04\x61\x00\x0c\x00\x00\x00\x10\x31\x00\x01\x00\x00\x00\x00\x00"), .BadArrayIndex { index: 0, key: "1" })
+    assert refused(try decode_doc(b"\x15\x00\x00\x00\x04\x61\x00\x0d\x00\x00\x00\x10\x30\x30\x00\x01\x00\x00\x00\x00\x00"), .BadArrayIndex { index: 0, key: "00" })
+}
+
+test "the codec bounds nesting at MAX_BSON_DEPTH on the way in and on the way out, arrays counted" {
+    let limit = nested_bytes(MAX_BSON_DEPTH)
+    assert decode_doc(limit.view_of())?.len() == 1
+    assert refused(try decode_doc(nested_bytes(MAX_BSON_DEPTH + 1).view_of()), .TooDeep { depth: MAX_BSON_DEPTH + 1 })
+    assert encode_doc(nested_doc(MAX_BSON_DEPTH))?.len() > 0
+    assert refused(try encode_doc(nested_doc(MAX_BSON_DEPTH + 1)), .TooDeep { depth: MAX_BSON_DEPTH + 1 })
+    assert encode_doc(BsonDoc.of([("a", nested_array(MAX_BSON_DEPTH - 1))]))?.len() > 0
+    assert refused(try encode_doc(BsonDoc.of([("a", nested_array(MAX_BSON_DEPTH))])), .TooDeep { depth: MAX_BSON_DEPTH + 1 })
+}
+
+test "encode_doc refuses a NUL in a key or a string and a document over MAX_BSON_DOC_BYTES" {
+    assert refused(try encode_doc(BsonDoc.of([("a\x00b", .Int32(1))])), .NulByte { at: 0 })
+    assert refused(try encode_doc(BsonDoc.of([("k", .String("a\x00"))])), .NulByte { at: 3 })
+    assert refused(try encode_doc(BsonDoc.of([("k", .Regex { pattern: "a\x00", options: "" })])), .NulByte { at: 3 })
+    let huge = "x".repeat(MAX_BSON_DOC_BYTES)
+    assert refused(try encode_doc(BsonDoc.of([("s", .String(huge))])), .TooLarge { len: MAX_BSON_DOC_BYTES + 1 })
+    // The limit itself is kept: 13 bytes of header, field head, string length and
+    // terminators around the text.
+    let fits = "x".repeat(MAX_BSON_DOC_BYTES - 13)
+    assert encode_doc(BsonDoc.of([("s", .String(fits))]))?.len() == MAX_BSON_DOC_BYTES
+}
+
+test "BsonDoc keeps wire order, finds the first of a repeated key, and replaces on insert" {
+    let doc = BsonDoc.of([("b", .Int32(2)), ("a", .Int32(1)), ("b", .Int32(3))])
+    assert doc.len() == 3 && doc.fields[0].0 == "b"
+    assert field_is(doc, "b", .Int32(2))
+    assert doc.contains("a") && !doc.contains("c")
+    doc.insert("b", .String("replaced"))
+    assert doc.len() == 3 && field_is(doc, "b", .String("replaced")) && doc.fields[2].0 == "b"
+    doc.insert("c", .Null)
+    assert doc.len() == 4 && field_is(doc, "c", .Null)
+    assert doc.remove("b").is_some() && field_is(doc, "b", .Int32(3))
+    assert doc.remove("zzz").is_none() && doc.len() == 3
+    let pushed = BsonDoc.new()
+    pushed.push("x", .Int32(1))
+    pushed.push("x", .Int32(2))
+    assert pushed.len() == 2
+    assert BsonDoc.new().is_empty() && !pushed.is_empty()
+}
+
+test "the typed lookups accept what the server may send for a field, and nothing else" {
+    let reply = decode_doc(b"\x3c\x00\x00\x00\x10\x69\x00\x2a\x00\x00\x00\x12\x6a\x00\xfe\xff\xff\xff\xff\xff\xff\xff\x01\x6b\x00\x00\x00\x00\x00\x00\x00\xf0\x3f\x08\x6f\x6b\x00\x01\x02\x76\x00\x06\x00\x00\x00\x31\x2e\x32\x2e\x30\x00\x03\x73\x00\x05\x00\x00\x00\x00\x00")?
+    assert reply.get_i64("i") is .Some(42)
+    if reply.get_f64("i") is .Some(f) {
+        assert f == 42.0
+    } else {
+        assert false
+    }
+    assert reply.get_i64("j") is .Some(-2)
+    if reply.get_f64("k") is .Some(k) {
+        assert k == 1.0
+    } else {
+        assert false
+    }
+    assert reply.get_str("v") is .Some("1.2.0")
+    assert reply.get_bool("ok") is .Some(true)
+    assert reply.is_ok()
+    // Not carried, or carried as another type.
+    assert reply.get_i64("v") is .None
+    assert reply.get_str("ok") is .None
+    assert reply.get_bool("i") is .None
+    assert reply.get_i64("zz") is .None
+    let inner = reply.get_doc("s")
+    if inner is .Some(d) {
+        assert d.is_empty()
+    } else {
+        assert false
+    }
+    assert reply.get_doc("v") is .None
+    // A count comes back as Int64 whichever integer type it was, and a clone is owned.
+    assert reply.get_cloned("i") is .Some(.Int32(42))
+    // `ok` as a double other than 1.0, as an integer, or as a boolean.
+    let not_ok = decode_doc(b"\x11\x00\x00\x00\x01\x6f\x6b\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")?
+    assert !not_ok.is_ok()
+    assert decode_doc(b"\x0d\x00\x00\x00\x10\x6f\x6b\x00\x01\x00\x00\x00\x00")?.is_ok()
+    assert decode_doc(b"\x0a\x00\x00\x00\x08\x6f\x6b\x00\x01\x00")?.is_ok()
+    assert !decode_doc(b"\x0a\x00\x00\x00\x08\x6f\x6b\x00\x00\x00")?.is_ok()
+    assert !BsonDoc.new().is_ok()
+}
+
+test "bson_to_json renders the types JSON has no syntax for as text, and a timestamp as extended JSON" {
+    let json = bson_doc_to_json(every_type_doc())
+    assert json_str(json, "objectId") == "507f1f77bcf86cd799439011"
+    assert json_str(json, "regex") == "/^a.*z$/imx"
+    assert json_str(json, "binary") == "<3 bytes>"
+    assert json_str(json, "decimal128") == "4693d2b80f0000000000000000000000"
+    assert json_str(json, "datetime") == "2023-11-14T22:13:20.123Z"
+    assert json_str(json, "string") == "héllo wörld"
+    assert json_member_text(json, "timestamp") == r#"{"$timestamp":{"t":5,"i":1}}"#
+    assert json_member_text(json, "document") == r#"{"nested":{"deep":-7},"flag":true}"#
+    assert json_member_text(json, "array") == r#"[1,"two",null,[],{}]"#
+    assert json_member_text(json, "null") == "null" && json_member_text(json, "boolean") == "false"
+    assert json_member_text(json, "int32") == "2147483647"
+    // Whole seconds have no fraction, the epoch included; an instant too far from the epoch
+    // for nanoseconds is its milliseconds.
+    let dates = bson_doc_to_json(BsonDoc.of([("a", .DateTime(0)), ("b", .DateTime(-1)), ("c", .DateTime(253402300800000))]))
+    assert json_str(dates, "a") == "1970-01-01T00:00:00Z"
+    assert json_str(dates, "b") == "1969-12-31T23:59:59.999Z"
+    assert json_str(dates, "c") == "253402300800000"
+    // A double that is not finite is text, since JSON cannot write it.
+    let odd = bson_doc_to_json(BsonDoc.of([("nan", .Double(std.f64.NAN)), ("inf", .Double(std.f64.INFINITY)), ("neg", .Double(std.f64.NEG_INFINITY))]))
+    assert json_str(odd, "nan") == "NaN" && json_str(odd, "inf") == "inf" && json_str(odd, "neg") == "-inf"
+}
+
+test "JSON becomes BSON: an exact integer is an Int64, the rest a double, and the structure stays" {
+    let doc = bson_doc_from_json(r#"{"a": 1, "b": -9007199254740993, "c": 1.5, "d": 1e300, "e": "s", "f": true, "g": null, "h": [1, "x", {"y": 2}]}"#)?
+    assert field_is(doc, "a", .Int64(1))
+    assert field_is(doc, "b", .Int64(-9007199254740993))
+    assert field_is(doc, "c", .Double(1.5))
+    if doc.get("d") is .Some(v) {
+        if v is .Double(f) {
+            assert f == 1e300
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    assert field_is(doc, "e", .String("s")) && field_is(doc, "f", .Boolean(true)) && field_is(doc, "g", .Null)
+    assert field_is(doc, "h", .Array(items([.Int64(1), .String("x"), .Document(BsonDoc.of([("y", .Int64(2))]))])))
+    // What JSON can write comes back unchanged through text.
+    let plain = BsonDoc.of([("a", .Int64(1)), ("c", .Double(1.5)), ("e", .String("s")), ("f", .Boolean(true)), ("g", .Null), ("t", .Timestamp { time: 5, increment: 1 })])
+    let text = bson_doc_to_json(plain).encode()
+    assert bson_doc_from_json(text)?.eq(plain)
+}
+
+test "extended JSON is read back into its types, and a $ key that marks no type is a document" {
+    let doc = bson_doc_from_json(r#"{"_id": {"$oid": "507f1f77bcf86cd799439011"}, "ms": {"$date": {"$numberLong": "1700000000123"}}, "iso": {"$date": "2023-11-14T22:13:20.123Z"}, "n": {"$numberInt": "-5"}, "big": {"$numberLong": "9007199254740993"}, "f": {"$numberDouble": "Infinity"}, "dec": {"$numberDecimal": "4693d2b80f0000000000000000000000"}, "bin": {"$binary": {"base64": "AQIDBA==", "subType": "04"}}, "re": {"$regex": "^a", "$options": "i"}, "ts": {"$timestamp": {"t": 5, "i": 1}}, "q": {"$gt": 5}, "stage": {"$match": {"a": 1}}}"#)?
+    assert field_is(doc, "_id", .ObjectId(b"\x50\x7f\x1f\x77\xbc\xf8\x6c\xd7\x99\x43\x90\x11"))
+    assert field_is(doc, "ms", .DateTime(1700000000123))
+    assert field_is(doc, "iso", .DateTime(1700000000123))
+    assert field_is(doc, "n", .Int32(-5))
+    assert field_is(doc, "big", .Int64(9007199254740993))
+    assert field_is(doc, "f", .Double(std.f64.INFINITY))
+    assert field_is(doc, "dec", .Decimal128(b"\x46\x93\xd2\xb8\x0f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"))
+    assert field_is(doc, "bin", .Binary { subtype: 0x04, bytes: b"\x01\x02\x03\x04" })
+    assert field_is(doc, "re", .Regex { pattern: "^a", options: "i" })
+    assert field_is(doc, "ts", .Timestamp { time: 5, increment: 1 })
+    assert field_is(doc, "q", .Document(BsonDoc.of([(r"$gt", .Int64(5))])))
+    assert field_is(doc, "stage", .Document(BsonDoc.of([(r"$match", .Document(BsonDoc.of([("a", .Int64(1))])))])))
+    // A marker that is not first is a key like any other.
+    assert field_is(bson_doc_from_json(r#"{"a": 1, "$oid": "x"}"#)?, r"$oid", .String("x"))
+}
+
+test "JSON that is not a document, not valid, or an extended form gone wrong is refused" {
+    assert refused(try json_to_bson_doc(std.json.Value.parse("5")?), .ExpectedDocument)
+    assert refused(try bson_doc_from_json("[1, 2]"), .ExpectedDocument)
+    assert refused(try bson_doc_from_json(r#"{"$oid": "507f1f77bcf86cd799439011"}"#), .ExpectedDocument)
+    assert refused(try bson_doc_from_json(r#"{"a": {"$oid": "xyz"}}"#), .BadExtendedJson { key: r"$oid" })
+    assert refused(try bson_doc_from_json(r#"{"a": {"$oid": "507f1f77bcf86cd799439011", "x": 1}}"#), .BadExtendedJson { key: r"$oid" })
+    assert refused(try bson_doc_from_json(r#"{"a": {"$oid": 5}}"#), .BadExtendedJson { key: r"$oid" })
+    assert refused(try bson_doc_from_json(r#"{"a": {"$numberInt": "2147483648"}}"#), .BadExtendedJson { key: r"$numberInt" })
+    assert refused(try bson_doc_from_json(r#"{"a": {"$numberLong": "nine"}}"#), .BadExtendedJson { key: r"$numberLong" })
+    assert refused(try bson_doc_from_json(r#"{"a": {"$numberDecimal": "1.5"}}"#), .BadExtendedJson { key: r"$numberDecimal" })
+    assert refused(try bson_doc_from_json(r#"{"a": {"$date": "yesterday"}}"#), .BadExtendedJson { key: r"$date" })
+    assert refused(try bson_doc_from_json(r#"{"a": {"$date": 1.5}}"#), .BadExtendedJson { key: r"$date" })
+    assert refused(try bson_doc_from_json(r#"{"a": {"$binary": {"base64": "!"}}}"#), .BadExtendedJson { key: r"$binary" })
+    assert refused(try bson_doc_from_json(r#"{"a": {"$binary": {"base64": "AQID", "subType": "zz"}}}"#), .BadExtendedJson { key: r"$binary" })
+    assert refused(try bson_doc_from_json(r#"{"a": {"$regex": "x", "$options": "q"}}"#), .BadExtendedJson { key: r"$regex" })
+    assert refused(try bson_doc_from_json(r#"{"a": {"$regex": "x", "y": 1}}"#), .BadExtendedJson { key: r"$regex" })
+    assert refused(try bson_doc_from_json(r#"{"a": {"$timestamp": {"t": 1}}}"#), .BadExtendedJson { key: r"$timestamp" })
+    assert refused(try bson_doc_from_json(r#"{"a": {"$timestamp": {"t": 4294967296, "i": 1}}}"#), .BadExtendedJson { key: r"$timestamp" })
+    assert refused(try bson_doc_from_json(r#"{"a": {"$minKey": 1}}"#), .UnsupportedExtendedJson { key: r"$minKey" })
+    assert refused(try bson_doc_from_json(r#"{"a": {"$undefined": true}}"#), .UnsupportedExtendedJson { key: r"$undefined" })
+    // A number too large for a double.
+    assert refused(try bson_doc_from_json(r#"{"a": 1e999}"#), .BadNumber)
+    // Text that is not JSON at all, or more than one JSON value.
+    let broken = try bson_doc_from_json("{")
+    if broken is .Err(e) {
+        assert e is .BadJson { .. }
+    } else {
+        assert false
+    }
+    let trailing = try bson_doc_from_json("{} {}")
+    if trailing is .Err(e) {
+        assert e is .BadJson { .. }
+    } else {
+        assert false
+    }
+    // A NUL in a JSON string is read, and then refused on the way to the wire, where it would
+    // end the string early.
+    let with_nul = bson_doc_from_json(r#"{"a": "x\u0000"}"#)?
+    assert refused(try encode_doc(with_nul), .NulByte { at: 3 })
+    // JSON nests deeper than BSON may. The conversion keeps the structure; the wire refuses it.
+    assert encode_doc(bson_doc_from_json(deep_json(MAX_BSON_DEPTH))?)?.len() > 0
+    assert refused(try encode_doc(bson_doc_from_json(deep_json(MAX_BSON_DEPTH + 1))?), .TooDeep { depth: MAX_BSON_DEPTH + 1 })
+}
+
+test "encode_op_msg and decode_op_msg round-trip a frame, and the bytes are the wire format" {
+    let frame = encode_op_msg(42, 0, BsonDoc.of([("ping", .Int32(1))]))?
+    assert frame.len() == 36
+    assert std.enc.hex_str(frame.view_of()) == "240000002a00000000000000dd07000000000000000f0000001070696e67000100000000"
+    assert peek_op_msg_length(frame.view_of())? == 36
+    let back = decode_op_msg(frame.view_of())?
+    assert back.request_id == 42 && back.response_to == 0 && back.flags == 0
+    assert back.body.eq(BsonDoc.of([("ping", .Int32(1))]))
+    // The largest frame is accepted whole.
+    let big = encode_op_msg(1, 0, BsonDoc.of([("s", .String("x".repeat(MAX_BSON_DOC_BYTES - 13)))]))?
+    assert big.len() == MAX_OP_MSG_BYTES
+    assert decode_op_msg(big.view_of())?.body.len() == 1
+    // A reply names the request it answers, and may say that another frame follows.
+    let reply = encode_op_msg(7, 0, every_type_doc())?
+    reply.put_u32_le(8, 99)
+    reply.put_u32_le(16, FLAG_MORE_TO_COME)
+    let decoded = decode_op_msg(reply.view_of())?
+    assert decoded.request_id == 7 && decoded.response_to == 99 && decoded.flags == FLAG_MORE_TO_COME
+    assert decoded.body.eq(every_type_doc())
+    // Exhaust is a known flag; it passes through for the caller to read.
+    reply.put_u32_le(16, FLAG_EXHAUST_ALLOWED)
+    assert decode_op_msg(reply.view_of())?.flags == FLAG_EXHAUST_ALLOWED
+}
+
+test "decode_op_msg refuses another opcode, a cut frame, a frame with bytes over, a checksum and another section" {
+    let frame = encode_op_msg(42, 0, BsonDoc.of([("ping", .Int32(1))]))?
+    // Shorter than the header, then shorter than the header says.
+    assert refused(try decode_op_msg(frame[0..15]), .Truncated)
+    assert refused(try decode_op_msg(frame[0..16]), .Truncated)
+    assert refused(try decode_op_msg(frame[0..35]), .Truncated)
+    // The length is not a frame's: nothing, or more than any frame may be.
+    assert refused(try decode_op_msg(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"), .BadLength { declared: 0, actual: 16 })
+    assert refused(try decode_op_msg(b"\x19\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"), .BadLength { declared: 25, actual: 16 })
+    let huge: Vec<u8> = b"\x00\x00\x00\x7f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert refused(try decode_op_msg(huge), .TooLarge { len: 2130706432 })
+    // A byte too many: a second frame must be read as its own.
+    let extra = frame.clone()
+    extra.push_byte(0)
+    assert refused(try decode_op_msg(extra.view_of()), .TrailingBytes { count: 1 })
+    // OP_QUERY (2004) and OP_COMPRESSED (2012) are not read.
+    let query = frame.clone()
+    query.put_u32_le(12, 2004)
+    assert refused(try decode_op_msg(query.view_of()), .BadOpcode { opcode: 2004 })
+    let compressed = frame.clone()
+    compressed.put_u32_le(12, 2012)
+    assert refused(try decode_op_msg(compressed.view_of()), .BadOpcode { opcode: 2012 })
+    // A checksum is not verified here, so it is not accepted; neither is an unknown bit.
+    let checksum = frame.clone()
+    checksum.put_u32_le(16, FLAG_CHECKSUM_PRESENT)
+    assert refused(try decode_op_msg(checksum.view_of()), .UnsupportedFlags { flags: 1 })
+    let unknown = frame.clone()
+    unknown.put_u32_le(16, 0x0000_8000)
+    assert refused(try decode_op_msg(unknown.view_of()), .UnsupportedFlags { flags: 32768 })
+    // Only a kind 0 body section is read.
+    let sequence = frame.clone()
+    sequence[20] = SECTION_SEQUENCE
+    assert refused(try decode_op_msg(sequence.view_of()), .UnsupportedSection { kind: 1 })
+    // A body that does not end where the frame does.
+    let lying = frame.clone()
+    lying.put_u32_le(21, 40)
+    assert refused(try decode_op_msg(lying.view_of()), .Truncated)
+    // and the same refusals on the way out.
+    assert refused(try encode_op_msg(1, FLAG_CHECKSUM_PRESENT, BsonDoc.new()), .UnsupportedFlags { flags: 1 })
+    assert refused(try encode_op_msg(1, 0x0000_8000, BsonDoc.new()), .UnsupportedFlags { flags: 32768 })
+    assert refused(try encode_op_msg(1, 0, BsonDoc.of([("s", .String("x".repeat(MAX_BSON_DOC_BYTES)))])), .TooLarge { len: MAX_BSON_DOC_BYTES + 1 })
+    // The length to read is refused for the same reasons, before the rest arrives.
+    assert peek_op_msg_length(frame[0..16])? == 36
+    assert refused(try peek_op_msg_length(frame[0..15]), .Truncated)
+    assert refused(try peek_op_msg_length(huge), .TooLarge { len: 2130706432 })
+}
+
+test "parse_mongo_uri reads hosts, ports, credentials, the database and the options" {
+    let plain = parse_mongo_uri("mongodb://localhost")?
+    assert !plain.is_srv && hosts_text(plain.hosts) == "localhost:27017"
+    assert plain.username.is_none() && plain.password.is_none() && plain.database.is_none()
+    assert plain.tls.is_none() && plain.auth_source.is_none() && plain.replica_set.is_none()
+    assert plain.options.is_empty()
+
+    let atlas = parse_mongo_uri("mongodb+srv://app_user:Sec%40ret@cluster0-abcd.azure.mongodb.net/myDB?retryWrites=true&w=majority&authSource=admin&replicaSet=cluster0-shard-0")?
+    assert atlas.is_srv
+    assert hosts_text(atlas.hosts) == "cluster0-abcd.azure.mongodb.net:27017"
+    assert is_str(atlas.username, "app_user") && is_str(atlas.password, "Sec@ret")
+    assert is_str(atlas.database, "myDB")
+    assert is_str(atlas.auth_source, "admin") && is_str(atlas.replica_set, "cluster0-shard-0")
+    assert atlas.tls == .Some(true)
+    assert options_text(atlas.options) == "retryWrites=true,w=majority,authSource=admin,replicaSet=cluster0-shard-0"
+
+    let trio = parse_mongo_uri("mongodb://user:p%25ss@host1,HOST2:27018,%3127.0.0.1:27019/db?tls=false&connectTimeoutMS=8000")?
+    assert hosts_text(trio.hosts) == "host1:27017,host2:27018,127.0.0.1:27019"
+    assert is_str(trio.username, "user") && is_str(trio.password, "p%ss")
+    assert trio.tls == .Some(false) && is_str(trio.database, "db")
+    assert options_text(trio.options) == "tls=false,connectTimeoutMS=8000"
+
+    // A user without a password, an empty password, options without a database.
+    let user = parse_mongo_uri("mongodb://bob@h1/?ssl")?
+    assert is_str(user.username, "bob") && user.password.is_none() && user.database.is_none()
+    assert user.tls == .Some(true) && options_text(user.options) == "ssl="
+    assert is_str(parse_mongo_uri("mongodb://bob:@h1")?.password, "")
+    // A fragment is dropped; option names are case-insensitive; `+` is not a space.
+    let mixed = parse_mongo_uri("mongodb://H1/db?TLS=TRUE&AUTHSOURCE=o+ther#fragment")?
+    assert hosts_text(mixed.hosts) == "h1:27017" && mixed.tls == .Some(true)
+    assert is_str(mixed.auth_source, "o+ther") && is_str(mixed.database, "db")
+    // A socket path is percent-encoded, and kept as written rather than lowercased.
+    assert hosts_text(parse_mongo_uri("mongodb://%2Ftmp%2FMongo.sock")?.hosts) == "/tmp/Mongo.sock:27017"
+}
+
+test "parse_mongo_uri reads IPv6 hosts in brackets" {
+    let one = parse_mongo_uri("mongodb://[::1]:27018/test")?
+    assert hosts_text(one.hosts) == "::1:27018" && is_str(one.database, "test")
+    assert hosts_text(parse_mongo_uri("mongodb://[2001:db8::1]/")?.hosts) == "2001:db8::1:27017"
+    let mixed = parse_mongo_uri("mongodb://host1,[::1]:27017,host3:27019/db")?
+    assert hosts_text(mixed.hosts) == "host1:27017,::1:27017,host3:27019"
+    assert hosts_text(parse_mongo_uri("mongodb://[fe80::1%25eth0]/")?.hosts) == "fe80::1%25eth0:27017"
+}
+
+test "parse_mongo_uri refuses what it cannot read exactly" {
+    assert refused(try parse_mongo_uri("postgres://localhost:5432/db"), .BadScheme { scheme: "postgres://local" })
+    assert refused(try parse_mongo_uri("MONGODB://localhost"), .BadScheme { scheme: "MONGODB://localh" })
+    assert refused(try parse_mongo_uri("mongodb+srvx://h"), .BadScheme { scheme: "mongodb+srvx://h" })
+    assert refused(try parse_mongo_uri("mongodb+srv://"), .MissingHost)
+    // No host, an empty host, a host with a character a host cannot hold.
+    assert refused(try parse_mongo_uri("mongodb://"), .MissingHost)
+    assert refused(try parse_mongo_uri("mongodb:///db"), .MissingHost)
+    assert refused(try parse_mongo_uri("mongodb://:27017"), .BadHost { host: ":27017" })
+    assert refused(try parse_mongo_uri("mongodb://h1,"), .BadHost { host: "" })
+    assert refused(try parse_mongo_uri("mongodb://h ost"), .BadHost { host: "h ost" })
+    // An IPv6 address must be in brackets, and a real one.
+    assert refused(try parse_mongo_uri("mongodb://::1"), .BadHost { host: "::1" })
+    assert refused(try parse_mongo_uri("mongodb://[::1"), .BadHost { host: "[::1" })
+    assert refused(try parse_mongo_uri("mongodb://[::1]x"), .BadHost { host: "[::1]x" })
+    assert refused(try parse_mongo_uri("mongodb://[zz]"), .BadHost { host: "[zz]" })
+    assert refused(try parse_mongo_uri("mongodb://[]"), .BadHost { host: "[]" })
+    // A port that is not 1 to 65535.
+    assert refused(try parse_mongo_uri("mongodb://h:0"), .BadPort { port: "h:0" })
+    assert refused(try parse_mongo_uri("mongodb://h:65536"), .BadPort { port: "h:65536" })
+    assert refused(try parse_mongo_uri("mongodb://h:27017:1"), .BadPort { port: "h:27017:1" })
+    assert refused(try parse_mongo_uri("mongodb://h:x27017"), .BadPort { port: "h:x27017" })
+    assert refused(try parse_mongo_uri("mongodb://[::1]:99999"), .BadPort { port: "[::1]:99999" })
+    // A second `@` is not a separator; credentials need a user.
+    assert refused(try parse_mongo_uri("mongodb://u:p@h@x"), .BadHost { host: "h@x" })
+    assert refused(try parse_mongo_uri("mongodb://@h"), .BadUserinfo)
+    assert refused(try parse_mongo_uri("mongodb://:p@h"), .BadUserinfo)
+    // A `%` that escapes nothing. `at` is the offset inside the part being decoded.
+    assert refused(try parse_mongo_uri("mongodb://u%zz:p@h"), .BadPercentEncoding { at: 1 })
+    assert refused(try parse_mongo_uri("mongodb://u:p%4@h"), .BadPercentEncoding { at: 1 })
+    assert refused(try parse_mongo_uri("mongodb://h%2"), .BadPercentEncoding { at: 1 })
+    assert refused(try parse_mongo_uri("mongodb://h/db%q"), .BadPercentEncoding { at: 2 })
+    assert refused(try parse_mongo_uri("mongodb://h/?k=v%"), .BadPercentEncoding { at: 1 })
+    // Decoded bytes must be UTF-8.
+    assert refused(try parse_mongo_uri("mongodb://h/?authSource=%ff"), .InvalidUtf8 { at: 0 })
+    // A database name with a character MongoDB refuses.
+    assert refused(try parse_mongo_uri("mongodb://h/db.name"), .BadDatabase { name: "db.name" })
+    assert refused(try parse_mongo_uri("mongodb://h/a%2Fb"), .BadDatabase { name: "a/b" })
+    assert refused(try parse_mongo_uri("mongodb://h/a b"), .BadDatabase { name: "a b" })
+    // Options: an empty key, one given twice, `tls` with `ssl`, a boolean that is not one.
+    assert refused(try parse_mongo_uri("mongodb://h/?=1"), .BadOption { key: "" })
+    assert refused(try parse_mongo_uri("mongodb://h/?a=1&A=2"), .DuplicateOption { key: "A" })
+    assert refused(try parse_mongo_uri("mongodb://h/?tls=true&ssl=false"), .ConflictingTlsOptions)
+    assert refused(try parse_mongo_uri("mongodb://h/?tls=maybe"), .BadBoolOption { key: "tls", value: "maybe" })
+    // An SRV URI names one host, by name, without a port, and keeps TLS on.
+    assert refused(try parse_mongo_uri("mongodb+srv://a.example,b.example"), .SrvMultipleHosts { count: 2 })
+    assert refused(try parse_mongo_uri("mongodb+srv://a.example:27017"), .SrvPortNotAllowed)
+    assert refused(try parse_mongo_uri("mongodb+srv://a.example:"), .SrvPortNotAllowed)
+    assert refused(try parse_mongo_uri("mongodb+srv://127.0.0.1"), .SrvHostNotName { host: "127.0.0.1" })
+    assert refused(try parse_mongo_uri("mongodb+srv://a.example/?tls=false"), .SrvTlsDisabled)
+    assert refused(try parse_mongo_uri("mongodb+srv://a.example/?ssl=false"), .SrvTlsDisabled)
+    // A NUL, and more text than any connection string needs.
+    assert refused(try parse_mongo_uri("mongodb://h\x00"), .NulByte { at: 11 })
+    let long = "mongodb://h/?${"a=1&".repeat(1100)}"
+    assert refused(try parse_mongo_uri(long), .TooLarge { len: 4413 })
+}
+
+test "hmac_sha256 matches RFC 4231 test cases 1 to 4, 6 and 7" {
+    provide { qdx.crypto.Openssl } {
+        let aa: [u8; 20] = [0xaa; 20]
+        let dd: [u8; 50] = [0xdd; 50]
+        let cd: [u8; 50] = [0xcd; 50]
+        let long: [u8; 131] = [0xaa; 131]
+        assert std.enc.hex_str(hmac_sha256(b"\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b", "Hi There")) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        assert std.enc.hex_str(hmac_sha256("Jefe", "what do ya want for nothing?")) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        assert std.enc.hex_str(hmac_sha256(aa, dd)) == "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+        assert std.enc.hex_str(hmac_sha256(b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19", cd)) == "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"
+        assert std.enc.hex_str(hmac_sha256(long, "Test Using Larger Than Block-Size Key - Hash Key First")) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        assert std.enc.hex_str(hmac_sha256(long, "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.")) == "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
+        // An empty key and an empty message.
+        assert std.enc.hex_str(hmac_sha256("", "")) == "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"
+        // The result is an array of the digest's length, whatever the sizes of the inputs.
+        let digest = hmac_sha256(long, dd)
+        assert digest.len() == 32
+    }
+}
+
+test "pbkdf2_hmac_sha256 matches the vectors of RFC 7914 and is the HMAC chain by hand" {
+    provide { qdx.crypto.Openssl } {
+        // The first 32 bytes of each 64-byte vector of RFC 7914, section 11.
+        assert std.enc.hex_str(pbkdf2_hmac_sha256("passwd", "salt", 1)?) == "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc"
+        assert std.enc.hex_str(pbkdf2_hmac_sha256("Password", "NaCl", 80000)?) == "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56"
+        // RFC 5802's salt and password, as SCRAM-SHA-256 derives them.
+        assert std.enc.hex_str(pbkdf2_hmac_sha256("pencil", "QSXCR+Q6sek8bf92", 4096)?) == "ad14c61698376bc20bf70747539f410b5666fcccc85672ef14945096a6c06ae3"
+        // U1 = PRF(P, S || INT_32_BE(1)), U2 = PRF(P, U1), T2 = U1 xor U2.
+        let u1 = hmac_sha256("passwd", b"salt\x00\x00\x00\x01")
+        assert std.bytes.eq(pbkdf2_hmac_sha256("passwd", "salt", 1)?, u1)
+        let u2 = hmac_sha256("passwd", u1)
+        let expected: [u8; 32] = [0; 32]
+        let i: u64 = 0
+        while i < 32 {
+            expected[i] = u1[i] ^ u2[i]
+            i += 1
+        }
+        assert std.bytes.eq(pbkdf2_hmac_sha256("passwd", "salt", 2)?, expected)
+        assert !std.bytes.eq(pbkdf2_hmac_sha256("passwd", "salt", 2)?, u1)
+        // A salt with no bytes, and a round count outside what one call runs.
+        assert pbkdf2_hmac_sha256("passwd", "", 4096)?.len() == 32
+        assert refused(try pbkdf2_hmac_sha256("passwd", "salt", 0), .BadIterationCount { iterations: 0 })
+        assert refused(try pbkdf2_hmac_sha256("passwd", "salt", MAX_PBKDF2_ITERATIONS + 1), .BadIterationCount { iterations: MAX_PBKDF2_ITERATIONS + 1 })
+    }
+}
+
+test "scram_client_first_message escapes the user name and announces the nonce" {
+    assert scram_client_first_message("user", "fyko+d2lbbFgONRv9qkxdawL")? == "n=user,r=fyko+d2lbbFgONRv9qkxdawL"
+    assert scram_client_first_message("u=ser,x", "abc")? == "n=u=3Dser=2Cx,r=abc"
+    assert scram_client_first_message("alice", "rOprNGfwEbeRWgbNEkqO")? == "n=alice,r=rOprNGfwEbeRWgbNEkqO"
+    assert scram_client_first_message("ädmin", "abc")? == "n=ädmin,r=abc"
+    // The saslStart payload is the GS2 header in front of it.
+    let bare = scram_client_first_message("user", "abc")?
+    assert "$SCRAM_GS2_HEADER$bare" == "n,,n=user,r=abc"
+    // A nonce is printable ASCII without a comma; a user name has no control character.
+    assert refused(try scram_client_first_message("u", ""), .BadNonce)
+    assert refused(try scram_client_first_message("u", "ab,c"), .BadNonce)
+    assert refused(try scram_client_first_message("u", "a b"), .BadNonce)
+    assert refused(try scram_client_first_message("u", "a\nb"), .BadNonce)
+    assert refused(try scram_client_first_message("u", "a\x7fb"), .BadNonce)
+    assert refused(try scram_client_first_message("u\x01", "abc"), .BadUsername)
+    assert refused(try scram_client_first_message("u\n", "abc"), .BadUsername)
+}
+
+test "scram_client_final_message derives the proof and the server signature an independent SCRAM-SHA-256 computes" {
+    provide { qdx.crypto.Openssl } {
+        // RFC 5802's example conversation, with the SHA-256 of RFC 7677.
+        let nonce = "fyko+d2lbbFgONRv9qkxdawL"
+        let first = scram_client_first_message("user", nonce)?
+        let server_first = "r=fyko+d2lbbFgONRv9qkxdawL3rfcNHYJY1ZVvWVs7j,s=QSXCR+Q6sek8bf92,i=4096"
+        let (final, signature) = scram_client_final_message("pencil", first, server_first, nonce)?
+        assert final == "c=biws,r=fyko+d2lbbFgONRv9qkxdawL3rfcNHYJY1ZVvWVs7j,p=qQRLRHGPDGjB+7iVAE7NNi5xEoHKHuLCHPNQ8BTmvds="
+        assert std.enc.hex_str(signature) == "5ca5ba56e5b514035139069b9c9073d4a69e0a740bfc7641c90b57fe253ea37d"
+        // The server proves itself with the base64 of that signature, and only with it.
+        assert scram_server_signature_matches(signature, "v=XKW6VuW1FANROQabnJBz1KaeCnQL/HZByQtX/iU+o30=")
+        assert !scram_server_signature_matches(signature, "v=qQRLRHGPDGjB+7iVAE7NNi5xEoHKHuLCHPNQ8BTmvds=")
+        assert !scram_server_signature_matches(signature, "v=XKW6VuW1FANROQabnJBz1KaeCnQL/HZByQtX/iU+o31=")
+        assert !scram_server_signature_matches(signature, "e=authentication-failed")
+        assert !scram_server_signature_matches(signature, "v=!not-base64")
+        assert !scram_server_signature_matches(signature, "")
+        // Deterministic: the same conversation gives the same proof and signature.
+        let (again, again_signature) = scram_client_final_message("pencil", first, server_first, nonce)?
+        assert again == final && std.bytes.eq(again_signature, signature)
+        // Two more conversations: the salt as MongoDB sends it, and an escaped user name.
+        let nonce2 = "rOprNGfwEbeRWgbNEkqO"
+        let first2 = scram_client_first_message("alice", nonce2)?
+        let (final2, signature2) = scram_client_final_message("s3cr3t", first2, "r=rOprNGfwEbeRWgbNEkqO3rfcNHYJY1ZVvWVs7j,s=MTIzNDU2Nzg=,i=4096", nonce2)?
+        assert final2 == "c=biws,r=rOprNGfwEbeRWgbNEkqO3rfcNHYJY1ZVvWVs7j,p=/TeQzl8ev1Ug29/6uYZNlsQSjvBBuVH1xnfE3Q5EktM="
+        assert std.enc.hex_str(signature2) == "ef40bb8608d91d212a24adae2f3e2bcb2c508200d9b58fea66795a79eb1757ea"
+        assert scram_server_signature_matches(signature2, "v=70C7hgjZHSEqJK2uLz4ryyxQggDZtY/qZnlaeesXV+o=")
+        let first3 = scram_client_first_message("u=ser,x", "abcDEF123")?
+        let (final3, signature3) = scram_client_final_message("pw", first3, "r=abcDEF123xyz789,s=c2FsdHNhbHRzYWx0c2FsdA==,i=5000", "abcDEF123")?
+        assert first3 == "n=u=3Dser=2Cx,r=abcDEF123"
+        assert final3 == "c=biws,r=abcDEF123xyz789,p=3Z8b5EZO1+P1xLA8eiMAShhZQoKwJXsDghf5sERRjOA="
+        assert scram_server_signature_matches(signature3, "v=mont7v4im27i8wlZ8rsryJOd5RdSHSMOGuqTbhlRmMw=")
+        // A fresh nonce is base64, of the length the reference driver sends, and never repeats.
+        let a = scram_generate_nonce()?
+        let b = scram_generate_nonce()?
+        assert a.len() == 24 && b.len() == 24 && a != b
+        assert std.enc.base64_decode_vec(a, .Standard)?.len() == 18
+    }
+}
+
+test "scram_client_final_message refuses a server that changes the nonce, the attributes or the round count" {
+    provide { qdx.crypto.Openssl } {
+        let nonce = "fyko+d2lbbFgONRv9qkxdawL"
+        let first = scram_client_first_message("user", nonce)?
+        let salt = "s=QSXCR+Q6sek8bf92"
+        // The server nonce must extend the client's, and the caller's nonce must be the one
+        // the first message announced.
+        let alien = try scram_client_final_message("pencil", first, "r=3rfcNHYJY1ZVvWVs7j,$salt,i=4096", nonce)
+        assert refused(alien, .BadNonce)
+        assert refused(try scram_client_final_message("pencil", first, "r=${nonce}3rfcNHYJY1ZVvWVs7j,$salt,i=4096", "other"), .BadNonce)
+        assert refused(try scram_client_final_message("pencil", "n=user,r=other", "r=${nonce}3rfcNHYJY1ZVvWVs7j,$salt,i=4096", nonce), .BadNonce)
+        let bare = try scram_client_final_message("pencil", first, "r=$nonce,$salt,i=4096", nonce)
+        assert refused(bare, .BadNonce)
+        assert refused(try scram_client_final_message("pencil", first, "r=${nonce}x,$salt,i=4096", "bad nonce"), .BadNonce)
+        // An attribute missing, repeated or unknown; mandatory channel binding; no `=`.
+        assert refused(try scram_client_final_message("pencil", first, "r=${nonce}x,$salt", nonce), .BadServerFirst)
+        assert refused(try scram_client_final_message("pencil", first, "r=${nonce}x,$salt,i=4096,i=4096", nonce), .BadServerFirst)
+        assert refused(try scram_client_final_message("pencil", first, "r=${nonce}x,$salt,i=4096,x=1", nonce), .BadServerFirst)
+        assert refused(try scram_client_final_message("pencil", first, "m=channel-binding,r=${nonce}x,$salt,i=4096", nonce), .BadServerFirst)
+        assert refused(try scram_client_final_message("pencil", first, "r=${nonce}x,$salt,i=4096,", nonce), .BadServerFirst)
+        assert refused(try scram_client_final_message("pencil", first, "r=${nonce}x,,i=4096", nonce), .BadServerFirst)
+        assert refused(try scram_client_final_message("pencil", first, "r=${nonce}x,s=,i=4096", nonce), .BadServerFirst)
+        // A salt that is not base64.
+        assert refused(try scram_client_final_message("pencil", first, "r=${nonce}x,s=not*base64,i=4096", nonce), .BadBase64)
+        // A round count outside what is accepted from a server, or not a number.
+        assert refused(try scram_client_final_message("pencil", first, "r=${nonce}x,$salt,i=4095", nonce), .BadIterationCount { iterations: 4095 })
+        assert refused(try scram_client_final_message("pencil", first, "r=${nonce}x,$salt,i=1000001", nonce), .BadIterationCount { iterations: 1000001 })
+        assert refused(try scram_client_final_message("pencil", first, "r=${nonce}x,$salt,i=lots", nonce), .BadServerFirst)
+        // A message longer than any SCRAM message.
+        let filler = "x".repeat(4096)
+        let padded = "r=${nonce}x,$salt,i=4096,$filler"
+        assert refused(try scram_client_final_message("pencil", first, padded, nonce), .TooLarge { len: padded.len() })
+    }
+}
