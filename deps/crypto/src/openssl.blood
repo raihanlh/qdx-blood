@@ -1,0 +1,17 @@
+/// Raw libcrypto entry points, each a thin wrapper in `c/qdx_crypto.c`.
+///
+/// Trust boundary: `ffi` compiles that shim and links Homebrew's OpenSSL, which runs as
+/// trusted native code. The operations are `priv`, so other packages reach the library only
+/// through the checked wrappers in `crypto.blood`, which each name this service in `needs`.
+/// Program roots and tests wire it with `provide { qdx.crypto.Openssl } { ... }`.
+namespace qdx.crypto
+
+pub shareable extern service Openssl {
+    priv fn rand_bytes(mut out: [u8]) -> i32 = "qdx_crypto_rand_bytes"
+    priv fn ct_eq(a: [u8], b: [u8]) -> i32 = "qdx_crypto_ct_eq"
+    priv fn sha256(data: [u8], mut out: [u8]) -> i32 = "qdx_crypto_sha256"
+    priv fn aes256_gcm_seal(key: [u8], nonce: [u8], aad: [u8], plain: [u8], mut out: [u8]) -> i32 = "qdx_crypto_aes256_gcm_seal"
+    priv fn aes256_gcm_open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8], mut out: [u8]) -> i32 = "qdx_crypto_aes256_gcm_open"
+    priv fn aes128_cbc_decrypt(key: [u8], iv: [u8], cipher: [u8], mut out: [u8], mut out_len: std.ffi.CSize) -> i32 = "qdx_crypto_aes128_cbc_decrypt"
+    priv fn self_signed_cert(sans: [u8], mut cert_out: [u8], mut cert_len: std.ffi.CSize, mut key_out: [u8], mut key_len: std.ffi.CSize) -> i32 = "qdx_crypto_self_signed_cert"
+}

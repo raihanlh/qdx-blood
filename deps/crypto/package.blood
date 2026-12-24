@@ -1,3 +1,30 @@
+/// `qdx.crypto`: the OpenSSL-backed primitives `qdx` uses, through the C shim in `c/`.
+///
+/// Blood admits only Homebrew's linked prefix (`/opt/homebrew/include`, `/opt/homebrew/lib`)
+/// as a system directory, never a keg-only `/opt/homebrew/opt/<formula>` path, so this links
+/// whichever OpenSSL `brew` has linked into the prefix. Only `crypto` is linked: the shim
+/// makes no TLS calls. Consumers opt in with `Dep { ..., allow_ffi: true }` and wire
+/// `provide { qdx.crypto.Openssl }` at their roots.
 Package {
     name: "qdx.crypto"
+    ffi: Ffi {
+        symbols: [
+            "qdx_crypto_rand_bytes",
+            "qdx_crypto_ct_eq",
+            "qdx_crypto_sha256",
+            "qdx_crypto_aes256_gcm_seal",
+            "qdx_crypto_aes256_gcm_open",
+            "qdx_crypto_aes128_cbc_decrypt",
+            "qdx_crypto_self_signed_cert",
+        ]
+        common: Link {
+            c_sources: ["c/qdx_crypto.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+        macos: Link {
+            c_flags: ["-I/opt/homebrew/include"]
+            libs: ["crypto"]
+            ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+        }
+    }
 }

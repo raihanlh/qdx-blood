@@ -59,7 +59,10 @@ Before guessing any std/pkg symbol, check it with:
   ```
 - Tests go in sibling `foo_tests.blood` or inline `test "desc" { ... }`.
 - C FFI requires `ffi: Ffi { symbols: [...], macos: Link { c_sources: [...], include_dirs: [...], libs: [...], lib_dirs: [...], frameworks: [...] } }` in `package.blood`.
-- OpenSSL 3 on this machine: `/opt/homebrew/opt/openssl@3` (`-I/opt/homebrew/Cellar/openssl@3/3.6.4/include -L/opt/homebrew/Cellar/openssl@3/3.6.4/lib -lssl -lcrypto`).
+- **Important Blood 0.0.21 FFI rule:** Blood refuses keg-only paths like `/opt/homebrew/opt/openssl@3/include`. Only `/opt/homebrew/include` and `/opt/homebrew/lib` are allowed (on this machine those point to OpenSSL 4.1.1).
+- **Important consumer rule:** Packages depending on `qdx.crypto` (or any FFI dep) must declare `Dep { name: "qdx.crypto", source: .Path { path: "../../deps/crypto" }, allow_ffi: true }` and `provide { qdx.crypto.Openssl } { ... }` at roots.
+- **No destructors in Blood:** `SecretString.wipe` must be called explicitly (uses `std.text.zeroize`).
+- **Keep batches fast:** Rely on `blood --json check && blood test` directly; avoid creating extra temp scratch workspaces or standalone C harnesses unless diagnosing a compiler error.
 
 ## Verification Commands
 ```sh

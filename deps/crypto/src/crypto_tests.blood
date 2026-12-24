@@ -1,0 +1,294 @@
+/// Tests for `crypto.blood`. The ones that reach libcrypto wire `provide { Openssl } { ... }`,
+/// the way a program root does.
+namespace qdx.crypto
+
+/// The DER bytes of the base64 body between the `-----BEGIN` and `-----END` lines of `pem`.
+priv fn pem_body_der(pem: str) -> Vec<u8> fails { std.Malformed } {
+    let lines = pem.lines()
+    std.enc.base64_decode_vec(std.text.join(lines.slice(1, lines.len() - 1), ""), .Standard)?
+}
+
+test "SecretString shows and interpolates as [REDACTED] and exposes only on request" {
+    let secret = SecretString.new("super-secret-password")
+    assert std.text.show(secret) == "[REDACTED]"
+    assert "$secret" == "[REDACTED]"
+    // Interpolation goes through Show too, so building a message cannot leak the value.
+    let message = "connecting with $secret to db"
+    assert message == "connecting with [REDACTED] to db"
+    assert secret.expose() == "super-secret-password"
+    assert !secret.is_empty()
+}
+
+test "SecretString.is_empty is true for an empty secret and false otherwise" {
+    assert SecretString.new("").is_empty()
+    assert SecretString.new("x").expose() == "x"
+    assert !SecretString.new("x").is_empty()
+}
+
+test "SecretString.wipe zeroes the secret, leaving it empty and still redacted" {
+    // Built at run time so each secret owns its bytes: 23 or fewer sit inline, more on the heap.
+    let password = "s3cr3t"
+    let inline = SecretString.new("short-secret-value".trim())
+    let heaped = SecretString.new("postgres://alice:$password@db.internal:5432/app")
+    assert inline.expose() == "short-secret-value"
+    assert heaped.expose() == "postgres://alice:s3cr3t@db.internal:5432/app"
+    inline.wipe()
+    heaped.wipe()
+    assert inline.is_empty()
+    assert heaped.is_empty()
+    assert inline.expose() == "" && heaped.expose() == ""
+    assert std.text.show(heaped) == "[REDACTED]"
+    // A literal has no bytes of its own to overwrite; wiping still empties the secret.
+    let literal = SecretString.new("literal-secret")
+    literal.wipe()
+    assert literal.is_empty()
+    assert literal.expose() == ""
+}
+
+test "SecretString.eq_ct is true only for equal secrets of equal length" {
+    provide { Openssl } {
+        let a = SecretString.new("qdx_ak_0123456789abcdef")
+        let b = SecretString.new("qdx_ak_0123456789abcdef")
+        // Same length, last byte differs.
+        let last_byte = SecretString.new("qdx_ak_0123456789abcdee")
+        // One byte longer.
+        let longer = SecretString.new("qdx_ak_0123456789abcdef0")
+        assert a.eq_ct(b)
+        assert !a.eq_ct(last_byte)
+        assert !a.eq_ct(longer)
+        assert SecretString.new("").eq_ct(SecretString.new(""))
+    }
+}
+
+test "constant_time_eq: equal, unequal-content, and unequal-length slices" {
+    provide { Openssl } {
+        // Equal: same length and content, including bytes outside ASCII.
+        assert constant_time_eq(b"\x00\x01\xfe\xff", b"\x00\x01\xfe\xff")
+        assert constant_time_eq(b"", b"")
+        // Unequal content: same length, only the final byte differs.
+        assert !constant_time_eq(b"\x00\x01\xfe\xff", b"\x00\x01\xfe\x00")
+        // Unequal length: a strict prefix must not compare equal.
+        assert !constant_time_eq(b"\x00\x01", b"\x00\x01\x02")
+    }
+}
+
+test "random_bytes returns the requested length, never all zeros, and differs between calls" {
+    provide { Openssl } {
+        let none = random_bytes(0)?
+        let a = random_bytes(32)?
+        let b = random_bytes(32)?
+        let kib = random_bytes(1024)?
+        assert none.is_empty()
+        assert a.len() == 32 && b.len() == 32 && kib.len() == 1024
+        assert !constant_time_eq(a, b)
+        // 1024 random bytes are all zero with probability 2^-8192.
+        let any = false
+        for byte in kib {
+            any = any || byte != 0
+        }
+        assert any
+    }
+}
+
+test "sha256 matches the NIST vectors for abc, the empty string and the 56-byte message" {
+    provide { Openssl } {
+        assert std.enc.hex_str(sha256("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        // Two blocks once padded: the message plus 0x80 and the length.
+        assert sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        // A str, a byte string and a slice of a longer buffer all hash the same bytes.
+        let padded: Vec<u8> = b"!!abc!!"
+        assert sha256_hex(b"abc") == sha256_hex("abc")
+        assert std.enc.hex_str(sha256(padded.view_of()[2..5])) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    }
+}
+
+test "aes256_gcm_seal matches NIST test cases 13 and 14" {
+    provide { Openssl } {
+        // McGrew & Viega, Appendix B: K = 0^256, IV = 0^96, A = "".
+        let key: [u8; 32] = [0; 32]
+        let nonce: [u8; 12] = [0; 12]
+        // Test case 14: P = 0^128, then the tag.
+        let sealed = aes256_gcm_seal(key, nonce, b"", b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")?
+        assert std.enc.hex_str(sealed) == "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919"
+        // Test case 13: P = "", so only the tag comes back.
+        let tag_only = aes256_gcm_seal(key, nonce, b"", b"")?
+        assert tag_only.len() == AES_256_GCM_TAG_LEN
+        assert std.enc.hex_str(tag_only) == "530f8afbc74536b9a963b4f1c4cb738b"
+    }
+}
+
+test "aes256_gcm_seal and aes256_gcm_open round-trip a vault payload with its AAD" {
+    provide { Openssl } {
+        let key: [u8; 32] = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f"
+        let nonce: [u8; 12] = [0; 12]
+        std.slice.copy_bytes(mut nonce, random_bytes(AES_256_GCM_NONCE_LEN)?)
+        let aad = b"QDXV\x01"
+        let plain: Vec<u8> = std.bytes.of_str("{\"remote:prod:api_key\":\"qdx_ak_9f3c7e51b2d4a6c8\"}")
+        let sealed = aes256_gcm_seal(key, nonce, aad, plain)?
+        // Exactly ciphertext || tag: nothing else is prepended or appended.
+        assert sealed.len() == plain.len() + AES_256_GCM_TAG_LEN
+        let opened = aes256_gcm_open(key, nonce, aad, sealed)?
+        assert std.bytes.eq(opened, plain)
+        // An empty plaintext still carries a tag.
+        let empty = aes256_gcm_seal(key, nonce, aad, b"")?
+        assert empty.len() == AES_256_GCM_TAG_LEN
+        assert aes256_gcm_open(key, nonce, aad, empty)?.is_empty()
+    }
+}
+
+test "aes256_gcm_open rejects a tampered tag or ciphertext and another AAD" {
+    provide { Openssl } {
+        let key: [u8; 32] = b"\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20\x21\x22\x23\x24\x25\x26\x27\x28\x29\x2a\x2b\x2c\x2d\x2e\x2f"
+        let nonce: [u8; 12] = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b"
+        let plain = b"top-secret-vault-entries"
+        let sealed = aes256_gcm_seal(key, nonce, b"QDXV\x01", plain)?
+        // Flipping the last tag byte.
+        sealed[sealed.len() - 1] ^= 1
+        let bad_tag = try aes256_gcm_open(key, nonce, b"QDXV\x01", sealed)
+        assert bad_tag is .Err(.AuthFailed)
+        // Flipping the first ciphertext byte leaves a tag that no longer verifies.
+        let sealed_again = aes256_gcm_seal(key, nonce, b"QDXV\x01", plain)?
+        sealed_again[0] ^= 0x80
+        let bad_cipher = try aes256_gcm_open(key, nonce, b"QDXV\x01", sealed_again)
+        assert bad_cipher is .Err(.AuthFailed)
+        // Same sealed bytes under another AAD, or with the AAD missing.
+        let intact = aes256_gcm_seal(key, nonce, b"QDXV\x01", plain)?
+        let other_aad = try aes256_gcm_open(key, nonce, b"QDXV\x02", intact)
+        assert other_aad is .Err(.AuthFailed)
+        let no_aad = try aes256_gcm_open(key, nonce, b"", intact)
+        assert no_aad is .Err(.AuthFailed)
+        // Another key is refused as well.
+        let other_key: [u8; 32] = [0; 32]
+        let bad_key = try aes256_gcm_open(other_key, nonce, b"QDXV\x01", intact)
+        assert bad_key is .Err(.AuthFailed)
+        // Anything shorter than the tag never reaches OpenSSL.
+        let truncated = try aes256_gcm_open(key, nonce, b"QDXV\x01", intact[0..15])
+        assert truncated is .Err(.SealedTooShort)
+        let nothing = try aes256_gcm_open(key, nonce, b"QDXV\x01", intact[0..0])
+        assert nothing is .Err(.SealedTooShort)
+    }
+}
+
+test "aes128_cbc_decrypt matches NIST SP 800-38A F.2.1 with PKCS#7 padding" {
+    provide { Openssl } {
+        // The CBC-AES128.Encrypt key and IV.
+        let key: [u8; 16] = b"\x2b\x7e\x15\x16\x28\xae\xd2\xa6\xab\xf7\x15\x88\x09\xcf\x4f\x3c"
+        let iv: [u8; 16] = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f"
+        // F.2.1 publishes C1 || C2 for the first two plaintext blocks; the third block
+        // encrypts the full block of PKCS#7 padding that follows them.
+        let ciphertext: Vec<u8> = b"\x76\x49\xab\xac\x81\x19\xb2\x46\xce\xe9\x8e\x9b\x12\xe9\x19\x7d\x50\x86\xcb\x9b\x50\x72\x19\xee\x95\xdb\x11\x3a\x91\x76\x78\xb2\x55\xe2\x1d\x71\x00\xb9\x88\xff\xec\x32\xfe\xea\xfa\xf2\x35\x38"
+        let plain = aes128_cbc_decrypt(key, iv, ciphertext)?
+        // P1 || P2, with the padding block gone.
+        assert std.enc.hex_str(plain) == "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"
+    }
+}
+
+test "aes128_cbc_decrypt opens DBeaver Community credentials-config.json" {
+    provide { Openssl } {
+        // DBeaver's LOCAL_KEY_CACHE key; a credentials file is `iv || ciphertext`.
+        let key: [u8; 16] = b"\xba\xbb\x4a\x9f\x77\x4a\xb8\x53\xc9\x6c\x2d\x65\x3d\xfe\x54\x4a"
+        let iv: [u8; 16] = b"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01"
+        let ciphertext: Vec<u8> = b"\x62\x49\x4e\xf4\x2d\x42\xd9\xb5\x73\x39\xbf\xc9\xe7\x22\x65\x43\x0a\x20\xc9\x22\x8f\x91\x81\x60\x33\x8e\xce\xba\x5c\x55\xdb\xc7\x7d\xa3\x52\x8b\xc1\x0f\xfe\x60\xe0\xda\xec\x47\x8d\x1a\x31\x2d\x21\xe8\x62\x50\xd8\x9c\x4d\xa9\x2f\x76\x9b\x29\x72\x06\xe9\xfc"
+        let plain = aes128_cbc_decrypt(key, iv, ciphertext)?
+        assert std.text.from_utf8_slice(plain)? == "{\"postgres://app:db_secret_pw@localhost:5432/app\"}"
+    }
+}
+
+test "aes128_cbc_decrypt rejects invalid padding and unaligned ciphertext" {
+    provide { Openssl } {
+        let key: [u8; 16] = b"\x2b\x7e\x15\x16\x28\xae\xd2\xa6\xab\xf7\x15\x88\x09\xcf\x4f\x3c"
+        let iv: [u8; 16] = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f"
+        // Decrypts to sixteen zero bytes: a pad byte of 0x00 is never valid.
+        let zero_pad: Vec<u8> = b"\x50\xfe\x67\xcc\x99\x6d\x32\xb6\xda\x09\x37\xe9\x9b\xaf\xec\x60"
+        let rejected = try aes128_cbc_decrypt(key, iv, zero_pad)
+        assert rejected is .Err(.InvalidPadding)
+        // Decrypts to fourteen zero bytes then 01 02: the length byte says two bytes of
+        // padding, but they are not equal.
+        let ragged_pad: Vec<u8> = b"\x24\x39\x62\xa0\x31\x80\x5a\x30\x15\x7f\x28\xd4\x1a\x53\x73\xb8"
+        let inconsistent = try aes128_cbc_decrypt(key, iv, ragged_pad)
+        assert inconsistent is .Err(.InvalidPadding)
+        // Not a whole number of 16-byte blocks, or nothing at all.
+        let short = zero_pad[0..15].to_vec()
+        let unaligned = try aes128_cbc_decrypt(key, iv, short)
+        assert unaligned is .Err(.NotBlockAligned)
+        let none: Vec<u8> = []
+        let empty = try aes128_cbc_decrypt(key, iv, none)
+        assert empty is .Err(.NotBlockAligned)
+    }
+}
+
+test "generate_self_signed_cert_pem returns the certificate and its PKCS#8 key as PEM" {
+    provide { Openssl } {
+        let pair = generate_self_signed_cert_pem(["localhost", "127.0.0.1"])?
+        assert pair.cert_pem.starts_with("-----BEGIN CERTIFICATE-----\n")
+        assert pair.cert_pem.ends_with("-----END CERTIFICATE-----\n")
+        assert pair.key_pem.starts_with("-----BEGIN PRIVATE KEY-----\n")
+        assert pair.key_pem.ends_with("-----END PRIVATE KEY-----\n")
+        // The public half never carries key material and the key is not a certificate.
+        assert !pair.cert_pem.contains("PRIVATE KEY")
+        assert !pair.key_pem.contains("CERTIFICATE")
+        let cert_lines = pair.cert_pem.lines()
+        assert cert_lines[0] == "-----BEGIN CERTIFICATE-----"
+        assert cert_lines[1].len() == 64
+        assert cert_lines[cert_lines.len() - 1] == "-----END CERTIFICATE-----"
+        // The body is one valid base64 message that decodes to a DER SEQUENCE.
+        let der = pem_body_der(pair.cert_pem)?
+        assert der[0] == 0x30 && der[1] == 0x82
+        // subjectAltName carries dNSName "localhost" ([2] IA5String) and iPAddress 127.0.0.1 ([7]).
+        assert std.bytes.find(der, 0, der.len(), b"\x82\x09localhost") < der.len()
+        assert std.bytes.find(der, 0, der.len(), b"\x87\x04\x7f\x00\x00\x01") < der.len()
+        // Signed with ecdsa-with-SHA256 (1.2.840.10045.4.3.2), as rcgen does for P-256.
+        assert std.bytes.find(der, 0, der.len(), b"\x2a\x86\x48\xce\x3d\x04\x03\x02") < der.len()
+        let key_der = pem_body_der(pair.key_pem)?
+        // The 64-byte uncompressed P-256 point of the key is the one in the certificate.
+        assert key_der.len() == 138
+        let point = key_der.view_of()[key_der.len() - 65..]
+        assert point[0] == 0x04
+        assert std.bytes.find(der, 0, der.len(), point) < der.len()
+    }
+}
+
+test "generate_self_signed_cert_pem covers DNS names, IPv4 and IPv6 addresses with a fresh key each time" {
+    provide { Openssl } {
+        let first = generate_self_signed_cert_pem(["localhost", "127.0.0.1", "::1", "db.internal", "192.0.2.10"])?
+        let second = generate_self_signed_cert_pem(["localhost", "127.0.0.1", "::1", "db.internal", "192.0.2.10"])?
+        let der = pem_body_der(first.cert_pem)?
+        assert std.bytes.find(der, 0, der.len(), b"\x82\x0bdb.internal") < der.len()
+        assert std.bytes.find(der, 0, der.len(), b"\x87\x04\xc0\x00\x02\x0a") < der.len()
+        assert std.bytes.find(der, 0, der.len(), b"\x87\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01") < der.len()
+        // Every certificate is minted with its own key pair.
+        assert first.key_pem != second.key_pem
+        assert first.cert_pem != second.cert_pem
+    }
+}
+
+/// One name more than the shim allows.
+priv fn too_many_sans() -> Vec<str> {
+    let sans: Vec<str> = []
+    for i in 0..129 {
+        let name = "host$i.example"
+        sans.push(name)
+    }
+    sans
+}
+
+test "generate_self_signed_cert_pem fails closed on unusable subject alternative names" {
+    provide { Openssl } {
+        let none = try generate_self_signed_cert_pem([])
+        assert none is .Err(.InvalidSan)
+        let blank = try generate_self_signed_cert_pem(["", "  "])
+        assert blank is .Err(.InvalidSan)
+        let spaced = try generate_self_signed_cert_pem(["localhost", "db example.com"])
+        assert spaced is .Err(.InvalidSan)
+        let punctuated = try generate_self_signed_cert_pem(["localhost", "a,b"])
+        assert punctuated is .Err(.InvalidSan)
+        let non_ascii = try generate_self_signed_cert_pem(["débi.internal"])
+        assert non_ascii is .Err(.InvalidSan)
+        let line_break = try generate_self_signed_cert_pem(["db.\ninternal"])
+        assert line_break is .Err(.InvalidSan)
+        let too_many = too_many_sans()
+        let crowded = try generate_self_signed_cert_pem(too_many)
+        assert crowded is .Err(.InvalidSan)
+    }
+}

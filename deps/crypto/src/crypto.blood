@@ -1,27 +1,215 @@
+/// The exact crypto primitives `qdx` uses, each delegated to OpenSSL through `c/qdx_crypto.c`.
+///
+/// Nothing here is implemented in Blood: random bytes, SHA-256, constant-time comparison, the
+/// AES modes and the self-signed certificate all run in libcrypto. Functions that can be
+/// refused fail with `qdx.crypto.Error`; the two digests cannot fail and trap if OpenSSL ever
+/// refuses them, since returning a wrong digest silently would be worse.
 namespace qdx.crypto
+
+/// What a primitive refused. A variant names the cause only; it never carries key, plaintext
+/// or ciphertext material.
+@derive(Copy)
+pub enum Error {
+    /// The system entropy source failed, so there are no random bytes to return.
+    EntropyUnavailable
+    /// OpenSSL refused to seal, which leaves no ciphertext at all.
+    SealFailed
+    /// The sealed input is shorter than its 16-byte authentication tag.
+    SealedTooShort
+    /// The tag did not verify: another key, nonce or AAD, or tampered ciphertext.
+    AuthFailed
+    /// The ciphertext is empty or not a whole number of 16-byte blocks.
+    NotBlockAligned
+    /// The decrypted last block does not end in valid PKCS#7 padding.
+    InvalidPadding
+    /// OpenSSL could not generate the key pair or the certificate.
+    CertFailed
+    /// A subject alternative name is unusable or there is none: empty, malformed, too long,
+    /// or more than 128 of them.
+    InvalidSan
+}
+
+/// Length of an AES-256-GCM nonce, in bytes.
+pub const AES_256_GCM_NONCE_LEN: u64 = 12
+/// Length of the AES-256-GCM tag that `aes256_gcm_seal` appends, in bytes.
+pub const AES_256_GCM_TAG_LEN: u64 = 16
+/// Length of an AES block, which an AES-128-CBC ciphertext must be a multiple of.
+pub const AES_BLOCK_LEN: u64 = 16
+
+/// Upper bound for the PEM of a certificate with the largest allowed subjectAltName list.
+priv const CERT_PEM_MAX_BYTES: u64 = 65_536
+/// Upper bound for the PKCS#8 PEM of a P-256 private key (241 bytes today).
+priv const KEY_PEM_MAX_BYTES: u64 = 4096
+
+/// Status codes the C shim returns.
+priv const C_OK: i32 = 0
+priv const C_E_ARG: i32 = -1
+
+/// A secret such as an API key, a connection URI or the hex of a vault master key.
+///
+/// Showing one prints "[REDACTED]", so a secret cannot leak through a log line, an error
+/// message or string interpolation; `expose` is the only way to read it. Blood has no
+/// destructor, so the zeroizing that `qdx` gets from `ZeroizeOnDrop` on drop has to be asked
+/// for: call `wipe` once the secret is no longer needed, on every exit path (`defer` helps).
+pub struct SecretString {
+    priv value: str
+}
+
+/// Wraps `value`.
+/// Text built at run time (interpolated, trimmed, read from a file) is copied and owned by
+/// the secret; a string literal is read-only program text that the secret only refers to.
+pub fn SecretString.new(value: str) -> SecretString {
+    SecretString { value: value.clone() }
+}
+
+/// The secret itself, lent while `s` lives. Call this only at the boundary that needs it.
+pub fn SecretString.expose(s: SecretString) -> view str from { s } {
+    s.value
+}
+
+/// Returns `true` when the secret is empty, including after `wipe`.
+pub fn SecretString.is_empty(s: SecretString) -> bool {
+    s.value.is_empty()
+}
+
+/// Overwrites with zeros every byte the secret owns, then makes it empty.
+/// A secret that only refers to read-only program text has nothing to overwrite and is emptied.
+pub fn SecretString.wipe(mut s: SecretString) {
+    std.text.zeroize(mut s.value)
+}
+
+/// Compares two secrets in constant time. Lengths are not secret: `false` at once when they differ.
+pub fn SecretString.eq_ct(a: SecretString, b: SecretString) -> bool needs { Openssl } {
+    constant_time_eq(a.value, b.value)
+}
+
+impl std.Show for SecretString {
+    fn show(_s: SecretString, mut out: str) {
+        out.push("[REDACTED]")
+    }
+}
 
 /// Constant-time equality for byte slices.
 /// Returns `true` only when `a` and `b` have the same length and every byte matches.
-/// Byte differences are folded into one accumulator across the whole length, so the
-/// work done depends on the length alone, never on where the slices first disagree.
+/// Equal lengths go through OpenSSL's `CRYPTO_memcmp`, so the work done depends on the
+/// length alone, never on where the slices first disagree.
 /// Length is not treated as secret: slices of different lengths return `false` at once.
-pub fn constant_time_eq(a: [u8], b: [u8]) -> bool {
+pub fn constant_time_eq(a: [u8], b: [u8]) -> bool needs { Openssl } {
     if a.len() != b.len() {
         return false
     }
-    let diff: u8 = 0
-    for i in 0..a.len() {
-        diff = diff | (a[i] ^ b[i])
-    }
-    diff == 0
+    Openssl.ct_eq(a, b) == 1
 }
 
-test "constant_time_eq: equal, unequal-content, and unequal-length slices" {
-    // Equal: same length and content, including bytes outside ASCII.
-    assert constant_time_eq(b"\x00\x01\xfe\xff", b"\x00\x01\xfe\xff")
-    assert constant_time_eq(b"", b"")
-    // Unequal content: same length, only the final byte differs.
-    assert !constant_time_eq(b"\x00\x01\xfe\xff", b"\x00\x01\xfe\x00")
-    // Unequal length: a strict prefix must not compare equal.
-    assert !constant_time_eq(b"\x00\x01", b"\x00\x01\x02")
+/// `len` unpredictable bytes from OpenSSL's CSPRNG (`RAND_bytes`).
+/// Fails instead of handing out zeros or repeated output when the entropy source is unavailable.
+pub fn random_bytes(len: u64) -> Vec<u8> needs { Openssl } fails { Error } {
+    let out = std.Vec.zeroed_u8(len)
+    if Openssl.rand_bytes(mut out.view_of_mut()) != C_OK {
+        fail .EntropyUnavailable
+    }
+    out
+}
+
+/// The SHA-256 of `data`.
+pub fn sha256(data: [u8]) -> [u8; 32] needs { Openssl } {
+    let out: [u8; 32] = [0; 32]
+    let rc = Openssl.sha256(data, mut out)
+    assert rc == C_OK
+    out
+}
+
+/// The SHA-256 of `data` as 64 lowercase hex digits, the form `key_sha256` records.
+pub fn sha256_hex(data: [u8]) -> str needs { Openssl } {
+    std.enc.hex_str(sha256(data))
+}
+
+/// Encrypts `plain` with AES-256-GCM and returns `ciphertext || tag`.
+/// The 16-byte tag covers `aad` and `nonce` too, so `aes256_gcm_open` refuses the result
+/// unless the same key, nonce and `aad` are given. Use a fresh random nonce per key.
+pub fn aes256_gcm_seal(key: [u8; 32], nonce: [u8; 12], aad: [u8], plain: [u8]) -> Vec<u8> needs { Openssl } fails { Error } {
+    let out = std.Vec.zeroed_u8(plain.len() + AES_256_GCM_TAG_LEN)
+    if Openssl.aes256_gcm_seal(key, nonce, aad, plain, mut out.view_of_mut()) != C_OK {
+        fail .SealFailed
+    }
+    out
+}
+
+/// Verifies `sealed` (`ciphertext || tag`) and returns its plaintext.
+/// Nothing of the plaintext is released when the tag does not verify: the plaintext buffer
+/// stays zeroed and the call fails with `AuthFailed`.
+pub fn aes256_gcm_open(key: [u8; 32], nonce: [u8; 12], aad: [u8], sealed: [u8]) -> Vec<u8> needs { Openssl } fails { Error } {
+    if sealed.len() < AES_256_GCM_TAG_LEN {
+        fail .SealedTooShort
+    }
+    let out = std.Vec.zeroed_u8(sealed.len() - AES_256_GCM_TAG_LEN)
+    if Openssl.aes256_gcm_open(key, nonce, aad, sealed, mut out.view_of_mut()) != C_OK {
+        fail .AuthFailed
+    }
+    out
+}
+
+/// Decrypts an AES-128-CBC `ciphertext` and strips its PKCS#7 padding, as DBeaver Community
+/// stores `credentials-config.json`. Returns the plaintext without the padding.
+/// A wrong key usually fails `InvalidPadding` too, since CBC has no integrity check.
+pub fn aes128_cbc_decrypt(key: [u8; 16], iv: [u8; 16], ciphertext: [u8]) -> Vec<u8> needs { Openssl } fails { Error } {
+    if ciphertext.is_empty() || ciphertext.len() % AES_BLOCK_LEN != 0 {
+        fail .NotBlockAligned
+    }
+    let out = std.Vec.zeroed_u8(ciphertext.len())
+    let out_len = std.ffi.CSize.from_u64(0)
+    if Openssl.aes128_cbc_decrypt(key, iv, ciphertext, mut out.view_of_mut(), mut out_len) != C_OK {
+        fail .InvalidPadding
+    }
+    out.truncate(out_len.to_u64())
+    out
+}
+
+/// A PEM certificate with the private key that matches it.
+pub struct CertKeyPair {
+    /// A PEM `CERTIFICATE`. Public: hand it to the clients that should trust this host.
+    pub cert_pem: str
+    /// The unencrypted PKCS#8 PEM `PRIVATE KEY`. Secret: store it with mode `0600` and never log it.
+    pub key_pem: str
+}
+
+/// Generates an ECDSA P-256 key and a self-signed TLS certificate covering `sans`, the profile
+/// `rcgen::generate_simple_self_signed` gives `qdx`: valid from 1975 to 4096, signed with
+/// ecdsa-with-SHA256, and holding one non-critical subjectAltName extension.
+/// An entry that parses as an IP address becomes an `iPAddress` name, any other a `dNSName`.
+/// Fails `InvalidSan` when an entry is unusable, or there is none: empty, holding a line
+/// break, a space, a control character or list punctuation, longer than 255 bytes, or with
+/// more than 128 entries.
+pub fn generate_self_signed_cert_pem(sans: [str]) -> CertKeyPair needs { Openssl } fails { Error } {
+    let names: Vec<u8> = []
+    for name in sans {
+        if name.contains("\n") {
+            fail .InvalidSan
+        }
+        names.push_bytes(name)
+        names.push_byte('\n')
+    }
+    let cert_buf = std.Vec.zeroed_u8(CERT_PEM_MAX_BYTES)
+    let key_buf = std.Vec.zeroed_u8(KEY_PEM_MAX_BYTES)
+    defer key_buf.zeroize()
+    let cert_len = std.ffi.CSize.from_u64(0)
+    let key_len = std.ffi.CSize.from_u64(0)
+    let rc = Openssl.self_signed_cert(names, mut cert_buf.view_of_mut(), mut cert_len, mut key_buf.view_of_mut(), mut key_len)
+    if rc == C_E_ARG {
+        fail .InvalidSan
+    }
+    if rc != C_OK {
+        fail .CertFailed
+    }
+    let cert_pem = try {
+        std.text.from_utf8_slice(cert_buf.view_of()[0..cert_len.to_u64()])?
+    } catch {
+        std.Malformed { .. } => fail .CertFailed
+    }
+    let key_pem = try {
+        std.text.from_utf8_slice(key_buf.view_of()[0..key_len.to_u64()])?
+    } catch {
+        std.Malformed { .. } => fail .CertFailed
+    }
+    CertKeyPair { cert_pem, key_pem }
 }
