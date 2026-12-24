@@ -1,0 +1,26 @@
+/// `qdx.keychain`: the OS keychain access `qdx` uses, through the C shim in `c/`.
+///
+/// On macOS the shim talks to the Security framework (`SecItemAdd`, `SecItemUpdate`,
+/// `SecItemCopyMatching`, `SecItemDelete` for generic passwords). The same source compiles
+/// on every other target into stubs that report `Error.Unavailable`, so nothing else is
+/// needed to build the package there. Consumers opt in with `Dep { ..., allow_ffi: true }`
+/// and wire `provide { qdx.keychain.Security }` at their roots.
+Package {
+    name: "qdx.keychain"
+    ffi: Ffi {
+        symbols: [
+            "qdx_keychain_set",
+            "qdx_keychain_get",
+            "qdx_keychain_delete",
+            "qdx_keychain_classify",
+            "qdx_keychain_error_message",
+        ]
+        common: Link {
+            c_sources: ["c/qdx_keychain.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+        macos: Link {
+            frameworks: ["Security", "CoreFoundation"]
+        }
+    }
+}

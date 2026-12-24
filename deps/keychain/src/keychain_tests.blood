@@ -1,0 +1,136 @@
+/// Tests for `keychain.blood`. The ones that call the keychain functions provide the
+/// `Security` service, the way a program root does. Only one of them reaches the user's
+/// keychain, and only under throwaway accounts that it removes again.
+namespace qdx.keychain
+
+test "MemorySecretStore.get returns None until set stores a value, then that value" {
+    let store = MemorySecretStore.new()
+    assert store.get("vault-master-key-v1")? is .None
+    store.set("vault-master-key-v1", "0f1e2d3c4b5a69788796a5b4c3d2e1f0")?
+    assert store.get("vault-master-key-v1")? == .Some("0f1e2d3c4b5a69788796a5b4c3d2e1f0")
+    // Another key is another entry, not this one.
+    assert store.get("remote:prod:api_key")? is .None
+}
+
+test "MemorySecretStore.set overwrites the value stored under the same key" {
+    let store = MemorySecretStore.new()
+    store.set("remote:prod:api_key", "qdx_ak_first")?
+    store.set("remote:prod:api_key", "qdx_ak_second")?
+    assert store.get("remote:prod:api_key")? == .Some("qdx_ak_second")
+    // The replaced value left nothing behind: one delete empties the key.
+    assert store.delete("remote:prod:api_key")?
+    assert store.get("remote:prod:api_key")? is .None
+}
+
+test "MemorySecretStore.delete removes only the named key and reports whether there was one" {
+    let store = MemorySecretStore.new()
+    // Nothing stored, so nothing removed.
+    assert !store.delete("prof-a")?
+    store.set("prof-a", "postgres://u:pw_a@host/db")?
+    store.set("prof-b", "mongodb://u:pw_b@host/db")?
+    assert store.delete("prof-a")?
+    assert store.get("prof-a")? is .None
+    assert store.get("prof-b")? == .Some("mongodb://u:pw_b@host/db")
+    // A second delete finds nothing and says so, without failing.
+    assert !store.delete("prof-a")?
+    assert store.get("prof-b")? == .Some("mongodb://u:pw_b@host/db")
+}
+
+test "MemorySecretStore refuses an empty key and one holding a NUL byte on every operation" {
+    let store = MemorySecretStore.new()
+    let empty_set = try store.set("", "value")
+    assert empty_set is .Err(.InvalidInput)
+    let empty_get = try store.get("")
+    assert empty_get is .Err(.InvalidInput)
+    let empty_delete = try store.delete("")
+    assert empty_delete is .Err(.InvalidInput)
+    let nul_set = try store.set("remote:prod\x00:api_key", "value")
+    assert nul_set is .Err(.InvalidInput)
+    let nul_get = try store.get("remote:prod\x00:api_key")
+    assert nul_get is .Err(.InvalidInput)
+    let nul_delete = try store.delete("remote:prod\x00:api_key")
+    assert nul_delete is .Err(.InvalidInput)
+    // A key that differs only by that NUL byte is a valid, separate entry.
+    store.set("remote:prod:api_key", "value")?
+    assert store.get("remote:prod:api_key")? == .Some("value")
+}
+
+test "keychain functions fail InvalidInput for an empty or NUL-bearing name and an over-long secret" {
+    provide { Security } {
+        // Every call is refused up front, so none reaches the keychain. The names are not
+        // `qdx` ones either: were one to get through, it could still not touch a credential.
+        let no_service = try keychain_set("", "qdx-test-account", "value")
+        assert no_service is .Err(.InvalidInput)
+        let no_account = try keychain_set("qdx.test.validation", "", "value")
+        assert no_account is .Err(.InvalidInput)
+        let nul_service = try keychain_get("qdx\x00.test", "qdx-test-account")
+        assert nul_service is .Err(.InvalidInput)
+        let nul_account = try keychain_delete("qdx.test.validation", "qdx\x00test")
+        assert nul_account is .Err(.InvalidInput)
+        let overlong = try keychain_set("qdx.test.validation", "qdx-test-account", text_of_len(SECRET_MAX_BYTES + 1)?)
+        assert overlong is .Err(.InvalidInput)
+    }
+}
+
+test "a refused operation reports each OS status as its cause, keeping the status for the rest" {
+    provide { Security } {
+        // The statuses are the Security framework's own. Sorting them touches no keychain,
+        // so this is the one place a refusal other than a missing item can be checked.
+        assert refused(-25300) is .NotFound
+        // errSecAuthFailed, and the user dismissing the prompt.
+        assert refused(-25293) is .AccessDenied
+        assert refused(-128) is .AccessDenied
+        // errSecNotAvailable, and no session that could unlock the keychain or ask.
+        assert refused(-25291) is .Unavailable
+        assert refused(-25308) is .Unavailable
+        assert refused(-50) is .InvalidInput
+        // Anything else, here errSecDuplicateItem, keeps the status and the OS's description of it.
+        let other = refused(-25299)
+        if other is .Platform { code, message } {
+            assert code == -25299
+            assert !message.is_empty()
+        } else {
+            assert false
+        }
+    }
+}
+
+test "keychain_set, keychain_get and keychain_delete round-trip an ephemeral item" {
+    provide { std.sys.Random.Live, Security } {
+        // Throwaway accounts, so the user's own `qdx` credentials are never touched.
+        let id = std.Uuid.v4()?
+        let account = "qdx-test-$id"
+        let sibling = "$account-sibling"
+        defer keychain_delete(KEYCHAIN_SERVICE, account)?
+        defer keychain_delete(KEYCHAIN_SERVICE, sibling)?
+        // Everything is read back and both items are removed before the first assertion, so
+        // a failed assertion cannot leave anything behind.
+        let before = keychain_get(KEYCHAIN_SERVICE, account)?
+        keychain_set(KEYCHAIN_SERVICE, account, "s3cr3t-one")?
+        let first = keychain_get(KEYCHAIN_SERVICE, account)?
+        keychain_set(KEYCHAIN_SERVICE, account, "s3cr3t-two")?
+        let second = keychain_get(KEYCHAIN_SERVICE, account)?
+        keychain_set(KEYCHAIN_SERVICE, sibling, "sibling-secret")?
+        let deleted = keychain_delete(KEYCHAIN_SERVICE, account)?
+        let after = keychain_get(KEYCHAIN_SERVICE, account)?
+        let deleted_again = keychain_delete(KEYCHAIN_SERVICE, account)?
+        let sibling_after = keychain_get(KEYCHAIN_SERVICE, sibling)?
+        let sibling_deleted = keychain_delete(KEYCHAIN_SERVICE, sibling)?
+        assert before is .None
+        assert first == .Some("s3cr3t-one")
+        // Storing again under the same account replaces the value.
+        assert second == .Some("s3cr3t-two")
+        assert deleted
+        assert after is .None
+        // Deleting what is not there is not a failure.
+        assert !deleted_again
+        // Another account under the same service is another item, and stays.
+        assert sibling_after == .Some("sibling-secret")
+        assert sibling_deleted
+    }
+}
+
+/// `len` NUL characters: valid UTF-8 text of exactly `len` bytes.
+priv fn text_of_len(len: u64) -> str fails { std.Malformed } {
+    std.text.from_utf8(std.Vec.zeroed_u8(len))?
+}

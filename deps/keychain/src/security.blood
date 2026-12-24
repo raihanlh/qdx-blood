@@ -1,0 +1,26 @@
+/// Raw Security framework entry points, each a thin wrapper in `c/qdx_keychain.c`.
+///
+/// Trust boundary: `ffi` compiles that shim and links the macOS Security and CoreFoundation
+/// frameworks, which run as trusted native code. The operations are `priv`, so other
+/// packages reach the keychain only through the checked wrappers in `keychain.blood`,
+/// which each name this service in `needs`. Program roots and tests wire it with
+/// `provide { qdx.keychain.Security } { ... }`.
+///
+/// The three operations return the OS status they got, `0` on success. `classify` sorts
+/// a status into one of the `C_*` causes and `error_message` copies the OS's description
+/// of it, which names the status and never an item. On targets other than macOS every
+/// operation reports one status, which classifies as unavailable.
+namespace qdx.keychain
+
+pub shareable extern service Security {
+    /// Stores `secret` as the generic password named by `service` and `account`, replacing the value of an item that is already there.
+    priv fn set(service: [u8], account: [u8], secret: [u8]) -> i32 = "qdx_keychain_set"
+    /// Copies that item's value to `out` and its byte count to `out_len`; an item longer than `out` is an error that leaves `out` zeroed.
+    priv fn get(service: [u8], account: [u8], mut out: [u8], mut out_len: std.ffi.CSize) -> i32 = "qdx_keychain_get"
+    /// Deletes that item.
+    priv fn delete(service: [u8], account: [u8]) -> i32 = "qdx_keychain_delete"
+    /// The `C_*` cause of an OS status.
+    priv fn classify(status: i32) -> i32 = "qdx_keychain_classify"
+    /// Copies the OS's description of `status` to `out` and returns its length, or `0` when there is none.
+    priv fn error_message(status: i32, mut out: [u8]) -> i32 = "qdx_keychain_error_message"
+}

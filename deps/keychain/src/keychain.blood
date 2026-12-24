@@ -1,0 +1,171 @@
+/// The keychain access `qdx` uses: one generic password per `(service, account)` in the
+/// macOS keychain through `c/qdx_keychain.c`, and an in-memory store for tests.
+///
+/// Nothing here logs a secret or shows one. An `Error` names the cause of a refusal and
+/// carries at most the OS status behind it.
+namespace qdx.keychain
+
+/// Service identifier used in the OS keychain for all `qdx` credentials.
+pub const KEYCHAIN_SERVICE: str = "com.qdx.credentials"
+
+/// Longest secret, in bytes, that is stored or returned. A longer one fails `InvalidInput`,
+/// so whatever `keychain_set` accepts, `keychain_get` can hand back whole.
+pub const SECRET_MAX_BYTES: u64 = 65_536
+
+/// What a keychain operation refused. A variant names the cause only; it never carries
+/// the secret.
+@derive(Show)
+pub enum Error {
+    /// No item is stored under the service and account. `keychain_get` reports that as
+    /// `.None` and `keychain_delete` as `false`, so only `keychain_set` fails with it, when
+    /// the item disappears while its value is being replaced.
+    NotFound
+    /// The user refused the request or dismissed the keychain prompt.
+    AccessDenied
+    /// There is no keychain this process can reach, for instance without a user session to
+    /// unlock it or to ask. The only failure on targets other than macOS.
+    Unavailable
+    /// A service, account or key is empty or holds a NUL byte, a secret is longer than
+    /// `SECRET_MAX_BYTES`, or a stored item does not hold UTF-8 text.
+    InvalidInput
+    /// The OS refused for any other reason. `message` is its description of `code`, which
+    /// names the status and never an item.
+    Platform { code: i32, message: str }
+}
+
+/// Causes the C shim sorts an OS status into.
+priv const C_OK: i32 = 0
+priv const C_E_ARG: i32 = -1
+priv const C_NOT_FOUND: i32 = -2
+priv const C_DENIED: i32 = -3
+priv const C_UNAVAILABLE: i32 = -4
+priv const C_PLATFORM: i32 = -5
+
+/// Room for the OS description behind a `Platform` error.
+priv const MESSAGE_MAX_BYTES: u64 = 1024
+
+/// Fails `InvalidInput` unless `value` can name an item or an entry: not empty, and without
+/// a NUL byte. The tools that manage a keychain from the command line take NUL-terminated
+/// names, so an item stored under one could never be found or removed with them.
+priv fn check_name(value: str) fails { Error } {
+    if value.is_empty() || value.contains("\x00") {
+        fail .InvalidInput
+    }
+}
+
+/// Fails `InvalidInput` when `secret` is longer than `SECRET_MAX_BYTES`, the most `keychain_get` returns.
+priv fn check_secret(secret: str) fails { Error } {
+    if secret.len() > SECRET_MAX_BYTES {
+        fail .InvalidInput
+    }
+}
+
+/// The `Error` for an OS `status` that refused an operation.
+priv fn refused(status: i32) -> Error needs { Security } {
+    let kind = Security.classify(status)
+    if kind == C_NOT_FOUND {
+        return .NotFound
+    }
+    if kind == C_DENIED {
+        return .AccessDenied
+    }
+    if kind == C_UNAVAILABLE {
+        return .Unavailable
+    }
+    if kind == C_E_ARG {
+        return .InvalidInput
+    }
+    .Platform { code: status, message: platform_message(status) }
+}
+
+/// The OS's description of `status`, or an empty one when it has none that fits.
+priv fn platform_message(status: i32) -> str needs { Security } {
+    let out = std.Vec.zeroed_u8(MESSAGE_MAX_BYTES)
+    let len = std.num.max(Security.error_message(status, mut out.view_of_mut()), 0).to_u64()
+    try {
+        std.text.from_utf8_slice(out.view_of()[0..len])?
+    } catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+/// Stores `secret` in the keychain under `service` and `account`, replacing the value of an
+/// item that is already there.
+pub fn keychain_set(service: str, account: str, secret: str) needs { Security } fails { Error } {
+    check_name(service)?
+    check_name(account)?
+    check_secret(secret)?
+    let status = Security.set(service, account, secret)
+    if status != C_OK {
+        fail refused(status)
+    }
+}
+
+/// The secret stored under `service` and `account`, or `.None` when there is none.
+/// The copy read from the keychain is zeroed before returning; the returned `str` is the
+/// caller's to wipe.
+pub fn keychain_get(service: str, account: str) -> Option<str> needs { Security } fails { Error } {
+    check_name(service)?
+    check_name(account)?
+    let out = std.Vec.zeroed_u8(SECRET_MAX_BYTES)
+    defer out.zeroize()
+    let out_len = std.ffi.CSize.from_u64(0)
+    let status = Security.get(service, account, mut out.view_of_mut(), mut out_len)
+    if status != C_OK {
+        if Security.classify(status) == C_NOT_FOUND {
+            return .None
+        }
+        fail refused(status)
+    }
+    let len = out_len.to_u64()
+    try {
+        .Some(std.text.from_utf8_slice(out.view_of()[0..len])?)
+    } catch {
+        std.Malformed { .. } => fail .InvalidInput
+    }
+}
+
+/// Deletes the item stored under `service` and `account`. Returns `true` when there was one
+/// and `false` when there was none, which is not a failure: the item is gone either way.
+pub fn keychain_delete(service: str, account: str) -> bool needs { Security } fails { Error } {
+    check_name(service)?
+    check_name(account)?
+    let status = Security.delete(service, account)
+    if status != C_OK {
+        if Security.classify(status) == C_NOT_FOUND {
+            return false
+        }
+        fail refused(status)
+    }
+    true
+}
+
+/// An in-memory `Map<str, str>` of secrets: the deterministic stand-in for the keychain in
+/// tests. It refuses the same keys as the keychain functions and has no `Show`, so it
+/// cannot be interpolated into a log line.
+pub struct MemorySecretStore {
+    priv entries: Map<str, str>
+}
+
+/// An empty store.
+pub fn MemorySecretStore.new() -> MemorySecretStore {
+    MemorySecretStore { entries: Map.new<str, str>() }
+}
+
+/// Stores `value` under `key`, replacing what was there.
+pub fn MemorySecretStore.set(mut s: MemorySecretStore, key: str, value: str) fails { Error } {
+    check_name(key)?
+    s.entries.insert(key.clone(), value.clone())
+}
+
+/// The value stored under `key`, or `.None` when there is none.
+pub fn MemorySecretStore.get(s: MemorySecretStore, key: str) -> Option<str> fails { Error } {
+    check_name(key)?
+    s.entries.get_cloned(key)
+}
+
+/// Removes the value stored under `key`. Returns `true` when there was one.
+pub fn MemorySecretStore.delete(mut s: MemorySecretStore, key: str) -> bool fails { Error } {
+    check_name(key)?
+    s.entries.remove(key) is .Some(_)
+}
