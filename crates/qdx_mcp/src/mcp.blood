@@ -1,0 +1,1094 @@
+/// The transports of the MCP server: the Streamable HTTP daemon and the stdio loop, the
+/// bearer token that guards the first, and the addresses and ports both are reached on.
+///
+/// The daemon binds loopback and answers `POST /mcp` only. Every request carries the bearer
+/// token, compared in constant time, and a daemon with no token configured answers nothing but
+/// a refusal. An address that has failed the check too often is throttled before its token is
+/// looked at. Nothing is read off a connection for longer than an idle timeout or past a hard
+/// lifetime, the head and the body of a request are bounded, and one connection is served at a
+/// time, so a local process cannot exhaust the daemon by opening sockets and holding them.
+/// With TLS the same bytes go through a `qdx.tls` session made for each connection.
+///
+/// A driver is a service the root provides, so the handler of a request that needs one comes
+/// back with the tool that waits (`HttpOutcome.NeedsDriver`); the root lends the connection
+/// and answers with `HttpExchange.finish`.
+namespace qdx.mcp
+
+/// The port the daemon prefers, and that an installed HTTP entry names.
+pub const MCP_PREFERRED_PORT: u16 = qdx.core.DEFAULT_MCP_PORT
+
+/// The path of the Streamable HTTP endpoint.
+pub const MCP_HTTP_PATH: str = "/mcp"
+
+/// Ports tried past the preferred one when `allow_port_fallback` is on.
+pub const MAX_PORT_FALLBACK: u64 = 20
+
+/// Largest request head, headers included, that is read.
+pub const MAX_HTTP_HEAD_BYTES: u64 = 16 * 1024
+
+/// Largest request body that is read.
+pub const MAX_HTTP_BODY_BYTES: u64 = 1024 * 1024
+
+/// Largest line of a stdio request that is read.
+pub const MAX_STDIO_LINE_BYTES: u64 = 1024 * 1024
+
+/// Milliseconds a connection may wait for the next byte of its request.
+pub const HTTP_IDLE_TIMEOUT_MS: u64 = 30_000
+
+/// Milliseconds a TLS handshake may take before the connection is dropped.
+pub const TLS_HANDSHAKE_TIMEOUT_MS: u64 = 10_000
+
+/// Milliseconds a connection may spend on one request, however chatty it is.
+pub const HTTP_HARD_LIFETIME_MS: u64 = 120_000
+
+/// Failed bearer attempts one client address may accumulate before it is throttled.
+pub const AUTH_MAX_FAILURES: u64 = 10
+
+/// The window, in nanoseconds, those attempts are counted over.
+pub const AUTH_FAILURE_WINDOW_NS: u64 = 60_000_000_000
+
+/// Most client addresses the failure tracker remembers.
+pub const AUTH_TRACKED_IP_CAP: u64 = 10_000
+
+/// The vault key the daemon's bearer token is stored under when it is generated.
+pub const MCP_TOKEN_KEY: str = "mcp:access_token"
+
+/// The environment variable an operator may set instead, for CI and headless runs.
+pub const MCP_ACCESS_TOKEN_ENV: str = "QDX_MCP_ACCESS_TOKEN"
+
+/// Shortest an operator-supplied token may be: a shorter one would be guessable.
+pub const MIN_ENV_ACCESS_TOKEN_CHARS: u64 = 32
+
+/// A fresh daemon token: `qdx_` and 64 hex digits, 256 bits of entropy.
+pub fn generate_mcp_token() -> qdx.crypto.SecretString needs { qdx.crypto.Openssl } fails { qdx.core.QdxError } {
+    let bytes = try { qdx.crypto.random_bytes(32)? } catch { _ => fail .Keychain("failed generating MCP token entropy") }
+    qdx.crypto.SecretString.new("qdx_${std.enc.hex_str(bytes)}")
+}
+
+/// Validates a raw `QDX_MCP_ACCESS_TOKEN` value: blank means "no token", and a token with
+/// fewer than `MIN_ENV_ACCESS_TOKEN_CHARS` characters is rejected as too easy to guess.
+/// Surrounding whitespace is not part of the token.
+pub fn validate_env_access_token(raw: str) -> Option<qdx.crypto.SecretString> fails { qdx.core.QdxError } {
+    let token = raw.trim()
+    if token.is_empty() {
+        return .None
+    }
+    let len = std.text.char_count(token)
+    if len < MIN_ENV_ACCESS_TOKEN_CHARS {
+        fail .Config("$MCP_ACCESS_TOKEN_ENV must be at least $MIN_ENV_ACCESS_TOKEN_CHARS characters long (got $len)")
+    }
+    .Some(qdx.crypto.SecretString.new(token.clone()))
+}
+
+/// The operator-supplied token from the environment; unset or blank means none.
+pub fn env_access_token() -> Option<qdx.crypto.SecretString> needs { std.sys.Env } fails { qdx.core.QdxError } {
+    if std.sys.Env.var(MCP_ACCESS_TOKEN_ENV) is .Some(raw) {
+        return validate_env_access_token(raw)?
+    }
+    .None
+}
+
+/// The token an `Authorization` header carries, when it is exactly `Bearer <token>`: the
+/// scheme in any letter case, and a token that is not empty and holds no whitespace or control
+/// character. Anything else carries none.
+pub fn bearer_from_header(authorization: Option<str>) -> Option<str> {
+    if authorization is .Some(header) {
+        let split = try std.text.split_once(header.trim(), " ")
+        if split is .Ok(pair) {
+            if std.text.eq_ignore_ascii_case(pair.before, "Bearer") {
+                let token = pair.after.trim()
+                if !token.is_empty() && is_token_text(token) {
+                    return .Some(token.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn is_token_text(token: str) -> bool {
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b <= 0x20 || b >= 0x7f {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `provided` is `expected`, compared in constant time. Fails closed: no configured
+/// token, an empty one, or none provided is never authorized. Lengths are not secret.
+pub fn bearer_authorized(provided: Option<str>, expected: Option<qdx.crypto.SecretString>) -> bool needs { qdx.crypto.Openssl } {
+    if provided is .Some(given) {
+        if expected is .Some(token) {
+            let wanted = qdx.crypto.SecretString.expose(token)
+            return !wanted.is_empty() && qdx.crypto.constant_time_eq(given, wanted)
+        }
+    }
+    false
+}
+
+/// The failures of one client address: how many, and when the window opened.
+priv struct FailureWindow {
+    count: u64
+    window_start_ns: u64
+}
+
+/// Per-client-address failed bearer attempts with a sliding window, and never more than
+/// `AUTH_TRACKED_IP_CAP` addresses remembered. The keys come from the network, so the map is a
+/// `std.SecureMap`: no address can steer a lookup.
+pub struct AuthFailureTracker {
+    priv failures: std.SecureMap<str, FailureWindow>
+}
+
+/// An empty tracker.
+pub fn AuthFailureTracker.new() -> AuthFailureTracker needs { std.sys.Random } fails { qdx.core.QdxError } {
+    let map = try { std.SecureMap.new<str, FailureWindow>()? } catch { e => fail .Other("could not create the bearer failure tracker: ${std.text.show(e)}") }
+    AuthFailureTracker { failures: map }
+}
+
+/// True while `peer` has failed `AUTH_MAX_FAILURES` times within the last
+/// `AUTH_FAILURE_WINDOW_NS`, as of `now_ns`.
+pub fn AuthFailureTracker.is_throttled(t: AuthFailureTracker, peer: str, now_ns: u64) -> bool {
+    if t.failures.get_view_str(peer) is .Some(window) {
+        return window.count >= AUTH_MAX_FAILURES && now_ns >= window.window_start_ns && now_ns - window.window_start_ns < AUTH_FAILURE_WINDOW_NS
+    }
+    false
+}
+
+/// Records a failed attempt of `peer` at `now_ns`. A failure inside the window counts towards
+/// the same window; one outside opens a new one. A full table drops its closed windows first
+/// and then its oldest address, so no flood of failures can grow it.
+pub fn AuthFailureTracker.record_failure(mut t: AuthFailureTracker, peer: str, now_ns: u64) {
+    let current: Option<FailureWindow> = if t.failures.get_view_str(peer.clone()) is .Some(window) { .Some(FailureWindow { count: window.count, window_start_ns: window.window_start_ns }) } else { .None }
+    if current is .Some(window) {
+        if now_ns >= window.window_start_ns && now_ns - window.window_start_ns < AUTH_FAILURE_WINDOW_NS {
+            t.failures.insert(peer.clone(), FailureWindow { count: window.count + 1, window_start_ns: window.window_start_ns })
+            return
+        }
+    }
+    if t.failures.len() >= AUTH_TRACKED_IP_CAP {
+        AuthFailureTracker.expire_closed(mut t, now_ns)
+        if t.failures.len() >= AUTH_TRACKED_IP_CAP {
+            AuthFailureTracker.evict_oldest(mut t)
+        }
+    }
+    t.failures.insert(peer.clone(), FailureWindow { count: 1, window_start_ns: now_ns })
+}
+
+/// Forgets the failures of `peer`, as a request with the right token does.
+pub fn AuthFailureTracker.clear(mut t: AuthFailureTracker, peer: str) {
+    let _ = t.failures.remove(peer)
+}
+
+/// How many addresses are remembered.
+pub fn AuthFailureTracker.len(t: AuthFailureTracker) -> u64 {
+    t.failures.len()
+}
+
+fn AuthFailureTracker.expire_closed(mut t: AuthFailureTracker, now_ns: u64) {
+    let doomed: Vec<str> = []
+    for key in t.failures.keys_view() {
+        if t.failures.get_view_str(key.clone()) is .Some(window) {
+            let open = now_ns >= window.window_start_ns && now_ns - window.window_start_ns < AUTH_FAILURE_WINDOW_NS
+            if !open {
+                doomed.push(key.clone())
+            }
+        }
+    }
+    for key in move doomed {
+        let _ = t.failures.remove(key)
+    }
+}
+
+fn AuthFailureTracker.evict_oldest(mut t: AuthFailureTracker) {
+    let oldest: Option<str> = .None
+    let oldest_start: u64 = 0
+    for key in t.failures.keys_view() {
+        if t.failures.get_view_str(key.clone()) is .Some(window) {
+            if oldest is .None || window.window_start_ns < oldest_start {
+                oldest = .Some(key.clone())
+                oldest_start = window.window_start_ns
+            }
+        }
+    }
+    if oldest is .Some(key) {
+        let _ = t.failures.remove(key)
+    }
+}
+
+/// What a request's bearer token came to.
+@derive(Copy, Eq, Show)
+pub enum AuthDecision {
+    Authorized
+    /// No token is configured, or the one presented is missing or wrong.
+    Unauthorized
+    /// The client address has failed too often within the window.
+    Throttled
+}
+
+/// The bearer-token decision for one HTTP request, failing closed.
+///
+/// A daemon with no token configured refuses everything. The throttle is consulted before the
+/// token is verified, so an address that has failed too often is refused without its token
+/// being looked at at all, the right one included, until the window has passed. Only a request
+/// that fails the check counts as a failure; one that passes clears its address.
+pub fn authorize_request(mut failures: AuthFailureTracker, peer: str, provided: Option<str>, expected: Option<qdx.crypto.SecretString>, now_ns: u64) -> AuthDecision needs { qdx.crypto.Openssl } {
+    if expected is .None {
+        return .Unauthorized
+    }
+    if AuthFailureTracker.is_throttled(failures, peer.clone(), now_ns) {
+        return .Throttled
+    }
+    if bearer_authorized(provided, expected) {
+        AuthFailureTracker.clear(mut failures, peer)
+        return .Authorized
+    }
+    AuthFailureTracker.record_failure(mut failures, peer, now_ns)
+    .Unauthorized
+}
+
+/// One HTTP request as the daemon reads it.
+pub struct HttpRequest {
+    pub method: str
+    /// The path, without its query.
+    pub path: str
+    /// Header names in lower case with their values, in the order they arrived.
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+/// The value of the header `name`, given in lower case.
+pub fn HttpRequest.header(r: HttpRequest, name: str) -> Option<str> {
+    for pair in r.headers {
+        if pair.0 == name {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// The `Authorization` header of `r`.
+pub fn HttpRequest.authorization(r: HttpRequest) -> Option<str> {
+    HttpRequest.header(r, "authorization")
+}
+
+/// What the daemon answers.
+pub struct HttpResponse {
+    pub status: u16
+    pub content_type: str
+    pub body: Vec<u8>
+    /// `WWW-Authenticate: Bearer`, for a refusal.
+    pub www_authenticate: bool = false
+    /// The `Allow` header, for a method the endpoint does not take.
+    pub allow: Option<str> = .None
+    /// `Retry-After` in seconds, for a throttle.
+    pub retry_after_secs: Option<u64> = .None
+}
+
+/// A JSON response with the given status and text.
+pub fn HttpResponse.json(status: u16, move text: str) -> HttpResponse {
+    HttpResponse { status: status, content_type: "application/json".clone(), body: std.bytes.of_str(text) }
+}
+
+/// A response with no body, as the acknowledgement of a notification.
+pub fn HttpResponse.empty(status: u16) -> HttpResponse {
+    HttpResponse { status: status, content_type: "application/json".clone(), body: [] }
+}
+
+/// A JSON error response: `{"error": "<message>"}`.
+pub fn HttpResponse.error(status: u16, move message: str) -> HttpResponse {
+    let out = std.json.object()
+    out.push("error", .Str { value: message })
+    HttpResponse { status: status, content_type: "application/json".clone(), body: std.bytes.of_str(std.json.Value.encode(out.finish())) }
+}
+
+/// The refusal of a request with no valid bearer token.
+pub fn HttpResponse.unauthorized() -> HttpResponse {
+    HttpResponse { status: 401, content_type: "application/json".clone(), body: std.bytes.of_str("{\"error\": \"unauthorized: a bearer token is required\"}"), www_authenticate: true }
+}
+
+/// The refusal of a throttled address.
+pub fn HttpResponse.throttled() -> HttpResponse {
+    HttpResponse { status: 429, content_type: "application/json".clone(), body: std.bytes.of_str("{\"error\": \"too many failed attempts; try again later\"}"), retry_after_secs: .Some(AUTH_FAILURE_WINDOW_NS / 1_000_000_000) }
+}
+
+/// The refusal of a method the endpoint does not take.
+pub fn HttpResponse.method_not_allowed(move methods: str) -> HttpResponse {
+    let response = HttpResponse.error(405, "method not allowed")
+    HttpResponse { allow: .Some(methods), ..response }
+}
+
+/// The reason phrase of an HTTP status code.
+pub fn HttpResponse.status_text(status: u16) -> str {
+    if status == 200 {
+        return "OK"
+    }
+    if status == 202 {
+        return "Accepted"
+    }
+    if status == 400 {
+        return "Bad Request"
+    }
+    if status == 401 {
+        return "Unauthorized"
+    }
+    if status == 404 {
+        return "Not Found"
+    }
+    if status == 405 {
+        return "Method Not Allowed"
+    }
+    if status == 408 {
+        return "Request Timeout"
+    }
+    if status == 411 {
+        return "Length Required"
+    }
+    if status == 413 {
+        return "Content Too Large"
+    }
+    if status == 429 {
+        return "Too Many Requests"
+    }
+    if status == 431 {
+        return "Request Header Fields Too Large"
+    }
+    if status == 501 {
+        return "Not Implemented"
+    }
+    if status == 505 {
+        return "HTTP Version Not Supported"
+    }
+    "Internal Server Error"
+}
+
+/// `r` as the bytes of an HTTP/1.1 response, closed after it is sent.
+pub fn HttpResponse.render(move r: HttpResponse) -> Vec<u8> {
+    let out = "HTTP/1.1 ${r.status} ${HttpResponse.status_text(r.status)}\r\n"
+    out.push("Content-Type: ${r.content_type}\r\n")
+    out.push("Content-Length: ${r.body.len()}\r\n")
+    out.push("Connection: close\r\n")
+    if r.www_authenticate {
+        out.push("WWW-Authenticate: Bearer realm=\"qdx-mcp\"\r\n")
+    }
+    if r.allow is .Some(methods) {
+        out.push("Allow: $methods\r\n")
+    }
+    if r.retry_after_secs is .Some(secs) {
+        out.push("Retry-After: $secs\r\n")
+    }
+    out.push("\r\n")
+    let bytes = std.bytes.of_str(out)
+    bytes.append_move(r.body)
+    bytes
+}
+
+/// The request line and the headers of a request head: the text up to the blank line, which
+/// is not included. The request line must be `METHOD TARGET HTTP/1.1` or `HTTP/1.0` with an
+/// origin-form target; a header that is not `Name: value` is refused.
+fn parse_head(head: str) -> (str, str, Vec<(str, str)>) fails { HttpResponse } {
+    let lines = head.lines()
+    if lines.is_empty() {
+        fail HttpResponse.error(400, "the request has no request line")
+    }
+    let words: Vec<str> = []
+    for word in lines[0].split(" ") {
+        if !word.is_empty() {
+            words.push(word.clone())
+        }
+    }
+    if words.len() != 3 {
+        fail HttpResponse.error(400, "malformed request line")
+    }
+    let method = words[0].clone()
+    if !(std.text.is_ascii(method.clone()) && is_token_text(method.clone())) {
+        fail HttpResponse.error(400, "malformed method")
+    }
+    if words[2] != "HTTP/1.1" && words[2] != "HTTP/1.0" {
+        fail HttpResponse.error(505, "only HTTP/1.1 and HTTP/1.0 are supported")
+    }
+    let target = words[1].clone()
+    if !target.starts_with("/") {
+        fail HttpResponse.error(400, "only origin-form request targets are supported")
+    }
+    let found = try target.find("?")
+    let path = if found is .Ok(at) { target[..at].clone() } else { target }
+    let headers: Vec<(str, str)> = []
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.trim().is_empty() {
+            continue
+        }
+        if line.starts_with(" ") || line.starts_with("\t") {
+            fail HttpResponse.error(400, "an obsolete header continuation is not supported")
+        }
+        let split = try std.text.split_once(line, ":")
+        let pair = match move split {
+            .Err(_) => fail HttpResponse.error(400, "malformed header line"),
+            .Ok(pair) => pair,
+        }
+        let name = pair.before.trim()
+        if name.is_empty() || !is_token_text(name.clone()) {
+            fail HttpResponse.error(400, "malformed header name")
+        }
+        headers.push((std.text.ascii_lower_str(name), pair.after.trim()))
+    }
+    (method, path, headers)
+}
+
+/// Parses a request from its head (the text up to the blank line, which is not included) and
+/// its body.
+pub fn parse_http_request(head: str, move body: Vec<u8>) -> HttpRequest fails { HttpResponse } {
+    let (method, path, headers) = parse_head(head)?
+    HttpRequest { method: method, path: path, headers: headers, body: body }
+}
+
+/// The body length a request head asks for, when it asks for one.
+fn content_length(headers: Vec<(str, str)>) -> Option<u64> fails { HttpResponse } {
+    let named = header_value(headers, "content-length")
+    if named is .Some(raw) {
+        let text = raw.trim()
+        if text.is_empty() || !std.text.is_ascii(text.clone()) {
+            fail HttpResponse.error(400, "malformed Content-Length")
+        }
+        for i in 0..text.len() {
+            if !std.text.is_ascii_digit(text.byte(i)) {
+                fail HttpResponse.error(400, "malformed Content-Length")
+            }
+        }
+        let parsed: Option<u64> = try std.num.parse_u64(text)
+        if parsed is .None {
+            fail HttpResponse.error(400, "malformed Content-Length")
+        }
+        return parsed
+    }
+    .None
+}
+
+fn header_value(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in headers {
+        if pair.0 == name {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// What an HTTP request came to: its response, or a tool that waits for its driver.
+pub enum HttpOutcome {
+    Response(HttpResponse)
+    /// The request's tool waits for the live driver of `PendingTool.connection`; the root
+    /// lends it and answers with `HttpExchange.finish`.
+    NeedsDriver(PendingTool)
+}
+
+/// The Streamable HTTP request handler: `POST /mcp` with a bearer token, answered by the
+/// server. Everything else is refused: another path with 404, a request without a valid token
+/// with 401 (or 429 once its address is throttled), and a method other than `POST` with 405,
+/// since this daemon opens no server-to-client stream. A notification is acknowledged with an
+/// empty 202.
+pub fn handle_http_request(mut failures: AuthFailureTracker, mut server: McpServer, request: HttpRequest, peer: str, expected: Option<qdx.crypto.SecretString>) -> HttpOutcome needs { qdx.crypto.Openssl, qdx.core.SecretStore, qdx.core.QueryClassifier, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let on_endpoint = request.path == MCP_HTTP_PATH || request.path.starts_with("$MCP_HTTP_PATH?")
+    if !on_endpoint {
+        return .Response(HttpResponse.error(404, "not found"))
+    }
+    let provided = bearer_from_header(request.authorization())
+    let decision = authorize_request(mut failures, peer, provided, expected, std.sys.Clock.now())
+    if decision == .Throttled {
+        return .Response(HttpResponse.throttled())
+    }
+    if decision == .Unauthorized {
+        return .Response(HttpResponse.unauthorized())
+    }
+    if request.method != "POST" {
+        return .Response(HttpResponse.method_not_allowed("POST"))
+    }
+    let decoded = try { std.text.from_utf8_slice(request.body.view_of())? }
+    let text = match move decoded {
+        .Err(_) => return .Response(HttpResponse.error(400, "the request body is not UTF-8")),
+        .Ok(text) => text,
+    }
+    let outcome = McpServer.handle(mut server, text)
+    match move outcome {
+        .Reply(response) => {
+            if response.is_empty() {
+                return .Response(HttpResponse.empty(202))
+            }
+            .Response(HttpResponse.json(200, response))
+        },
+        .NeedsDriver(pending) => .NeedsDriver(move pending),
+    }
+}
+
+/// How a daemon serves its listener.
+pub struct HttpServerConfig {
+    /// The token every request must present. A daemon with none answers nothing but 401.
+    pub expected_token: Option<qdx.crypto.SecretString> = .None
+    /// The session every connection is upgraded to, when TLS is on.
+    pub tls: Option<qdx.tls.TlsServerConfig> = .None
+    /// Milliseconds a connection may wait for the next byte of its request.
+    pub idle_timeout_ms: u64 = HTTP_IDLE_TIMEOUT_MS
+    /// Milliseconds a TLS handshake may take before the connection is dropped.
+    pub handshake_timeout_ms: u64 = TLS_HANDSHAKE_TIMEOUT_MS
+}
+
+/// A bound Streamable HTTP listener, and what it serves.
+pub struct HttpDaemon {
+    priv listener: Option<std.os.Fd>
+    priv config: HttpServerConfig
+}
+
+/// One accepted connection whose request has been read, waiting for its response.
+pub struct HttpExchange {
+    priv fd: Option<std.os.Fd>
+    priv tls: Option<qdx.tls.TlsConn>
+    /// The address the request came from, as the failure tracker keys it.
+    pub peer: str
+    pub request: HttpRequest
+}
+
+/// Binds `preferred` for `config`, walking to the next port only when `allow_fallback` is on.
+///
+/// Without TLS only a loopback address may be bound: anywhere else the bearer token would
+/// travel unencrypted, so the bind is refused before a port is taken.
+pub fn HttpDaemon.bind(preferred: std.sys.SocketAddr, allow_fallback: bool, move config: HttpServerConfig) -> HttpDaemon needs { std.sys.Net } fails { qdx.core.QdxError } {
+    let ip_text = std.sys.IpAddr.text(std.sys.SocketAddr.ip(preferred))
+    let loopback = ip_text == "127.0.0.1" || ip_text == "::1"
+    if config.tls is .None && !loopback {
+        fail .Config("non-loopback MCP bind requires TLS: the bearer token would travel unencrypted")
+    }
+    let listener = bind_listener(preferred, allow_fallback)?
+    HttpDaemon { listener: .Some(listener), config: config }
+}
+
+/// Binds `preferred`, or walks subsequent ports (at most `MAX_PORT_FALLBACK`) only when
+/// `allow_fallback` is true. Fallback is off by default so a busy preferred port fails cleanly
+/// instead of silently moving the daemon away from the port configured in client configs, and
+/// it never applies to port `0`, which asks the system for any free port.
+pub fn bind_listener(preferred: std.sys.SocketAddr, allow_fallback: bool) -> std.os.Fd needs { std.sys.Net } fails { qdx.core.QdxError } {
+    let port = std.sys.SocketAddr.port(preferred).to_u64()
+    let last = if allow_fallback && port != 0 { std.num.min(port + MAX_PORT_FALLBACK, 65535) } else { port }
+    let candidate = port
+    while candidate <= last {
+        let addr = std.sys.SocketAddr.with_port(preferred, candidate.to_u16())
+        let opened = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? }
+        match move opened {
+            .Ok(listener) => return listener,
+            .Err(_) => (),
+        }
+        candidate += 1
+    }
+    fail .Connection("failed to bind the MCP HTTP port starting at ${std.sys.SocketAddr.text(preferred)}")
+}
+
+/// The port the listener of `d` is bound to.
+pub fn HttpDaemon.bound_port(d: HttpDaemon) -> u16 needs { std.sys.Net } {
+    if d.listener is .Some(fd) {
+        let port = try { std.sys.Net.local_port(fd)? }
+        if port is .Ok(found) {
+            return found
+        }
+    }
+    0
+}
+
+/// Closes the listener of `d`, releasing its port.
+pub fn HttpDaemon.close(move d: HttpDaemon) needs { std.sys.Net } {
+    match move d.listener {
+        .Some(listener) => std.sys.Net.close_quiet(move listener),
+        .None => (),
+    }
+}
+
+/// Waits up to `wait_ms` for the next connection and reads one request from it.
+///
+/// `.None` when nothing arrived in time, or when the connection came to nothing: a peer that
+/// closed before a whole request arrived, a TLS handshake that failed, or an unreadable
+/// request, which is answered with its refusal and closed before this returns. One connection
+/// is served at a time, so the daemon holds at most one socket open, whatever a local process
+/// does.
+pub fn HttpDaemon.next(mut d: HttpDaemon, wait_ms: u64) -> Option<HttpExchange> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, qdx.tls.OpensslTls } {
+    if d.listener is .None {
+        return .None
+    }
+    let raw = if d.listener is .Some(listener) { listener.borrow().raw_fd() } else { return .None }
+    if !wait_ready(raw, false, wait_ms) {
+        return .None
+    }
+    let client: Option<std.os.Fd> = if d.listener is .Some(listener) {
+        try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    } else {
+        .None
+    }
+    let .Some(accepted) = client else { return .None }
+    let peer_raw = accepted.borrow().raw_fd()
+    let exchange = HttpExchange {
+        fd: .Some(accepted),
+        tls: .None,
+        peer: std.sys.IpAddr.text(std.sys.SocketAddr.ip(peer_address(peer_raw))),
+        request: HttpRequest { method: "", path: "", headers: [], body: [] },
+    }
+    if d.config.tls is .Some(tls) {
+        let handshake = try { qdx.tls.tls_accept_fd(peer_raw, tls, d.config.handshake_timeout_ms)? }
+        match move handshake {
+            .Err(_) => {
+                HttpExchange.close(move exchange)
+                return .None
+            },
+            .Ok(conn) => park_tls(mut exchange, move conn),
+        }
+    }
+    let outcome = HttpExchange.read(mut exchange, d.config.idle_timeout_ms)
+    match move outcome {
+        .Closed => {
+            HttpExchange.close(move exchange)
+            .None
+        },
+        .Refused(response) => {
+            HttpExchange.respond(move exchange, response)
+            .None
+        },
+        .Request => .Some(move exchange),
+    }
+}
+
+/// The address of the peer of the socket `raw`, or loopback when it cannot be read.
+pub fn peer_address(raw: i32) -> std.sys.SocketAddr needs { std.os.Libc } {
+    let addr: std.os.SockAddrIn = std.os.SockAddrIn { len: 16, family: 0, port: 0, addr: 0, zero: [0; 120] }
+    let len = std.os.SockLen { len: 128 }
+    let named = try { std.os.Libc.getpeername(raw, mut addr, mut len)? }
+    if named is .Err(_) {
+        return std.sys.SocketAddr.localhost(0)
+    }
+    let decoded = try { std.os.sockaddr_decode(addr, len.len)? }
+    match move decoded {
+        .Err(_) => std.sys.SocketAddr.localhost(0),
+        .Ok(peer) => peer,
+    }
+}
+
+/// What reading a request off a connection came to.
+pub enum ReadOutcome {
+    Request
+    /// The request could not be read. The response says why; the connection is closed after it.
+    Refused(HttpResponse)
+    /// The peer closed before a whole request arrived.
+    Closed
+}
+
+/// Reads one request off the connection of `e`, which it then holds in `request`.
+///
+/// The head may be at most `MAX_HTTP_HEAD_BYTES` and the body `MAX_HTTP_BODY_BYTES`; a body
+/// whose length is not stated is refused for the methods that carry one, and a chunked body is
+/// not read. Each byte gets `idle_timeout_ms` to arrive and the whole request
+/// `HTTP_HARD_LIFETIME_MS`; past either the request is refused rather than waited for.
+fn HttpExchange.read(mut e: HttpExchange, idle_timeout_ms: u64) -> ReadOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let head_end: u64 = 0
+    let body_len: u64 = 0
+    let searched: u64 = 0
+    let deadline_ns = std.sys.Clock.now() + HTTP_HARD_LIFETIME_MS * 1_000_000
+    let outcome: ReadOutcome = loop {
+        if head_end == 0 {
+            let at = find_sequence(buf, searched, [0x0d, 0x0a, 0x0d, 0x0a])
+            if at is .Some(end_at) {
+                let head = try { std.text.from_utf8_slice(buf.view_of()[0..end_at])? }
+                let head_text = match move head {
+                    .Err(_) => break .Refused(HttpResponse.error(400, "the request head is not UTF-8")),
+                    .Ok(text) => text,
+                }
+                let parsed = try { parse_head(head_text)? }
+                let (method, path, headers) = match move parsed {
+                    .Err(response) => break .Refused(response),
+                    .Ok(parts) => parts,
+                }
+                if header_value(headers.clone(), "transfer-encoding") is .Some(_) {
+                    break .Refused(HttpResponse.error(501, "chunked request bodies are not supported"))
+                }
+                let length = try { content_length(headers.clone())? }
+                if length is .Err(response) {
+                    break .Refused(response.clone())
+                }
+                let stated: Option<u64> = if length is .Ok(count) { count } else { .None }
+                if stated is .Some(count) {
+                    if count > MAX_HTTP_BODY_BYTES {
+                        break .Refused(HttpResponse.error(413, "the request body is too large"))
+                    }
+                    body_len = count
+                } else if method == "POST" || method == "PUT" || method == "PATCH" {
+                    break .Refused(HttpResponse.error(411, "Content-Length is required"))
+                }
+                head_end = end_at + 4
+                e.request = HttpRequest { method: method, path: path, headers: headers, body: [] }
+            } else if buf.len() > MAX_HTTP_HEAD_BYTES {
+                break .Refused(HttpResponse.error(431, "the request head is too large"))
+            }
+        }
+        let wanted = head_end + body_len
+        if head_end > 0 && buf.len() >= wanted {
+            e.request.body = buf.view_of()[head_end..wanted].to_vec()
+            break .Request
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            break .Refused(HttpResponse.error(408, "the request did not arrive in time"))
+        }
+        // The next scan for the end of the head starts three bytes before what is already held,
+        // so a separator split over two reads is still found, and nothing before it is rescanned.
+        let before = buf.len()
+        let got = HttpExchange.read_some(mut e, mut buf, idle_timeout_ms)
+        if got is .None {
+            break .Refused(HttpResponse.error(408, "the request did not arrive in time"))
+        }
+        if got is .Some(0) {
+            break .Closed
+        }
+        searched = if before >= 3 { before - 3 } else { 0 }
+    }
+    outcome
+}
+
+/// One read off the connection of `e` into `into`: how many bytes arrived, `0` at the peer's
+/// end, or `.None` when nothing arrived within `wait_ms` or the connection failed. A TLS
+/// session is taken out for the read and put back.
+fn HttpExchange.read_some(mut e: HttpExchange, mut into: std.bytes.Bytes, wait_ms: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    if e.tls is .Some(_) {
+        let held = std.mem.take(mut e.tls)
+        match move held {
+            .None => .None,
+            .Some(conn) => {
+                let chunk: [u8; 16384] = [0; 16384]
+                let got = try { qdx.tls.tls_read(mut conn, mut chunk, wait_ms)? }
+                park_tls(mut e, move conn)
+                match move got {
+                    .Err(_) => .None,
+                    .Ok(count) => {
+                        into.push_bytes(chunk[0..count])
+                        .Some(count)
+                    },
+                }
+            },
+        }
+    } else if e.fd is .Some(socket) {
+        if !wait_ready(socket.borrow().raw_fd(), false, wait_ms) {
+            return .None
+        }
+        let got = try { std.sys.Net.recv(socket, mut into)? }
+        match move got {
+            .Err(_) => .None,
+            .Ok(count) => .Some(count),
+        }
+    } else {
+        .None
+    }
+}
+
+/// Puts `conn` back into `e`, as the only way a TLS session returns to it.
+fn park_tls(mut e: HttpExchange, move conn: qdx.tls.TlsConn) needs { qdx.tls.OpensslTls } {
+    release_tls(move std.mem.replace(mut e.tls, .Some(move conn)))
+}
+
+/// Ends a TLS session a connection is letting go of, if it holds one: `close_notify` goes out
+/// without waiting for the peer's, then the OpenSSL session and its context are released.
+fn release_tls(move held: Option<qdx.tls.TlsConn>) needs { qdx.tls.OpensslTls } {
+    match move held {
+        .None => (),
+        .Some(conn) => {
+            qdx.tls.tls_shutdown(mut conn)
+            qdx.tls.tls_close(move conn)
+        },
+    }
+}
+
+/// Where `seq` first occurs in `buf` at or after `from`, or `.None`.
+fn find_sequence(buf: std.bytes.Bytes, from: u64, seq: [u8]) -> Option<u64> {
+    let bytes = buf.view_of()
+    if bytes.len() < seq.len() {
+        return .None
+    }
+    let last = bytes.len() - seq.len()
+    let start = std.num.min(from, last)
+    let i = start
+    while i <= last {
+        let matches = bytes[i] == seq[0] && bytes[i + 1] == seq[1] && bytes[i + 2] == seq[2] && bytes[i + 3] == seq[3]
+        if matches {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Answers the request of `e` with `response` and closes the connection.
+pub fn HttpExchange.respond(move e: HttpExchange, move response: HttpResponse) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    let HttpExchange { fd, tls, .. } = move e
+    let bytes = HttpResponse.render(response)
+    match move tls {
+        .Some(conn) => {
+            let _ = write_tls(mut conn, bytes, HTTP_IDLE_TIMEOUT_MS)
+            qdx.tls.tls_shutdown(mut conn)
+            qdx.tls.tls_close(move conn)
+        },
+        .None => {
+            if fd is .Some(socket) {
+                let _ = send_all(socket, std.bytes.Bytes.from_vec(bytes), HTTP_IDLE_TIMEOUT_MS)
+            }
+        },
+    }
+    match move fd {
+        .Some(socket) => std.sys.Net.close_quiet(move socket),
+        .None => (),
+    }
+}
+
+/// Closes the connection of `e` without answering.
+pub fn HttpExchange.close(move e: HttpExchange) needs { std.sys.Net, qdx.tls.OpensslTls } {
+    let HttpExchange { fd, tls, .. } = move e
+    match move tls {
+        .Some(conn) => {
+            qdx.tls.tls_shutdown(mut conn)
+            qdx.tls.tls_close(move conn)
+        },
+        .None => (),
+    }
+    match move fd {
+        .Some(socket) => std.sys.Net.close_quiet(move socket),
+        .None => (),
+    }
+}
+
+/// Completes a request whose tool waited for a driver, and answers its connection. The caller
+/// provides the driver of `PendingTool.connection`, as in
+/// `provide { DatabaseDriver.Pg(conn) } { HttpExchange.finish(move exchange, move pending) }`.
+pub fn HttpExchange.finish(move e: HttpExchange, move pending: PendingTool) needs { qdx.core.DatabaseDriver, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, qdx.tls.OpensslTls } {
+    HttpExchange.respond(move e, PendingTool.http_response(move pending))
+}
+
+/// The response to the request that asked for `pending`, once its driver is provided.
+pub fn PendingTool.http_response(move pending: PendingTool) -> HttpResponse needs { qdx.core.DatabaseDriver, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let text = PendingTool.finish(move pending)
+    if text.is_empty() {
+        return HttpResponse.empty(202)
+    }
+    HttpResponse.json(200, text)
+}
+
+fn write_tls(mut conn: qdx.tls.TlsConn, data: [u8], wait_ms: u64) -> bool needs { qdx.tls.OpensslTls } {
+    let sent = try { qdx.tls.tls_write_all(mut conn, data, wait_ms)? }
+    sent is .Ok(_)
+}
+
+/// Writes every byte of `tx` to the socket `fd`, waiting at most `wait_ms` for the socket to
+/// take each piece it did not take at once.
+fn send_all(fd: std.os.Fd, tx: std.bytes.Bytes, wait_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let sent: u64 = 0
+    while sent < tx.len() {
+        let n = try { std.sys.Net.send_from(fd, tx, sent)? }
+        match move n {
+            .Ok(count) => sent += count,
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.WouldBlock || std.sys.IoError.is_interrupted(e)) {
+                    return false
+                }
+            },
+        }
+        if sent < tx.len() && !wait_ready(fd.borrow().raw_fd(), true, wait_ms) {
+            return false
+        }
+    }
+    true
+}
+
+/// Waits up to `wait_ms` for the socket `fd` to be readable, or writable with `write`. `false`
+/// at the timeout, or when the wait itself failed.
+pub fn wait_ready(fd: i32, write: bool, wait_ms: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let opened = try std.sys.Poll.open()
+    let poller = match move opened {
+        .Err(_) => return false,
+        .Ok(poller) => poller,
+    }
+    let interest = if write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let registered = try { std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, interest)? }
+    if registered is .Err(_) {
+        let _ = close_poller(mut poller)
+        return false
+    }
+    let deadline_ns = std.sys.Clock.now() + wait_ms * 1_000_000
+    let ready = false
+    while !ready {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            break
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let waited = try { std.sys.Poll.wait(mut poller, mut events, .Some(deadline_ns - now))? }
+        match move waited {
+            .Err(e) => {
+                if std.sys.IoError.is_interrupted(e) {
+                    continue
+                }
+                break
+            },
+            .Ok(_) => (),
+        }
+        for event in events {
+            if event.error || event.hangup {
+                ready = true
+            }
+            if event.writable && write {
+                ready = true
+            }
+            if event.readable && !write {
+                ready = true
+            }
+        }
+    }
+    let _ = close_poller(mut poller)
+    ready
+}
+
+fn close_poller(mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    try { std.sys.Poll.close(mut poller)?; true } catch { _ => false }
+}
+
+/// Reads line-delimited JSON-RPC requests from stdin, one at a time.
+pub struct StdioReader {
+    priv buf: std.bytes.Bytes
+    priv pos: u64
+    priv eof: bool
+    /// True while a line past the cap is being discarded, up to its end.
+    priv discarding: bool = false
+}
+
+/// A reader over an empty buffer.
+pub fn StdioReader.new() -> StdioReader {
+    StdioReader { buf: std.bytes.Bytes.with_capacity(8192), pos: 0, eof: false, discarding: false }
+}
+
+/// The next line of stdin without its line break, or `.None` at the end of the input.
+///
+/// A line longer than `MAX_STDIO_LINE_BYTES` is refused once its end has been read, and
+/// nothing of it is kept; the line after it is read as usual.
+pub fn StdioReader.next_line(mut r: StdioReader) -> Option<str> needs { std.sys.Stdio } fails { qdx.core.QdxError } {
+    loop {
+        let at = std.bytes.find_byte(r.buf, r.pos, r.buf.len(), '\n')
+        if at < r.buf.len() {
+            // The cap holds however the line arrived: read in pieces, or whole in one read.
+            if r.discarding || at - r.pos > MAX_STDIO_LINE_BYTES {
+                r.discarding = false
+                r.pos = at + 1
+                fail .InvalidInput("an MCP request line exceeds $MAX_STDIO_LINE_BYTES bytes")
+            }
+            let line = try { std.text.from_utf8_slice(r.buf.view_of()[r.pos..at])? } catch { std.Malformed { .. } => fail .InvalidInput("an MCP request line is not UTF-8") }
+            r.pos = at + 1
+            return .Some(strip_cr(line))
+        }
+        if r.eof {
+            if r.discarding {
+                r.discarding = false
+                r.pos = r.buf.len()
+                fail .InvalidInput("an MCP request line exceeds $MAX_STDIO_LINE_BYTES bytes")
+            }
+            if r.buf.len() > r.pos {
+                let line = try { std.text.from_utf8_slice(r.buf.view_of()[r.pos..r.buf.len()])? } catch { std.Malformed { .. } => fail .InvalidInput("an MCP request line is not UTF-8") }
+                r.pos = r.buf.len()
+                return .Some(strip_cr(line))
+            }
+            return .None
+        }
+        if !r.discarding && r.buf.len() - r.pos > MAX_STDIO_LINE_BYTES {
+            r.discarding = true
+        }
+        if r.discarding {
+            // Nothing of the line is kept; only its end is looked for.
+            r.buf.clear()
+            r.pos = 0
+        } else if r.pos > 0 {
+            r.buf.consume(r.pos)
+            r.pos = 0
+        }
+        let got = try { std.sys.Stdio.read_in(mut r.buf)? } catch { e => fail .Io("could not read stdin: ${std.text.show(e)}") }
+        if got == 0 {
+            r.eof = true
+        }
+    }
+}
+
+/// A line without the carriage return a Windows client may end it with.
+fn strip_cr(line: str) -> str {
+    if line.ends_with("\r") {
+        return line[..line.len() - 1].clone()
+    }
+    line.clone()
+}
+
+/// Writes one response to stdout as a line.
+pub fn write_stdio_response(text: str) needs { std.sys.Stdio } fails { qdx.core.QdxError } {
+    try { std.sys.Stdio.write_out("$text\n")? } catch { e => fail .Io("could not write to stdout: ${std.text.show(e)}") }
+}
+
+/// Whether a qdx MCP daemon answers at `addr`, and with what HTTP status. A bare `GET /mcp`
+/// with no token is sent, which a qdx daemon refuses with 401; `.None` when nothing accepts the
+/// connection or answers within `timeout_ms`. Nothing is read but the status line.
+pub fn daemon_status(addr: std.sys.SocketAddr, timeout_ms: u64) -> Option<u16> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let timeout = std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: ((timeout_ms % 1000) * 1_000_000).to_i64() }
+    let opened = try { std.sys.Net.connect(addr, .Some(timeout))? }
+    let fd = match move opened {
+        .Err(_) => return .None,
+        .Ok(fd) => fd,
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let sent: bool = try { std.sys.Net.send(fd, "GET $MCP_HTTP_PATH HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?; true } catch { _ => false }
+    if !sent {
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(512)
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let done = false
+    while !done {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            break
+        }
+        if !wait_ready(fd.borrow().raw_fd(), false, (deadline_ns - now) / 1_000_000) {
+            break
+        }
+        let got: Option<u64> = try { Option.Some(std.sys.Net.recv(fd, mut buf)?) } catch { std.sys.IoError { .. } => Option.None }
+        if got is .None {
+            break
+        }
+        if got is .Some(0) {
+            break
+        }
+        if std.bytes.find_byte(buf, 0, buf.len(), '\n') < buf.len() {
+            done = true
+        }
+    }
+    status_line_code(buf)
+}
+
+/// The status code of the first line of `buf`, when it is an HTTP status line.
+fn status_line_code(buf: std.bytes.Bytes) -> Option<u16> {
+    let end = std.bytes.find_byte(buf, 0, buf.len(), '\n')
+    let line = try { std.text.from_utf8_slice(buf.view_of()[0..end])? }
+    let text = match move line {
+        .Err(_) => return .None,
+        .Ok(text) => text,
+    }
+    let words: Vec<str> = []
+    for word in text.split(" ") {
+        if !word.trim().is_empty() {
+            words.push(word.trim())
+        }
+    }
+    if words.len() < 2 || !words[0].starts_with("HTTP/") {
+        return .None
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(words[1].clone())
+    if parsed is .Some(code) {
+        if code <= 65535 {
+            return .Some(code.to_u16())
+        }
+    }
+    .None
+}

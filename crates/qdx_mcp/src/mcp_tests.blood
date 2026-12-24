@@ -1,0 +1,1536 @@
+/// Tests for the MCP server, its transports, its certificate and its installer.
+///
+/// The stub driver is a layer over a plain struct, the way a driver package's layer is over
+/// the connection its `connect` opened, and the stores live in a scratch config directory. A
+/// request is answered the way a root answers it: what needs no driver at once, and a tool
+/// that waits for one under the stub. The providers are wired as a program root does.
+namespace qdx.mcp
+
+/// The fifteen tools the server exposes, in the order `tools/list` shows them.
+priv const SAFE_TOOLS: [str; 15] = ["list_connections", "test_connection", "list_schemas", "describe_object", "suggest_joins", "get_object_stats", "run_query", "explain_query", "sample_rows", "count_rows", "format_query", "export_query_result", "list_saved_queries", "list_query_history", "draft_query"]
+
+/// The connection a stub driver is given: a version string and the kind it reports.
+priv struct StubConn {
+    version: str
+    kind: qdx.core.DriverKind
+}
+
+priv fn id_column() -> qdx.core.ColumnMeta {
+    qdx.core.ColumnMeta { name: "id", data_type: "int8", nullable: false, is_primary_key: true }
+}
+
+priv fn text_column(name: str) -> qdx.core.ColumnMeta {
+    qdx.core.ColumnMeta { name: name.clone(), data_type: "text", nullable: true, is_primary_key: false }
+}
+
+/// The rows a statement returns: as many as the policy allows, up to 1500, each echoing the
+/// statement it came from, so a test can see the text the driver was handed.
+priv fn statement_rows(query: str, policy: qdx.core.ExecutionPolicy) -> Vec<Vec<qdx.core.DataValue>> {
+    let rows: Vec<Vec<qdx.core.DataValue>> = []
+    let count = std.num.min(policy.max_rows, 1500)
+    for i in 0..count {
+        let row: Vec<qdx.core.DataValue> = [.Int(i.to_i64()), .String(query.clone())]
+        rows.push(row)
+    }
+    rows
+}
+
+/// A driver that answers from its connection and reaches no server. It enforces the policy
+/// itself, as a driver does, so a write would be stopped here as well as before it.
+layer qdx.core.DatabaseDriver.McpStub(conn: StubConn): qdx.core.DatabaseDriver {
+    fn kind() -> qdx.core.DriverKind {
+        conn.kind
+    }
+
+    fn capabilities() -> qdx.core.DriverCapabilities {
+        qdx.core.DriverCapabilities.all()
+    }
+
+    fn health_check() -> qdx.core.ConnectionHealth fails { qdx.core.QdxError } {
+        qdx.core.ConnectionHealth { driver_version: conn.version.clone(), latency_ms: 1 }
+    }
+
+    fn list_databases() -> Vec<str> fails { qdx.core.QdxError } {
+        ["public"]
+    }
+
+    fn introspect_schema() -> qdx.core.SchemaTree fails { qdx.core.QdxError } {
+        qdx.core.SchemaTree {
+            namespaces: [
+                qdx.core.NamespaceNode {
+                    name: "public",
+                    kind: .Schema,
+                    containers: [qdx.core.ContainerNode { name: "users", kind: .Table, estimated_rows: .Some(42) }],
+                },
+            ],
+        }
+    }
+
+    fn describe_object(r#namespace: str, name: str) -> qdx.core.ObjectSchema fails { qdx.core.QdxError } {
+        qdx.core.ObjectSchema {
+            r#namespace: r#namespace.clone(),
+            name: name.clone(),
+            kind: .Table,
+            fields: [qdx.core.FieldInfo { name: "id", data_type: "bigint", nullable: false }],
+            primary_key: ["id"],
+            estimated_rows: .Some(42),
+        }
+    }
+
+    fn object_stats(r#namespace: str, name: str) -> qdx.core.ObjectStats fails { qdx.core.QdxError } {
+        qdx.core.ObjectStats { r#namespace: r#namespace.clone(), name: name.clone(), estimated_rows: .Some(42), table_size_bytes: .Some(8192), total_size_bytes: .Some(12288) }
+    }
+
+    fn count_rows(_namespace: str, _name: str, filter: Option<str>, _policy: qdx.core.ExecutionPolicy) -> u64 fails { qdx.core.QdxError } {
+        if filter is .Some(text) {
+            let _ = qdx.core.validate_sql_where_clause(text)?
+            return 7
+        }
+        42
+    }
+
+    fn suggest_joins(_namespace: Option<str>, _object: Option<str>) -> Vec<qdx.core.JoinSuggestion> fails { qdx.core.QdxError } {
+        [
+            qdx.core.JoinSuggestion {
+                from_namespace: "public",
+                from_object: "orders",
+                from_field: "user_id",
+                to_namespace: "public",
+                to_object: "users",
+                to_field: "id",
+                constraint_name: "orders_user_id_fkey",
+                snippet: "JOIN \"public\".\"users\" ON \"public\".\"orders\".\"user_id\" = \"public\".\"users\".\"id\"",
+            },
+        ]
+    }
+
+    fn execute_query(query: str, policy: qdx.core.ExecutionPolicy) -> Vec<qdx.core.QueryResult> fails { qdx.core.QdxError } {
+        // The policy is enforced here too: a statement the server let past would still stop.
+        if query.trim().starts_with("{") {
+            let _ = qdx.core.parse_and_validate_mongo_command(query, policy)?
+        } else {
+            let _ = qdx.core.validate_sql_statements(query, policy)?
+        }
+        let rows = statement_rows(query, policy)
+        [
+            qdx.core.QueryResult {
+                elapsed_ms: 2,
+                result: .Tabular(qdx.core.TabularResult { columns: [id_column(), text_column("query")], rows: rows }),
+            },
+        ]
+    }
+
+    fn browse_object(request: qdx.core.BrowseRequest, policy: qdx.core.ExecutionPolicy) -> qdx.core.QueryResult fails { qdx.core.QdxError } {
+        let rows: Vec<Vec<qdx.core.DataValue>> = []
+        let count = std.num.min(request.limit, policy.max_rows)
+        for i in 0..count {
+            let row: Vec<qdx.core.DataValue> = [.Int(i.to_i64())]
+            rows.push(row)
+        }
+        qdx.core.QueryResult { elapsed_ms: 1, result: .Tabular(qdx.core.TabularResult { columns: [id_column()], rows: rows }) }
+    }
+
+    fn explain_query(query: str, analyze: bool, policy: qdx.core.ExecutionPolicy) -> qdx.core.ExplainPlan fails { qdx.core.QdxError } {
+        // MCP never asks for a plan by running the statement.
+        if analyze {
+            fail .PolicyBlocked("MCP never explains a statement by running it")
+        }
+        let _ = qdx.core.validate_sql_statements(query, policy)?
+        qdx.core.ExplainPlan {
+            root: qdx.core.ExplainNode { operation: "Seq Scan", relation: .Some("users"), total_cost: .Some(10.0) },
+            total_cost: .Some(10.0),
+            raw_json: std.json.object().finish(),
+        }
+    }
+
+    fn apply_staged_edits(_edits: [qdx.core.StagedEdit], _policy: qdx.core.ExecutionPolicy) -> qdx.core.MutationResult fails { qdx.core.QdxError } {
+        fail .PolicyBlocked("MCP has no tool that applies staged edits")
+    }
+}
+
+/// Adds the profiles the tests use: a writable local PostgreSQL one, a production one, and a
+/// MongoDB one bound to `shop`, each with a secret in its URI.
+priv fn add_profiles(mut store: qdx.core.ProfileStore) needs { qdx.core.SecretStore, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { qdx.core.QdxError } {
+    store.add_profile(qdx.core.AddProfileRequest { name: "local-pg", driver: .Postgres, uri: qdx.crypto.SecretString.new("postgres://dev:secret_token_99@localhost:5432/app"), env: .Local, readonly: .Some(false) })?
+    store.add_profile(qdx.core.AddProfileRequest { name: "prod-pg", driver: .Postgres, uri: qdx.crypto.SecretString.new("postgres://ro:prod_pw@prod.internal:5432/app"), env: .Prod })?
+    let _ = store.add_profile(qdx.core.AddProfileRequest { name: "shop-mongo", driver: .Mongo, uri: qdx.crypto.SecretString.new("mongodb://dev:mongo_pw@localhost:27017/shop"), env: .Local })?
+}
+
+/// A JSON-RPC request.
+priv fn rpc(id: u64, method: str, params: str) -> str {
+    "{\"jsonrpc\": \"2.0\", \"id\": $id, \"method\": \"$method\", \"params\": $params}"
+}
+
+/// A `tools/call` request for `tool` with `arguments`.
+priv fn call(tool: str, arguments: str) -> str {
+    rpc(7, "tools/call", "{\"name\": \"$tool\", \"arguments\": $arguments}")
+}
+
+/// A `tools/call` request for `tool` on `connection`, with `rest` following the connection.
+priv fn call_on(tool: str, connection: str, rest: str) -> str {
+    call(tool, "{\"connection\": \"$connection\"$rest}")
+}
+
+/// A `tools/call` request for `tool` on `connection` with `query`, encoded as the JSON
+/// string it has to be, whatever it holds.
+priv fn call_query(tool: str, connection: str, query: str) -> str {
+    let args = std.json.object()
+    args.push("connection", .Str { value: connection.clone() })
+    args.push("query", .Str { value: query.clone() })
+    call(tool, std.json.Value.encode(args.finish()))
+}
+
+/// The JSON object of `count` bindings named `p0`, `p1`, ... that all carry `value`.
+priv fn numbered_params(count: u64, value: str) -> str {
+    let out = ""
+    for i in 0..count {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push("\"p$i\": \"$value\"")
+    }
+    "{$out}"
+}
+
+/// `text` repeated `times` times.
+priv fn repeat_text(text: str, times: u64) -> str {
+    let out = ""
+    for _ in 0..times {
+        out.push(text)
+    }
+    out
+}
+
+/// The `:p0, :p1, ...` placeholders of `count` bindings.
+priv fn numbered_placeholders(count: u64) -> str {
+    let out = ""
+    for i in 0..count {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(":p$i")
+    }
+    out
+}
+
+/// Answers one request the way a root does: what needs no driver at once, and a tool that
+/// waits for one under the stub.
+priv fn round_trip(mut server: McpServer, request: str) -> str needs { qdx.core.SecretStore, qdx.core.QueryClassifier, qdx.core.DatabaseDriver, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let outcome = McpServer.handle(mut server, request)
+    let reply = match move outcome {
+        .Reply(text) => text,
+        .NeedsDriver(pending) => PendingTool.finish(move pending),
+    }
+    reply
+}
+
+/// The text of a reply, for a request that must have been answered without a driver.
+priv fn reply_text(move outcome: McpOutcome) -> str {
+    match move outcome {
+        .Reply(text) => text,
+        .NeedsDriver(_) => "",
+    }
+}
+
+/// The field `key` of `value`, or `.Null`.
+priv fn field(value: std.json.Value, key: str) -> std.json.Value {
+    if value.get_view(key) is .Some(found) {
+        return found.to_owned()
+    }
+    .Null
+}
+
+/// The string at `key` of `value`, or nothing.
+priv fn text_at(value: std.json.Value, key: str) -> str {
+    let found = field(value, key)
+    if found is .Str { value: text } {
+        return text.clone()
+    }
+    ""
+}
+
+/// The whole number at `key` of `value`, or none.
+priv fn count_at(value: std.json.Value, key: str) -> Option<u64> {
+    let found = field(value, key)
+    if found is .Number { value: number } {
+        return std.json.Value.as_u64(found)
+    }
+    .None
+}
+
+/// The `result` of a reply, or `.Null`.
+priv fn result_of(reply: str) -> std.json.Value fails { std.json.Bad } {
+    field(std.json.Value.parse(reply)?, "result")
+}
+
+/// The `error` of a reply, or `.Null`.
+priv fn error_of(reply: str) -> std.json.Value fails { std.json.Bad } {
+    field(std.json.Value.parse(reply)?, "error")
+}
+
+/// The code of a reply's `error`.
+priv fn error_code(reply: str) -> Option<i64> fails { std.json.Bad } {
+    let found = field(error_of(reply)?, "code")
+    if found is .Number { value: number } {
+        return std.json.Value.as_i64(found)
+    }
+    .None
+}
+
+/// The text of the first content item of a tool or resource result.
+priv fn text_of(result: std.json.Value) -> str {
+    let content = field(result, "content")
+    if content.at_view(0) is .Some(item) {
+        if item.get_view("text") is .Some(.Str { value }) {
+            return value.clone()
+        }
+    }
+    ""
+}
+
+/// Whether a tool result is a refusal.
+priv fn is_error(result: std.json.Value) -> bool {
+    result.get_view("isError") is .Some(.Bool { value: true })
+}
+
+/// The text of the one resource a `resources/read` result holds.
+priv fn resource_text_of(result: std.json.Value) -> str {
+    let contents = field(result, "contents")
+    if contents.at_view(0) is .Some(item) {
+        if item.get_view("text") is .Some(.Str { value }) {
+            return value.clone()
+        }
+    }
+    ""
+}
+
+/// The names under `key` of every object in the array `value.key`.
+priv fn names_under(value: std.json.Value, key: str, name: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let list = field(value, key)
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(item) {
+            names.push(text_at(item.to_owned(), name))
+        }
+    }
+    names
+}
+
+/// The permission bits of the file at `path`.
+priv fn file_mode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    st.mode.to_u32() & 0o777
+}
+
+test "initialize, tools/list and resources/list answer the protocol: fifteen read-only tools and three resources" {
+    let conn = StubConn { version: "stub 1.0", kind: .Postgres }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy, qdx.core.DatabaseDriver.McpStub(conn) } {
+        let dir = std.test.TempDir.with_prefix("qdx-mcp-protocol")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let server = McpServer.new(qdx.core.ProfileStore.with_path(std.path.join(std.test.TempDir.path(dir), "connections.toml")), McpServerConfig.default())
+        // initialize names the protocol, the server and what it can do.
+        let init = result_of(round_trip(mut server, rpc(1, "initialize", "{\"protocolVersion\": \"2025-06-18\", \"capabilities\": {}, \"clientInfo\": {\"name\": \"t\", \"version\": \"0\"}}")))?
+        assert text_at(init.clone(), "protocolVersion") == PROTOCOL_VERSION
+        let info = field(init.clone(), "serverInfo")
+        assert text_at(info.clone(), "name") == SERVER_NAME && text_at(info, "version") == SERVER_VERSION
+        assert text_at(init.clone(), "instructions") == SERVER_INSTRUCTIONS
+        let tools = field(field(init.clone(), "capabilities"), "tools")
+        let resources = field(field(init.clone(), "capabilities"), "resources")
+        assert tools.get_view("listChanged") is .Some(.Bool { value: false }) && resources.get_view("listChanged") is .Some(.Bool { value: false })
+        // tools/list: exactly the fifteen safe tools, each with a closed object schema.
+        let listed = result_of(round_trip(mut server, rpc(2, "tools/list", "{}")))?
+        let names = names_under(listed.clone(), "tools", "name")
+        assert names.len() == SAFE_TOOLS.len() && tool_definitions().len() == SAFE_TOOLS.len()
+        for i in 0..SAFE_TOOLS.len() {
+            assert names[i] == SAFE_TOOLS[i]
+        }
+        let tools_list = field(listed.clone(), "tools")
+        for i in 0..tools_list.len() {
+            if tools_list.at_view(i) is .Some(tool) {
+                let schema = field(tool.to_owned(), "inputSchema")
+                assert text_at(schema.clone(), "type") == "object"
+                assert schema.get_view("additionalProperties") is .Some(.Bool { value: false })
+                assert !text_at(tool.to_owned(), "description").is_empty()
+            }
+        }
+        // No tool is named after anything that changes a database, a credential or a file.
+        for name in names {
+            let lower = std.text.ascii_lower_str(name)
+            for verb in ["insert", "update", "delete", "drop", "write", "apply", "stage", "truncate", "alter", "create", "remove", "revoke", "grant", "secret", "keychain", "credential", "file", "path", "exec"] {
+                assert !lower.contains(verb)
+            }
+        }
+        // resources/list: the three resources, and the one template.
+        let resources_listed = result_of(round_trip(mut server, rpc(3, "resources/list", "{}")))?
+        let uris = names_under(resources_listed.clone(), "resources", "uri")
+        assert uris.len() == 3
+        assert uris.contains(CONNECTIONS_RESOURCE_URI) && uris.contains(SCHEMA_RESOURCE_TEMPLATE) && uris.contains(DRAFTS_RESOURCE_URI)
+        let templates = result_of(round_trip(mut server, rpc(4, "resources/templates/list", "{}")))?
+        let template_uris = names_under(templates.clone(), "resourceTemplates", "uriTemplate")
+        assert template_uris.len() == 1 && template_uris[0] == SCHEMA_RESOURCE_TEMPLATE
+        // ping answers an empty object, and the id comes back as it was sent.
+        assert round_trip(mut server, rpc(5, "ping", "{}")) == "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{}}"
+        assert round_trip(mut server, "{\"jsonrpc\": \"2.0\", \"id\": \"abc\", \"method\": \"ping\"}") == "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"result\":{}}"
+        // A notification gets no reply at all; an unknown method and a malformed message get the error that says so.
+        assert round_trip(mut server, "{\"jsonrpc\": \"2.0\", \"method\": \"notifications/initialized\"}").is_empty()
+        assert error_code(round_trip(mut server, rpc(6, "tools/cancel", "{}")))? == .Some(METHOD_NOT_FOUND)
+        assert error_code(round_trip(mut server, "{not json"))? == .Some(PARSE_ERROR)
+        assert error_code(round_trip(mut server, "[{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"ping\"}]"))? == .Some(INVALID_REQUEST)
+        assert error_code(round_trip(mut server, "\"a string\""))? == .Some(INVALID_REQUEST)
+        // A response to a request this server never makes is dropped, and so is a blank line.
+        assert round_trip(mut server, "{\"jsonrpc\": \"2.0\", \"id\": 9, \"result\": {}}").is_empty()
+        assert round_trip(mut server, "   ").is_empty()
+    }
+}
+
+test "an unknown tool is rejected, and a write is refused before any driver is asked for" {
+    let conn = StubConn { version: "stub 1.0", kind: .Postgres }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy, qdx.core.DatabaseDriver.McpStub(conn) } {
+        let dir = std.test.TempDir.with_prefix("qdx-mcp-readonly")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store = qdx.core.ProfileStore.with_path(std.path.join(std.test.TempDir.path(dir), "connections.toml"))
+        add_profiles(mut store)?
+        // The profile may write: MCP is read-only anyway.
+        assert store.get_profile("local-pg")?.readonly == false
+        let server = McpServer.new(store, McpServerConfig.default())
+        // An unknown tool is invalid params, whatever suggestive name it goes by.
+        let unknown = round_trip(mut server, call("drop_table", "{}"))
+        assert error_code(unknown.clone())? == .Some(INVALID_PARAMS) && unknown.contains("unknown tool 'drop_table'")
+        for name in ["execute_query", "apply_edits", "run_mutation", "delete_rows", "stage_edit", "resolve_secret", "export_file", "apply_staged_edits"] {
+            let reply = round_trip(mut server, call(name, "{}"))
+            assert error_code(reply.clone())? == .Some(INVALID_PARAMS)
+            assert reply.contains("unknown tool")
+        }
+        assert round_trip(mut server, rpc(7, "tools/call", "{\"arguments\": {}}")).contains("requires the name of a tool")
+        assert round_trip(mut server, rpc(7, "tools/call", "{\"name\": \"ping\", \"arguments\": [1]}")).contains("'arguments' must be a JSON object")
+        // A statement that writes is refused here, whatever the profile says, and no driver is asked for.
+        for query in ["DELETE FROM users WHERE id = 1", "INSERT INTO users VALUES (1)", "UPDATE users SET id = 2", "DROP TABLE users", "TRUNCATE users", "SELECT * INTO archive FROM users", "WITH deleted AS (DELETE FROM users RETURNING id) SELECT * FROM deleted", "SELECT 1; DELETE FROM users", "SELECT * FROM users FOR UPDATE", "SELECT pg_sleep(10)", "COPY users TO '/tmp/users.csv'"] {
+            let outcome = McpServer.handle(mut server, call_on("run_query", "local-pg", ", \"query\": \"$query\""))
+            assert outcome is .Reply(_)
+            let result = result_of(reply_text(move outcome))?
+            assert is_error(result.clone()) && text_of(result).contains("readonly mode")
+        }
+        // A parameter value is text, not an escape hatch: what it writes is judged like the query.
+        let smuggled = McpServer.handle(mut server, call_on("run_query", "local-pg", ", \"query\": \"SELECT 1; :x\", \"params\": {\"x\": \"DELETE FROM users\"}"))
+        assert smuggled is .Reply(_)
+        assert text_of(result_of(reply_text(move smuggled))?).contains("statement 'DELETE' is not permitted")
+        // explain_query judges its text the same way.
+        let explained = McpServer.handle(mut server, call_on("explain_query", "local-pg", ", \"query\": \"DELETE FROM users\""))
+        assert explained is .Reply(_) && is_error(result_of(reply_text(move explained))?)
+        // MongoDB: a write, a JavaScript filter, a cross-database stage and a nested write are all refused.
+        let mongo: [(str, str); 7] = [
+            (r#"{"insertOne": "users", "document": {"a": 1}}"#, "not permitted in readonly mode"),
+            (r#"{"deleteMany": "users", "filter": {}}"#, "not permitted in readonly mode"),
+            (r#"{"updateOne": "users", "filter": {"a": 1}, "update": {"$set": {"b": 2}}}"#, "not permitted in readonly mode"),
+            (r#"{"aggregate": "orders", "pipeline": [{"$out": {"db": "other", "coll": "archive"}}]}"#, "may not target another database"),
+            (r#"{"aggregate": "orders", "pipeline": [{"$lookup": {"from": "users", "pipeline": [{"$merge": {"into": "archive"}}]}}]}"#, "writes data and is not permitted in readonly mode"),
+            (r#"{"find": "users", "filter": {"$where": "this.a > 1"}}"#, "not permitted in readonly mode"),
+            (r#"{"drop": "users"}"#, "unsupported MongoDB command"),
+        ]
+        for i in 0..mongo.len() {
+            let query = mongo[i].0
+            let fragment = mongo[i].1
+            let outcome = McpServer.handle(mut server, call_query("run_query", "shop-mongo", query))
+            assert outcome is .Reply(_)
+            let result = result_of(reply_text(move outcome))?
+            assert is_error(result.clone()) && text_of(result).contains(fragment)
+        }
+        // A read runs, bounded by the policy, and comes back as records.
+        let read = McpServer.handle(mut server, call_on("run_query", "local-pg", ", \"query\": \"SELECT id FROM users WHERE id = :id\", \"params\": {\"id\": \"42\"}, \"max_rows\": 2"))
+        assert read is .NeedsDriver(_)
+        let reply = match move read {
+            .Reply(text) => text,
+            .NeedsDriver(pending) => PendingTool.finish(move pending),
+        }
+        // The text of the tool is the JSON of one result per statement.
+        let text = text_of(result_of(reply)?)
+        let results = std.json.Value.parse(text)?
+        let first: std.json.Value = if results.at_view(0) is .Some(found) { found.to_owned() } else { .Null }
+        assert count_at(first.clone(), "row_count") == .Some(2)
+        assert first.get_view("rows") is .Some(.List { .. }) && count_at(first.clone(), "statement_index") == .Some(0)
+        // The binding was rendered into the statement the driver ran.
+        assert text.contains("SELECT id FROM users WHERE id = 42")
+        let mongo_read = McpServer.handle(mut server, call_query("run_query", "shop-mongo", r#"{"find": "users", "filter": {"a": 1}}"#))
+        let waited_for = match move mongo_read {
+            .Reply(_) => "",
+            .NeedsDriver(pending) => PendingTool.connection(pending).to_owned(),
+        }
+        assert waited_for == "shop-mongo"
+    }
+}
+
+test "run_query bounds every :param binding and the query before anything is rendered" {
+    let conn = StubConn { version: "stub 1.0", kind: .Postgres }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy, qdx.core.DatabaseDriver.McpStub(conn) } {
+        let dir = std.test.TempDir.with_prefix("qdx-mcp-params")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store = qdx.core.ProfileStore.with_path(std.path.join(std.test.TempDir.path(dir), "connections.toml"))
+        add_profiles(mut store)?
+        let server = McpServer.new(store, McpServerConfig.default())
+        // A short query and a small value that would render to 5 MiB together: refused, and no driver is asked for.
+        let placeholders = repeat_text(":p0 ", 500)
+        let big_value = repeat_text("x", 10 * 1024)
+        let outcome = McpServer.handle(mut server, call_on("run_query", "local-pg", ", \"query\": \"$placeholders\", \"params\": {\"p0\": \"$big_value\"}"))
+        assert outcome is .Reply(_)
+        assert text_of(result_of(reply_text(move outcome))?).contains("named parameter substitution exceeds the limit of 131072 bytes")
+        // A binding may be used more than once while the rendering stays under the cap.
+        let twice = round_trip(mut server, call_on("run_query", "local-pg", ", \"query\": \"SELECT id FROM users WHERE id = :p0 OR parent_id = :p0\", \"params\": {\"p0\": \"42\"}"))
+        assert text_of(result_of(twice)?).contains("WHERE id = 42 OR parent_id = 42")
+        // One binding more than the cap is refused; the cap itself renders in full.
+        let too_many = McpServer.handle(mut server, call_on("run_query", "local-pg", ", \"query\": \"SELECT 1\", \"params\": ${numbered_params(MAX_MCP_QUERY_PARAMS + 1, "1")}"))
+        assert too_many is .Reply(_)
+        assert text_of(result_of(reply_text(move too_many))?).contains("query has 65 parameters; the maximum is 64")
+        let at_cap = round_trip(mut server, call_on("run_query", "local-pg", ", \"query\": \"SELECT ${numbered_placeholders(MAX_MCP_QUERY_PARAMS)}\", \"params\": ${numbered_params(MAX_MCP_QUERY_PARAMS, "1")}"))
+        let at_cap_text = text_of(result_of(at_cap)?)
+        assert at_cap_text.contains("SELECT 1, 1, 1, 1, 1") && at_cap_text.contains(", 1, 1, 1")
+        // A value at the length limit renders; one byte more is refused, and so is a long name.
+        let at_limit = repeat_text("v", MAX_MCP_PARAM_VALUE_BYTES)
+        let fits = round_trip(mut server, call_on("run_query", "local-pg", ", \"query\": \"SELECT :p0\", \"params\": {\"p0\": \"$at_limit\"}"))
+        assert text_of(result_of(fits)?).contains(at_limit.clone())
+        let over = repeat_text("v", MAX_MCP_PARAM_VALUE_BYTES + 1)
+        let outcome = McpServer.handle(mut server, call_on("run_query", "local-pg", ", \"query\": \"SELECT :p0\", \"params\": {\"p0\": \"$over\"}"))
+        assert outcome is .Reply(_)
+        assert text_of(result_of(reply_text(move outcome))?).contains("the value of parameter 'p0' is 16385 bytes long; the maximum is 16384")
+        let long_name = repeat_text("n", MAX_MCP_PARAM_VALUE_BYTES + 1)
+        let outcome = McpServer.handle(mut server, call_on("run_query", "local-pg", ", \"query\": \"SELECT 1\", \"params\": {\"$long_name\": \"1\"}"))
+        assert outcome is .Reply(_) && text_of(result_of(reply_text(move outcome))?).contains("a parameter name is 16385 bytes long; the maximum is 16384")
+        // A query past the byte cap is refused before anything is rendered; one exactly at it goes on.
+        let oversized = repeat_text("x", qdx.core.MAX_SQL_INPUT_BYTES + 1)
+        let outcome = McpServer.handle(mut server, call_query("run_query", "local-pg", oversized))
+        assert outcome is .Reply(_) && text_of(result_of(reply_text(move outcome))?).contains("query is 131073 bytes; the maximum is 131072")
+        let padded = "SELECT ${repeat_text("x", qdx.core.MAX_SQL_INPUT_BYTES - 7)}"
+        assert padded.len() == qdx.core.MAX_SQL_INPUT_BYTES
+        let outcome = McpServer.handle(mut server, call_query("run_query", "local-pg", padded))
+        assert outcome is .NeedsDriver(_)
+        // String literals, comments and casts are left alone; only a placeholder outside them is written.
+        let untouched = round_trip(mut server, call_on("run_query", "local-pg", ", \"query\": \"SELECT id::text, ':role' FROM users WHERE org_id = :org_id AND role = :role -- :role\", \"params\": {\"org_id\": \"42\", \"role\": \"'admin'\"}"))
+        assert text_of(result_of(untouched)?).contains("SELECT id::text, ':role' FROM users WHERE org_id = 42 AND role = 'admin' -- :role")
+        // explain_query and export_query_result render their bindings under the same bounds.
+        for tool in ["explain_query", "export_query_result"] {
+            let outcome = McpServer.handle(mut server, call(tool, "{\"connection\": \"local-pg\", \"format\": \"json\", \"query\": \"SELECT :p0\", \"params\": {\"p0\": \"$over\"}}"))
+            assert outcome is .Reply(_) && text_of(result_of(reply_text(move outcome))?).contains("16385 bytes long")
+        }
+        // Arguments of the wrong shape are invalid params.
+        assert round_trip(mut server, call_on("run_query", "local-pg", ", \"query\": \"SELECT 1\", \"params\": {\"id\": 7}")).contains("every value of 'params' must be a string")
+        assert round_trip(mut server, call_on("run_query", "local-pg", ", \"query\": \"SELECT 1\", \"max_rows\": -5")).contains("'max_rows' must be a whole number")
+        assert round_trip(mut server, call_on("run_query", "local-pg", ", \"query\": \"SELECT 1\", \"max_rows\": 2.5")).contains("'max_rows' must be a whole number")
+        assert round_trip(mut server, call_on("run_query", "local-pg", "")).contains("'query' is required")
+        // A row cap is clamped to at least one row.
+        let floor = round_trip(mut server, call_on("run_query", "local-pg", ", \"query\": \"SELECT 1\", \"max_rows\": 0"))
+        let results = std.json.Value.parse(text_of(result_of(floor)?))?
+        let first: std.json.Value = if results.at_view(0) is .Some(found) { found.to_owned() } else { .Null }
+        assert count_at(first.clone(), "row_count") == .Some(1)
+    }
+}
+
+test "draft_query files a draft with its risk and executes nothing" {
+    let conn = StubConn { version: "stub 1.0", kind: .Postgres }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy, qdx.core.DatabaseDriver.McpStub(conn) } {
+        let dir = std.test.TempDir.with_prefix("qdx-mcp-draft")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let store = qdx.core.ProfileStore.with_path(std.path.join(root.clone(), "connections.toml"))
+        add_profiles(mut store)?
+        let server = McpServer.new(store, McpServerConfig.default())
+        // A destructive query is filed for review and never run: no driver is ever asked for.
+        let outcome = McpServer.handle(mut server, call("draft_query", "{\"connection\": \"local-pg\", \"title\": \"Drop temp table\", \"query\": \"DROP TABLE temp_events\", \"rationale\": \"Agent proposes cleanup after migration\"}"))
+        assert outcome is .Reply(_)
+        let result = result_of(reply_text(move outcome))?
+        assert !is_error(result.clone()) && text_of(result.clone()).contains("destructive") && text_of(result.clone()).contains("\"status\": \"pending\"")
+        let drafts = qdx.core.DraftStore.with_dir(root.clone()).list(true)?
+        assert drafts.len() == 1
+        assert drafts[0].risk == .Destructive && drafts[0].status == .Pending && drafts[0].requires_typed_confirmation
+        assert drafts[0].title == "Drop temp table" && drafts[0].connection == "local-pg" && drafts[0].query == "DROP TABLE temp_events"
+        // The drafts resource shows it.
+        let listed = result_of(round_trip(mut server, rpc(8, "resources/read", "{\"uri\": \"qdx://drafts\"}")))?
+        let body = resource_text_of(listed.clone())
+        assert body.contains("Drop temp table") && body.contains("\"risk\": \"destructive\"")
+        // A read is filed as a safe read, with its parameters.
+        let outcome = McpServer.handle(mut server, call("draft_query", "{\"connection\": \"local-pg\", \"title\": \"Look up orders\", \"query\": \"SELECT * FROM orders WHERE id = :id\", \"rationale\": \"Check one order\", \"params\": {\"id\": \"7\"}}"))
+        let text = text_of(result_of(reply_text(move outcome))?)
+        assert text.contains("\"risk\": \"safe_read\"") && text.contains("\"id\": \"7\"")
+        // An empty title or query is invalid params, and nothing is filed.
+        for arguments in ["{\"connection\": \"local-pg\", \"title\": \"   \", \"query\": \"SELECT 1\", \"rationale\": \"why\"}", "{\"connection\": \"local-pg\", \"title\": \"Looks fine\", \"query\": \"  \", \"rationale\": \"why\"}", "{\"connection\": \"local-pg\", \"title\": \"No rationale\", \"query\": \"SELECT 1\"}"] {
+            assert error_code(round_trip(mut server, call("draft_query", arguments)))? == .Some(INVALID_PARAMS)
+        }
+        // A parameter name that is not a plain identifier is refused by the store.
+        let bad = round_trip(mut server, call("draft_query", "{\"connection\": \"local-pg\", \"title\": \"t\", \"query\": \"SELECT :a\", \"rationale\": \"r\", \"params\": {\"a b\": \"1\"}}"))
+        assert is_error(result_of(bad)?) && text_of(result_of(bad)?).contains("draft parameter names must match")
+        assert qdx.core.DraftStore.with_dir(root.clone()).list(true)?.len() == 2
+        // A draft for a connection outside the allowlist is refused.
+        let restricted = McpServer.new(qdx.core.ProfileStore.with_path(std.path.join(root, "connections.toml")), McpServerConfig { connections: ["local-pg"] })
+        let outcome = McpServer.handle(mut restricted, call("draft_query", "{\"connection\": \"prod-pg\", \"title\": \"Purge\", \"query\": \"DELETE FROM logs\", \"rationale\": \"r\"}"))
+        assert outcome is .Reply(_) && text_of(result_of(reply_text(move outcome))?).contains("not enabled for this MCP session")
+    }
+}
+
+test "list_connections and the connections resource show sanitized profiles only, and the allowlist holds" {
+    let conn = StubConn { version: "stub 1.0", kind: .Postgres }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy, qdx.core.DatabaseDriver.McpStub(conn) } {
+        let dir = std.test.TempDir.with_prefix("qdx-mcp-profiles")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let manifest = std.path.join(root.clone(), "connections.toml")
+        let store = qdx.core.ProfileStore.with_path(manifest.clone())
+        add_profiles(mut store)?
+        let server = McpServer.new(store, McpServerConfig.default())
+        // Every profile is listed, and nothing of a credential or a URI is.
+        let reply = round_trip(mut server, call("list_connections", "{}"))
+        let text = text_of(result_of(reply.clone())?)
+        for name in ["local-pg", "prod-pg", "shop-mongo"] {
+            assert text.contains("\"name\": \"$name\"")
+        }
+        for secret in ["secret_token_99", "prod_pw", "mongo_pw", "postgres://", "mongodb://", "profile:", "secret_key", "created_at", "updated_at"] {
+            assert !text.contains(secret) && !reply.contains(secret)
+        }
+        let profiles = std.json.Value.parse(text)?
+        let first: std.json.Value = if profiles.at_view(0) is .Some(found) { found.to_owned() } else { .Null }
+        assert text_at(first.clone(), "driver") == "postgres" && text_at(first.clone(), "env") == "local"
+        assert text_at(first.clone(), "host") == "localhost" && count_at(first.clone(), "port") == .Some(5432)
+        assert text_at(first.clone(), "database") == "app" && text_at(first.clone(), "username") == "dev" && text_at(first.clone(), "tls_mode") == "require"
+        assert first.get_view("readonly") is .Some(.Bool { value: false })
+        // The connections resource is the same sanitized list.
+        let resource = result_of(round_trip(mut server, rpc(3, "resources/read", "{\"uri\": \"qdx://connections\"}")))?
+        let contents = field(resource.clone(), "contents")
+        if contents.at_view(0) is .Some(item) {
+            assert text_at(item.to_owned(), "uri") == CONNECTIONS_RESOURCE_URI && text_at(item.to_owned(), "mimeType") == "application/json"
+        }
+        assert resource_text_of(resource).contains("\"name\": \"local-pg\"") && !resource_text_of(resource).contains("secret_token_99")
+        // A URI the server does not have is not found.
+        assert error_code(round_trip(mut server, rpc(4, "resources/read", "{\"uri\": \"qdx://nope\"}")))? == .Some(RESOURCE_NOT_FOUND)
+        assert error_code(round_trip(mut server, rpc(4, "resources/read", "{\"uri\": \"qdx://schema/local-pg\"}")))? == .Some(RESOURCE_NOT_FOUND)
+        assert error_code(round_trip(mut server, rpc(4, "resources/read", "{}")))? == .Some(INVALID_PARAMS)
+        // Under an allowlist only its profiles are listed, and a tool on another is refused before any driver.
+        let restricted = McpServer.new(qdx.core.ProfileStore.with_path(manifest.clone()), McpServerConfig { connections: ["local-pg"] })
+        let text = text_of(result_of(round_trip(mut restricted, call("list_connections", "{}")))?)
+        assert text.contains("local-pg") && !text.contains("prod-pg") && !text.contains("shop-mongo")
+        let outcome = McpServer.handle(mut restricted, call_on("test_connection", "prod-pg", ""))
+        assert outcome is .Reply(_) && text_of(result_of(reply_text(move outcome))?).contains("not enabled for this MCP session")
+        // A profile that does not exist is not found, before any driver is asked for.
+        let missing = McpServer.handle(mut server, call_on("describe_object", "nope", ", \"object\": \"users\""))
+        assert missing is .Reply(_) && text_of(result_of(reply_text(move missing))?).contains("not found: profile 'nope'")
+        // Saved queries: under an allowlist only those bound to an allowed connection; a private note never.
+        let saved = qdx.core.SavedQueryStore.with_dir(root.clone())
+        saved.save(qdx.core.SaveQueryRequest { title: "LocalSnippet", connection: .Some("local-pg"), driver: .Postgres, query: "SELECT id FROM users WHERE id = :id", default_params: [("id", "1")], notes: .Some("Secret internal note"), private_notes: true })?
+        saved.save(qdx.core.SaveQueryRequest { title: "LooseSnippet", driver: .Postgres, query: "SELECT 2", notes: .Some("A public note") })?
+        saved.save(qdx.core.SaveQueryRequest { title: "ProdSnippet", connection: .Some("prod-pg"), driver: .Postgres, query: "SELECT 3", notes: .Some("Secret internal note"), private_notes: true })?
+        let listed = round_trip(mut restricted, call("list_saved_queries", "{}"))
+        let listed_text = text_of(result_of(listed.clone())?)
+        assert listed_text.contains("LocalSnippet") && !listed_text.contains("LooseSnippet") && !listed_text.contains("ProdSnippet")
+        assert !listed.contains("Secret internal note") && listed_text.contains("\"id\": \"1\"")
+        let open = text_of(result_of(round_trip(mut server, call("list_saved_queries", "{}")))?)
+        assert open.contains("LocalSnippet") && open.contains("LooseSnippet") && open.contains("ProdSnippet") && open.contains("A public note")
+        assert !open.contains("Secret internal note")
+        // Query history: only statements confirmed to be reads, on allowed connections.
+        let history = qdx.core.HistoryStore.with_dir(root.clone())
+        history.record("local-pg", .Postgres, "SELECT 1", 1, 3)?
+        history.record("local-pg", .Postgres, "DELETE FROM users WHERE id = 1", 0, 3)?
+        history.record("prod-pg", .Postgres, "SELECT * FROM orders", 3, 3)?
+        let hist = text_of(result_of(round_trip(mut restricted, call("list_query_history", "{}")))?)
+        assert hist.contains("SELECT 1") && !hist.contains("DELETE") && !hist.contains("orders")
+        let every = text_of(result_of(round_trip(mut server, call("list_query_history", "{\"limit\": 5}")))?)
+        assert every.contains("SELECT 1") && every.contains("orders") && !every.contains("DELETE")
+        // Reading the schema resource of a connection outside the allowlist is refused too.
+        let outcome = McpServer.handle(mut restricted, rpc(9, "resources/read", "{\"uri\": \"qdx://schema/prod-pg/users\"}"))
+        assert outcome is .Reply(_) && is_error(result_of(reply_text(move outcome))?)
+    }
+}
+
+/// The tool a request left waiting for a driver; fails the test when it was answered at once.
+priv fn waiting(move outcome: McpOutcome) -> PendingTool needs { std.test.Asserts } {
+    std.test.assert_msg(outcome is .NeedsDriver(_), "the request was answered without a driver")
+    match move outcome {
+        .NeedsDriver(pending) => pending,
+        .Reply(_) => no_pending(),
+    }
+}
+
+/// The tool an HTTP request left waiting for a driver.
+priv fn http_waiting(move outcome: HttpOutcome) -> PendingTool needs { std.test.Asserts } {
+    std.test.assert_msg(outcome is .NeedsDriver(_), "the request was answered without a driver")
+    match move outcome {
+        .NeedsDriver(pending) => pending,
+        .Response(_) => no_pending(),
+    }
+}
+
+/// A tool that waits for nothing, for an arm a test must never reach.
+priv fn no_pending() -> PendingTool {
+    let call = Call { id: .Null, has_id: false, name: "none", started_ns: 0 }
+    Call.pending(call, "none", .None, qdx.core.ExecutionPolicy { readonly: true, max_rows: 1, timeout_ms: 1 }, .Health, .None)
+}
+
+test "the bearer token is compared in constant time, fails closed, and throttles a repeating failure" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let secret = repeat_text("a1b2", 16)
+        let expected = qdx.crypto.SecretString.new(secret.clone())
+        // Only the token itself passes: a value of the same length that differs, a prefix, a longer one.
+        assert bearer_authorized(.Some(secret.clone()), .Some(expected.clone()))
+        assert !bearer_authorized(.Some(secret.replace("a1b2", "a1b3")), .Some(expected.clone()))
+        assert !bearer_authorized(.Some(repeat_text("a1b2", 15)), .Some(expected.clone()))
+        assert !bearer_authorized(.Some("$secret${secret}"), .Some(expected.clone()))
+        // Fails closed: no token presented, none configured, or an empty one.
+        assert !bearer_authorized(.None, .Some(expected.clone()))
+        assert !bearer_authorized(.Some(secret.clone()), .None)
+        assert !bearer_authorized(.Some(""), .Some(qdx.crypto.SecretString.new("")))
+        assert !bearer_authorized(.None, .None)
+        // The header carries exactly `Bearer <token>`: the scheme in any case, nothing else.
+        assert bearer_from_header(.Some("Bearer abc")) == .Some("abc")
+        assert bearer_from_header(.Some("bearer abc")) == .Some("abc")
+        assert bearer_from_header(.Some("  BEARER   abc  ")) == .Some("abc")
+        assert bearer_from_header(.Some("Basic abc")) == .None
+        assert bearer_from_header(.Some("Bearer")) == .None
+        assert bearer_from_header(.Some("Bearer ")) == .None
+        assert bearer_from_header(.Some("Bearer a b")) == .None
+        assert bearer_from_header(.None) == .None
+        // The decision: nine failures stop one short of the throttle, and a success clears the count.
+        let tracker = AuthFailureTracker.new()?
+        let start: u64 = 1_000_000_000_000
+        let token = qdx.crypto.SecretString.new(repeat_text("t0k3n", 10))
+        let right = qdx.crypto.SecretString.expose(token).to_owned()
+        for i in 1..AUTH_MAX_FAILURES {
+            assert authorize_request(mut tracker, "203.0.113.7", .Some("wrong"), .Some(token.clone()), start) == .Unauthorized
+        }
+        assert authorize_request(mut tracker, "203.0.113.7", .Some(right.clone()), .Some(token.clone()), start) == .Authorized
+        // Ten failures lock the address out, before its token is looked at: the right one is refused too,
+        // while another address is served its own.
+        for i in 0..AUTH_MAX_FAILURES {
+            assert authorize_request(mut tracker, "203.0.113.7", .Some("wrong"), .Some(token.clone()), start) == .Unauthorized
+        }
+        assert authorize_request(mut tracker, "203.0.113.7", .Some("wrong"), .Some(token.clone()), start) == .Throttled
+        assert authorize_request(mut tracker, "203.0.113.7", .Some(right.clone()), .Some(token.clone()), start) == .Throttled
+        assert authorize_request(mut tracker, "203.0.113.8", .Some(right.clone()), .Some(token.clone()), start) == .Authorized
+        // Once the window has passed the address counts anew.
+        assert authorize_request(mut tracker, "203.0.113.7", .Some(right.clone()), .Some(token.clone()), start + AUTH_FAILURE_WINDOW_NS) == .Authorized
+        // A daemon with no token configured serves nobody, whatever is presented.
+        assert authorize_request(mut tracker, "203.0.113.9", .Some(right.clone()), .None, start) == .Unauthorized
+        assert authorize_request(mut tracker, "203.0.113.9", .None, .Some(token.clone()), start) == .Unauthorized
+        // The tracker never grows past its cap: a full table evicts instead.
+        let big = AuthFailureTracker.new()?
+        for i in 0..AUTH_TRACKED_IP_CAP {
+            AuthFailureTracker.record_failure(mut big, "10.$i", start)
+        }
+        AuthFailureTracker.record_failure(mut big, "127.0.0.1", start)
+        assert AuthFailureTracker.len(big) == AUTH_TRACKED_IP_CAP
+        // An operator token comes from the environment, long enough to be unguessable.
+        assert (try { validate_env_access_token("")? }) is .Ok(.None)
+        assert (try { validate_env_access_token("  \n")? }) is .Ok(.None)
+        let short = repeat_text("s", MIN_ENV_ACCESS_TOKEN_CHARS - 1)
+        let refused = try { validate_env_access_token(short)? }
+        match move refused {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("at least 32 characters"),
+            .Ok(_) => assert false,
+        }
+        let long = repeat_text("t", MIN_ENV_ACCESS_TOKEN_CHARS)
+        let accepted = try { validate_env_access_token("  $long  ")? }
+        match move accepted {
+            .Err(_) => assert false,
+            .Ok(.None) => assert false,
+            .Ok(.Some(given)) => assert qdx.crypto.SecretString.expose(given) == long,
+        }
+        // A generated token has its prefix, its length, and never shows or repeats.
+        let first = generate_mcp_token()?
+        let second = generate_mcp_token()?
+        assert qdx.crypto.SecretString.expose(first).starts_with("qdx_") && qdx.crypto.SecretString.expose(first).len() == 68
+        assert qdx.crypto.SecretString.expose(first) != qdx.crypto.SecretString.expose(second)
+        assert std.text.show(first) == "[REDACTED]"
+    }
+}
+
+test "a daemon on 0.0.0.0 or :: is refused a loopback-only certificate, and every SAN is validated" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let none: Vec<str> = []
+        let any_v4 = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, MCP_PREFERRED_PORT)
+        let any_v6 = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, MCP_PREFERRED_PORT)
+        // An unspecified address with no extra name would get a certificate only loopback could verify.
+        for addr in [any_v4, any_v6] {
+            let refused = try { check_bind_sans(addr, none.clone())? }
+            match move refused {
+                .Err(e) => assert qdx.core.QdxError.display(e).contains("covers only the loopback names"),
+                .Ok(_) => assert false,
+            }
+            // With a name clients reach the host by, the bind is allowed and the certificate covers it.
+            let extra: Vec<str> = ["box.example.com, 10.0.0.5"]
+            let sans = check_bind_sans(addr, extra)?
+            assert sans.len() == 5 && sans.contains("localhost") && sans.contains("box.example.com") && sans.contains("10.0.0.5")
+        }
+        // A loopback bind needs no extra name, and covers its own address.
+        let loopback = check_bind_sans(std.sys.SocketAddr.localhost(MCP_PREFERRED_PORT), none.clone())?
+        assert loopback.len() == 3 && loopback.contains("127.0.0.1") && loopback.contains("::1")
+        let specific = check_bind_sans(std.sys.SocketAddr.parse("192.0.2.7:28430")?, none.clone())?
+        assert specific.len() == 4 && specific.contains("192.0.2.7")
+        // SANs are validated and normalized: comma lists, whitespace, letter case, IP addresses.
+        let mixed: [str; 3] = ["box.example.com", "10.0.0.5,FE80::1", " *.Example.COM "]
+        let parsed = parse_tls_sans(mixed)?
+        assert parsed.len() == 4 && parsed[0] == "box.example.com" && parsed[1] == "10.0.0.5" && parsed[2] == "fe80::1" && parsed[3] == "*.example.com"
+        let dupes: [str; 3] = ["", " ,", "a.com,A.COM"]
+        assert parse_tls_sans(dupes)?.len() == 1
+        // A name no client could match is refused, not silently left out.
+        let long_label = "${repeat_text("a", 64)}.com"
+        for bad in ["https://box.example.com", "box example.com", "under_score.example.com", "box..example.com", "-box.example.com", "box-.example.com", "*", "*.*.example.com", long_label.clone()] {
+            let one: [str; 1] = [bad.clone()]
+            let refused = try { parse_tls_sans(one)? }
+            match move refused {
+                .Err(e) => assert qdx.core.QdxError.display(e).contains("--tls-san"),
+                .Ok(_) => assert false,
+            }
+        }
+        let too_many: Vec<str> = []
+        for i in 0..=MAX_EXTRA_TLS_SANS {
+            too_many.push("host$i.example.com")
+        }
+        assert (try { parse_tls_sans(too_many.clone())? }) is .Err(_)
+        // Binding a non-loopback address without TLS is refused before a port is taken.
+        let refused = try { HttpDaemon.bind(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 0), false, HttpServerConfig {})? }
+        match move refused {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("requires TLS"),
+            .Ok(daemon) => {
+                HttpDaemon.close(move daemon)
+                assert false
+            },
+        }
+        // The certificate and its key: generated private, kept while they cover the request, replaced when they do not.
+        let dir = std.test.TempDir.with_prefix("qdx-mcp-tls")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let config_dir = std.test.TempDir.path(dir)
+        let first = ensure_self_signed_tls_files(config_dir.clone(), .None, none.clone())?
+        assert first.sans.len() == 3
+        assert file_mode(first.key_path.clone())? == 0o600 && file_mode(first.cert_path.clone())? == 0o600
+        let cert_before = std.sys.Fs.read_text(first.cert_path.clone())?
+        assert cert_before.contains("BEGIN CERTIFICATE") && !std.sys.Fs.read_text(first.key_path.clone())?.contains("BEGIN CERTIFICATE")
+        // Asking again, for the same names, keeps the pair so clients keep trusting it.
+        let again = ensure_self_signed_tls_files(config_dir.clone(), .Some(std.sys.IpAddr.parse("127.0.0.1")?), none.clone())?
+        assert std.sys.Fs.read_text(again.cert_path.clone())? == cert_before
+        // A name the certificate lacks gets it replaced, while the loopback names stay covered.
+        let extra: Vec<str> = ["box.example.com"]
+        let wider = ensure_self_signed_tls_files(config_dir.clone(), .None, extra.clone())?
+        assert wider.sans.len() == 4 && wider.sans.contains("box.example.com") && wider.sans.contains("localhost")
+        let cert_after = std.sys.Fs.read_text(wider.cert_path.clone())?
+        assert cert_after != cert_before && cert_after.contains("BEGIN CERTIFICATE")
+        // A later start that asks for less keeps the wider certificate.
+        let kept = ensure_self_signed_tls_files(config_dir.clone(), .None, none.clone())?
+        assert std.sys.Fs.read_text(kept.cert_path.clone())? == cert_after
+        // A key that is gone, or a record that is gone, proves nothing: the pair is replaced.
+        std.sys.Fs.rename(wider.key_path.clone(), "${wider.key_path}.away")?
+        let replaced = ensure_self_signed_tls_files(config_dir.clone(), .None, extra.clone())?
+        assert std.sys.Fs.read_text(replaced.cert_path.clone())? != cert_after
+        let cert_third = std.sys.Fs.read_text(replaced.cert_path.clone())?
+        std.sys.Fs.rename("${config_dir}/${TLS_DIR_NAME}/${TLS_SANS_FILE}", "${config_dir}/${TLS_DIR_NAME}/${TLS_SANS_FILE}.away")?
+        let replaced = ensure_self_signed_tls_files(config_dir.clone(), .None, extra.clone())?
+        assert std.sys.Fs.read_text(replaced.cert_path.clone())? != cert_third
+        // It all loads back as what the daemon presents, and ties in with the bind check.
+        let presented = tls_server_config(replaced)?
+        assert presented.cert_pem.contains("BEGIN CERTIFICATE") && presented.key_pem.contains("PRIVATE KEY")
+        let bind = std.sys.SocketAddr.localhost(MCP_PREFERRED_PORT)
+        let tls = daemon_tls(config_dir.clone(), bind, extra.clone())?
+        assert tls.cert_pem.contains("BEGIN CERTIFICATE") && tls.key_pem.contains("PRIVATE KEY")
+        let refused = try { daemon_tls(config_dir.clone(), std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 0), none.clone())? }
+        match move refused {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("covers only the loopback names"),
+            .Ok(_) => assert false,
+        }
+        // An unreadable key is refused as a config, not served.
+        std.sys.Fs.write(replaced.key_path.clone(), std.bytes.of_str(""))?
+        let refused = try { tls_server_config(replaced)? }
+        match move refused {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("is empty"),
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "the installer writes a keyless stdio entry by default and refuses a plaintext http token" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("qdx-mcp-install")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let claude = std.path.join(root.clone(), "claude.json")
+        // The default entry is stdio: a command and its arguments, no key and no token.
+        let default = default_endpoint()
+        assert default is .Stdio { .. }
+        let outcome = install_client_at_path(.ClaudeCode, claude.clone(), default_endpoint(), InstallOptions {})?
+        assert outcome.path == claude && outcome.notices.is_empty()
+        let body = std.sys.Fs.read_text(claude.clone())?
+        let entry = field(field(std.json.Value.parse(body.clone())?, "mcpServers"), "qdx")
+        let args = field(entry.clone(), "args")
+        assert text_at(entry.clone(), "command") == "qdx" && args.len() == 1 && text_at(args.clone(), "0") == ""
+        assert args.at_view(0) is .Some(.Str { value: "mcp" })
+        assert entry.get_view("headers") is .None && entry.get_view("url") is .None
+        assert !body.contains("Bearer") && !body.contains("Authorization")
+        assert file_mode(claude.clone())? == 0o600
+        assert is_client_installed_at_path(.ClaudeCode, claude.clone())
+        // Neighbours survive an install, and a removal takes only the qdx entry.
+        let cursor = std.path.join(root.clone(), "mcp.json")
+        std.sys.Fs.write(cursor.clone(), std.bytes.of_str("{\"mcpServers\": {\"other\": {\"command\": \"other\"}}, \"theme\": \"dark\"}"))?
+        install_client_at_path(.Cursor, cursor.clone(), default_endpoint(), InstallOptions {})?
+        let text = std.sys.Fs.read_text(cursor.clone())?
+        assert text.contains("\"other\"") && text.contains("\"theme\": \"dark\"") && text.contains("\"qdx\"")
+        assert remove_client_at_path(.Cursor, cursor.clone())? && !is_client_installed_at_path(.Cursor, cursor.clone())
+        let after = std.json.Value.parse(std.sys.Fs.read_text(cursor.clone())?)?
+        let other = field(field(after.clone(), "mcpServers"), "other")
+        assert text_at(other, "command") == "other" && text_at(after.clone(), "theme") == "dark"
+        assert field(field(after.clone(), "mcpServers"), "qdx") is .Null
+        assert !(remove_client_at_path(.Cursor, cursor.clone())?)
+        // HTTP with a token is refused over plaintext, on loopback too, and nothing is written.
+        let token = qdx.crypto.SecretString.new("qdx_tok_0123456789abcdef0123456789abcdef")
+        let plaintext = McpClientEndpoint.Http { url: "http://127.0.0.1:28430/mcp".clone(), bearer_token: .Some(token.clone()) }
+        let antigravity = std.path.join(root.clone(), "mcp_config.json")
+        let refused = try { install_client_at_path(.Antigravity, antigravity.clone(), plaintext, InstallOptions {})? }
+        match move refused {
+            .Err(e) => {
+                let shown = qdx.core.QdxError.display(e)
+                assert shown.contains("refused to write the qdx MCP bearer token") && shown.contains("allow-insecure-http")
+            },
+            .Ok(_) => assert false,
+        }
+        assert !std.sys.Fs.exists(antigravity.clone())?
+        // With the explicit opt-in the entry is written with its header, private, and with a notice that
+        // names the file but never the token.
+        let allowed = install_client_at_path(.Antigravity, antigravity.clone(), plaintext, InstallOptions { allow_insecure_http: true })?
+        assert allowed.notices.len() == 1
+        assert allowed.notices[0].contains("plaintext copy of the qdx MCP bearer token") && allowed.notices[0].contains("0600")
+        assert allowed.notices[0].contains(antigravity.clone()) && !allowed.notices[0].contains("qdx_tok_")
+        let text = std.sys.Fs.read_text(antigravity.clone())?
+        assert text.contains("\"Authorization\": \"Bearer qdx_tok_") && is_client_installed_at_path(.Antigravity, antigravity.clone())
+        assert file_mode(antigravity.clone())? == 0o600
+        // Over https a token needs no opt-in; over http with no token there is nothing to leak.
+        let secure = McpClientEndpoint.Http { url: "https://box.example.com:28430/mcp".clone(), bearer_token: .Some(token.clone()) }
+        let over_tls = install_client_at_path(.ClaudeCode, claude.clone(), secure, InstallOptions {})?
+        assert over_tls.notices.len() == 1
+        let tokenless = install_client_at_path(.ClaudeCode, claude.clone(), McpClientEndpoint.Http { url: "http://127.0.0.1:28430/mcp".clone(), bearer_token: .None }, InstallOptions {})?
+        assert tokenless.notices.is_empty() && !std.sys.Fs.read_text(claude.clone())?.contains("Bearer")
+        // A URL whose scheme says nothing about its transport is refused with a token.
+        let refused = try { install_client_at_path(.ClaudeCode, claude.clone(), McpClientEndpoint.Http { url: "ftp://box.example/mcp".clone(), bearer_token: .Some(token.clone()) }, InstallOptions {})? }
+        match move refused {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("cannot be verified"),
+            .Ok(_) => assert false,
+        }
+        // Codex: a TOML table appended whole and removed whole, with the rest of the file as it was.
+        let codex = std.path.join(root.clone(), "config.toml")
+        let original = "model = \"gpt\"\n\n[mcp_servers.other]\ncommand = \"other\"\n"
+        std.sys.Fs.write(codex.clone(), std.bytes.of_str(original))?
+        install_client_at_path(.Codex, codex.clone(), default_endpoint(), InstallOptions {})?
+        let text = std.sys.Fs.read_text(codex.clone())?
+        assert text.starts_with(original) && text.contains("[mcp_servers.qdx]\ncommand = \"qdx\"\nargs = [\"mcp\"]\n")
+        assert is_client_installed_at_path(.Codex, codex.clone()) && file_mode(codex.clone())? == 0o600
+        // An HTTP entry puts the token in a sub-table, and the removal takes both tables.
+        install_client_at_path(.Codex, codex.clone(), secure, InstallOptions {})?
+        let text = std.sys.Fs.read_text(codex.clone())?
+        assert text.contains("url = \"https://box.example.com:28430/mcp\"") && text.contains("[mcp_servers.qdx.http_headers]\nAuthorization = \"Bearer qdx_tok_")
+        assert remove_client_at_path(.Codex, codex.clone())? && std.sys.Fs.read_text(codex.clone())? == original
+        // A file that gives mcp_servers one value cannot take the table, and is left alone.
+        let inline = "mcp_servers = { other = { command = \"other\" } }\n"
+        std.sys.Fs.write(codex.clone(), std.bytes.of_str(inline))?
+        let refused = try { install_client_at_path(.Codex, codex.clone(), default_endpoint(), InstallOptions {})? }
+        match move refused {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("by hand"),
+            .Ok(_) => assert false,
+        }
+        assert std.sys.Fs.read_text(codex.clone())? == inline
+        // An entry written with its key quoted is recognised too, and replaced rather than duplicated.
+        let quoted = "model = \"gpt\"\n\n[mcp_servers.\"qdx\"]\ncommand = \"elsewhere\"\n"
+        std.sys.Fs.write(codex.clone(), std.bytes.of_str(quoted))?
+        assert is_client_installed_at_path(.Codex, codex.clone())
+        install_client_at_path(.Codex, codex.clone(), default_endpoint(), InstallOptions {})?
+        let text = std.sys.Fs.read_text(codex.clone())?
+        assert text.starts_with("model = \"gpt\"\n") && !text.contains("elsewhere") && text.contains("[mcp_servers.qdx]\ncommand = \"qdx\"")
+        assert remove_client_at_path(.Codex, codex.clone())? && std.sys.Fs.read_text(codex.clone())? == "model = \"gpt\"\n"
+        // A manual snippet never shows the token, in either format.
+        let formats: [McpConfigFormat; 2] = [.JsonMcpServers, .CodexToml]
+        for format in formats {
+            let snippet = manual_setup_snippet(format, plaintext)?
+            assert !snippet.contains("qdx_tok_") && snippet.contains("<QDX_MCP_ACCESS_TOKEN>")
+        }
+        let snippet = manual_setup_snippet(.CodexToml, default_endpoint())?
+        assert snippet == "[mcp_servers.qdx]\ncommand = \"qdx\"\nargs = [\"mcp\"]\n"
+        // Targets, their names and where each keeps its configuration.
+        assert McpClientTarget.config_format(.Codex) == .CodexToml && McpClientTarget.config_format(.Antigravity) == .JsonMcpServers
+        assert McpClientTarget.config_path(.ClaudeCode, "/home/u") == "/home/u/.claude.json"
+        assert McpClientTarget.config_path(.Codex, "/home/u") == "/home/u/.codex/config.toml"
+        assert McpClientTarget.config_path(.Cursor, "/home/u") == "/home/u/.cursor/mcp.json"
+        assert McpClientTarget.config_path(.Antigravity, "/home/u") == "/home/u/.gemini/config/mcp_config.json"
+        assert McpClientTarget.parse("Antigravity")? == .Antigravity && McpClientTarget.parse(" claude-code ")? == .ClaudeCode
+        assert McpClientTarget.id(.Codex) == "codex" && McpClientTarget.display_name(.Cursor) == "Cursor"
+        assert (try { McpClientTarget.parse("windsurf")? }) is .Err(_)
+        assert client_config_path(.ClaudeCode) is .Some(_)
+    }
+}
+
+/// The response an HTTP request came to; an empty one when it waited for a driver.
+priv fn answered(move outcome: HttpOutcome) -> HttpResponse {
+    match move outcome {
+        .Response(response) => response,
+        .NeedsDriver(_) => HttpResponse.empty(0),
+    }
+}
+
+/// A parsed `POST /mcp` with `body` and the `authorization` header, when there is one.
+priv fn post(body: str, authorization: Option<str>) -> HttpRequest fails { HttpResponse } {
+    let head = "POST /mcp HTTP/1.1\r\nHost: localhost\r\n"
+    if authorization is .Some(header) {
+        head.push("Authorization: $header\r\n")
+    }
+    head.push("Content-Length: ${body.len()}\r\n")
+    parse_http_request(head, std.bytes.of_str(body))?
+}
+
+/// A parsed request of `method` for `target` with no body, authenticated or not.
+priv fn bare(method: str, target: str, authorization: Option<str>) -> HttpRequest fails { HttpResponse } {
+    let head = "$method $target HTTP/1.1\r\nHost: localhost\r\n"
+    if authorization is .Some(header) {
+        head.push("Authorization: $header\r\n")
+    }
+    head.push("Content-Length: 0\r\n")
+    parse_http_request(head, std.bytes.of_str(""))?
+}
+
+/// Sends `request` to `addr` and reads the whole answer until the peer closes.
+priv fn http_round_trip(addr: std.sys.SocketAddr, request: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let opened = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))? }
+    let fd = match move opened {
+        .Err(_) => return .None,
+        .Ok(fd) => fd,
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    if !send_all(fd, std.bytes.Bytes.from_vec(std.bytes.of_str(request)), 5_000) {
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let open = true
+    while open {
+        let got: Option<u64> = if wait_ready(fd.borrow().raw_fd(), false, 10_000) {
+            try { Option.Some(std.sys.Net.recv(fd, mut buf)?) } catch { std.sys.IoError { .. } => Option.None }
+        } else {
+            Option.None
+        }
+        if got is .None {
+            open = false
+        }
+        if got is .Some(0) {
+            open = false
+        }
+    }
+    let text = try { std.text.from_utf8(std.bytes.Bytes.into_vec(move buf))? }
+    match move text {
+        .Err(_) => .None,
+        .Ok(text) => .Some(text),
+    }
+}
+
+/// Sends `request` to `addr` over TLS, trusting only `ca_pem`, and reads the whole answer.
+priv fn https_round_trip(addr: std.sys.SocketAddr, request: str, ca_pem: str) -> Option<str> needs { std.sys.Net, qdx.tls.OpensslTls } {
+    let opened = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))? }
+    let fd = match move opened {
+        .Err(_) => return .None,
+        .Ok(fd) => fd,
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let cfg = qdx.tls.TlsClientConfig { server_name: "127.0.0.1".clone(), verify_peer: true, verify_hostname: true, ca_pem: .Some(ca_pem.clone()) }
+    let handshake = try { qdx.tls.tls_connect_fd(fd.borrow().raw_fd(), cfg, 10_000)? }
+    let conn = match move handshake {
+        .Err(_) => return .None,
+        .Ok(conn) => conn,
+    }
+    defer qdx.tls.tls_close(move conn)
+    let sent = try { qdx.tls.tls_write_all(mut conn, request, 10_000)? }
+    if sent is .Err(_) {
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let chunk: [u8; 4096] = [0; 4096]
+    let open = true
+    while open {
+        let got = try { qdx.tls.tls_read(mut conn, mut chunk, 10_000)? }
+        match move got {
+            .Err(_) => open = false,
+            .Ok(0) => open = false,
+            .Ok(count) => buf.push_bytes(chunk[0..count]),
+        }
+    }
+    let text = try { std.text.from_utf8(std.bytes.Bytes.into_vec(move buf))? }
+    match move text {
+        .Err(_) => .None,
+        .Ok(text) => .Some(text),
+    }
+}
+
+/// A POST of a `ping`, as a client sends it.
+priv fn ping_post(token: str) -> str {
+    let ping = r#"{"jsonrpc": "2.0", "id": 1, "method": "ping"}"#
+    "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer $token\r\nContent-Type: application/json\r\nContent-Length: ${ping.len()}\r\nConnection: close\r\n\r\n$ping"
+}
+
+/// A bare GET of the endpoint with no token, as the installer's probe sends it.
+priv const BARE_GET: str = "GET /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+
+/// Two answers from a client: one to a bare GET, one to an authenticated ping.
+priv fn client_over_tcp(addr: std.sys.SocketAddr, token: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out: Vec<str> = []
+    out.push(http_round_trip(addr, BARE_GET) ?? "")
+    out.push(http_round_trip(addr, ping_post(token)) ?? "")
+    out
+}
+
+/// The same two requests over TLS, trusting only the daemon's certificate.
+priv fn client_over_tls(addr: std.sys.SocketAddr, token: str, ca_pem: str) -> Vec<str> needs { std.sys.Net, qdx.tls.OpensslTls } {
+    let out: Vec<str> = []
+    out.push(https_round_trip(addr, BARE_GET, ca_pem.clone()) ?? "")
+    out.push(https_round_trip(addr, ping_post(token), ca_pem.clone()) ?? "")
+    out
+}
+
+/// Serves `count` connections the way a root does: what needs no driver is answered, and a
+/// tool that waits for one is finished under the stub. Returns how many were answered, and
+/// gives up once no connection arrives for two seconds.
+priv fn serve_exchanges(move daemon: HttpDaemon, move failures: AuthFailureTracker, move server: McpServer, expected: Option<qdx.crypto.SecretString>, count: u64) -> u64 needs { qdx.core.SecretStore, qdx.core.QueryClassifier, qdx.core.DatabaseDriver, qdx.crypto.Openssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.sys.Fs, std.sys.Random, qdx.tls.OpensslTls } {
+    let served: u64 = 0
+    while served < count {
+        let arrived = HttpDaemon.next(mut daemon, 2_000)
+        let .Some(exchange) = arrived else { break }
+        let outcome = handle_http_request(mut failures, mut server, exchange.request, exchange.peer, expected.clone())
+        match move outcome {
+            .Response(response) => HttpExchange.respond(move exchange, move response),
+            .NeedsDriver(pending) => HttpExchange.finish(move exchange, move pending),
+        }
+        served += 1
+    }
+    HttpDaemon.close(move daemon)
+    served
+}
+
+test "the HTTP handler serves POST /mcp with a bearer token and refuses everything else" {
+    let conn = StubConn { version: "stub 1.0", kind: .Postgres }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy, qdx.core.DatabaseDriver.McpStub(conn) } {
+        let dir = std.test.TempDir.with_prefix("qdx-mcp-http")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store = qdx.core.ProfileStore.with_path(std.path.join(std.test.TempDir.path(dir), "connections.toml"))
+        add_profiles(mut store)?
+        let server = McpServer.new(store, McpServerConfig.default())
+        let failures = AuthFailureTracker.new()?
+        let token = qdx.crypto.SecretString.new(repeat_text("t0k3n", 10))
+        let right = qdx.crypto.SecretString.expose(token).to_owned()
+        let ping = r#"{"jsonrpc": "2.0", "id": 1, "method": "ping"}"#
+        // A request is read by its method, its path without the query, lower-case header names and its body.
+        let parsed = parse_http_request("POST /mcp?x=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer abc\r\nContent-Length: 2", std.bytes.of_str("{}"))?
+        assert parsed.method == "POST" && parsed.path == "/mcp" && parsed.authorization() == .Some("Bearer abc") && parsed.body.len() == 2
+        assert HttpRequest.header(parsed.clone(), "host") == .Some("localhost")
+        for bad in ["", "GET\r\n", "GET / HTTP/1.1\r\nBad Header\r\n", "GET / HTTP/2.0\r\n", "GET http://h/ HTTP/1.1\r\n", "GET / HTTP/1.1\r\n folded: x\r\n"] {
+            let refused = try { parse_http_request(bad.clone(), std.bytes.of_str(""))? }
+            assert refused is .Err(_)
+        }
+        // A daemon with no token configured answers nothing but a refusal.
+        let refused = answered(handle_http_request(mut failures, mut server, post(ping, .None)?, "203.0.113.7", .None))
+        assert refused.status == 401 && refused.www_authenticate
+        let wire = std.text.from_utf8_slice(HttpResponse.render(refused.clone()).view_of())?
+        assert wire.starts_with("HTTP/1.1 401 Unauthorized\r\n") && wire.contains("WWW-Authenticate: Bearer realm=\"qdx-mcp\"\r\n") && wire.contains("Connection: close\r\n")
+        // A missing or wrong token is refused; the right one is served the JSON-RPC answer.
+        assert answered(handle_http_request(mut failures, mut server, post(ping, .Some("Bearer wrong"))?, "203.0.113.7", .Some(token.clone()))).status == 401
+        let served = answered(handle_http_request(mut failures, mut server, post(ping, .Some("Bearer $right"))?, "203.0.113.7", .Some(token.clone())))
+        assert served.status == 200 && served.content_type == "application/json"
+        assert std.text.from_utf8_slice(served.body.view_of())? == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"
+        // A notification is acknowledged with an empty 202.
+        let notice = answered(handle_http_request(mut failures, mut server, post(r#"{"jsonrpc": "2.0", "method": "notifications/initialized"}"#, .Some("Bearer $right"))?, "203.0.113.7", .Some(token.clone())))
+        assert notice.status == 202 && notice.body.is_empty()
+        // Another path is 404; the endpoint takes POST only, and a GET is refused its token before its method.
+        assert answered(handle_http_request(mut failures, mut server, bare("POST", "/elsewhere", .Some("Bearer $right"))?, "203.0.113.7", .Some(token.clone()))).status == 404
+        assert answered(handle_http_request(mut failures, mut server, bare("GET", "/mcp", .None)?, "203.0.113.7", .Some(token.clone()))).status == 401
+        let not_allowed = answered(handle_http_request(mut failures, mut server, bare("GET", "/mcp", .Some("Bearer $right"))?, "203.0.113.7", .Some(token.clone())))
+        assert not_allowed.status == 405 && not_allowed.allow == .Some("POST")
+        assert answered(handle_http_request(mut failures, mut server, bare("DELETE", "/mcp", .Some("Bearer $right"))?, "203.0.113.7", .Some(token.clone()))).status == 405
+        // A body that is not UTF-8 is refused; one that is not JSON gets the parse error.
+        let bytes: Vec<u8> = [0xff, 0xfe]
+        let binary = parse_http_request("POST /mcp HTTP/1.1\r\nAuthorization: Bearer $right\r\nContent-Length: 2", move bytes)?
+        assert answered(handle_http_request(mut failures, mut server, binary, "203.0.113.7", .Some(token.clone()))).status == 400
+        let garbled = answered(handle_http_request(mut failures, mut server, post("hello", .Some("Bearer $right"))?, "203.0.113.7", .Some(token.clone())))
+        assert garbled.status == 200 && std.text.from_utf8_slice(garbled.body.view_of())?.contains("\"code\":-32700")
+        // Ten failures from one address throttle it, before its token is looked at; another address is served.
+        for i in 0..AUTH_MAX_FAILURES {
+            assert answered(handle_http_request(mut failures, mut server, post(ping, .Some("Bearer wrong"))?, "203.0.113.7", .Some(token.clone()))).status == 401
+        }
+        let throttled = answered(handle_http_request(mut failures, mut server, post(ping, .Some("Bearer $right"))?, "203.0.113.7", .Some(token.clone())))
+        assert throttled.status == 429 && throttled.retry_after_secs == .Some(60)
+        assert answered(handle_http_request(mut failures, mut server, post(ping, .Some("Bearer $right"))?, "203.0.113.8", .Some(token.clone()))).status == 200
+        // A tool that needs a driver waits for it; once lent, the answer is the tool's.
+        let tool_call = r#"{"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "test_connection", "arguments": {"connection": "local-pg"}}}"#
+        let outcome = handle_http_request(mut failures, mut server, post(tool_call, .Some("Bearer $right"))?, "203.0.113.9", .Some(token.clone()))
+        assert outcome is .NeedsDriver(_)
+        let response = PendingTool.http_response(http_waiting(move outcome))
+        assert response.status == 200 && std.text.from_utf8_slice(response.body.view_of())?.contains("stub 1.0")
+    }
+}
+
+test "the daemon binds loopback, moves to the next port only when allowed, and serves over TCP" {
+    let conn = StubConn { version: "stub 1.0", kind: .Postgres }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy, qdx.core.DatabaseDriver.McpStub(conn), std.os.Libc, std.tasks.PoolTasks, qdx.tls.OpensslTls } {
+        let dir = std.test.TempDir.with_prefix("qdx-mcp-daemon")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store = qdx.core.ProfileStore.with_path(std.path.join(std.test.TempDir.path(dir), "connections.toml"))
+        add_profiles(mut store)?
+        let server = McpServer.new(store, McpServerConfig.default())
+        let failures = AuthFailureTracker.new()?
+        let token = qdx.crypto.SecretString.new(repeat_text("t0k3n", 10))
+        let right = qdx.crypto.SecretString.expose(token).to_owned()
+        let config = HttpServerConfig { expected_token: .Some(token.clone()) }
+        // A busy port is an error unless fallback is allowed.
+        let busy = bind_listener(std.sys.SocketAddr.localhost(0), false)?
+        let port_of_busy = try { std.sys.Net.local_port(busy)? }
+        let busy_port = match move port_of_busy {
+            .Err(_) => {
+                std.sys.Net.close_quiet(move busy)
+                fail qdx.core.QdxError.Other("could not read the port of a listener just bound")
+            },
+            .Ok(port) => port,
+        }
+        let refused = try { bind_listener(std.sys.SocketAddr.localhost(busy_port), false)? }
+        match move refused {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("failed to bind"),
+            .Ok(listener) => {
+                std.sys.Net.close_quiet(move listener)
+                std.sys.Net.close_quiet(move busy)
+                assert false
+            },
+        }
+        // With fallback on, the daemon takes the next port.
+        let moved = try { HttpDaemon.bind(std.sys.SocketAddr.localhost(busy_port), true, config)? }
+        let daemon = match move moved {
+            .Err(e) => {
+                std.sys.Net.close_quiet(move busy)
+                fail e
+            },
+            .Ok(daemon) => daemon,
+        }
+        let port = HttpDaemon.bound_port(daemon)
+        assert port == busy_port + 1 && port != MCP_PREFERRED_PORT
+        // Two connections are served on the test thread while a client makes them on another.
+        let addr = std.sys.SocketAddr.localhost(port)
+        scope {
+            let client = fork { client_over_tcp(addr, right) }
+            let served = serve_exchanges(move daemon, move failures, move server, .Some(token.clone()), 2)
+            let answers = std.tasks.Task.join_ok(move client)
+            assert served == 2 && answers.len() == 2
+            assert answers[0].starts_with("HTTP/1.1 401 Unauthorized\r\n") && answers[0].contains("WWW-Authenticate: Bearer")
+            assert answers[1].starts_with("HTTP/1.1 200 OK\r\n") && answers[1].contains("Content-Type: application/json") && answers[1].contains("\"result\":{}")
+        }
+        std.sys.Net.close_quiet(move busy)
+        // A daemon asked for nothing is closed by its first idle wait.
+        let idle = HttpDaemon.bind(std.sys.SocketAddr.localhost(0), false, HttpServerConfig { expected_token: .Some(token.clone()) })?
+        let idle_port = HttpDaemon.bound_port(idle)
+        let arrived = HttpDaemon.next(mut idle, 50)
+        match move arrived {
+            .Some(exchange) => {
+                HttpExchange.close(move exchange)
+                assert false
+            },
+            .None => (),
+        }
+        assert idle_port != 0
+        HttpDaemon.close(move idle)
+    }
+}
+
+test "the daemon serves the same requests over TLS with its self-signed certificate" {
+    let conn = StubConn { version: "stub 1.0", kind: .Postgres }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy, qdx.core.DatabaseDriver.McpStub(conn), std.os.Libc, std.tasks.PoolTasks, qdx.tls.OpensslTls } {
+        let dir = std.test.TempDir.with_prefix("qdx-mcp-daemon-tls")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let store = qdx.core.ProfileStore.with_path(std.path.join(root.clone(), "connections.toml"))
+        add_profiles(mut store)?
+        let server = McpServer.new(store, McpServerConfig.default())
+        let failures = AuthFailureTracker.new()?
+        let token = qdx.crypto.SecretString.new(repeat_text("t0k3n", 10))
+        let right = qdx.crypto.SecretString.expose(token).to_owned()
+        // The certificate is generated for the daemon, and the client trusts it and nothing else.
+        let none: Vec<str> = []
+        let tls = daemon_tls(root.clone(), std.sys.SocketAddr.localhost(0), none)?
+        let cert = std.sys.Fs.read_text(std.path.join(std.path.join(root, TLS_DIR_NAME), TLS_CERT_FILE))?
+        let daemon = HttpDaemon.bind(std.sys.SocketAddr.localhost(0), false, HttpServerConfig { expected_token: .Some(token.clone()), tls: .Some(tls) })?
+        let addr = std.sys.SocketAddr.localhost(HttpDaemon.bound_port(daemon))
+        scope {
+            let client = fork { client_over_tls(addr, right, cert) }
+            let served = serve_exchanges(move daemon, move failures, move server, .Some(token.clone()), 2)
+            let answers = std.tasks.Task.join_ok(move client)
+            assert served == 2 && answers.len() == 2
+            assert answers[0].starts_with("HTTP/1.1 401 Unauthorized\r\n") && answers[1].starts_with("HTTP/1.1 200 OK\r\n") && answers[1].contains("\"result\":{}")
+        }
+    }
+}
+
+test "daemon_status reports a live daemon by its refusal, and nothing where none listens" {
+    let conn = StubConn { version: "stub 1.0", kind: .Postgres }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy, qdx.core.DatabaseDriver.McpStub(conn), std.os.Libc, std.tasks.PoolTasks, qdx.tls.OpensslTls } {
+        let dir = std.test.TempDir.with_prefix("qdx-mcp-status")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store = qdx.core.ProfileStore.with_path(std.path.join(std.test.TempDir.path(dir), "connections.toml"))
+        add_profiles(mut store)?
+        let server = McpServer.new(store, McpServerConfig.default())
+        let failures = AuthFailureTracker.new()?
+        let token = qdx.crypto.SecretString.new(repeat_text("t0k3n", 10))
+        let daemon = HttpDaemon.bind(std.sys.SocketAddr.localhost(0), false, HttpServerConfig { expected_token: .Some(token.clone()) })?
+        let addr = std.sys.SocketAddr.localhost(HttpDaemon.bound_port(daemon))
+        // A live daemon answers the bare GET with its 401.
+        scope {
+            let probe = fork { daemon_status(addr, 5_000) }
+            let served = serve_exchanges(move daemon, move failures, move server, .Some(token.clone()), 1)
+            let status = std.tasks.Task.join_ok(move probe)
+            assert served == 1 && status is .Some(401)
+        }
+        // Once it is gone, and on a port nothing holds, nothing answers.
+        assert daemon_status(addr, 300) is .None
+        let closed = bind_listener(std.sys.SocketAddr.localhost(0), false)?
+        let closed_port = match move (try { std.sys.Net.local_port(closed)? }) {
+            .Err(_) => 0,
+            .Ok(port) => port,
+        }
+        std.sys.Net.close_quiet(move closed)
+        assert daemon_status(std.sys.SocketAddr.localhost(closed_port), 300) is .None
+    }
+}
+
+test "the stdio loop reads line-delimited requests and answers one line each" {
+    let conn = StubConn { version: "stub 1.0", kind: .Postgres }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy, qdx.core.DatabaseDriver.McpStub(conn) } {
+            let dir = std.test.TempDir.with_prefix("qdx-mcp-stdio")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let store = qdx.core.ProfileStore.with_path(std.path.join(std.test.TempDir.path(dir), "connections.toml"))
+            add_profiles(mut store)?
+            let server = McpServer.new(store, McpServerConfig.default())
+            // Line endings may be CRLF or LF, the last line may have none, and a notification gets no answer.
+            let initialize = r#"{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}"#
+            let initialized = r#"{"jsonrpc": "2.0", "method": "notifications/initialized"}"#
+            std.sys.Stdio.Capture.feed_text("$initialize\r\n$initialized\n")
+            std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc": "2.0", "id": 2, "method": "ping"}
+"#)
+            std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_connections"}}"#)
+            std.sys.Stdio.Capture.clear_stdout()
+            // The loop a root runs: one line in, one line out, until the input ends.
+            let reader = StdioReader.new()
+            let answered: u64 = 0
+            loop {
+                let next = try { StdioReader.next_line(mut reader)? }
+                let .Ok(.Some(text)) = next else { break }
+                let outcome = McpServer.handle(mut server, text)
+                let reply = match move outcome {
+                    .Reply(reply) => reply,
+                    .NeedsDriver(pending) => PendingTool.finish(move pending),
+                }
+                if !reply.is_empty() {
+                    write_stdio_response(reply)?
+                    answered += 1
+                }
+            }
+            assert answered == 3
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let lines = out.lines()
+            assert lines.len() == 3
+            assert lines[0].contains("\"id\":1") && lines[0].contains("\"protocolVersion\":\"$PROTOCOL_VERSION\"")
+            assert lines[1] == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
+            assert lines[2].contains("local-pg") && lines[2].contains("list_connections") == false && !lines[2].contains("secret_token_99")
+            assert StdioReader.next_line(mut reader)? is .None
+        }
+        // A line past the cap is refused, discarded whole, and the stream goes on after it.
+        provide { std.sys.Stdio.Capture } {
+            let oversized = repeat_text("x", MAX_STDIO_LINE_BYTES + 10)
+            let ping_again = r#"{"jsonrpc": "2.0", "id": 4, "method": "ping"}"#
+            std.sys.Stdio.Capture.feed_text("$oversized\n$ping_again\n")
+            let reader = StdioReader.new()
+            let refused = try { StdioReader.next_line(mut reader)?; "" } catch { e => qdx.core.QdxError.display(e) }
+            assert refused.contains("exceeds 1048576 bytes")
+            assert StdioReader.next_line(mut reader)? == .Some(r#"{"jsonrpc": "2.0", "id": 4, "method": "ping"}"#)
+            assert StdioReader.next_line(mut reader)? is .None
+        }
+    }
+}
+
+test "every call is written to the activity log, and a server without one records nothing" {
+    let conn = StubConn { version: "stub 1.0", kind: .Postgres }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy, qdx.core.DatabaseDriver.McpStub(conn) } {
+        let dir = std.test.TempDir.with_prefix("qdx-mcp-activity")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let manifest = std.path.join(root.clone(), "connections.toml")
+        let store = qdx.core.ProfileStore.with_path(manifest.clone())
+        add_profiles(mut store)?
+        let server = McpServer.new(store, McpServerConfig.default())
+        let quiet = McpServer.unlogged(qdx.core.ProfileStore.with_path(manifest.clone()), McpServerConfig.default())
+        // A call that succeeds, one that is refused by the policy, a resource that is not there, an unknown tool.
+        let _ = round_trip(mut server, call("list_connections", "{}"))
+        let _ = reply_text(McpServer.handle(mut server, call_query("run_query", "local-pg", "DELETE FROM users")))
+        let _ = round_trip(mut server, rpc(3, "resources/read", r#"{"uri": "qdx://nope"}"#))
+        let _ = round_trip(mut server, call("drop_table", "{}"))
+        // A tool that waits for its driver is written when it finishes, with the connection it ran on.
+        let _ = PendingTool.finish(waiting(McpServer.handle(mut server, call("test_connection", r#"{"connection": "local-pg"}"#))))
+        let entries = qdx.core.ActivityLogStore.with_dir(root.clone()).list(20)?
+        assert entries.len() == 5
+        // Newest first, each with what a person needs to see what an agent did.
+        assert entries[0].tool == "test_connection" && entries[0].ok && entries[0].note is .None
+        assert entries[1].tool == "drop_table" && !entries[1].ok
+        assert entries[2].tool == "read_resource" && !entries[2].ok
+        assert entries[3].tool == "run_query" && !entries[3].ok
+        assert entries[4].tool == "list_connections" && entries[4].ok && entries[4].target is .None
+        if entries[0].target is .Some(target) {
+            assert target == "local-pg"
+        } else {
+            assert false
+        }
+        if entries[2].target is .Some(target) {
+            assert target == "qdx://nope"
+        } else {
+            assert false
+        }
+        // A refusal records why, in the policy's words.
+        if entries[3].note is .Some(note) {
+            assert note.contains("readonly mode")
+        } else {
+            assert false
+        }
+        if entries[1].note is .Some(note) {
+            assert note.contains("unknown tool")
+        } else {
+            assert false
+        }
+        // A server without a log records nothing.
+        let _ = round_trip(mut quiet, call("list_connections", "{}"))
+        assert qdx.core.ActivityLogStore.with_dir(root).list(20)?.len() == 5
+    }
+}
+
+test "the object tools keep to their caps and their namespaces, and explain never runs the statement" {
+    let conn = StubConn { version: "stub 1.0", kind: .Postgres }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy, qdx.core.DatabaseDriver.McpStub(conn) } {
+        let dir = std.test.TempDir.with_prefix("qdx-mcp-caps")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store = qdx.core.ProfileStore.with_path(std.path.join(std.test.TempDir.path(dir), "connections.toml"))
+        add_profiles(mut store)?
+        store.add_profile(qdx.core.AddProfileRequest { name: "app-sqlite", driver: .Sqlite, uri: qdx.crypto.SecretString.new("sqlite://:memory:"), env: .Local })?
+        let server = McpServer.new(store, McpServerConfig.default())
+        // sample_rows: at most 50 rows whatever is asked for, and 10 by default.
+        let asked = text_of(result_of(PendingTool.finish(waiting(McpServer.handle(mut server, call("sample_rows", r#"{"connection": "local-pg", "object": "public.users", "limit": 500}"#)))))?)
+        assert count_at(std.json.Value.parse(asked)?, "row_count") == .Some(qdx.core.MCP_SAMPLE_HARD_MAX_ROWS)
+        let plain = text_of(result_of(PendingTool.finish(waiting(McpServer.handle(mut server, call("sample_rows", r#"{"connection": "local-pg", "object": "users"}"#)))))?)
+        assert count_at(std.json.Value.parse(plain)?, "row_count") == .Some(DEFAULT_SAMPLE_ROWS)
+        // run_query: at most 1000 rows whatever is asked for, and 100 by default.
+        let wide = text_of(result_of(PendingTool.finish(waiting(McpServer.handle(mut server, call("run_query", r#"{"connection": "local-pg", "query": "SELECT id FROM users", "max_rows": 5000}"#)))))?)
+        let results = std.json.Value.parse(wide)?
+        let first: std.json.Value = if results.at_view(0) is .Some(found) { found.to_owned() } else { .Null }
+        assert count_at(first.clone(), "row_count") == .Some(qdx.core.MCP_HARD_MAX_ROWS)
+        let plain = text_of(result_of(PendingTool.finish(waiting(McpServer.handle(mut server, call("run_query", r#"{"connection": "local-pg", "query": "SELECT id FROM users"}"#)))))?)
+        let results = std.json.Value.parse(plain)?
+        let first: std.json.Value = if results.at_view(0) is .Some(found) { found.to_owned() } else { .Null }
+        assert count_at(first.clone(), "row_count") == .Some(qdx.core.MCP_DEFAULT_MAX_ROWS)
+        // explain_query: planned, with nothing measured, because the statement is never run.
+        let plan = std.json.Value.parse(text_of(result_of(PendingTool.finish(waiting(McpServer.handle(mut server, call("explain_query", r#"{"connection": "local-pg", "query": "SELECT id FROM users"}"#)))))?))?
+        let root = field(plan.clone(), "root")
+        assert text_at(root.clone(), "operation") == "Seq Scan" && root.get_view("actual_rows") is .Some(.Null) && plan.get_view("execution_time_ms") is .Some(.Null)
+        // count_rows: with a filter and without; a filter that is not a single predicate is refused before the driver.
+        let seven = text_of(result_of(PendingTool.finish(waiting(McpServer.handle(mut server, call("count_rows", r#"{"connection": "local-pg", "object": "users", "filter": "id > 0"}"#)))))?)
+        assert seven.contains("\"count\": 7")
+        let forty_two = text_of(result_of(PendingTool.finish(waiting(McpServer.handle(mut server, call("count_rows", r#"{"connection": "local-pg", "object": "users"}"#)))))?)
+        assert forty_two.contains("\"count\": 42")
+        let stacked = McpServer.handle(mut server, call("count_rows", r#"{"connection": "local-pg", "object": "users", "filter": "id > 0; DROP TABLE users"}"#))
+        assert stacked is .Reply(_) && text_of(result_of(reply_text(move stacked))?).contains("single SQL predicate")
+        // An object is `namespace.object`; a namespace outside the profile's database is refused before the driver.
+        let described = text_of(result_of(PendingTool.finish(waiting(McpServer.handle(mut server, call("describe_object", r#"{"connection": "local-pg", "object": "public.users"}"#)))))?)
+        assert described.contains("\"namespace\": \"public\"") && described.contains("\"name\": \"users\"") && described.contains("\"data_type\": \"bigint\"")
+        let outside = McpServer.handle(mut server, call("describe_object", r#"{"connection": "shop-mongo", "object": "admin.users"}"#))
+        assert outside is .Reply(_) && text_of(result_of(reply_text(move outside))?).contains("outside the database 'shop'")
+        let inside = text_of(result_of(PendingTool.finish(waiting(McpServer.handle(mut server, call("describe_object", r#"{"connection": "shop-mongo", "object": "orders"}"#)))))?)
+        assert inside.contains("\"namespace\": \"shop\"") && inside.contains("\"name\": \"orders\"")
+        let resource = McpServer.handle(mut server, rpc(9, "resources/read", r#"{"uri": "qdx://schema/shop-mongo/other.orders"}"#))
+        assert resource is .Reply(_) && resource_text_of(result_of(reply_text(move resource))?).contains("outside the database 'shop'")
+        let joins = McpServer.handle(mut server, call("suggest_joins", r#"{"connection": "shop-mongo", "namespace": "admin"}"#))
+        assert joins is .Reply(_) && text_of(result_of(reply_text(move joins))?).contains("outside the database 'shop'")
+        // A driver the policy has no rules for lists its objects but runs no query.
+        let no_rules = McpServer.handle(mut server, call("run_query", r#"{"connection": "app-sqlite", "query": "SELECT 1"}"#))
+        assert no_rules is .Reply(_) && text_of(result_of(reply_text(move no_rules))?).contains("queries are not available for SQLite")
+        let no_filter = McpServer.handle(mut server, call("count_rows", r#"{"connection": "app-sqlite", "object": "users", "filter": "1 = 1"}"#))
+        assert no_filter is .Reply(_) && text_of(result_of(reply_text(move no_filter))?).contains("count_rows takes no filter")
+        // The schema, statistics and joins all come back through the driver.
+        let schemas = text_of(result_of(PendingTool.finish(waiting(McpServer.handle(mut server, call("list_schemas", r#"{"connection": "local-pg"}"#)))))?)
+        assert schemas.contains("\"name\": \"public\"") && schemas.contains("\"users\"") && schemas.contains("\"estimated_rows\": 42")
+        let stats = text_of(result_of(PendingTool.finish(waiting(McpServer.handle(mut server, call("get_object_stats", r#"{"connection": "local-pg", "object": "users"}"#)))))?)
+        assert stats.contains("8192") && stats.contains("12288")
+        let joins = text_of(result_of(PendingTool.finish(waiting(McpServer.handle(mut server, call("suggest_joins", r#"{"connection": "local-pg"}"#)))))?)
+        assert joins.contains("orders_user_id_fkey")
+        // export_query_result formats in memory as asked; a format it does not write is invalid params.
+        let table = text_of(result_of(PendingTool.finish(waiting(McpServer.handle(mut server, call("export_query_result", r#"{"connection": "local-pg", "query": "SELECT id FROM users LIMIT 2", "format": "MARKDOWN"}"#)))))?)
+        // The stub returns an id column and the statement it ran, so the table has both.
+        assert table.starts_with("| id | query |\n| --- | --- |\n| 0 | SELECT id FROM users LIMIT 2 |\n| 1 | SELECT id FROM users LIMIT 2 |")
+        let records = text_of(result_of(PendingTool.finish(waiting(McpServer.handle(mut server, call("export_query_result", r#"{"connection": "local-pg", "query": "SELECT id FROM users", "format": "json", "max_rows": 2}"#)))))?)
+        assert records.starts_with("[") && records.contains("\"id\": 1") && !records.contains("\"id\": 2")
+        assert error_code(round_trip(mut server, call("export_query_result", r#"{"connection": "local-pg", "query": "SELECT 1", "format": "xlsx"}"#)))? == .Some(INVALID_PARAMS)
+        // format_query only moves whitespace and the case of keywords.
+        let formatted = text_of(result_of(round_trip(mut server, call("format_query", r#"{"driver": "postgres", "query": "select id from users where id = 1"}"#)))?)
+        assert formatted == "SELECT id\nFROM users\nWHERE id = 1"
+        assert is_error(result_of(round_trip(mut server, call("format_query", r#"{"driver": "odbc", "query": "select 1"}"#)))?)
+    }
+}
+
+test "the daemon names each connection by its peer address, which is what the failure tracker keys on" {
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl } {
+        let failures = AuthFailureTracker.new()?
+        let start: u64 = 1_000_000_000_000
+        let token = qdx.crypto.SecretString.new(repeat_text("t0k3n", 10))
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = try { std.sys.Net.local_port(listener)? }
+        let port = match move port {
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            },
+            .Ok(port) => port,
+        }
+        let opened = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))? }
+        let client = match move opened {
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            },
+            .Ok(client) => client,
+        }
+        let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option.None }
+        let .Some(server_side) = accepted else {
+            std.sys.Net.close_quiet(move client)
+            std.sys.Net.close_quiet(move listener)
+            fail qdx.core.QdxError.Other("the listener did not yield the connection")
+        }
+        // The address of the peer is read from the accepted socket, as an IP and a port.
+        let peer = peer_address(server_side.borrow().raw_fd())
+        let key = std.sys.IpAddr.text(std.sys.SocketAddr.ip(peer))
+        assert key == "127.0.0.1" && std.sys.SocketAddr.port(peer) != 0
+        // It is the key the failure tracker counts under, so one client is one bucket.
+        for i in 0..AUTH_MAX_FAILURES {
+            assert authorize_request(mut failures, key.clone(), .Some("wrong"), .Some(token.clone()), start) == .Unauthorized
+        }
+        assert authorize_request(mut failures, key.clone(), .Some("wrong"), .Some(token.clone()), start) == .Throttled
+        assert AuthFailureTracker.len(failures) == 1
+        std.sys.Net.close_quiet(move server_side)
+        std.sys.Net.close_quiet(move client)
+        std.sys.Net.close_quiet(move listener)
+    }
+}

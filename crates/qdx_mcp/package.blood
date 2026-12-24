@@ -1,0 +1,30 @@
+/// `qdx.mcp`: the MCP server of `qdx`, for Claude Code, Codex, Cursor and Antigravity.
+///
+/// It holds the fifteen safe tools an agent may call over JSON-RPC 2.0, the three resources
+/// it may read, the self-signed certificate of its Streamable HTTP transport, and the
+/// installer that writes a client's entry for it. Nothing here can change a database, read a
+/// credential or write a file outside the `qdx` config directory: a tool that runs a query
+/// works under the readonly `ExecutionPolicy.for_mcp`, and a text is judged by the policy of
+/// `qdx.core` before any driver hears of it.
+///
+/// Blood has no trait objects, so a driver is a service the root binary provides. A request
+/// that needs one is answered in two steps: this package does everything that needs no driver
+/// and comes back with the tool that waits, and the root lends the connection
+/// (`provide { DatabaseDriver.Pg(conn) } { .. }`) before the answer is completed.
+///
+/// `qdx.core` reaches `qdx.crypto`, `qdx.keychain` and `qdx.mongo_wire` through their C shims,
+/// this package calls `qdx.crypto` itself for the constant-time bearer check and the
+/// self-signed certificate, and `qdx.tls` links libssl, so every edge is opted in with
+/// `allow_ffi: true`. The capabilities are declared here because the roots of the package,
+/// its tests, name them; a program root does the same, as in
+/// `provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, DatabaseDriver.Pg(driver) }`.
+/// This package compiles no C of its own.
+Package {
+    name: "qdx.mcp"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "qdx.core", source: .Path { path: "../qdx_core" }, allow_ffi: true }
+        Dep { name: "qdx.crypto", source: .Path { path: "../../deps/crypto" }, allow_ffi: true }
+        Dep { name: "qdx.tls", source: .Path { path: "../../deps/tls" }, allow_ffi: true }
+    ]
+}

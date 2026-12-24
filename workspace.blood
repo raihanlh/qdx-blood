@@ -9,5 +9,6 @@ Workspace {
         "crates/qdx_mongo",
         "crates/qdx_pg",
         "crates/qdx_cli",
+        "crates/qdx_mcp",
     ]
 }

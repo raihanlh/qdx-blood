@@ -1,0 +1,556 @@
+/// Installing the `qdx` MCP entry into the configuration of a coding agent, for Claude Code,
+/// Codex, Cursor and Antigravity, and taking it out again.
+///
+/// The default is the keyless `stdio` transport: the agent starts `qdx mcp` as a child process
+/// and talks over its pipes, so no token exists to leak. An HTTP entry that embeds the bearer
+/// token is refused over plaintext `http://` unless the operator explicitly opts in with
+/// `InstallOptions.allow_insecure_http`, and loopback is not exempt: the token would still be
+/// sent unencrypted. Whatever is written goes through `write_private_file`, so the client's
+/// configuration ends up `0600`, and nothing else in the file is touched: a JSON entry is set
+/// under `mcpServers.qdx` beside the entries already there, and a Codex entry is one TOML
+/// table appended or removed as whole lines.
+namespace qdx.mcp
+
+/// The key every client configuration files the entry under.
+pub const MCP_ENTRY_KEY: str = "qdx"
+
+/// The command the default entry starts: `qdx` from the caller's path.
+pub const DEFAULT_STDIO_COMMAND: str = "qdx"
+
+/// The arguments the default entry starts the server with.
+pub const DEFAULT_STDIO_ARGS: [str; 1] = ["mcp"]
+
+/// The coding agents `qdx mcp install` writes an entry for.
+@derive(Copy, Eq, Show)
+pub enum McpClientTarget {
+    ClaudeCode
+    Codex
+    Cursor
+    Antigravity
+}
+
+/// Every client, in the order a picker lists them.
+pub const MCP_CLIENTS: [McpClientTarget; 4] = [McpClientTarget.ClaudeCode, McpClientTarget.Codex, McpClientTarget.Cursor, McpClientTarget.Antigravity]
+
+/// The name of `t`, as the command line spells it.
+pub fn McpClientTarget.id(t: McpClientTarget) -> str {
+    match t {
+        .ClaudeCode => "claude-code"
+        .Codex => "codex"
+        .Cursor => "cursor"
+        .Antigravity => "antigravity"
+    }
+}
+
+/// The name of `t` for a person.
+pub fn McpClientTarget.display_name(t: McpClientTarget) -> str {
+    match t {
+        .ClaudeCode => "Claude Code"
+        .Codex => "Codex"
+        .Cursor => "Cursor"
+        .Antigravity => "Antigravity"
+    }
+}
+
+/// The client `value` names, in any letter case.
+pub fn McpClientTarget.parse(value: str) -> McpClientTarget fails { qdx.core.QdxError } {
+    let lower = std.text.ascii_lower_str(value.trim())
+    if lower == "claude-code" || lower == "claude" {
+        return .ClaudeCode
+    }
+    if lower == "codex" {
+        return .Codex
+    }
+    if lower == "cursor" {
+        return .Cursor
+    }
+    if lower == "antigravity" {
+        return .Antigravity
+    }
+    fail .InvalidInput("unknown MCP client '${echoed(value)}' (expected claude-code, codex, cursor or antigravity)")
+}
+
+/// The shape of the configuration file of `t`.
+pub fn McpClientTarget.config_format(t: McpClientTarget) -> McpConfigFormat {
+    match t {
+        .Codex => .CodexToml
+        .ClaudeCode | .Cursor | .Antigravity => .JsonMcpServers
+    }
+}
+
+/// The configuration file of `t` under the home directory `home`.
+pub fn McpClientTarget.config_path(t: McpClientTarget, home: str) -> str {
+    match t {
+        .ClaudeCode => std.path.join(home, ".claude.json"),
+        .Codex => std.path.join(home, ".codex/config.toml"),
+        .Cursor => std.path.join(home, ".cursor/mcp.json"),
+        .Antigravity => std.path.join(home, ".gemini/config/mcp_config.json"),
+    }
+}
+
+/// The shape of a client configuration: the JSON most agents share, or Codex's TOML.
+@derive(Copy, Eq, Show)
+pub enum McpConfigFormat {
+    JsonMcpServers
+    CodexToml
+}
+
+/// The name of `f` for a person.
+pub fn McpConfigFormat.label(f: McpConfigFormat) -> str {
+    match f {
+        .JsonMcpServers => "Standard JSON"
+        .CodexToml => "Codex TOML"
+    }
+}
+
+/// How a client reaches the server: a command it starts, or an endpoint it posts to.
+pub enum McpClientEndpoint {
+    Stdio {
+        command: str
+        args: Vec<str>
+    }
+    Http {
+        url: str
+        bearer_token: Option<qdx.crypto.SecretString>
+    }
+}
+
+/// The opt-ins for installing the qdx MCP entry. Every field defaults to the safe choice, so
+/// `InstallOptions {}` refuses everything the installer guards.
+pub struct InstallOptions {
+    /// `--allow-insecure-http`: accept an HTTP entry that embeds the bearer token over
+    /// plaintext `http://`. Without it the installer refuses to write the token into one.
+    pub allow_insecure_http: bool = false
+}
+
+/// Outcome of installing the qdx MCP entry into a client configuration.
+pub struct InstallOutcome {
+    /// The configuration file that was (re)written.
+    pub path: str
+    /// Warnings the operator has to be shown, such as `plaintext_token_notice`.
+    pub notices: Vec<str>
+}
+
+/// The default entry: `qdx mcp` over stdio, with no key and no token.
+pub fn default_endpoint() -> McpClientEndpoint {
+    stdio_endpoint(DEFAULT_STDIO_COMMAND)
+}
+
+/// `command mcp` over the stdio transport: nothing to authenticate, nothing to leak.
+pub fn stdio_endpoint(command: str) -> McpClientEndpoint {
+    let args: Vec<str> = []
+    for arg in DEFAULT_STDIO_ARGS {
+        args.push(arg.clone())
+    }
+    .Stdio { command: command.clone(), args: args }
+}
+
+/// How a client would reach an HTTP URL, as far as the bearer token is concerned.
+priv enum UrlScheme {
+    Plaintext
+    Encrypted
+    /// No scheme, an unknown one, or a malformed URL: nothing is assumed about it.
+    Unknown
+}
+
+/// Refuses an HTTP entry that embeds the bearer token unless the client would reach it over an
+/// encrypted transport, or the operator opted in through `InstallOptions.allow_insecure_http`.
+/// Not even loopback is exempt: the token would still be sent unencrypted. Entries without a
+/// token and `stdio` entries are not its business.
+pub fn check_http_token_install(endpoint: McpClientEndpoint, options: InstallOptions) fails { qdx.core.QdxError } {
+    if options.allow_insecure_http {
+        return
+    }
+    if endpoint is .Stdio { .. } {
+        return
+    }
+    if endpoint is .Http { url, bearer_token: .None } {
+        return
+    }
+    let url = if endpoint is .Http { url, .. } { url.clone() } else { "" }
+    match url_scheme(url.clone()) {
+        .Encrypted => ()
+        .Plaintext => fail .Config("refused to write the qdx MCP bearer token into the plaintext endpoint '$url': the token would be sent unencrypted; prefer the stdio transport for local clients or --tls for HTTP, or pass --allow-insecure-http to accept this")
+        .Unknown => fail .Config("refused to write the qdx MCP bearer token into '$url': the URL has no http:// or https:// scheme, so the token's transport cannot be verified; pass --allow-insecure-http to accept this")
+    }
+}
+
+fn url_scheme(url: str) -> UrlScheme {
+    let split = try std.text.split_once(url, "://")
+    let scheme = match move split {
+        .Err(_) => return .Unknown,
+        .Ok(pair) => pair.before,
+    }
+    if !is_uri_scheme(scheme.clone()) {
+        return .Unknown
+    }
+    let lower = std.text.ascii_lower_str(scheme)
+    if lower == "http" {
+        return .Plaintext
+    }
+    if lower == "https" {
+        return .Encrypted
+    }
+    .Unknown
+}
+
+/// RFC 3986 scheme syntax: a letter followed by letters, digits, `+`, `-` or `.`.
+fn is_uri_scheme(scheme: str) -> bool {
+    if scheme.is_empty() || !std.text.is_ascii_alpha(scheme.byte(0)) {
+        return false
+    }
+    for i in 1..scheme.len() {
+        let b = scheme.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.') {
+            return false
+        }
+    }
+    true
+}
+
+/// The configuration file of `t` for the current user, when a home directory can be found.
+pub fn client_config_path(t: McpClientTarget) -> Option<str> needs { std.sys.Env } {
+    let home = std.sys.home_dir()
+    if home is .Some(dir) {
+        return .Some(McpClientTarget.config_path(t, dir))
+    }
+    .None
+}
+
+/// Warning attached to HTTP installs that embed the bearer token.
+///
+/// Client configurations are plain files, so such an install writes a plaintext copy of the
+/// very token that guards the qdx MCP server. The file is owner-only (`0600`), but anything
+/// running as the same user can read it and talk to every connection qdx exposes.
+pub fn plaintext_token_notice(path: str) -> str {
+    "a plaintext copy of the qdx MCP bearer token was written to '$path' (file permissions 0600 on Unix); anything that can read that file can call the qdx MCP server, so prefer the stdio transport on shared machines"
+}
+
+/// Writes the qdx entry of `endpoint` into `path`, for the format of `target`, with every
+/// guard in place: the default `InstallOptions {}` refuses to embed the bearer token in a
+/// plaintext `http://` entry, and nothing is written when `check_http_token_install` refuses.
+/// What is already in the file stays as it is.
+pub fn install_client_at_path(target: McpClientTarget, path: str, endpoint: McpClientEndpoint, options: InstallOptions) -> InstallOutcome needs { std.sys.Fs } fails { qdx.core.QdxError } {
+    check_http_token_install(endpoint, options)?
+    if McpClientTarget.config_format(target) == .CodexToml {
+        install_codex_toml(path.clone(), endpoint)?
+    } else {
+        install_json_key(path.clone(), endpoint)?
+    }
+    let notices: Vec<str> = []
+    if endpoint is .Http { bearer_token: .Some(_), .. } {
+        notices.push(plaintext_token_notice(path.clone()))
+    }
+    InstallOutcome { path: path.clone(), notices: notices }
+}
+
+/// Takes the qdx entry out of `path`. `false` when the file, its section or the entry is not
+/// there, and nothing is written.
+pub fn remove_client_at_path(target: McpClientTarget, path: str) -> bool needs { std.sys.Fs } fails { qdx.core.QdxError } {
+    let existing = read_optional(path.clone())?
+    if existing is .None {
+        return false
+    }
+    if existing is .Some(raw) {
+        if McpClientTarget.config_format(target) == .CodexToml {
+            let (text, removed) = toml_without_entry(raw)
+            if !removed {
+                return false
+            }
+            qdx.core.write_private_file(path, text)?
+            return true
+        }
+        let root = parse_json_root(raw, path.clone())?
+        if !json_has_entry(root.clone()) {
+            return false
+        }
+        let out = std.json.object()
+        match root {
+            .Object { keys: keys, values: values } => {
+                for i in 0..std.buf.len(keys) {
+                    let key = std.buf.get(keys, i)
+                    if key == "mcpServers" {
+                        out.push(key, without_entry(std.buf.get(values, i))?)
+                    } else {
+                        out.push(key, std.buf.get(values, i))
+                    }
+                }
+            },
+            _ => fail .Config("MCP client config root must be a JSON object"),
+        }
+        qdx.core.write_private_file(path, std.json.encode_pretty(out.finish()))?
+        return true
+    }
+    false
+}
+
+/// Whether `path` holds a qdx entry, by the format of `target`. A file that cannot be read
+/// holds none.
+pub fn is_client_installed_at_path(target: McpClientTarget, path: str) -> bool needs { std.sys.Fs } {
+    let read: Option<str> = try { std.sys.Fs.read_text(path)? }
+    let raw = match move read {
+        .None => return false,
+        .Some(text) => text,
+    }
+    if McpClientTarget.config_format(target) == .CodexToml {
+        let (_, found) = toml_without_entry(raw)
+        return found
+    }
+    let parsed = try { std.json.Value.parse(raw)? }
+    let root = match move parsed {
+        .Err(_) => return false,
+        .Ok(value) => value,
+    }
+    json_has_entry(root)
+}
+
+/// A manual setup snippet for `format`, for an operator who would rather paste the entry in
+/// by hand. The bearer token never appears in it: its place names the variable it comes from.
+pub fn manual_setup_snippet(format: McpConfigFormat, endpoint: McpClientEndpoint) -> str fails { qdx.core.QdxError } {
+    let redacted: McpClientEndpoint = match endpoint {
+        .Stdio { command, args } => .Stdio { command: command.clone(), args: args.clone() },
+        .Http { url, .. } => .Http { url: url.clone(), bearer_token: .Some(qdx.crypto.SecretString.new("<QDX_MCP_ACCESS_TOKEN>")) },
+    }
+    match format {
+        .JsonMcpServers => {
+            let out = std.json.object()
+            out.push("mcpServers", with_entry(empty_object(), endpoint_json(redacted))?)
+            std.json.encode_pretty(out.finish())
+        }
+        .CodexToml => {
+            let out = "[mcp_servers.qdx]\n"
+            for line in toml_entry_lines(redacted)? {
+                out.push(line)
+                out.push("\n")
+            }
+            out
+        }
+    }
+}
+
+fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } fails { qdx.core.QdxError } {
+    let exists = try { std.sys.Fs.exists(path.clone())? } catch { e => fail .Io("could not look for '$path': ${std.text.show(e)}") }
+    if !exists {
+        return .None
+    }
+    let read: Option<str> = try { std.sys.Fs.read_text(path.clone())? }
+    match move read {
+        .None => fail .Config("'$path' is not readable UTF-8 text"),
+        .Some(text) => .Some(text),
+    }
+}
+
+fn install_json_key(path: str, endpoint: McpClientEndpoint) needs { std.sys.Fs } fails { qdx.core.QdxError } {
+    let entry = endpoint_json(endpoint)
+    let existing = read_optional(path.clone())?
+    let root: std.json.Value = if existing is .Some(raw) { parse_json_root(raw, path.clone())? } else { empty_object() }
+    let out = std.json.object()
+    match root {
+        .Object { keys: keys, values: values } => {
+            let replaced = false
+            for i in 0..std.buf.len(keys) {
+                let key = std.buf.get(keys, i)
+                if key == "mcpServers" {
+                    out.push(key, with_entry(std.buf.get(values, i), entry.clone())?)
+                    replaced = true
+                } else {
+                    out.push(key, std.buf.get(values, i))
+                }
+            }
+            if !replaced {
+                out.push("mcpServers", with_entry(empty_object(), entry)?)
+            }
+        },
+        _ => fail .Config("MCP client config root must be a JSON object"),
+    }
+    qdx.core.write_private_file(path, std.json.encode_pretty(out.finish()))?
+}
+
+fn parse_json_root(raw: str, path: str) -> std.json.Value fails { qdx.core.QdxError } {
+    if raw.trim().is_empty() {
+        return empty_object()
+    }
+    let parsed = try { std.json.Value.parse(raw)? }
+    let root = match move parsed {
+        .Err(_) => fail .Config("invalid JSON in '$path'"),
+        .Ok(value) => value,
+    }
+    if !root.is_object() {
+        fail .Config("MCP client config root must be a JSON object")
+    }
+    root
+}
+
+/// `servers` with the qdx entry set, beside the entries it already holds.
+fn with_entry(servers: std.json.Value, entry: std.json.Value) -> std.json.Value fails { qdx.core.QdxError } {
+    let out = std.json.object()
+    match servers {
+        .Object { keys: keys, values: values } => {
+            let replaced = false
+            for i in 0..std.buf.len(keys) {
+                let key = std.buf.get(keys, i)
+                if key == MCP_ENTRY_KEY {
+                    out.push(key, entry)
+                    replaced = true
+                } else {
+                    out.push(key, std.buf.get(values, i))
+                }
+            }
+            if !replaced {
+                out.push(MCP_ENTRY_KEY, entry)
+            }
+        },
+        _ => fail .Config("'mcpServers' must be a JSON object"),
+    }
+    out.finish()
+}
+
+/// `servers` without the qdx entry.
+fn without_entry(servers: std.json.Value) -> std.json.Value fails { qdx.core.QdxError } {
+    let out = std.json.object()
+    match servers {
+        .Object { keys: keys, values: values } => {
+            for i in 0..std.buf.len(keys) {
+                let key = std.buf.get(keys, i)
+                if !(key == MCP_ENTRY_KEY) {
+                    out.push(key, std.buf.get(values, i))
+                }
+            }
+        },
+        _ => fail .Config("'mcpServers' must be a JSON object"),
+    }
+    out.finish()
+}
+
+fn json_has_entry(root: std.json.Value) -> bool {
+    if root.get_view("mcpServers") is .Some(servers) {
+        return servers.get_view(MCP_ENTRY_KEY) is .Some(_)
+    }
+    false
+}
+
+/// The entry as every JSON client reads it.
+fn endpoint_json(endpoint: McpClientEndpoint) -> std.json.Value {
+    let out = std.json.object()
+    match endpoint {
+        .Stdio { command, args } => {
+            out.push("command", jstr(command))
+            let items: Vec<std.json.Value> = []
+            for arg in args {
+                items.push(jstr(arg))
+            }
+            out.push("args", json_array(move items))
+        },
+        .Http { url, bearer_token } => {
+            out.push("url", jstr(url))
+            if bearer_token is .Some(token) {
+                let headers = std.json.object()
+                headers.push("Authorization", jstr("Bearer ${qdx.crypto.SecretString.expose(token)}"))
+                out.push("headers", headers.finish())
+            }
+        },
+    }
+    out.finish()
+}
+
+/// The lines of the qdx table of a Codex configuration for `endpoint`, after its header.
+fn toml_entry_lines(endpoint: McpClientEndpoint) -> Vec<str> fails { qdx.core.QdxError } {
+    let lines: Vec<str> = []
+    match endpoint {
+        .Stdio { command, args } => {
+            lines.push("command = ${toml_str(command.clone())?}")
+            let quoted: Vec<str> = []
+            for arg in args {
+                quoted.push(toml_str(arg.clone())?)
+            }
+            lines.push("args = [${std.text.join(quoted, ", ")}]")
+        },
+        .Http { url, bearer_token } => {
+            lines.push("url = ${toml_str(url.clone())?}")
+            if bearer_token is .Some(token) {
+                lines.push("")
+                lines.push("[mcp_servers.$MCP_ENTRY_KEY.http_headers]")
+                lines.push("Authorization = ${toml_str("Bearer ${qdx.crypto.SecretString.expose(token)}")?}")
+            }
+        },
+    }
+    lines
+}
+
+fn install_codex_toml(path: str, endpoint: McpClientEndpoint) needs { std.sys.Fs } fails { qdx.core.QdxError } {
+    let entry = toml_entry_lines(endpoint)?
+    let existing = read_optional(path.clone())?
+    let text = if existing is .Some(raw) { raw.clone() } else { "" }
+    if toml_defines_servers_as_value(text.clone()) {
+        fail .Config("'$path' defines mcp_servers as a single value, so qdx cannot add its table beside it; add the entry by hand")
+    }
+    let (kept, _) = toml_without_entry(text)
+    let out = kept
+    if !out.trim().is_empty() && !out.ends_with("\n") {
+        out.push("\n")
+    }
+    out.push("\n[mcp_servers.$MCP_ENTRY_KEY]\n")
+    for line in entry {
+        out.push(line)
+        out.push("\n")
+    }
+    qdx.core.write_private_file(path, out)?
+}
+
+/// `text` without the qdx table and the tables inside it, and whether there was one. A table
+/// runs from its header to the next line that opens one; the blank lines before it go too, so
+/// a file the entry was appended to reads as it did before.
+fn toml_without_entry(text: str) -> (str, bool) {
+    let kept: Vec<str> = []
+    let skipping = false
+    let removed = false
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("[") {
+            skipping = is_entry_header(trimmed)
+            if skipping {
+                removed = true
+                continue
+            }
+        }
+        if !skipping {
+            kept.push(line.clone())
+        }
+    }
+    while !kept.is_empty() && kept[kept.len() - 1].trim().is_empty() {
+        kept.truncate(kept.len() - 1)
+    }
+    ("${std.text.join(kept, "\n")}\n", removed)
+}
+
+/// The header of the qdx table, with its key quoted or not, or of a table inside it.
+fn is_entry_header(trimmed: str) -> bool {
+    let bare = trimmed.replace("\"", "").replace("'", "")
+    bare == "[mcp_servers.$MCP_ENTRY_KEY]" || (bare.starts_with("[mcp_servers.$MCP_ENTRY_KEY.") && bare.ends_with("]"))
+}
+
+/// Whether a top-level line of `text` gives `mcp_servers` one value, such as an inline table:
+/// a table for qdx cannot be added beside it.
+fn toml_defines_servers_as_value(text: str) -> bool {
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("mcp_servers") {
+            if trimmed[12..].trim_start().starts_with("=") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `text` as a TOML basic string. A control character is refused, since the configuration is
+/// read back by a program and shown to a person.
+fn toml_str(text: str) -> str fails { qdx.core.QdxError } {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 0x20 || b == 0x7f {
+            fail .Config("a value of the Codex MCP entry must not contain control characters")
+        }
+    }
+    "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
