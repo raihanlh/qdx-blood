@@ -1,0 +1,1377 @@
+/// Tests for the MongoDB driver: the wire commands a validated command becomes and the
+/// `maxTimeMS` each one carries, the refusals that come before any frame is built, the
+/// namespace rules, the explain path, the schema sampling, the byte budgets, the connection
+/// string and TLS policy, and the protocol a scripted server makes the connection speak.
+///
+/// A connection is driven over the in-memory transport with a scripted server, so the tests
+/// reach no database; the ones that log in or open a driver wire
+/// `provide { std.sys.Host, qdx.crypto.Openssl }`, as a program root does.
+///
+/// JSON and other text that holds a `$` is written as a raw string, so no `$name` in it is
+/// read as an interpolation.
+namespace qdx.mongo
+
+/// The bytes of `text`.
+priv fn sb(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out
+}
+
+/// A list of BSON values, for the array literals of these tests.
+priv fn bson(list: [qdx.mongo_wire.Bson]) -> Vec<qdx.mongo_wire.Bson> {
+    std.slice.to_vec(list)
+}
+
+/// One BSON document from its fields.
+priv fn doc(pairs: [(str, qdx.mongo_wire.Bson)]) -> qdx.mongo_wire.BsonDoc {
+    qdx.mongo_wire.BsonDoc.of(pairs)
+}
+
+/// An `OP_MSG` reply frame: it answers request `id`, and says `body`.
+priv fn reply(id: u32, body: qdx.mongo_wire.BsonDoc) -> Vec<u8> fails { qdx.mongo_wire.Error } {
+    let frame = qdx.mongo_wire.encode_op_msg(id + 1, 0, body)?
+    // The reply's `responseTo`, at bytes 8..12, names the request it answers.
+    frame.put_u32_le(8, id)
+    frame
+}
+
+/// Frames joined into one script.
+priv fn joined(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts {
+        out.append_move(part.clone())
+    }
+    out
+}
+
+/// The commands a scripted connection sent, decoded one frame at a time.
+priv fn sent_commands(bytes: Vec<u8>) -> Vec<qdx.mongo_wire.BsonDoc> fails { qdx.mongo_wire.Error } {
+    let out: Vec<qdx.mongo_wire.BsonDoc> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let len = qdx.mongo_wire.peek_op_msg_length(bytes.view_of()[at..])?
+        let frame = qdx.mongo_wire.decode_op_msg(bytes.view_of()[at..at + len])?
+        out.push(frame.body)
+        at += len
+    }
+    out
+}
+
+/// True when the first value under `key` of `body` equals `want`.
+priv fn has(body: qdx.mongo_wire.BsonDoc, key: str, want: qdx.mongo_wire.Bson) -> bool {
+    match body.get(key) {
+        .Some(v) => v.eq(want),
+        .None => false,
+    }
+}
+
+/// The whole number under `key` of `body`, or -1 when there is none.
+priv fn number(body: qdx.mongo_wire.BsonDoc, key: str) -> i64 {
+    bson_integer(body, key) ?? -1
+}
+
+/// The document under `key` of `body`, as the JSON text it encodes to.
+priv fn doc_json(body: qdx.mongo_wire.BsonDoc, key: str) -> str {
+    match body.get(key) {
+        .Some(.Document(inner)) => std.json.Value.encode(qdx.mongo_wire.bson_doc_to_json(inner)),
+        _ => "",
+    }
+}
+
+/// The array under `key` of `body`, as the JSON text it encodes to.
+priv fn array_json(body: qdx.mongo_wire.BsonDoc, key: str) -> str {
+    match body.get(key) {
+        .Some(.Array(items)) => std.json.Value.encode(qdx.mongo_wire.bson_to_json(.Array(items.clone()))),
+        _ => "",
+    }
+}
+
+/// A reply whose cursor `id` holds `docs` in its `batch_key` batch.
+priv fn cursor_reply(cursor_id: i64, batch_key: str, move docs: Vec<qdx.mongo_wire.Bson>) -> qdx.mongo_wire.BsonDoc {
+    let cursor = qdx.mongo_wire.BsonDoc.new()
+    cursor.push("id", .Int64(cursor_id))
+    cursor.push("ns", .String("test.users"))
+    cursor.push(batch_key, .Array(docs))
+    let reply = qdx.mongo_wire.BsonDoc.new()
+    reply.push("cursor", .Document(cursor))
+    reply.push("ok", .Double(1.0))
+    reply
+}
+
+/// The JSON value `text` parses to.
+priv fn json(text: str) -> std.json.Value {
+    let parsed = try std.json.Value.parse(text)
+    match move parsed {
+        .Ok(v) => v,
+        .Err(_) => .Null,
+    }
+}
+
+/// A policy that may only read, keeping at most `max_rows` documents.
+priv fn readonly(max_rows: u64) -> qdx.core.ExecutionPolicy {
+    qdx.core.ExecutionPolicy { readonly: true, max_rows, timeout_ms: 2_500 }
+}
+
+/// A policy that may write, keeping at most `max_rows` documents.
+priv fn writable(max_rows: u64) -> qdx.core.ExecutionPolicy {
+    qdx.core.ExecutionPolicy { readonly: false, max_rows, timeout_ms: 2_500 }
+}
+
+/// True when `r` was refused with an error whose text starts with `prefix`.
+priv fn refused_with<T>(move r: Result<T, qdx.core.QdxError>, prefix: str) -> bool {
+    match move r {
+        .Err(e) => qdx.core.QdxError.display(e).starts_with(prefix),
+        .Ok(_) => false,
+    }
+}
+
+/// How many documents a result holds, and whether it was cut off.
+priv fn doc_count(r: qdx.core.QueryResult) -> (u64, bool) {
+    qdx.core.QueryResult.row_count_and_truncated(r) ?? (0, false)
+}
+
+test "every wire command carries the policy's maxTimeMS, reads and writes alike" {
+    let policy = writable(1_000)
+
+    let find = wire_command(qdx.core.parse_and_validate_mongo_command(r#"{"find": "users", "filter": {"status": "active"}, "sort": {"name": 1}, "limit": 5, "skip": 10}"#, policy)?, policy)?
+    match move find {
+        .Find { collection, body, limit } => {
+            assert collection == "users" && limit == 5
+            // The command name comes first, as the server reads it, and the time bound is on.
+            assert body.fields[0].0 == "find"
+            assert has(body, "find", .String("users")) && has(body, "limit", .Int64(6)) && has(body, "batchSize", .Int64(6))
+            assert has(body, "skip", .Int64(10)) && has(body, "maxTimeMS", .Int64(2500))
+            assert doc_json(body, "filter") == r#"{"status":"active"}"# && doc_json(body, "sort") == r#"{"name":1}"#
+            // The database is the connection's to put on, never the command builder's.
+            assert !body.contains(r#"$db"#)
+        }
+        _ => assert false,
+    }
+    // Without a limit of its own, a find fetches the policy's cap plus one document to prove
+    // whether the cap was hit.
+    match move wire_command(qdx.core.parse_and_validate_mongo_command(r#"{"find": "users"}"#, policy)?, policy)? {
+        .Find { body, limit, .. } => {
+            assert limit == 1000 && has(body, "limit", .Int64(1001)) && has(body, "batchSize", .Int64(1001)) && has(body, "maxTimeMS", .Int64(2500))
+            assert doc_json(body, "filter") == "{}"
+        }
+        _ => assert false,
+    }
+    match move wire_command(qdx.core.parse_and_validate_mongo_command(r#"{"aggregate": "orders", "pipeline": [{"$match": {"a": 1}}]}"#, policy)?, policy)? {
+        .Aggregate { collection, body, limit } => {
+            assert collection == "orders" && limit == 1000 && body.fields[0].0 == "aggregate"
+            assert array_json(body, "pipeline") == r#"[{"$match":{"a":1}},{"$limit":1001}]"#
+            assert doc_json(body, "cursor") == r#"{"batchSize":1001}"# && has(body, "maxTimeMS", .Int64(2500))
+        }
+        _ => assert false,
+    }
+    // A pipeline that ends by writing must keep that stage last, so no `$limit` follows it.
+    match move wire_command(qdx.core.parse_and_validate_mongo_command(r#"{"aggregate": "orders", "pipeline": [{"$out": "archive"}]}"#, policy)?, policy)? {
+        .Aggregate { body, .. } => assert array_json(body, "pipeline") == r#"[{"$out":"archive"}]"# && has(body, "maxTimeMS", .Int64(2500)),
+        _ => assert false,
+    }
+    match move wire_command(qdx.core.parse_and_validate_mongo_command(r#"{"count": "users", "filter": {"a": 1}}"#, policy)?, policy)? {
+        .Count { body, limit } => {
+            assert limit == 1000 && has(body, "count", .String("users")) && doc_json(body, "query") == r#"{"a":1}"# && has(body, "maxTimeMS", .Int64(2500))
+        }
+        _ => assert false,
+    }
+    match move wire_command(qdx.core.parse_and_validate_mongo_command(r#"{"distinct": "users", "field": "city", "filter": {"a": 1}}"#, policy)?, policy)? {
+        .Distinct { field, body, limit } => {
+            assert field == "city" && limit == 1000 && has(body, "distinct", .String("users")) && has(body, "key", .String("city"))
+            assert doc_json(body, "query") == r#"{"a":1}"# && has(body, "maxTimeMS", .Int64(2500))
+        }
+        _ => assert false,
+    }
+    match move wire_command(qdx.core.parse_and_validate_mongo_command(r#"{"insertOne": "users", "document": {"_id": {"$oid": "507f1f77bcf86cd799439011"}, "name": "ada"}}"#, policy)?, policy)? {
+        .Write { collection, body, kind } => {
+            assert collection == "users" && kind == .Insert && has(body, "insert", .String("users")) && has(body, "ordered", .Boolean(true))
+            // An object identifier written as extended JSON is stored as one, not as text.
+            assert array_json(body, "documents") == r#"[{"_id":"507f1f77bcf86cd799439011","name":"ada"}]"#
+            assert has(body, "maxTimeMS", .Int64(2500))
+        }
+        _ => assert false,
+    }
+    for (text, multi) in [(r#"{"updateOne": "users", "filter": {"status": "active"}, "update": {"$set": {"status": "idle"}}}"#, false), (r#"{"updateMany": "users", "filter": {"status": "active"}, "update": {"$set": {"status": "idle"}}}"#, true)] {
+        match move wire_command(qdx.core.parse_and_validate_mongo_command(text, policy)?, policy)? {
+            .Write { collection, body, kind } => {
+                assert collection == "users" && kind == .Update && has(body, "update", .String("users")) && has(body, "ordered", .Boolean(true))
+                assert has(body, "maxTimeMS", .Int64(2500))
+                match body.get("updates") {
+                    .Some(.Array(statements)) => {
+                        assert statements.len() == 1
+                        match statements[0] {
+                            .Document(statement) => {
+                                assert doc_json(statement, "q") == r#"{"status":"active"}"# && doc_json(statement, "u") == r#"{"$set":{"status":"idle"}}"#
+                                assert has(statement, "multi", .Boolean(multi)) && has(statement, "upsert", .Boolean(false))
+                            }
+                            _ => assert false,
+                        }
+                    }
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+    }
+    for (text, limit) in [(r#"{"deleteOne": "users", "filter": {"status": "inactive"}}"#, 1i32), (r#"{"deleteMany": "users", "filter": {"status": "inactive"}}"#, 0i32)] {
+        match move wire_command(qdx.core.parse_and_validate_mongo_command(text, policy)?, policy)? {
+            .Write { collection, body, kind } => {
+                assert collection == "users" && kind == .Delete && has(body, "delete", .String("users")) && has(body, "maxTimeMS", .Int64(2500))
+                match body.get("deletes") {
+                    .Some(.Array(statements)) => {
+                        assert statements.len() == 1
+                        match statements[0] {
+                            .Document(statement) => {
+                                assert doc_json(statement, "q") == r#"{"status":"inactive"}"# && has(statement, "limit", .Int32(limit))
+                            }
+                            _ => assert false,
+                        }
+                    }
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+    }
+
+    // The commands the driver builds for itself are bounded the same way.
+    let more = get_more_command("users", 7, 11, 2_500)
+    assert more.fields[0].0 == "getMore" && has(more, "getMore", .Int64(7)) && has(more, "collection", .String("users")) && has(more, "batchSize", .Int64(11)) && has(more, "maxTimeMS", .Int64(2500))
+    let killed = kill_cursors_command("users", [7, 9], 2_500)
+    assert array_json(killed, "cursors") == "[7,9]" && has(killed, "maxTimeMS", .Int64(2500))
+    let ping = ping_command(2_500)
+    assert ping.fields[0].0 == "ping" && has(ping, "ping", .Int32(1)) && has(ping, "maxTimeMS", .Int64(2500))
+    let info = build_info_command(2_500)
+    assert info.fields[0].0 == "buildInfo" && has(info, "maxTimeMS", .Int64(2500))
+    let explained = explain_command(doc([("find", .String("users"))]), "queryPlanner", 2_500)
+    assert explained.fields[0].0 == "explain" && doc_json(explained, "explain") == r#"{"find":"users"}"# && has(explained, "verbosity", .String("queryPlanner")) && has(explained, "maxTimeMS", .Int64(2500))
+    let listed = list_databases_command(2_500)
+    assert listed.fields[0].0 == "listDatabases" && has(listed, "nameOnly", .Boolean(true)) && has(listed, "maxTimeMS", .Int64(2500))
+    let collections = list_collections_command(2_500)
+    assert collections.fields[0].0 == "listCollections" && has(collections, "maxTimeMS", .Int64(2500))
+    assert has(list_indexes_command("users", 2_500)?, "maxTimeMS", .Int64(2500))
+    let sample = sample_command("users", 100, 2_500)?
+    assert sample.fields[0].0 == "find" && has(sample, "limit", .Int64(100)) && has(sample, "batchSize", .Int64(100)) && has(sample, "maxTimeMS", .Int64(2500))
+    let stats = coll_stats_command("users", 2_500)?
+    assert stats.fields[0].0 == "aggregate" && array_json(stats, "pipeline") == r#"[{"$collStats":{"storageStats":{}}}]"# && has(stats, "maxTimeMS", .Int64(2500))
+
+    // A command that arrived with its own `maxTimeMS` is re-bounded, not trusted.
+    let rebound = with_max_time_ms(doc([("maxTimeMS", .Int64(1)), ("ping", .Int32(1))]), 9_000)
+    assert rebound.len() == 2 && has(rebound, "maxTimeMS", .Int64(9000))
+
+    // Zero would lift the server-side bound, so it becomes the shortest real one; above the
+    // ceiling the server refuses the value instead of bounding the command, so it is lowered.
+    assert MAX_TIME_MS_CEILING == std.i32.MAX.to_i64()
+    assert clamp_max_time_ms(0) == 1 && clamp_max_time_ms(2_500) == 2_500
+    assert clamp_max_time_ms(MAX_TIME_MS_CEILING.to_u64()) == MAX_TIME_MS_CEILING
+    assert clamp_max_time_ms(MAX_TIME_MS_CEILING.to_u64() + 1) == MAX_TIME_MS_CEILING
+    assert clamp_max_time_ms(std.u64.MAX) == MAX_TIME_MS_CEILING
+    assert fetch_limit(0) == 1 && fetch_limit(1_000) == 1_001 && fetch_limit(std.u64.MAX) == MAX_TIME_MS_CEILING.to_u64()
+}
+
+test "the policy refuses a command before any wire frame is built, under readonly and under write" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let driver = MongoDriver.scripted([])
+        defer MongoDriver.close(move driver)
+        let reads = readonly(10)
+        let writes = writable(10)
+        provide { qdx.core.DatabaseDriver.Mongo(driver) } {
+            // Readonly: nothing may write, and a pipeline may not write or run JavaScript.
+            for text in [
+                r#"{"insertOne": "users", "document": {"name": "ada"}}"#,
+                r#"{"updateOne": "users", "filter": {"a": 1}, "update": {"$set": {"a": 2}}}"#,
+                r#"{"updateMany": "users", "filter": {"a": 1}, "update": {"$set": {"a": 2}}}"#,
+                r#"{"deleteOne": "users", "filter": {"a": 1}}"#,
+                r#"{"deleteMany": "users", "filter": {"a": 1}}"#,
+            ] {
+                assert refused_with(try qdx.core.DatabaseDriver.execute_query(text, reads), "operation blocked by readonly policy: MongoDB write operations are not permitted in readonly mode")
+            }
+            for stage in [r#"{"$out": "archive"}"#, r#"{"$merge": {"into": "archive"}}"#] {
+                let text = "{\"aggregate\": \"orders\", \"pipeline\": [$stage]}"
+                assert refused_with(try qdx.core.DatabaseDriver.execute_query(text, reads), "operation blocked by readonly policy: aggregation stage")
+            }
+            // A `$bulkWrite` that names its namespaces is refused under every policy, since the
+            // validator cannot tell which database they are in; one that names none writes all
+            // the same, and is refused in readonly mode.
+            assert refused_with(try qdx.core.DatabaseDriver.execute_query(r#"{"aggregate": "orders", "pipeline": [{"$bulkWrite": {"nsInfo": {"ns": "orders"}}}]}"#, reads), "operation blocked by policy: aggregation stage '$$bulkWrite' may not target another database")
+            assert refused_with(try qdx.core.DatabaseDriver.execute_query(r#"{"aggregate": "orders", "pipeline": [{"$bulkWrite": {"apply": []}}]}"#, reads), "operation blocked by readonly policy: aggregation stage '$$bulkWrite'")
+            // Server-side JavaScript is refused wherever it hides, and so is a cursor that
+            // never ends.
+            assert refused_with(try qdx.core.DatabaseDriver.execute_query(r#"{"find": "users", "filter": {"$where": "true"}}"#, reads), "operation blocked by readonly policy: MongoDB '$$where'")
+            assert refused_with(try qdx.core.DatabaseDriver.execute_query(r#"{"aggregate": "orders", "pipeline": [{"$facet": {"a": [{"$match": {"lang": "js"}}]}}]}"#, reads), "operation blocked by readonly policy: MongoDB JavaScript payloads")
+            for text in [r#"{"find": "users", "tailable": true}"#, r#"{"find": "users", "awaitData": true}"#] {
+                assert refused_with(try qdx.core.DatabaseDriver.execute_query(text, writes), "operation blocked by policy: find option")
+            }
+            // A command the validator does not know fails closed under every policy.
+            for text in [
+                r#"{"drop": "users"}"#,
+                r#"{"findUsers": "users"}"#,
+                r#"db.users.drop()"#,
+                r#"{"find": 5}"#,
+                r#"{"aggregate": "orders", "pipeline": {"$out": "x"}}"#,
+                r#"{"insertOne": "users"}"#,
+                "",
+            ] {
+                assert refused_with(try qdx.core.DatabaseDriver.execute_query(text, writes), "query error:")
+                assert refused_with(try qdx.core.DatabaseDriver.execute_query(text, reads), "query error:")
+            }
+            // Cross-database stages are refused even where writes are allowed: the policy only
+            // ever governs the connection's own database. The lookup and union stages included.
+            let cross = [
+                r#"{"$out": {"db": "other", "coll": "archive"}}"#,
+                r#"{"$merge": {"into": {"db": "other", "coll": "archive"}}}"#,
+                r#"{"$merge": {"into": "archive", "db": "other"}}"#,
+                r#"{"$lookup": {"from": {"db": "other", "coll": "users"}, "localField": "u", "foreignField": "_id", "as": "u"}}"#,
+                r#"{"$lookup": {"from": "users", "db": "other", "localField": "u", "foreignField": "_id", "as": "u"}}"#,
+                r#"{"$unionWith": {"coll": {"db": "other", "coll": "users"}, "pipeline": []}}"#,
+                r#"{"$graphLookup": {"from": {"db": "other", "coll": "users"}, "startWith": "$u", "connectFromField": "u", "connectToField": "_id", "as": "chain"}}"#,
+                r#"{"$bulkWrite": {"nsInfo": {"ns": "other.users"}}}"#,
+                r#"{"$bulkWrite": {"db": "other"}}"#,
+            ]
+            for stage in cross {
+                let text = "{\"aggregate\": \"orders\", \"pipeline\": [$stage]}"
+                assert refused_with(try qdx.core.DatabaseDriver.execute_query(text, writes), "operation blocked by policy: aggregation stage")
+                assert refused_with(try qdx.core.DatabaseDriver.execute_query(text, reads), "operation blocked by policy: aggregation stage")
+            }
+            // The same stages, nested inside a lookup or a facet, at any depth.
+            let nested = r#"{"aggregate": "orders", "pipeline": [{"$facet": {"a": [{"$unionWith": {"coll": {"db": "other", "coll": "users"}}}]}}]}"#
+            assert refused_with(try qdx.core.DatabaseDriver.execute_query(nested, writes), "operation blocked by policy: aggregation stage '$$unionWith'")
+            let nested_lookup = r#"{"aggregate": "orders", "pipeline": [{"$lookup": {"from": "users", "let": {}, "pipeline": [{"$out": {"db": "other", "coll": "x"}}], "as": "j"}}]}"#
+            assert refused_with(try qdx.core.DatabaseDriver.execute_query(nested_lookup, writes), "operation blocked by policy: aggregation stage '$$out'")
+            // A stage that never ends or exposes server-wide state is refused under every policy.
+            for stage in [r#"{"$changeStream": {}}"#, r#"{"$currentOp": {}}"#, r#"{"$listLocalSessions": {}}"#] {
+                let text = "{\"aggregate\": \"orders\", \"pipeline\": [$stage]}"
+                assert refused_with(try qdx.core.DatabaseDriver.execute_query(text, writes), "operation blocked by policy: aggregation stage")
+            }
+        }
+        // A same-database lookup, union, graph lookup and out are the connection's own business:
+        // the policy lets them through to be built (a write stage only where writes are allowed).
+        for stage in [
+            r#"{"$lookup": {"from": "users", "localField": "u", "foreignField": "_id", "as": "u"}}"#,
+            r#"{"$unionWith": {"coll": "users", "pipeline": []}}"#,
+            r#"{"$graphLookup": {"from": "users", "startWith": "$u", "connectFromField": "u", "connectToField": "_id", "as": "chain"}}"#,
+        ] {
+            let text = "{\"aggregate\": \"orders\", \"pipeline\": [$stage]}"
+            assert (try wire_command(qdx.core.parse_and_validate_mongo_command(text, writes)?, writes)).is_ok()
+            assert (try wire_command(qdx.core.parse_and_validate_mongo_command(text, reads)?, reads)).is_ok()
+        }
+        let out = r#"{"aggregate": "orders", "pipeline": [{"$out": "archive"}]}"#
+        assert (try wire_command(qdx.core.parse_and_validate_mongo_command(out, writes)?, writes)).is_ok()
+        assert refused_with(try qdx.core.parse_and_validate_mongo_command(out, reads), "operation blocked by readonly policy")
+        // Not one byte was written: every refusal came before a frame was built, and the one
+        // connection is still pooled, untouched.
+        assert MongoDriver.sent(driver).is_empty()
+        assert MongoDriver.idle(driver) == 1 && MongoDriver.evicted(driver) == 0 && !MongoDriver.is_empty(driver)
+    }
+}
+
+test "namespaces are normalized before they reach a command" {
+    assert normalize_database("  shop ")? == "shop" && normalize_database("Shop_2024")? == "Shop_2024"
+    for bad in ["", "   ", "a.b", "a b", "a/b", "a$$b", "a:b", "a\\b", "a\"b", "a*b", "a<b", "a>b", "a|b", "a?b", "a\nb"] {
+        assert refused_with(try normalize_database(bad), "invalid input: database name")
+    }
+    let longest = "a"
+    while longest.len() < 63 {
+        longest.push("a")
+    }
+    assert normalize_database(longest)?.len() == 63
+    longest.push("a")
+    assert refused_with(try normalize_database(longest), "invalid input: database name is longer than 63 bytes")
+
+    assert normalize_collection("  users ")? == "users" && normalize_collection("shop.users")? == "shop.users" && normalize_collection("a-b_c.d")? == "a-b_c.d"
+    for bad in ["", " ", "system.users", " system.views ", "a$$b", "a\x00b"] {
+        assert refused_with(try normalize_collection(bad), "invalid input: collection name")
+    }
+    let long_coll = "c"
+    while long_coll.len() < 235 {
+        long_coll.push("c")
+    }
+    assert normalize_collection(long_coll)?.len() == 235
+    long_coll.push("c")
+    assert refused_with(try normalize_collection(long_coll), "invalid input: collection name is longer than 235 bytes")
+
+    // The connection's database stands in for a blank namespace, and both names are trimmed
+    // before they are joined into a namespace.
+    assert resolve_database("test", "")? == "test" && resolve_database("test", "   ")? == "test" && resolve_database("test", " admin ")? == "admin"
+    assert refused_with(try resolve_database("test", "other db"), "invalid input: database name")
+    assert full_namespace(" shop ", " users ")? == "shop.users"
+    assert refused_with(try full_namespace("shop", "system.users"), "invalid input: collection name")
+    assert normalize_field_name("  plan ")? == "plan"
+    for bad in ["", "$$set", "a\x00b"] {
+        assert refused_with(try normalize_field_name(bad), "invalid input: field name")
+    }
+
+    // A collection the caller padded or a database they blanked comes out normalized.
+    let policy = writable(10)
+    match move wire_command(qdx.core.parse_and_validate_mongo_command(r#"{"find": "  users  "}"#, policy)?, policy)? {
+        .Find { collection, body, .. } => assert collection == "users" && has(body, "find", .String("users")),
+        _ => assert false,
+    }
+    assert refused_with(try { wire_command(qdx.core.parse_and_validate_mongo_command(r#"{"find": "system.users"}"#, policy)?, policy)? }, "invalid input: collection name")
+    assert refused_with(try { wire_command(qdx.core.parse_and_validate_mongo_command(r#"{"find": "a$b"}"#, policy)?, policy)? }, "invalid input: collection name")
+    assert refused_with(try count_filter_command(" bad$$coll ", .None, policy), "invalid input: collection name")
+    assert refused_with(try list_indexes_command("system.users", 1_000), "invalid input: collection name")
+    assert refused_with(try sample_command("", 10, 1_000), "invalid input: collection name")
+
+    // And on the wire: the database the connection puts on is the normalized one, while the
+    // command itself carries the normalized collection.
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let script = joined([reply(1, cursor_reply(0, "firstBatch", bson([])))?])
+        let driver = MongoDriver.scripted(script)
+        defer MongoDriver.close(move driver)
+        provide { qdx.core.DatabaseDriver.Mongo(driver) } {
+            qdx.core.DatabaseDriver.execute_query(r#"{"find": "  users  "}"#, writable(10))?
+        }
+        let sent = sent_commands(MongoDriver.sent(driver))?
+        assert sent.len() == 1 && has(sent[0], "find", .String("users")) && has(sent[0], r#"$db"#, .String("test"))
+    }
+}
+
+test "explain validates the command whatever analyze says, and bounds the plan it asks for" {
+    let reads = readonly(10)
+    // A write is not something this explains, under any policy.
+    for text in [
+        r#"{"insertOne": "users", "document": {"a": 1}}"#,
+        r#"{"updateOne": "users", "filter": {}, "update": {"$set": {"a": 1}}}"#,
+        r#"{"updateMany": "users", "filter": {}, "update": {"$set": {"a": 1}}}"#,
+        r#"{"deleteOne": "users", "filter": {}}"#,
+        r#"{"deleteMany": "users", "filter": {}}"#,
+    ] {
+        assert refused_with(try { explain_target(qdx.core.parse_and_validate_mongo_command(text, writable(10))?)? }, "query error: explain is supported for find, aggregate, count, and distinct commands")
+    }
+    // Under a readonly policy the command is refused before anything is explained, analyze or
+    // not: run for real, a write would execute.
+    assert refused_with(try qdx.core.parse_and_validate_mongo_command(r#"{"aggregate": "orders", "pipeline": [{"$out": "archive"}]}"#, reads), "operation blocked by readonly policy")
+    assert refused_with(try qdx.core.parse_and_validate_mongo_command(r#"{"find": "users", "filter": {"$where": "true"}}"#, reads), "operation blocked by readonly policy")
+    assert refused_with(try qdx.core.parse_and_validate_mongo_command(r#"{"aggregate": "orders", "pipeline": [{"$lookup": {"from": {"db": "other", "coll": "users"}, "as": "u"}}]}"#, writable(10)), "operation blocked by policy: aggregation stage '$$lookup'")
+    assert refused_with(try qdx.core.parse_and_validate_mongo_command(r#"{"aggregate": "orders", "pipeline": [{"$out": {"db": "other", "coll": "x"}}]}"#, writable(10)), "operation blocked by policy")
+
+    // The inner command is the read the caller wrote, without the bound the outer one carries.
+    let target = explain_target(qdx.core.parse_and_validate_mongo_command(r#"{"find": "users", "filter": {"a": 1}, "sort": {"b": -1}, "limit": 5}"#, reads)?)?
+    assert doc_json(target, "filter") == r#"{"a":1}"# && doc_json(target, "sort") == r#"{"b":-1}"# && has(target, "limit", .Int64(5)) && has(target, "find", .String("users"))
+    assert !target.contains("maxTimeMS") && !target.contains(r#"$db"#) && target.fields[0].0 == "find"
+    // A find that named no limit is bounded by a hundred documents when it runs for real.
+    assert has(explain_target(qdx.core.parse_and_validate_mongo_command(r#"{"find": "users"}"#, reads)?)?, "limit", .Int64(100))
+    let aggregate = explain_target(qdx.core.parse_and_validate_mongo_command(r#"{"aggregate": "orders", "pipeline": [{"$match": {"a": 1}}]}"#, reads)?)?
+    assert array_json(aggregate, "pipeline") == r#"[{"$match":{"a":1}}]"# && doc_json(aggregate, "cursor") == "{}" && !aggregate.contains("maxTimeMS")
+    let counted = explain_target(qdx.core.parse_and_validate_mongo_command(r#"{"count": "users", "filter": {"a": 1}}"#, reads)?)?
+    assert has(counted, "count", .String("users")) && doc_json(counted, "query") == r#"{"a":1}"#
+    let distinct = explain_target(qdx.core.parse_and_validate_mongo_command(r#"{"distinct": "users", "field": "city", "filter": {"a": 1}}"#, reads)?)?
+    assert has(distinct, "key", .String("city")) && doc_json(distinct, "query") == r#"{"a":1}"#
+
+    assert explain_verbosity(true) == "executionStats" && explain_verbosity(false) == "queryPlanner"
+    for verbosity in ["queryPlanner", "executionStats"] {
+        let explained = explain_command(doc([("find", .String("users"))]), verbosity, 2_500)
+        assert has(explained, "verbosity", .String(verbosity.clone())) && has(explained, "maxTimeMS", .Int64(2500))
+    }
+
+    // A scripted server: the plan comes back as the tree the core shows.
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let plan = json(r#"{"ok": 1, "queryPlanner": {"winningPlan": {"stage": "FETCH", "inputStage": {"stage": "IXSCAN", "indexName": "status_1"}}}, "executionStats": {"executionTimeMillis": 2.0, "nReturned": 15}}"#)
+        let raw = qdx.mongo_wire.bson_doc_from_json(std.json.Value.encode(plan))?
+        let driver = MongoDriver.scripted(joined([reply(1, raw)?]))
+        defer MongoDriver.close(move driver)
+        provide { qdx.core.DatabaseDriver.Mongo(driver) } {
+            let explained = qdx.core.DatabaseDriver.explain_query(r#"{"find": "users", "filter": {"status": "active"}}"#, true, reads)?
+            assert explained.root.operation == "FETCH" && explained.root.children.len() == 1 && explained.root.children[0].operation == "IXSCAN"
+            assert explained.root.children[0].detail == .Some("Index: status_1") && explained.execution_time_ms == .Some(2.0)
+            assert explained.root.actual_rows == .Some(15) && explained.root.actual_time_ms == .Some(2.0) && explained.total_cost is .None
+        }
+        let sent = sent_commands(MongoDriver.sent(driver))?
+        assert sent.len() == 1
+        assert sent[0].fields[0].0 == "explain" && has(sent[0], "verbosity", .String("executionStats")) && has(sent[0], "maxTimeMS", .Int64(2500))
+        let inner = match sent[0].get("explain") {
+            .Some(.Document(inner)) => inner.clone(),
+            _ => assert false,
+        }
+        assert doc_json(inner, "filter") == r#"{"status":"active"}"# && has(inner, "find", .String("users")) && !inner.contains("maxTimeMS") && !inner.contains(r#"$db"#)
+    }
+    // A reply with no winning plan (a pipeline of plain stages) still reads as a plan.
+    let plain = parse_mongo_explain(json(r#"{"stages": [{"$cursor": {"queryPlanner": {"winningPlan": {"stage": "COLLSCAN"}}}}], "ok": 1}"#))
+    assert plain.root.operation == "COLLSCAN"
+    let empty = parse_mongo_explain(json(r#"{"ok": 1}"#))
+    assert empty.root.operation == "Pipeline / Command" && empty.total_cost is .None && std.json.Value.encode(empty.raw_json) == r#"{"ok":1}"#
+}
+
+
+test "schema sampling infers field types from BSON documents, with identifier, date and decimal told apart" {
+    let oid: [u8; 12] = b"\x50\x7f\x1f\x77\xbc\xf8\x6c\xd7\x99\x43\x90\x11"
+    let decimal: [u8; 16] = b"\x46\x93\xd2\xb8\x0f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    let ada = doc([
+        ("_id", .ObjectId(oid)),
+        ("name", .String("Ada")),
+        ("age", .Int32(30)),
+        ("tags", .Array(bson([.String("a"), .String("b")]))),
+        ("addr", .Document(doc([("city", .String("Oslo"))]))),
+        ("created", .DateTime(1700000000123)),
+        ("price", .Decimal128(decimal)),
+        ("active", .Boolean(true)),
+    ])
+    let linus = doc([("_id", .ObjectId(oid)), ("name", .String("Linus")), ("age", .Int64(31)), ("note", .Null)])
+    let docs: Vec<qdx.mongo_wire.BsonDoc> = [ada, linus]
+    let fields = infer_fields_from_bson(docs.view_of())
+    // `_id` first and as the primary key; the rest in alphabetical order.
+    assert fields.len() == 9
+    assert fields[0].name == "_id" && fields[0].data_type == "objectId" && fields[0].is_primary_key && !fields[0].nullable
+    assert fields[1].name == "active" && fields[1].data_type == "bool" && fields[1].nullable
+    assert fields[2].name == "addr" && fields[2].data_type == "object" && fields[2].nullable
+    assert fields[3].name == "age" && fields[3].data_type == "int32 | int64" && !fields[3].nullable
+    assert fields[4].name == "created" && fields[4].data_type == "date" && fields[4].nullable
+    assert fields[5].name == "name" && fields[5].data_type == "string" && !fields[5].nullable
+    assert fields[6].name == "note" && fields[6].data_type == "null" && fields[6].nullable
+    assert fields[7].name == "price" && fields[7].data_type == "decimal128" && fields[7].nullable
+    assert fields[8].name == "tags" && fields[8].data_type == "array" && fields[8].nullable
+    assert fields[1].default_value is .None && fields[1].comment is .None
+
+    // Every one of the 14 types has a name of its own.
+    let every = doc([
+        ("a", .Double(1.5)), ("b", .String("s")), ("c", .Document(qdx.mongo_wire.BsonDoc.new())), ("d", .Array(bson([]))),
+        ("e", .Binary { subtype: 0, bytes: sb("x") }), ("f", .ObjectId(oid)), ("g", .Boolean(false)), ("h", .DateTime(0)),
+        ("i", .Null), ("j", .Regex { pattern: "^a", options: "i" }), ("k", .Int32(1)), ("l", .Timestamp { time: 5, increment: 1 }),
+        ("m", .Int64(1)), ("n", .Decimal128(decimal)),
+    ])
+    let names: Vec<str> = []
+    for field in every.fields {
+        names.push(bson_type_name(field.1))
+    }
+    assert names == ["double", "string", "object", "array", "binData", "objectId", "bool", "date", "null", "regex", "int32", "timestamp", "int64", "decimal128"]
+
+    // The documents of a result are JSON by then: an integer is an int64, a union shows every
+    // type, and a field a document lacked is nullable.
+    let json_docs: Vec<std.json.Value> = [
+        json(r#"{"_id": "abc", "age": 30, "name": "Ada", "score": 1.5, "tags": [1], "addr": {}}"#),
+        json(r#"{"_id": "def", "age": null, "name": "Linus", "role": "admin"}"#),
+    ]
+    let inferred = infer_fields_from_docs(json_docs.view_of())
+    assert inferred.len() == 7
+    assert inferred[0].name == "_id" && inferred[0].data_type == "string" && inferred[0].is_primary_key && !inferred[0].nullable
+    assert inferred[1].name == "addr" && inferred[1].data_type == "object" && inferred[1].nullable
+    assert inferred[2].name == "age" && inferred[2].data_type == "int64 | null" && inferred[2].nullable
+    assert inferred[3].name == "name" && inferred[3].data_type == "string" && !inferred[3].nullable
+    assert inferred[4].name == "role" && inferred[4].nullable
+    assert inferred[5].name == "score" && inferred[5].data_type == "double" && inferred[5].nullable
+    assert inferred[6].name == "tags" && inferred[6].data_type == "array" && inferred[6].nullable
+    let columns = infer_columns_from_docs(json_docs.view_of())
+    assert columns.len() == 7 && columns[0].is_primary_key && columns[2].name == "age" && columns[2].data_type == "int64 | null" && columns[2].nullable
+    assert json_type_name(json("true")) == "bool" && json_type_name(json("null")) == "null" && json_type_name(json("[1]")) == "array" && json_type_name(json("{}")) == "object"
+
+    // Indexes: the fields each covers, in order, with `_id_` as the primary one.
+    let indexes = indexes_from_reply([
+        doc([("name", .String("_id_")), ("key", .Document(doc([("_id", .Int32(1))])))]),
+        doc([("name", .String("email_1")), ("key", .Document(doc([("email", .Int32(1))]))), ("unique", .Boolean(true))]),
+        doc([("key", .Document(doc([("a", .Int32(1)), ("b", .Int32(-1))])))]),
+    ])
+    assert indexes.len() == 3
+    assert indexes[0].is_primary && indexes[0].is_unique && indexes[0].columns == ["_id"] && indexes[0].name == "_id_"
+    assert !indexes[1].is_primary && indexes[1].is_unique && indexes[1].columns == ["email"] && indexes[1].index_type == .Some("btree")
+    assert indexes[2].name == "a_b" && indexes[2].columns == ["a", "b"] && !indexes[2].is_unique
+
+    // Databases: the connection's own first, the rest alphabetically, without the server's own.
+    let listed = doc([("databases", .Array(bson([
+        .Document(doc([("name", .String("admin"))])),
+        .Document(doc([("name", .String("shop"))])),
+        .Document(doc([("name", .String("local"))])),
+        .Document(doc([("name", .String("Analytics"))])),
+    ]))), ("ok", .Double(1.0))])
+    assert list_databases_from_reply(listed, "shop")? == ["shop", "Analytics"]
+    assert list_databases_from_reply(doc([("ok", .Double(1.0))]), " shop ")? == ["shop"]
+    let collections = collection_names([
+        doc([("name", .String("users"))]),
+        doc([("name", .String("system.views"))]),
+        doc([("name", .String(" Orders "))]),
+        doc([("type", .String("view"))]),
+        doc([("name", .String("users"))]),
+    ])?
+    assert collections == ["Orders", "users"]
+
+    // Joins: a field named like a reference to a collection of the same database.
+    assert reference_stem("user_id") == .Some("user") && reference_stem("userId") == .Some("user")
+    assert reference_stem("_id") is .None && reference_stem("Id") is .None && reference_stem("name") is .None
+    let orders = [
+        doc([("user_id", .ObjectId(oid)), ("customer_id", .String("c1")), ("total", .Int32(9)), ("_id", .Int32(1))]),
+        doc([("_id", .Int32(2)), ("user_id", .ObjectId(oid))]),
+    ]
+    let suggestions = lookup_suggestions(orders, "shop", "orders", ["customers", "users"])
+    assert suggestions.len() == 2
+    assert suggestions[0].from_object == "orders" && suggestions[0].from_field == "customer_id" && suggestions[0].to_object == "customers"
+    assert suggestions[0].to_field == "_id" && suggestions[0].from_namespace == "shop" && suggestions[0].to_namespace == "shop"
+    assert suggestions[0].constraint_name == "inferred_orders_customers"
+    assert suggestions[0].snippet.contains(r#""$lookup""#) && suggestions[0].snippet.contains(r#""from": "customers""#) && suggestions[0].snippet.contains(r#""localField": "customer_id""#)
+    assert suggestions[1].from_field == "user_id" && suggestions[1].to_object == "users" && suggestions[1].constraint_name == "inferred_orders_users"
+    assert suggestions[1].snippet.contains(r#""from": "users""#) && suggestions[1].snippet.contains(r#""foreignField": "_id""#)
+    // A field whose stem names no collection of the database suggests nothing.
+    assert lookup_suggestions(orders, "shop", "orders", ["guests", "orders"]).is_empty()
+    assert lookup_suggestions([], "shop", "orders", ["orders"]).is_empty()
+}
+
+test "describe, stats, joins and the schema tree read the catalog through bounded commands" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let oid: [u8; 12] = b"\x50\x7f\x1f\x77\xbc\xf8\x6c\xd7\x99\x43\x90\x11"
+        let ada = doc([("_id", .ObjectId(oid)), ("name", .String("Ada")), ("age", .Int32(30))])
+        let linus = doc([("_id", .ObjectId(oid)), ("name", .String("Linus")), ("age", .Int64(31))])
+        let index_specs: Vec<qdx.mongo_wire.Bson> = [
+            .Document(doc([("name", .String("_id_")), ("key", .Document(doc([("_id", .Int32(1))])))])),
+            .Document(doc([("name", .String("status_1")), ("key", .Document(doc([("status", .Int32(1))]))), ("unique", .Boolean(true))])),
+        ]
+        let names = cursor_reply(0, "firstBatch", bson([
+            .Document(doc([("name", .String("orders"))])),
+            .Document(doc([("name", .String("users"))])),
+            .Document(doc([("name", .String("system.views"))])),
+        ]))
+        let storage = doc([("storageStats", .Document(doc([("count", .Int64(42)), ("size", .Double(8192.0)), ("totalIndexSize", .Int32(4096))])))])
+        let script = joined([
+            reply(1, doc([("n", .Int32(42)), ("ok", .Double(1.0))]))?,
+            reply(2, cursor_reply(0, "firstBatch", bson([.Document(ada.clone()), .Document(linus.clone())])))?,
+            reply(3, cursor_reply(0, "firstBatch", bson(index_specs)))?,
+            reply(4, cursor_reply(0, "firstBatch", bson([.Document(storage)])))?,
+            reply(5, names)?,
+            reply(6, cursor_reply(0, "firstBatch", bson([.Document(doc([("_id", .Int32(1)), ("user_id", .ObjectId(oid))]))])))?,
+            reply(7, names)?,
+            reply(8, doc([("n", .Int32(7)), ("ok", .Double(1.0))]))?,
+            reply(9, doc([("n", .Int32(42)), ("ok", .Double(1.0))]))?,
+            reply(10, doc([("databases", .Array(bson([.Document(doc([("name", .String("admin"))])), .Document(doc([("name", .String("test"))])), .Document(doc([("name", .String("analytics"))]))]))), ("ok", .Double(1.0))]))?,
+        ])
+        let driver = MongoDriver.scripted(script)
+        defer MongoDriver.close(move driver)
+        provide { qdx.core.DatabaseDriver.Mongo(driver) } {
+            // A blank namespace is the connection's own database, and the names are trimmed.
+            let schema = qdx.core.DatabaseDriver.describe_object("  ", " users ")?
+            assert schema.r#namespace == "test" && schema.name == "users" && schema.kind == .Collection
+            assert schema.estimated_rows == .Some(42) && schema.sampled_docs == .Some(2)
+            assert schema.primary_key == ["_id"] && schema.foreign_keys.is_empty()
+            assert schema.fields.len() == 3 && schema.fields[0].name == "_id" && schema.fields[0].data_type == "objectId"
+            assert schema.fields[1].name == "age" && schema.fields[1].data_type == "int32 | int64" && schema.fields[2].name == "name"
+            assert schema.indexes.len() == 2 && schema.indexes[0].is_primary && schema.indexes[1].name == "status_1" && schema.indexes[1].is_unique && !schema.indexes[1].is_primary
+            let stats = qdx.core.DatabaseDriver.object_stats("", "users")?
+            assert stats.r#namespace == "test" && stats.name == "users"
+            assert stats.estimated_rows == .Some(42) && stats.table_size_bytes == .Some(8192) && stats.index_size_bytes == .Some(4096) && stats.total_size_bytes == .Some(12288)
+            let joins = qdx.core.DatabaseDriver.suggest_joins(.None, .Some("orders"))?
+            assert joins.len() == 1 && joins[0].from_object == "orders" && joins[0].from_field == "user_id" && joins[0].to_object == "users"
+            assert joins[0].to_namespace == "test" && joins[0].from_namespace == "test" && joins[0].constraint_name == "inferred_orders_users"
+            let tree = qdx.core.DatabaseDriver.introspect_schema()?
+            assert tree.namespaces.len() == 1 && tree.namespaces[0].name == "test" && tree.namespaces[0].kind == .Database
+            assert tree.namespaces[0].containers.len() == 2
+            assert tree.namespaces[0].containers[0].name == "orders" && tree.namespaces[0].containers[0].estimated_rows == .Some(7)
+            assert tree.namespaces[0].containers[1].name == "users" && tree.namespaces[0].containers[1].estimated_rows == .Some(42)
+            assert qdx.core.DatabaseDriver.list_databases()? == ["test", "analytics"]
+            // What a factory says about the package before any connection is open.
+            assert qdx.core.DatabaseDriver.kind() == .Mongo
+            assert qdx.core.DriverCapabilities.label(qdx.core.DatabaseDriver.capabilities()) == "DOCUMENT | EXPLAIN"
+            assert qdx.core.DriverFactory.kind(MongoDriverFactory {}) == .Mongo
+            assert qdx.core.DriverCapabilities.label(qdx.core.DriverFactory.capabilities(MongoDriverFactory {})) == "DOCUMENT | EXPLAIN"
+            // A name the server could not have meant is refused before anything is sent.
+            assert refused_with(try qdx.core.DatabaseDriver.describe_object("test", "system.users"), "invalid input: collection name")
+            assert refused_with(try qdx.core.DatabaseDriver.object_stats("other db", "users"), "invalid input: database name")
+        }
+        let sent = sent_commands(MongoDriver.sent(driver))?
+        assert sent.len() == 10
+        for command in sent {
+            // Every catalog command is bounded on the server, and names its command first.
+            assert has(command, "maxTimeMS", .Int64(15000))
+            assert command.fields[0].0 != r#"$db"# && command.fields[0].0 != "maxTimeMS"
+        }
+        assert has(sent[0], "count", .String("users")) && has(sent[0], r#"$db"#, .String("test"))
+        assert has(sent[1], "find", .String("users")) && has(sent[1], "limit", .Int64(100)) && has(sent[1], r#"$db"#, .String("test"))
+        assert has(sent[2], "listIndexes", .String("users"))
+        assert has(sent[3], "aggregate", .String("users"))
+        assert has(sent[4], "listCollections", .Int32(1)) && has(sent[4], r#"$db"#, .String("test"))
+        assert has(sent[5], "find", .String("orders")) && has(sent[5], "limit", .Int64(25))
+        assert has(sent[6], "listCollections", .Int32(1)) && has(sent[7], "count", .String("orders")) && has(sent[8], "count", .String("users"))
+        assert has(sent[9], "listDatabases", .Int32(1)) && has(sent[9], r#"$db"#, .String("admin"))
+        // The `system.` collection the server listed is not in the tree, and not counted.
+        assert !has(sent[7], "count", .String("system.views"))
+        assert MongoDriver.idle(driver) == 1 && MongoDriver.evicted(driver) == 0
+    }
+}
+
+test "a field over MAX_CELL_BYTES is cut and a result stops at MAX_RESULT_BYTES" {
+    assert MAX_RESULT_BYTES == 16 * 1024 * 1024 && MAX_CELL_BYTES == 1024 * 1024 && MAX_DOCUMENT_BYTES == 4 * 1024 * 1024
+
+    // Documents are kept while the budget holds them; the one that does not fit is dropped
+    // and the drain stops, with what was kept before it intact.
+    let small = doc([("n", .Int32(1))])
+    let footprint = json_value_bytes(qdx.mongo_wire.bson_doc_to_json(small))
+    let drained = DrainedDocs.with_budget(footprint * 2)
+    assert DrainedDocs.admit_bson(mut drained, small.clone())
+    assert DrainedDocs.admit_bson(mut drained, small.clone())
+    assert DrainedDocs.kept(drained) == 2 && !drained.byte_truncated && DrainedDocs.remaining_bytes(drained) == 0
+    assert !DrainedDocs.admit_bson(mut drained, small.clone())
+    assert drained.byte_truncated && DrainedDocs.kept(drained) == 2 && drained.oversized_docs == 0
+    // The drain is exhausted by the budget, though it still had room by count.
+    assert DrainedDocs.exhausted(drained) && DrainedDocs.has_room(drained, 100) && !DrainedDocs.has_room(drained, 2)
+    let result = build_doc_query_result(drained, 100, 5)
+    assert result.elapsed_ms == 5 && result.warnings.len() == 1 && result.warnings[0].contains("16 MiB result-size limit")
+    assert doc_count(result) == (2, true)
+    match result.result {
+        .Documents(d) => assert d.total_docs is .None,
+        _ => assert false,
+    }
+
+    // A kept document is charged exactly what `json_value_bytes` counts for it.
+    let mixed = doc([("a", .Int64(1)), ("b", .String("hello")), ("c", .Document(doc([("d", .Null)]))), ("e", .Timestamp { time: 5, increment: 1 })])
+    let expected = json_value_bytes(qdx.mongo_wire.bson_doc_to_json(mixed))
+    let roomy = DrainedDocs.with_budget(MAX_RESULT_BYTES)
+    assert DrainedDocs.admit_bson(mut roomy, mixed.clone())
+    assert DrainedDocs.remaining_bytes(roomy) == MAX_RESULT_BYTES - expected && roomy.capped_cells == 0
+    assert std.json.Value.encode(roomy.docs[0]) == r#"{"a":1,"b":"hello","c":{"d":null},"e":{"$timestamp":{"t":5,"i":1}}}"#
+
+    // A string field over MAX_CELL_BYTES is cut on a character boundary, ending with a marker
+    // that names its original size, and is charged at its cut size.
+    let big = "x"
+    while big.len() < MAX_CELL_BYTES + 4096 {
+        big.push("xxxxxxxx")
+    }
+    let original = big.len()
+    let capped = DrainedDocs.with_budget(2 * MAX_CELL_BYTES)
+    assert DrainedDocs.admit_bson(mut capped, doc([("blob", .String(big))]))
+    assert capped.capped_cells == 1 && !capped.byte_truncated && DrainedDocs.kept(capped) == 1
+    let kept = json_str(capped.docs[0], "blob") ?? ""
+    assert kept.len() <= MAX_CELL_BYTES && kept.starts_with("xxxxxxxx") && kept.ends_with("…[truncated from $original bytes]")
+    let wide = "é"
+    while wide.len() < MAX_CELL_BYTES + 200 {
+        wide.push("é")
+    }
+    let wide_original = wide.len()
+    let capped_wide = DrainedDocs.with_budget(2 * MAX_CELL_BYTES)
+    assert DrainedDocs.admit_bson(mut capped_wide, doc([("blob", .String(wide))]))
+    let kept_wide = json_str(capped_wide.docs[0], "blob") ?? ""
+    assert capped_wide.capped_cells == 1 && kept_wide.len() <= MAX_CELL_BYTES && kept_wide.starts_with("éé") && kept_wide.ends_with("…[truncated from $wide_original bytes]")
+    // A field that fits is left alone.
+    let fits = DrainedDocs.with_budget(MAX_RESULT_BYTES)
+    assert DrainedDocs.admit_bson(mut fits, doc([("blob", .String(repeated("x", MAX_CELL_BYTES)))]))
+    assert fits.capped_cells == 0 && (json_str(fits.docs[0], "blob") ?? "").len() == MAX_CELL_BYTES
+
+    // A document longer on the wire than MAX_DOCUMENT_BYTES is dropped before it is decoded
+    // into JSON at all, and that is the per-document limit, not the budget, saying so.
+    let huge = repeated("y", MAX_DOCUMENT_BYTES + 100)
+    let oversized = DrainedDocs.with_budget(MAX_RESULT_BYTES)
+    assert !DrainedDocs.admit_bson(mut oversized, doc([("blob", .String(huge))]))
+    assert oversized.oversized_docs == 1 && !oversized.byte_truncated && oversized.kept() == 0
+    let reported = build_doc_query_result(oversized, 100, 0)
+    assert reported.warnings.len() == 1 && reported.warnings[0].contains("1 document(s) exceeded the 4 MiB per-document limit")
+    assert doc_count(reported) == (0, true)
+    // The wire length decides before the budget does: a document under the limit that cannot
+    // fit what is left is skipped for that reason.
+    let tight = DrainedDocs.with_budget(16)
+    assert !DrainedDocs.admit_bson(mut tight, doc([("blob", .String(repeated("z", 64)))]))
+    assert tight.byte_truncated && tight.oversized_docs == 0
+
+    // A document whose JSON tree would outgrow what is left is never built in full: a hundred
+    // thousand small integers are little on the wire and several times that as JSON nodes.
+    let items: Vec<qdx.mongo_wire.Bson> = []
+    let i: i32 = 0
+    while i < 100_000 {
+        items.push(.Int32(i))
+        i += 1
+    }
+    let wide_doc = doc([("items", .Array(items))])
+    let raw_len = bson_encoded_len(wide_doc)
+    assert raw_len < 2 * 1024 * 1024
+    assert json_value_bytes(qdx.mongo_wire.bson_doc_to_json(wide_doc)) > 4 * 1024 * 1024
+    let short = DrainedDocs.with_budget(2 * 1024 * 1024)
+    assert !DrainedDocs.admit_bson(mut short, wide_doc.clone())
+    assert short.byte_truncated && short.kept() == 0 && short.oversized_docs == 0 && DrainedDocs.remaining_bytes(short) == 2 * 1024 * 1024
+    let plenty = DrainedDocs.with_budget(MAX_RESULT_BYTES)
+    assert DrainedDocs.admit_bson(mut plenty, wide_doc)
+    assert plenty.kept() == 1 && DrainedDocs.remaining_bytes(plenty) == MAX_RESULT_BYTES - json_value_bytes(plenty.docs[0])
+    // One byte short of a document's footprint, nothing of it is kept.
+    let exact = json_value_bytes(qdx.mongo_wire.bson_doc_to_json(small))
+    let one_short = DrainedDocs.with_budget(exact - 1)
+    assert !DrainedDocs.admit_bson(mut one_short, small) && one_short.byte_truncated && one_short.kept() == 0
+
+    // A metadata drain keeps the BSON itself, charged by its wire length.
+    let wire = bson_encoded_len(doc([("n", .Int32(1))]))
+    let raw = DrainedDocs.raw_with_budget(wire * 2)
+    assert DrainedDocs.admit_bson(mut raw, doc([("n", .Int32(1))])) && DrainedDocs.admit_bson(mut raw, doc([("n", .Int32(1))]))
+    assert raw.raw.len() == 2 && raw.docs.is_empty() && raw.keep_raw && DrainedDocs.remaining_bytes(raw) == 0
+    assert !DrainedDocs.admit_bson(mut raw, doc([("n", .Int32(1))])) && raw.byte_truncated && raw.raw.len() == 2
+
+    // The document cap: one document more than may be kept proves it was hit, and is dropped.
+    let two = DrainedDocs.with_budget(MAX_RESULT_BYTES)
+    DrainedDocs.admit_bson(mut two, doc([("n", .Int32(1))]))
+    DrainedDocs.admit_bson(mut two, doc([("n", .Int32(2))]))
+    let capped_result = build_doc_query_result(two, 1, 0)
+    assert doc_count(capped_result) == (1, true) && capped_result.warnings == ["Result truncated at 1 document limit"]
+    let whole = DrainedDocs.with_budget(MAX_RESULT_BYTES)
+    DrainedDocs.admit_bson(mut whole, doc([("n", .Int32(1))]))
+    DrainedDocs.admit_bson(mut whole, doc([("n", .Int32(2))]))
+    let whole_result = build_doc_query_result(whole, 10, 0)
+    assert doc_count(whole_result) == (2, false) && whole_result.warnings.is_empty()
+    match whole_result.result {
+        .Documents(d) => assert d.total_docs == .Some(2) && d.inferred_columns.len() == 1 && d.inferred_columns[0].name == "n",
+        _ => assert false,
+    }
+
+    // Counts are read whether the server sent them as an int or a long.
+    assert reply_count(doc([("n", .Int32(3))]), "n") == .Some(3) && reply_count(doc([("n", .Int64(3))]), "n") == .Some(3)
+    assert reply_count(doc([("n", .Int32(3))]), "nModified") is .None && reply_count(doc([("n", .String("3"))]), "n") is .None
+    assert reply_count(doc([("n", .Int32(-3))]), "n") is .None && bson_integer(doc([("n", .Double(2.0))]), "n") == .Some(2)
+    // 5 + (1 + "x" + NUL + 4) + (1 + "y" + NUL + 4 + 3) = 22; an array is a document keyed by index.
+    assert bson_encoded_len(qdx.mongo_wire.BsonDoc.new()) == 5 && bson_encoded_len(doc([("x", .Int32(1)), ("y", .String("ab"))])) == 22
+    assert bson_encoded_len(doc([("l", .Array(bson([.Int32(1), .Int32(2), .Int32(3), .Int32(4), .Int32(5), .Int32(6), .Int32(7), .Int32(8), .Int32(9), .Int32(10), .Int32(11)])))])) == 91
+    // Every string is cut on a character boundary.
+    assert truncate_utf8("éééé", 7, "…") == "éé…" && truncate_utf8("short", 32, "…") == "short"
+    assert truncate_utf8(repeated("日", 10_000), 4_096, "…").len() <= 4_096
+}
+
+/// `text` repeated `count` times.
+priv fn repeated(text: str, count: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < count {
+        out.push(text)
+        i += 1
+    }
+    out
+}
+
+test "a scripted server answers ping, a find through getMore and an aggregate, and every frame decodes" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let oid: [u8; 12] = b"\x50\x7f\x1f\x77\xbc\xf8\x6c\xd7\x99\x43\x90\x11"
+        let decimal: [u8; 16] = b"\x46\x93\xd2\xb8\x0f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        let ada = doc([
+            ("_id", .ObjectId(oid)),
+            ("n", .Int32(1)),
+            ("when", .DateTime(1700000000123)),
+            ("price", .Decimal128(decimal)),
+            ("tags", .Array(bson([.String("a"), .String("b")]))),
+            ("addr", .Document(doc([("city", .String("Oslo"))]))),
+        ])
+        let linus = doc([("_id", .ObjectId(oid)), ("n", .Int64(2))])
+        let three = doc([("_id", .ObjectId(oid)), ("n", .Int32(3))])
+        let four = doc([("_id", .ObjectId(oid)), ("n", .Int32(4))])
+        let script = joined([
+            reply(1, doc([("ok", .Double(1.0))]))?,
+            reply(2, doc([("version", .String("7.0.1")), ("ok", .Double(1.0))]))?,
+            reply(3, cursor_reply(7, "firstBatch", bson([.Document(ada), .Document(linus)])))?,
+            reply(4, cursor_reply(0, "nextBatch", bson([.Document(three), .Document(four)])))?,
+            reply(5, cursor_reply(0, "firstBatch", bson([.Document(doc([("total", .Int64(42))]))])))?,
+            reply(6, doc([("n", .Int32(2)), ("ok", .Double(1.0))]))?,
+        ])
+        let driver = MongoDriver.scripted(script)
+        defer MongoDriver.close(move driver)
+        provide { qdx.core.DatabaseDriver.Mongo(driver) } {
+            let health = qdx.core.DatabaseDriver.health_check()?
+            assert health.driver_version == "MongoDB 7.0.1"
+            // Four documents came back and three may be kept: the fourth proves the cap was hit.
+            let results = qdx.core.DatabaseDriver.execute_query(r#"{"find": "users", "filter": {"status": "active"}, "sort": {"n": 1}}"#, readonly(3))?
+            assert results.len() == 1 && results[0].statement_index == 0
+            assert doc_count(results[0]) == (3, true) && results[0].warnings == ["Result truncated at 3 document limit"]
+            match results[0].result {
+                .Documents(d) => {
+                    assert d.total_docs is .None
+                    // An object identifier, a date and a decimal are shown as text; a nested
+                    // document and an array stay nested.
+                    assert std.json.Value.encode(d.documents[0]) == r#"{"_id":"507f1f77bcf86cd799439011","n":1,"when":"2023-11-14T22:13:20.123Z","price":"4693d2b80f0000000000000000000000","tags":["a","b"],"addr":{"city":"Oslo"}}"#
+                    assert std.json.Value.encode(d.documents[2]) == r#"{"_id":"507f1f77bcf86cd799439011","n":3}"#
+                    assert d.inferred_columns.len() == 6 && d.inferred_columns[0].name == "_id" && d.inferred_columns[0].is_primary_key
+                    assert d.inferred_columns[1].name == "addr" && d.inferred_columns[1].data_type == "object" && d.inferred_columns[1].nullable
+                }
+                _ => assert false,
+            }
+            // An aggregate is read through the same cursor drain.
+            let totals = qdx.core.DatabaseDriver.execute_query(r#"{"aggregate": "orders", "pipeline": [{"$group": {"_id": null, "total": {"$sum": "$amount"}}}]}"#, readonly(10))?
+            assert doc_count(totals[0]) == (1, false) && totals[0].warnings.is_empty()
+            match totals[0].result {
+                .Documents(d) => assert std.json.Value.encode(d.documents[0]) == r#"{"total":42}"# && d.total_docs == .Some(1),
+                _ => assert false,
+            }
+            // A row count is a `count` under the same rules: the filter is read as a document and
+            // the command carries the bound.
+            assert qdx.core.DatabaseDriver.count_rows("", " users ", .Some(r#"{"status": "active"}"#), readonly(10))? == 2
+        }
+        let sent = sent_commands(MongoDriver.sent(driver))?
+        assert sent.len() == 6
+        assert sent[5].fields[0].0 == "count" && has(sent[5], "count", .String("users")) && has(sent[5], "maxTimeMS", .Int64(2500))
+        assert has(sent[5], r#"$db"#, .String("test")) && doc_json(sent[5], "query") == r#"{"status":"active"}"#
+        // Every request names the database it runs against, and carries its time bound: the
+        // metadata timeout for the health check, the policy's for the query.
+        assert sent[0].fields[0].0 == "ping" && has(sent[0], r#"$db"#, .String("test")) && has(sent[0], "maxTimeMS", .Int64(15000))
+        assert sent[1].fields[0].0 == "buildInfo" && has(sent[1], r#"$db"#, .String("admin")) && has(sent[1], "maxTimeMS", .Int64(15000))
+        assert sent[2].fields[0].0 == "find" && has(sent[2], r#"$db"#, .String("test")) && has(sent[2], "maxTimeMS", .Int64(2500))
+        assert has(sent[2], "limit", .Int64(4)) && has(sent[2], "batchSize", .Int64(4)) && doc_json(sent[2], "filter") == r#"{"status":"active"}"# && doc_json(sent[2], "sort") == r#"{"n":1}"#
+        assert sent[3].fields[0].0 == "getMore" && has(sent[3], "getMore", .Int64(7)) && has(sent[3], "collection", .String("users")) && has(sent[3], "batchSize", .Int64(2))
+        assert has(sent[3], r#"$db"#, .String("test"))
+        // The getMore carries what was left of the budget, never nothing.
+        let left = number(sent[3], "maxTimeMS")
+        assert left >= 1 && left <= 2500
+        assert sent[4].fields[0].0 == "aggregate" && has(sent[4], "aggregate", .String("orders")) && has(sent[4], "maxTimeMS", .Int64(2500))
+        assert array_json(sent[4], "pipeline") == r#"[{"$group":{"_id":null,"total":{"$sum":"$amount"}}},{"$limit":11}]"#
+        assert MongoDriver.idle(driver) == 1 && MongoDriver.evicted(driver) == 0
+
+        // A cursor the drain abandons is killed, so the server forgets the documents nobody reads.
+        let open = cursor_reply(9, "firstBatch", bson([.Document(doc([("n", .Int32(1))])), .Document(doc([("n", .Int32(2))]))]))
+        let more_open = cursor_reply(9, "nextBatch", bson([.Document(doc([("n", .Int32(3))])), .Document(doc([("n", .Int32(4))]))]))
+        let killed = doc([("cursorsKilled", .Array(bson([.Int64(9)]))), ("cursorsNotFound", .Array(bson([]))), ("cursorsAlive", .Array(bson([]))), ("cursorsUnknown", .Array(bson([]))), ("ok", .Double(1.0))])
+        let abandoned = MongoDriver.scripted(joined([reply(1, open)?, reply(2, more_open)?, reply(3, killed)?]))
+        defer MongoDriver.close(move abandoned)
+        provide { qdx.core.DatabaseDriver.Mongo(abandoned) } {
+            let results = qdx.core.DatabaseDriver.execute_query(r#"{"find": "users"}"#, writable(3))?
+            assert doc_count(results[0]) == (3, true)
+        }
+        let killed_sent = sent_commands(MongoDriver.sent(abandoned))?
+        assert killed_sent.len() == 3 && has(killed_sent[2], "killCursors", .String("users")) && array_json(killed_sent[2], "cursors") == "[9]" && has(killed_sent[2], "maxTimeMS", .Int64(2500))
+        // A cursor the server already forgot is nothing left to release: the kill is not an error.
+        let forgotten = doc([("cursorsKilled", .Array(bson([]))), ("cursorsNotFound", .Array(bson([.Int64(9)]))), ("cursorsAlive", .Array(bson([]))), ("cursorsUnknown", .Array(bson([]))), ("ok", .Double(1.0))])
+        let stale = MongoDriver.scripted(joined([reply(1, open)?, reply(2, more_open)?, reply(3, forgotten)?]))
+        defer MongoDriver.close(move stale)
+        provide { qdx.core.DatabaseDriver.Mongo(stale) } {
+            let results = qdx.core.DatabaseDriver.execute_query(r#"{"find": "users"}"#, writable(3))?
+            assert doc_count(results[0]) == (3, true)
+        }
+
+        // A reply that answers another request is refused, and the connection thrown away: a
+        // frame that belongs to no request cannot be read safely.
+        let stray = MongoDriver.scripted(joined([reply(99, doc([("ok", .Double(1.0))]))?]))
+        defer MongoDriver.close(move stray)
+        provide { qdx.core.DatabaseDriver.Mongo(stray) } {
+            match move try qdx.core.DatabaseDriver.execute_query(r#"{"count": "users"}"#, readonly(10)) {
+                .Err(e) => assert qdx.core.QdxError.display(e) == "connection error: the server broke the protocol: the server answered request 1 with the reply to another (99)",
+                .Ok(_) => assert false,
+            }
+        }
+        assert MongoDriver.evicted(stray) == 1 && MongoDriver.is_empty(stray) && MongoDriver.sent(stray).is_empty()
+        // So is a reply that says more frames follow, which this driver never asks for.
+        let flagged = reply(1, doc([("n", .Int32(1)), ("ok", .Double(1.0))]))?
+        flagged.put_u32_le(16, 2)
+        let pushy = MongoDriver.scripted(joined([flagged]))
+        defer MongoDriver.close(move pushy)
+        provide { qdx.core.DatabaseDriver.Mongo(pushy) } {
+            match move try qdx.core.DatabaseDriver.execute_query(r#"{"count": "users"}"#, readonly(10)) {
+                .Err(e) => assert qdx.core.QdxError.display(e) == "connection error: the server broke the protocol: the server set moreToCome on its reply, which this driver did not ask for",
+                .Ok(_) => assert false,
+            }
+        }
+        // A frame whose length is not a frame's, or a frame cut short, ends the connection too.
+        let cut = MongoDriver.scripted(reply(1, doc([("n", .Int32(1)), ("ok", .Double(1.0))]))?[..20].to_vec())
+        defer MongoDriver.close(move cut)
+        provide { qdx.core.DatabaseDriver.Mongo(cut) } {
+            match move try qdx.core.DatabaseDriver.execute_query(r#"{"count": "users"}"#, readonly(10)) {
+                .Err(e) => assert qdx.core.QdxError.display(e) == "connection error: the server closed the connection inside a reply",
+                .Ok(_) => assert false,
+            }
+        }
+        assert MongoDriver.evicted(cut) == 1 && MongoDriver.is_empty(cut)
+    }
+}
+
+test "writes report what the reply says changed, and a failed statement inside an ok reply is an error" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let secret = "X9mP2qL7vR4tZ8wK"
+        let config = MongoConfig { host: "scripted", database: "test", password: qdx.crypto.SecretString.new(secret), tls_mode: .Disable }
+        let dup = doc([("index", .Int32(0)), ("code", .Int32(11000)), ("codeName", .String("DuplicateKey")), ("errmsg", .String("E11000 duplicate key error collection: shop.users index: _id_ dup key: { _id: 1 }"))])
+        let auth = doc([("index", .Int32(0)), ("code", .Int32(18)), ("codeName", .String("AuthenticationFailed")), ("errmsg", .String("bad password $secret for user 'app'"))])
+        let script = joined([
+            reply(1, doc([("n", .Int32(7)), ("nModified", .Int64(2)), ("ok", .Double(1.0))]))?,
+            reply(2, doc([("n", .Int32(7)), ("nModified", .Int64(2)), ("ok", .Double(1.0))]))?,
+            reply(3, doc([("n", .Int32(4)), ("ok", .Double(1.0))]))?,
+            reply(4, doc([("n", .Int32(4)), ("ok", .Double(1.0))]))?,
+            reply(5, doc([("n", .Int32(1)), ("ok", .Double(1.0))]))?,
+            reply(6, doc([("n", .Int32(0)), ("writeErrors", .Array(bson([.Document(dup)]))), ("ok", .Double(1.0))]))?,
+            reply(7, doc([("n", .Int32(1)), ("writeConcernError", .Document(doc([("code", .Int32(100)), ("codeName", .String("UnsatisfiableWriteConcern")), ("errmsg", .String("Not enough data-bearing nodes"))]))), ("ok", .Double(1.0))]))?,
+            reply(8, doc([("ok", .Double(0.0)), ("code", .Int32(50)), ("codeName", .String("MaxTimeMSExpired")), ("errmsg", .String("operation exceeded time limit"))]))?,
+            reply(9, doc([("n", .Int32(0)), ("writeErrors", .Array(bson([.Document(auth)]))), ("ok", .Double(1.0))]))?,
+        ])
+        let driver = MongoDriver.over(config, MongoConnection.scripted(script))
+        defer MongoDriver.close(move driver)
+        let policy = writable(10)
+        let edit = qdx.core.StagedEdit {
+            id: std.Uuid.nil(),
+            r#namespace: " test ",
+            container: " users ",
+            primary_key: [("_id", .ObjectId("507f1f77bcf86cd799439011")), ("tenant", .String("acme"))],
+            column: "plan",
+            old_value: .Null,
+            new_value: .String("pro"),
+        }
+        provide { qdx.core.DatabaseDriver.Mongo(driver) } {
+            let updated = qdx.core.DatabaseDriver.execute_query(r#"{"updateOne": "users", "filter": {"status": "active"}, "update": {"$set": {"status": "idle"}}}"#, policy)?
+            match updated[0].result {
+                .Mutation(m) => assert m.affected_rows == 2 && m.summary == "Matched 7 document(s), modified 2 in 'users'",
+                _ => assert false,
+            }
+            let updated_many = qdx.core.DatabaseDriver.execute_query(r#"{"updateMany": "users", "filter": {"status": "active"}, "update": {"$set": {"status": "idle"}}}"#, policy)?
+            match updated_many[0].result {
+                .Mutation(m) => assert m.affected_rows == 2 && m.summary == "Matched 7 document(s), modified 2 in 'users'",
+                _ => assert false,
+            }
+            let deleted = qdx.core.DatabaseDriver.execute_query(r#"{"deleteOne": "users", "filter": {"status": "inactive"}}"#, policy)?
+            match deleted[0].result {
+                .Mutation(m) => assert m.affected_rows == 4 && m.summary == "Deleted 4 document(s) from 'users'" && deleted[0].warnings.is_empty(),
+                _ => assert false,
+            }
+            let deleted_many = qdx.core.DatabaseDriver.execute_query(r#"{"deleteMany": "users", "filter": {"status": "inactive"}}"#, policy)?
+            match deleted_many[0].result {
+                .Mutation(m) => assert m.affected_rows == 4 && m.summary == "Deleted 4 document(s) from 'users'",
+                _ => assert false,
+            }
+            let inserted = qdx.core.DatabaseDriver.execute_query(r#"{"insertOne": "users", "document": {"_id": 1, "name": "ada"}}"#, policy)?
+            match inserted[0].result {
+                .Mutation(m) => assert m.affected_rows == 1 && m.summary == "Inserted 1 document into 'users'",
+                _ => assert false,
+            }
+            // A write command answers `ok: 1` even when its statement failed; the failure is
+            // under `writeErrors`, and is reported rather than counted as done.
+            match move try qdx.core.DatabaseDriver.execute_query(r#"{"insertOne": "users", "document": {"_id": 1}}"#, policy) {
+                .Err(e) => assert qdx.core.QdxError.display(e) == "query error: MongoDB write failed (11000, DuplicateKey): E11000 duplicate key error collection: shop.users index: _id_ dup key: { _id: 1 }",
+                .Ok(_) => assert false,
+            }
+            match move try qdx.core.DatabaseDriver.execute_query(r#"{"insertOne": "users", "document": {"_id": 2}}"#, policy) {
+                .Err(e) => assert qdx.core.QdxError.display(e) == "query error: MongoDB write concern failed (100, UnsatisfiableWriteConcern): Not enough data-bearing nodes",
+                .Ok(_) => assert false,
+            }
+            match move try qdx.core.DatabaseDriver.execute_query(r#"{"insertOne": "users", "document": {"_id": 3}}"#, policy) {
+                .Err(e) => assert qdx.core.QdxError.display(e) == "query error: MongoDB command failed (50, MaxTimeMSExpired): operation exceeded time limit",
+                .Ok(_) => assert false,
+            }
+            // What the server quotes of the password never reaches the caller.
+            match move try qdx.core.DatabaseDriver.execute_query(r#"{"insertOne": "users", "document": {"_id": 4}}"#, policy) {
+                .Err(e) => {
+                    let shown = qdx.core.QdxError.display(e)
+                    assert shown.contains("AuthenticationFailed") && !shown.contains(secret)
+                }
+                .Ok(_) => assert false,
+            }
+            // Staged edits: refused under a readonly policy before anything is sent, nothing to
+            // do for an empty batch, and refused for a document that has no primary key.
+            assert refused_with(try qdx.core.DatabaseDriver.apply_staged_edits([edit.clone()], readonly(10)), "operation blocked by readonly policy: cannot apply staged edits while connection is readonly")
+            let nothing = qdx.core.DatabaseDriver.apply_staged_edits([], policy)?
+            assert nothing.affected_rows == 0 && nothing.summary == "No staged edits to apply"
+            let keyless = qdx.core.StagedEdit { id: std.Uuid.nil(), r#namespace: "test", container: "users", primary_key: [], column: "plan", old_value: .Null, new_value: .String("pro") }
+            assert refused_with(try qdx.core.DatabaseDriver.apply_staged_edits([keyless], policy), "query error: collection 'test.users' has no primary key for safe document update")
+        }
+        let sent = sent_commands(MongoDriver.sent(driver))?
+        assert sent.len() == 9
+        assert has(sent[0], "update", .String("users")) && array_json(sent[0], "updates") == r#"[{"q":{"status":"active"},"u":{"$set":{"status":"idle"}},"upsert":false,"multi":false}]"#
+        assert array_json(sent[1], "updates") == r#"[{"q":{"status":"active"},"u":{"$set":{"status":"idle"}},"upsert":false,"multi":true}]"#
+        assert has(sent[2], "delete", .String("users")) && array_json(sent[2], "deletes") == r#"[{"q":{"status":"inactive"},"limit":1}]"#
+        assert array_json(sent[3], "deletes") == r#"[{"q":{"status":"inactive"},"limit":0}]"#
+        assert array_json(sent[4], "documents") == r#"[{"_id":1,"name":"ada"}]"#
+        for command in sent {
+            // Every write is bounded on the server, ordered, and runs against the one database.
+            assert has(command, "maxTimeMS", .Int64(2500)) && has(command, r#"$db"#, .String("test")) && has(command, "ordered", .Boolean(true))
+        }
+        // A connection that only reported a failure goes back to the pool for the next caller.
+        assert MongoDriver.idle(driver) == 1 && MongoDriver.evicted(driver) == 0
+
+        // The edit itself goes out as one update command: the key as an object identifier, the
+        // new value as BSON, never spliced into text.
+        let applied_driver = MongoDriver.scripted(joined([reply(1, doc([("n", .Int32(1)), ("nModified", .Int32(1)), ("ok", .Double(1.0))]))?]))
+        defer MongoDriver.close(move applied_driver)
+        provide { qdx.core.DatabaseDriver.Mongo(applied_driver) } {
+            let applied = qdx.core.DatabaseDriver.apply_staged_edits([edit], policy)?
+            assert applied.affected_rows == 1 && applied.summary == "Applied 1 staged edit(s); 1 document(s) modified"
+        }
+        let edit_sent = sent_commands(MongoDriver.sent(applied_driver))?
+        assert edit_sent.len() == 1 && has(edit_sent[0], r#"$db"#, .String("test")) && has(edit_sent[0], "maxTimeMS", .Int64(2500))
+        assert array_json(edit_sent[0], "updates") == r#"[{"q":{"_id":"507f1f77bcf86cd799439011","tenant":"acme"},"u":{"$set":{"plan":"pro"}},"upsert":false,"multi":false}]"#
+        // Cells become BSON by their kind: an identifier stays one, bytes stay bytes, JSON stays a document.
+        let bytes: qdx.mongo_wire.Bson = data_value_to_bson(.Bytes(sb("ab")))?
+        assert bytes.eq(.Binary { subtype: 0, bytes: sb("ab") })
+        let as_json: qdx.mongo_wire.Bson = data_value_to_bson(.Json(json(r#"{"a": [1, true]}"#)))?
+        assert as_json.eq(qdx.mongo_wire.json_to_bson(json(r#"{"a": [1, true]}"#))?)
+        let oid: [u8; 12] = b"\x50\x7f\x1f\x77\xbc\xf8\x6c\xd7\x99\x43\x90\x11"
+        assert (data_value_to_bson(.Int(-5))?).eq(.Int64(-5)) && (data_value_to_bson(.ObjectId("507f1f77bcf86cd799439011"))?).eq(.ObjectId(oid))
+        assert (data_value_to_bson(.ObjectId("not-an-id"))?).eq(.String("not-an-id")) && (data_value_to_bson(.Decimal("1.25"))?).eq(.String("1.25"))
+        // A JSON value no document can hold is refused, never quietly stored as null.
+        let unmanageable: qdx.core.DataValue = .Json(json(r#"{"a": {"$oid": "not-an-id"}}"#))
+        assert refused_with(try data_value_to_bson(unmanageable), "query error: a JSON value cannot be stored as a document field")
+        assert object_id_of("507f1f77bcf86cd79943901") is .None && object_id_of("zz7f1f77bcf86cd799439011") is .None && object_id_of("507f1f77bcf86cd799439011") is .Some(_)
+    }
+}
+
+test "a call that outlives its budget has its connection thrown away" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        // The server answers the find with an open cursor, then stops answering the getMore.
+        let stalled = joined([reply(1, cursor_reply(5, "firstBatch", bson([.Document(doc([("n", .Int32(1))]))])))?])
+        let driver = MongoDriver.stalling(stalled)
+        defer MongoDriver.close(move driver)
+        let policy = qdx.core.ExecutionPolicy { readonly: true, max_rows: 10, timeout_ms: 30 }
+        provide { qdx.core.DatabaseDriver.Mongo(driver) } {
+            match move try qdx.core.DatabaseDriver.execute_query(r#"{"find": "users"}"#, policy) {
+                .Err(e) => assert qdx.core.QdxError.display(e) == "query timed out after 30 ms",
+                .Ok(_) => assert false,
+            }
+        }
+        // The connection is gone from the pool for good: the getMore's reply would otherwise be
+        // read as the answer to the next caller's command. Nothing of the call is kept behind.
+        assert MongoDriver.evicted(driver) == 1 && MongoDriver.is_empty(driver) && MongoDriver.idle(driver) == 0
+        assert MongoDriver.sent(driver).is_empty()
+        // A call that merely failed leaves the connection pooled; one that lost it does not.
+        let refused = doc([("ok", .Double(0.0)), ("errmsg", .String("no such collection"))])
+        let counted = doc([("n", .Int32(3)), ("ok", .Double(1.0))])
+        let healthy = MongoDriver.scripted(joined([reply(1, refused)?, reply(2, counted)?]))
+        defer MongoDriver.close(move healthy)
+        let quick = qdx.core.ExecutionPolicy { readonly: true, max_rows: 10, timeout_ms: 5_000 }
+        provide { qdx.core.DatabaseDriver.Mongo(healthy) } {
+            assert refused_with(try qdx.core.DatabaseDriver.execute_query(r#"{"count": "users"}"#, quick), "query error: MongoDB command failed: no such collection")
+            assert MongoDriver.idle(healthy) == 1 && MongoDriver.evicted(healthy) == 0
+            assert qdx.core.DatabaseDriver.execute_query(r#"{"count": "users"}"#, quick)?[0].result is .Documents(_)
+        }
+        assert MongoDriver.idle(healthy) == 1 && MongoDriver.evicted(healthy) == 0
+    }
+}
+
+test "TLS is refused until a transport is linked, unless the profile or the string asks for plaintext" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        // The profile's mode wins over whatever the connection string asked for.
+        assert enforced_tls(.Require, .None) == .Tls { verify_server: false }
+        assert enforced_tls(.Require, .Some(false)) == .Tls { verify_server: false }
+        assert enforced_tls(.VerifyFull, .Some(false)) == .Tls { verify_server: true }
+        assert enforced_tls(.VerifyFull, .None) == .Tls { verify_server: true }
+        assert enforced_tls(.Disable, .Some(true)) == .Plaintext
+        assert enforced_tls(.Prefer, .None) == .Plaintext && enforced_tls(.Prefer, .Some(false)) == .Plaintext
+        assert enforced_tls(.Prefer, .Some(true)) == .Tls { verify_server: false }
+        assert tls_policy(.Disable) is .Plaintext && tls_policy(.Prefer) is .Opportunistic
+        assert tls_policy(.Require) is .Mandatory && tls_policy(.VerifyFull) is .Mandatory
+        // No transport is linked: anything that needs TLS fails closed, before a socket is opened.
+        assert TLS_TRANSPORT_AVAILABLE == false
+        assert tls_transport_refusal(.Tls { verify_server: true }, .VerifyFull) is .Some(_)
+        assert tls_transport_refusal(.Tls { verify_server: false }, .Prefer) is .Some(_)
+        assert tls_transport_refusal(.Plaintext, .Disable) is .None && tls_transport_refusal(.Plaintext, .Prefer) is .None
+        match move build_tls_connector(.Require) {
+            .Ok(c) => assert c.verify_server,
+            .Err(_) => assert false,
+        }
+        match move build_tls_connector(.VerifyFull) {
+            .Ok(c) => assert c.verify_server,
+            .Err(_) => assert false,
+        }
+        match move build_tls_connector(.Prefer) {
+            .Ok(c) => assert !c.verify_server,
+            .Err(_) => assert false,
+        }
+        assert build_tls_connector(.Disable).is_err()
+        assert qdx.core.QdxError.display(tls_unavailable(.Require)) == "connection error: TLS is required by this profile, but this build has no TLS transport"
+        assert qdx.core.QdxError.display(tls_unavailable(.VerifyFull)) == "connection error: TLS is required by this profile, but this build has no TLS transport"
+        assert qdx.core.QdxError.display(tls_unavailable(.Prefer)) == "connection error: the connection string asks for TLS, but this build has no TLS transport; set tls_mode to \"disable\" to connect in plaintext"
+
+        // Opening a driver with a profile that needs TLS fails before anything is sent: no DNS
+        // lookup, no socket, no credential. A `Require` profile gets its way over a string that
+        // turned TLS off, and a `Prefer` profile is refused when its string turned TLS on.
+        let required = "TLS is required by this profile, but this build has no TLS transport"
+        let opens: Vec<(qdx.core.TlsMode, str, str)> = [
+            (qdx.core.TlsMode.Require, "mongodb://app:S3cret@db.example:27017/shop?tls=false", required.clone()),
+            (qdx.core.TlsMode.VerifyFull, "mongodb://app:S3cret@db.example", required.clone()),
+            (qdx.core.TlsMode.Prefer, "mongodb://app:S3cret@db.example/?tls=true", "the connection string asks for TLS, but this build has no TLS transport; set tls_mode to \"disable\" to connect in plaintext"),
+        ]
+        for case in opens {
+            match move try MongoDriver.open(case.0, qdx.crypto.SecretString.new(case.1), .None) {
+                .Err(e) => {
+                    let shown = qdx.core.QdxError.display(e)
+                    assert shown == "connection error: ${case.2}" && !shown.contains("S3cret")
+                }
+                .Ok(d) => {
+                    MongoDriver.close(move d)
+                    assert false
+                }
+            }
+        }
+
+        // A disabled profile goes in plaintext whatever the string asked; what the string says
+        // about the connection itself is applied, and its host name is normalized.
+        let tuned = MongoConfig.from_uri(.Disable, qdx.crypto.SecretString.new("mongodb://app:pw@Host.Example:27018/shop?tls=true&appName=qdx-test&connectTimeoutMS=2500&maxPoolSize=3&authSource=admin&retryWrites=false"), .None)?
+        assert tuned.tls == .Plaintext && tuned.tls_mode == .Disable
+        assert tuned.host == "host.example" && tuned.port == 27018 && tuned.database == "shop" && tuned.auth_source == "admin"
+        assert tuned.username == "app" && qdx.crypto.SecretString.expose(tuned.password) == "pw" && !qdx.crypto.SecretString.is_empty(tuned.password)
+        assert tuned.application_name == "qdx-test" && tuned.connect_timeout_ms == 2500 && tuned.pool.max_size == 3
+        // The user is looked up in the database the string names when it names no authSource.
+        let implicit = MongoConfig.from_uri(.Prefer, qdx.crypto.SecretString.new("mongodb://app:pw@host/shop"), .Some("fallback"))?
+        assert implicit.auth_source == "shop" && implicit.database == "shop" && implicit.tls == .Plaintext && implicit.tls_mode == .Prefer
+        // No database in the string: the profile's own, else `test`; and `admin` for the login.
+        let fallback = MongoConfig.from_uri(.Prefer, qdx.crypto.SecretString.new("mongodb://host"), .Some(" fallback "))?
+        assert fallback.database == "fallback" && fallback.auth_source == "admin" && fallback.username == "" && fallback.connect_timeout_ms == 8_000
+        assert fallback.pool.max_size == 8 && fallback.application_name == "qdx" && qdx.crypto.SecretString.is_empty(fallback.password)
+        let bare = MongoConfig.from_uri(.Prefer, qdx.crypto.SecretString.new("mongodb://host"), .None)?
+        assert bare.database == "test" && bare.tls == .Plaintext
+        // What a connection logs in as, built from the configuration.
+        let login = MongoConfig.login(tuned)
+        assert login.username == "app" && login.password == "pw" && login.auth_source == "admin" && login.application_name == "qdx-test" && login.scram_nonce is .None
+
+        // What this driver cannot honor it refuses rather than ignores, and never echoes the
+        // password: not a host list, an SRV name, an unknown option, another mechanism, or a
+        // value it cannot read.
+        let cases: Vec<(str, str)> = [
+            ("mongodb://a,S3cret@h1,h2/", "it names 2 hosts; this driver speaks to exactly one"),
+            ("mongodb+srv://app:S3cret@cluster.example/shop", "a mongodb+srv:// connection string needs DNS SRV records, which this driver does not resolve"),
+            ("mongodb://app:S3cret@host/?replicaSet=rs0", "it holds an option this driver does not apply: 'replicaSet'"),
+            ("mongodb://app:S3cret@host/?readPreference=secondaryPreferred", "it holds an option this driver does not apply: 'readPreference'"),
+            ("mongodb://app:S3cret@host/?authMechanism=SCRAM-SHA-1", "it asks for an authentication mechanism this driver does not speak"),
+            ("mongodb://app:S3cret@host/?directConnection=false", "it names directConnection=false; this driver speaks to exactly one host"),
+            ("mongodb://app:S3cret@host/?connectTimeoutMS=soon", "its connectTimeoutMS is not a number of milliseconds from 1 to 3600000"),
+            ("mongodb://app:S3cret@host/?maxPoolSize=0", "its maxPoolSize is not a number from 1 to 1000"),
+            ("postgres://app:S3cret@host/", "it does not start with mongodb://"),
+            ("mongodb://app:S3cret@host:70000/", "its port is not a number from 1 to 65535"),
+            ("mongodb://app:S3cret@host/a b", "it names a database with a character a database name cannot hold"),
+            ("mongodb://:S3cret@host/", "its user information is empty, or names a password without a user"),
+            ("mongodb://app:S3cret@host/?tls=maybe", "its tls option is neither true nor false"),
+        ]
+        for case in cases {
+            match move try MongoConfig.from_uri(.Disable, qdx.crypto.SecretString.new(case.0), .None) {
+                .Err(e) => {
+                    let shown = qdx.core.QdxError.display(e)
+                    assert shown == "configuration error: invalid MongoDB connection URI: ${case.1}" && !shown.contains("S3cret")
+                }
+                .Ok(_) => assert false,
+            }
+        }
+        // A scripted driver is configured for a server nothing resolves, over plaintext.
+        let scripted = scripted_config()
+        assert scripted.tls == .Plaintext && scripted.host == "scripted" && scripted.database == "test"
+        assert tls_transport_refusal(scripted.tls, scripted.tls_mode) is .None
+    }
+}
+
+/// `login` over a connection scripted with `script`: what the server was told and the largest
+/// document it says it reads, once the login is done. The connection is let go either way.
+priv fn login_sent(move script: Vec<u8>, login: MongoLogin) -> Result<(Vec<u8>, u64), WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl } {
+    let c = MongoConnection.scripted(move script)
+    let started = try MongoConnection.startup(mut c, login, NO_DEADLINE)
+    let sent = MongoConnection.sent(c)
+    let largest = c.max_bson_object_size
+    let exhausted = MongoConnection.script_exhausted(c)
+    MongoConnection.discard(move c)
+    match move started {
+        .Ok(_) => .Ok((if exhausted { sent } else { joined([sent, sb("NOT EXHAUSTED")]) }, largest)),
+        .Err(e) => .Err(e),
+    }
+}
+
+test "a connection logs in by SCRAM-SHA-256, and refuses a server that cannot prove the password" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let nonce = "rOprNGfwEbeRWgbNEkqO"
+        let first = qdx.mongo_wire.scram_client_first_message("app", nonce)?
+        let server_first = "r=${nonce}x,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+        let (_, signature) = qdx.mongo_wire.scram_client_final_message("pencil", first, server_first, nonce)?
+        let proof = std.enc.base64_str(signature, .Standard)
+        let hello = doc([("ok", .Double(1.0)), ("isWritablePrimary", .Boolean(true)), ("maxBsonObjectSize", .Int32(16777216)), ("saslSupportedMechs", .Array(bson([.String("SCRAM-SHA-256")])) )])
+        let started = doc([("conversationId", .Int32(1)), ("payload", .Binary { subtype: 0, bytes: sb(server_first) }), ("done", .Boolean(false)), ("ok", .Double(1.0))])
+        let last = doc([("conversationId", .Int32(1)), ("payload", .Binary { subtype: 0, bytes: sb("v=$proof") }), ("done", .Boolean(true)), ("ok", .Double(1.0))])
+        let login = MongoLogin { username: "app", password: "pencil", auth_source: "admin", application_name: "qdx", scram_nonce: .Some(nonce.clone()) }
+
+        // The handshake comes first, then the SASL exchange: the GS2 header and the first
+        // message, and the proof last. The password itself is never on the wire.
+        let (sent, largest) = login_sent(joined([reply(1, hello)?, reply(2, started)?, reply(3, last)?]), login)?
+        assert largest == 16777216
+        let text = lossy_text(sent.clone())
+        assert text.contains("n,,n=app,r=$nonce") && text.contains("c=biws,r=${nonce}x,p=") && text.contains("SCRAM-SHA-256")
+        assert !text.contains("pencil") && !text.contains("NOT EXHAUSTED")
+        let commands = sent_commands(sent)?
+        assert commands.len() == 3
+        assert commands[0].fields[0].0 == "hello" && has(commands[0], r#"$db"#, .String("admin")) && has(commands[0], "helloOk", .Boolean(true))
+        assert has(commands[1], "saslStart", .Int32(1)) && has(commands[1], "mechanism", .String("SCRAM-SHA-256")) && has(commands[1], r#"$db"#, .String("admin"))
+        assert doc_json(commands[1], "options") == r#"{"skipEmptyExchange":true}"#
+        assert has(commands[2], "saslContinue", .Int32(1)) && has(commands[2], "conversationId", .Int32(1)) && has(commands[2], r#"$db"#, .String("admin"))
+
+        // A server that signs with anything but its own key is refused before it is trusted.
+        let forged = doc([("conversationId", .Int32(1)), ("payload", .Binary { subtype: 0, bytes: sb("v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=") }), ("done", .Boolean(true)), ("ok", .Double(1.0))])
+        match move login_sent(joined([reply(1, hello)?, reply(2, started)?, reply(3, forged)?]), login) {
+            .Err(.Auth(text)) => assert text == "the server did not prove it knows the password",
+            other => assert false,
+        }
+        // A server that offers only a mechanism this driver does not speak: never answered.
+        let sha1 = doc([("ok", .Double(1.0)), ("saslSupportedMechs", .Array(bson([.String("SCRAM-SHA-1")])) )])
+        match move login_sent(joined([reply(1, sha1)?]), login) {
+            .Err(.Auth(text)) => assert text == "the server offers no SCRAM-SHA-256",
+            other => assert false,
+        }
+        // A refused login is the server's error, passed on.
+        let denied = doc([("ok", .Double(0.0)), ("code", .Int32(18)), ("codeName", .String("AuthenticationFailed")), ("errmsg", .String("Authentication failed."))])
+        match move login_sent(joined([reply(1, hello)?, reply(2, denied)?]), login) {
+            .Err(.Server(err)) => assert err.code == 18 && err.code_name == "AuthenticationFailed",
+            other => assert false,
+        }
+        // A first message that is not SCRAM is refused rather than answered.
+        let garbage = doc([("conversationId", .Int32(1)), ("payload", .Binary { subtype: 0, bytes: sb("r=nonce,s=***,i=4096") }), ("done", .Boolean(false)), ("ok", .Double(1.0))])
+        match move login_sent(joined([reply(1, hello)?, reply(2, garbage)?]), login) {
+            .Err(.Auth(text)) => assert text.starts_with("the server's first SCRAM message cannot be answered"),
+            other => assert false,
+        }
+        // A server that never says `done` gets the empty last round a bounded number of times,
+        // and then the connection is given up.
+        let not_done = doc([("conversationId", .Int32(1)), ("payload", .Binary { subtype: 0, bytes: sb("v=$proof") }), ("done", .Boolean(false)), ("ok", .Double(1.0))])
+        let rounds: Vec<Vec<u8>> = [reply(1, hello)?, reply(2, started)?, reply(3, not_done)?]
+        let i: u64 = 0
+        while i < MAX_SASL_ROUNDS {
+            rounds.push(reply(3 + i.to_u32() + 1, not_done)?)
+            i += 1
+        }
+        match move login_sent(joined(rounds), login) {
+            .Err(.Protocol(text)) => assert text == "the server never finished the SASL exchange",
+            other => assert false,
+        }
+        // Without a user there is nothing to authenticate: the handshake alone opens the connection.
+        let anon = MongoLogin { username: "", password: "", auth_source: "admin", application_name: "qdx" }
+        let (anon_sent, _) = login_sent(joined([reply(1, hello)?]), anon)?
+        assert sent_commands(anon_sent)?.len() == 1
+        // A handshake the server refuses is its error.
+        match move login_sent(joined([reply(1, denied)?]), anon) {
+            .Err(.Server(err)) => assert format_mongo_error("command", err) == "MongoDB command failed (18, AuthenticationFailed): Authentication failed.",
+            other => assert false,
+        }
+        // Error text is cut on a character boundary, so a server cannot make an unbounded message.
+        let long = MongoDbError.from_doc(doc([("code", .Int32(1)), ("codeName", .String(repeated("n", MAX_MONGO_ERROR_FIELD_BYTES + 50))), ("errmsg", .String(repeated("é", MAX_MONGO_ERROR_MESSAGE_BYTES)))]))
+        assert long.code == 1 && long.code_name.len() <= MAX_MONGO_ERROR_FIELD_BYTES && long.message.len() <= MAX_MONGO_ERROR_MESSAGE_BYTES
+        assert long.code_name.ends_with("… [truncated]") && long.message.ends_with("… [truncated]") && !long.message.contains("\u{FFFD}")
+        assert text_of(doc([("errmsg", .Int32(1))]), "errmsg") == "" && text_of(doc([("codeName", .String("X"))]), "codeName") == "X"
+        assert format_mongo_error("write", MongoDbError {}) == "MongoDB write failed: "
+        assert qdx.core.QdxError.display(scrub("bad password X9mP2qL7vR4tZ8wK for app", "X9mP2qL7vR4tZ8wK")) == "query error: bad password [REDACTED] for app"
+    }
+}
+
+test "browse and count hold their filters to the readonly rules, and a command the server cannot take is not sent" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let driver = MongoDriver.scripted([])
+        defer MongoDriver.close(move driver)
+        let writes = writable(10)
+        provide { qdx.core.DatabaseDriver.Mongo(driver) } {
+            // The browse bar and a row count only read: their filters are held to the readonly
+            // rules under a write policy too, so no server-side JavaScript rides in through them.
+            let browsed = qdx.core.BrowseRequest { r#namespace: "test", container: "users", filter: .Some(r#"{"$where": "true"}"#), limit: 10 }
+            assert refused_with(try qdx.core.DatabaseDriver.browse_object(browsed, writes), "operation blocked by readonly policy: MongoDB '$$where'")
+            assert refused_with(try qdx.core.DatabaseDriver.count_rows("test", "users", .Some(r#"{"$where": "true"}"#), writes), "operation blocked by readonly policy: MongoDB '$$where'")
+            assert refused_with(try qdx.core.DatabaseDriver.count_rows("test", "users", .Some("[1, 2]"), writes), "query error: MongoDB filter must be a JSON object")
+            assert refused_with(try qdx.core.DatabaseDriver.count_rows("test", "users", .Some("{not json"), writes), "query error: invalid MongoDB JSON filter")
+            // Their names are held to the namespace rules like any command's.
+            let system = qdx.core.BrowseRequest { r#namespace: "test", container: "system.users", limit: 10 }
+            assert refused_with(try qdx.core.DatabaseDriver.browse_object(system, writes), "invalid input: collection name")
+            let elsewhere = qdx.core.BrowseRequest { r#namespace: "other db", container: "users", limit: 10 }
+            assert refused_with(try qdx.core.DatabaseDriver.browse_object(elsewhere, writes), "invalid input: database name")
+        }
+        assert MongoDriver.sent(driver).is_empty() && MongoDriver.idle(driver) == 1
+
+        // A browse goes out as the find its text names: the filter and the sort read from the
+        // relaxed syntax of the browse bar, one document more than may be kept, and the offset.
+        let page = cursor_reply(0, "firstBatch", bson([.Document(doc([("n", .Int32(3))])), .Document(doc([("n", .Int32(2))]))]))
+        let paged = MongoDriver.scripted(joined([reply(1, page)?]))
+        defer MongoDriver.close(move paged)
+        let request = qdx.core.BrowseRequest { r#namespace: " test ", container: " users ", filter: .Some("{ status: 'active' }"), order_by: .Some("{ n: -1 }"), limit: 50, offset: 2 }
+        provide { qdx.core.DatabaseDriver.Mongo(paged) } {
+            let result = qdx.core.DatabaseDriver.browse_object(request, readonly(10))?
+            assert doc_count(result) == (2, false)
+        }
+        let sent = sent_commands(MongoDriver.sent(paged))?
+        assert sent.len() == 1 && sent[0].fields[0].0 == "find" && has(sent[0], "find", .String("users")) && has(sent[0], r#"$db"#, .String("test"))
+        assert doc_json(sent[0], "filter") == r#"{"status":"active"}"# && doc_json(sent[0], "sort") == r#"{"n":-1}"#
+        assert has(sent[0], "limit", .Int64(11)) && has(sent[0], "batchSize", .Int64(11)) && has(sent[0], "skip", .Int64(2)) && has(sent[0], "maxTimeMS", .Int64(2500))
+
+        // A server that said it reads small documents only is sent nothing larger than that.
+        let connection = MongoConnection.scripted([])
+        connection.max_bson_object_size = 64
+        let small_only = MongoDriver.over(scripted_config(), connection)
+        defer MongoDriver.close(move small_only)
+        provide { qdx.core.DatabaseDriver.Mongo(small_only) } {
+            match move try qdx.core.DatabaseDriver.execute_query(r#"{"find": "users"}"#, readonly(10)) {
+                .Err(e) => assert qdx.core.QdxError.display(e).starts_with("query error: the command is larger than the 64 bytes the server says it reads"),
+                .Ok(_) => assert false,
+            }
+        }
+        // The refusal is the caller's, not the connection's: nothing was written and it stays pooled.
+        assert MongoDriver.sent(small_only).is_empty() && MongoDriver.idle(small_only) == 1 && MongoDriver.evicted(small_only) == 0
+    }
+}

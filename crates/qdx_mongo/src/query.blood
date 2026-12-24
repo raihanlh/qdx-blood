@@ -1,0 +1,1327 @@
+/// What a caller's command becomes before the server sees any of it: the wire command rebuilt
+/// from the validated parts with the policy's `maxTimeMS` on it, the cursor drain that sizes
+/// and cuts every document before it is kept, the budget of bytes and of time a result shares,
+/// the bounded text of a server error, and the namespace rules every name is held to.
+///
+/// Nothing here decides what a caller may run: that is `qdx.core`'s validator, which every
+/// path here runs first, under both the readonly and the write rules. Every command that
+/// reaches the server is one this file built.
+namespace qdx.mongo
+
+/// Total decoded bytes one result may keep before the rest of its documents are dropped.
+pub const MAX_RESULT_BYTES: u64 = 16 * 1024 * 1024
+/// Longest string field kept inside a document; anything larger is cut down to this size.
+pub const MAX_CELL_BYTES: u64 = 1024 * 1024
+/// Largest wire document that is decoded at all. A bigger one is dropped before it becomes a
+/// JSON tree, which costs several times its BSON size on the heap.
+pub const MAX_DOCUMENT_BYTES: u64 = MAX_CELL_BYTES * 4
+
+/// Largest `maxTimeMS` a wire command accepts. MongoDB takes the field as a signed 32-bit
+/// integer and refuses a larger value with `BadValue` instead of bounding the operation.
+pub const MAX_TIME_MS_CEILING: i64 = 2_147_483_647
+
+/// Most documents a `limit` names, so `limit + 1` still fits what a wire command takes.
+pub const MAX_FETCH_DOCUMENTS: u64 = 2_147_483_646
+
+/// Most staged edits a single call applies.
+pub const MAX_STAGED_EDITS: u64 = 500
+
+/// Fixed cost charged per JSON node: the rough heap slot a `std.json.Value` takes next to the
+/// text it holds.
+pub const JSON_NODE_BYTES: u64 = 64
+
+// ---------------------------------------------------------------------------
+// Text and size
+// ---------------------------------------------------------------------------
+
+/// Length of the longest prefix of `s` that is at most `max_bytes` long and does not end in the
+/// middle of a multi-byte character. A continuation byte (`0b10xxxxxx`) never starts a
+/// character, so the cut backs up to the lead byte in front of it.
+pub fn str_prefix_len(s: str, max_bytes: u64) -> u64 {
+    let keep = std.num.min(max_bytes, s.len())
+    while keep > 0 && keep < s.len() && (s.byte(keep) & 0xC0) == 0x80 {
+        keep -= 1
+    }
+    keep
+}
+
+/// What is left of `max_bytes` once `marker` is placed in it, and never less than nothing.
+priv fn room_for(max_bytes: u64, marker: str) -> u64 {
+    if max_bytes > marker.len() {
+        return max_bytes - marker.len()
+    }
+    0
+}
+
+/// Cuts `value` to at most `max_bytes`, on a character boundary, ending it with `marker`
+/// whenever anything was cut. A value that already fits is returned untouched.
+pub fn truncate_utf8(value: str, max_bytes: u64, marker: str) -> str {
+    if value.len() <= max_bytes {
+        return value.clone()
+    }
+    let out = value[..str_prefix_len(value, room_for(max_bytes, marker))].clone()
+    out.push(marker)
+    out
+}
+
+/// Approximate heap footprint of a JSON value: the bytes of every string and key it holds
+/// plus `JSON_NODE_BYTES` per node, walked without allocating. The budgeted BSON conversion
+/// charges exactly what this counts.
+pub fn json_value_bytes(value: std.json.Value) -> u64 {
+    match value {
+        .Null => JSON_NODE_BYTES
+        .Bool { .. } => JSON_NODE_BYTES
+        .Number { .. } => JSON_NODE_BYTES
+        .Str { value: s } => JSON_NODE_BYTES + s.len()
+        .List { items } => {
+            let total = JSON_NODE_BYTES
+            for item in std.buf.view_of(items) {
+                total += json_value_bytes(item)
+            }
+            total
+        }
+        .Object { keys, values } => {
+            let total = JSON_NODE_BYTES
+            for i in 0..std.buf.len(keys) {
+                total += std.buf.get(keys, i).len() + json_value_bytes(std.buf.get(values, i))
+            }
+            total
+        }
+    }
+}
+
+/// Takes `bytes` out of `remaining`, or gives up (`false`) when they do not fit.
+fn budget_charge(mut remaining: u64, bytes: u64) -> bool {
+    if bytes > remaining {
+        return false
+    }
+    remaining -= bytes
+    true
+}
+
+/// Encoded size of `doc` in bytes, as `qdx.mongo_wire.encode_doc` would write it, computed
+/// without encoding: what decides whether a document is too large to decode.
+pub fn bson_encoded_len(doc: qdx.mongo_wire.BsonDoc) -> u64 {
+    let total: u64 = 5
+    for field in doc.fields {
+        total += 2 + field.0.len() + bson_value_len(field.1)
+    }
+    total
+}
+
+/// Encoded size of one BSON value, without its type byte and key.
+pub fn bson_value_len(v: qdx.mongo_wire.Bson) -> u64 {
+    match v {
+        .Double(_) => 8
+        .String(s) => 5 + s.len()
+        .Document(inner) => bson_encoded_len(inner)
+        .Array(items) => {
+            let total: u64 = 5
+            let digits: u64 = 1
+            let i: u64 = 0
+            for item in items {
+                digits = decimal_digits(i)
+                total += 2 + digits + bson_value_len(item)
+                i += 1
+            }
+            total
+        }
+        .Binary { bytes, .. } => 5 + bytes.len()
+        .ObjectId(_) => 12
+        .Boolean(_) => 1
+        .DateTime(_) => 8
+        .Null => 0
+        .Regex { pattern, options } => pattern.len() + options.len() + 2
+        .Int32(_) => 4
+        .Timestamp { .. } => 8
+        .Int64(_) => 8
+        .Decimal128(_) => 16
+    }
+}
+
+/// How many decimal digits `n` takes.
+fn decimal_digits(n: u64) -> u64 {
+    let digits: u64 = 1
+    let rest = n
+    while rest >= 10 {
+        digits += 1
+        rest /= 10
+    }
+    digits
+}
+
+/// A date as RFC 3339, or as its milliseconds when the instant is too far from the epoch for a
+/// nanosecond count.
+pub fn date_time_text(ms: i64) -> str {
+    // i64 nanoseconds span the years 1678 to 2261.
+    if ms < -9_223_372_036_854 || ms > 9_223_372_036_854 {
+        return "$ms"
+    }
+    std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 })
+}
+
+/// A string node under the budget: a string over `max_string_bytes` is cut on a character
+/// boundary, ending with a marker that names its original size, and counted in `capped`. Gives
+/// up (`.None`) when the text would outgrow `remaining`.
+fn budgeted_text(text: str, max_string_bytes: u64, mut remaining: u64, mut capped: u64) -> Option<std.json.Value> {
+    if text.len() > max_string_bytes {
+        capped += 1
+        let marker = "…[truncated from ${text.len()} bytes]"
+        let cut = truncate_utf8(text, max_string_bytes, marker)
+        if !budget_charge(mut remaining, cut.len()) {
+            return .None
+        }
+        return .Some(.Str { value: cut })
+    }
+    if !budget_charge(mut remaining, text.len()) {
+        return .None
+    }
+    .Some(.Str { value: text.clone() })
+}
+
+/// `doc` as a JSON object, charging `remaining` for every key and node and cutting every
+/// string over `max_string_bytes`; gives up (`.None`) as soon as the tree being built would
+/// outgrow the budget, leaving nothing of it behind.
+pub fn bson_doc_to_json_budgeted(doc: qdx.mongo_wire.BsonDoc, max_string_bytes: u64, mut remaining: u64, mut capped: u64) -> Option<std.json.Value> {
+    if !budget_charge(mut remaining, JSON_NODE_BYTES) {
+        return .None
+    }
+    bson_fields_to_json_budgeted(doc, max_string_bytes, mut remaining, mut capped)
+}
+
+/// The fields of `doc` as a JSON object, without charging the object's own node.
+fn bson_fields_to_json_budgeted(doc: qdx.mongo_wire.BsonDoc, max_string_bytes: u64, mut remaining: u64, mut capped: u64) -> Option<std.json.Value> {
+    let out = std.json.object()
+    for field in doc.fields {
+        let json = bson_to_json_budgeted(field.1, max_string_bytes, mut remaining, mut capped)
+        let .Some(json) = json else { return .None }
+        if !budget_charge(mut remaining, field.0.len()) {
+            return .None
+        }
+        out.push(field.0, json)
+    }
+    .Some(out.finish())
+}
+
+/// `v` as the JSON `qdx` shows a document as, under a byte budget (see
+/// `bson_doc_to_json_budgeted`). The node is charged before anything it holds is converted, so
+/// a long array or a deep document runs the budget out within its first elements instead of at
+/// the end. `remaining` is left at what the finished tree does not use.
+pub fn bson_to_json_budgeted(v: qdx.mongo_wire.Bson, max_string_bytes: u64, mut remaining: u64, mut capped: u64) -> Option<std.json.Value> {
+    if !budget_charge(mut remaining, JSON_NODE_BYTES) {
+        return .None
+    }
+    match v {
+        .Double(f) => if f.is_finite() { .Some(std.json.Value.from_f64(f)) } else { budgeted_text(non_finite_text(f), max_string_bytes, mut remaining, mut capped) }
+        .String(s) => budgeted_text(s, max_string_bytes, mut remaining, mut capped)
+        .Document(inner) => bson_fields_to_json_budgeted(inner, max_string_bytes, mut remaining, mut capped)
+        .Array(items) => {
+            let out = std.buf.new<std.json.Value>()
+            for item in items {
+                let json = bson_to_json_budgeted(item, max_string_bytes, mut remaining, mut capped)
+                let .Some(json) = json else { return .None }
+                out.push(json)
+            }
+            .Some(.List { items: out })
+        }
+        .Binary { bytes, .. } => budgeted_text("<${bytes.len()} bytes>", max_string_bytes, mut remaining, mut capped)
+        .ObjectId(oid) => budgeted_text(std.enc.hex_str(oid), max_string_bytes, mut remaining, mut capped)
+        .Boolean(b) => .Some(.Bool { value: b })
+        .DateTime(ms) => budgeted_text(date_time_text(ms), max_string_bytes, mut remaining, mut capped)
+        .Null => .Some(.Null)
+        .Regex { pattern, options } => budgeted_text("/$pattern/$options", max_string_bytes, mut remaining, mut capped)
+        .Int32(n) => .Some(std.json.Value.from_i64(n.to_i64()))
+        .Timestamp { time, increment } => {
+            let parts = qdx.mongo_wire.BsonDoc.of([("t", .Int64(time.to_i64())), ("i", .Int64(increment.to_i64()))])
+            let inner = bson_doc_to_json_budgeted(parts, max_string_bytes, mut remaining, mut capped)
+            let .Some(inner) = inner else { return .None }
+            if !budget_charge(mut remaining, r#"$timestamp"#.len()) {
+                return .None
+            }
+            let outer = std.json.object()
+            outer.push(r#"$timestamp"#, inner)
+            .Some(outer.finish())
+        }
+        .Int64(n) => .Some(std.json.Value.from_i64(n))
+        .Decimal128(raw) => budgeted_text(std.enc.hex_str(raw), max_string_bytes, mut remaining, mut capped)
+    }
+}
+
+/// The text a double that JSON cannot write is shown as.
+fn non_finite_text(f: f64) -> str {
+    if f.is_nan() {
+        return "NaN"
+    }
+    if f > 0.0 {
+        return "inf"
+    }
+    "-inf"
+}
+
+/// A reply `raw` as the JSON an explain plan is read from, under the result budget and with
+/// every string cut at `MAX_CELL_BYTES`.
+pub fn reply_to_json(raw: qdx.mongo_wire.BsonDoc) -> std.json.Value fails { qdx.core.QdxError } {
+    let remaining: u64 = MAX_RESULT_BYTES
+    let capped: u64 = 0
+    let json = bson_doc_to_json_budgeted(raw, MAX_CELL_BYTES, mut remaining, mut capped)
+    match move json {
+        .Some(json) => json,
+        .None => fail .Serialization("the server sent a reply too large to show"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drained documents
+// ---------------------------------------------------------------------------
+
+/// Documents drained from a cursor, already capped and measured against the byte budget.
+///
+/// A result keeps the JSON of each document (`docs`); a metadata read that infers types from
+/// the documents keeps them as BSON instead (`raw`), charged by their wire length.
+pub struct DrainedDocs {
+    pub docs: Vec<std.json.Value> = []
+    pub raw: Vec<qdx.mongo_wire.BsonDoc> = []
+    pub remaining_bytes: u64
+    /// The budget ran out before the cursor did; the documents left behind were dropped.
+    pub byte_truncated: bool = false
+    /// Documents dropped because their wire length was over `MAX_DOCUMENT_BYTES`.
+    pub oversized_docs: u64 = 0
+    /// String fields cut down to `MAX_CELL_BYTES`.
+    pub capped_cells: u64 = 0
+    /// True when documents are kept as BSON, charged by their wire length.
+    pub keep_raw: bool = false
+}
+
+/// A drain that keeps documents as JSON under a budget of `limit` bytes.
+pub fn DrainedDocs.with_budget(limit: u64) -> DrainedDocs {
+    DrainedDocs { remaining_bytes: limit }
+}
+
+/// A drain that keeps documents as BSON under a budget of `limit` bytes.
+pub fn DrainedDocs.raw_with_budget(limit: u64) -> DrainedDocs {
+    DrainedDocs { remaining_bytes: limit, keep_raw: true }
+}
+
+/// What is left of the budget.
+pub fn DrainedDocs.remaining_bytes(d: DrainedDocs) -> u64 {
+    d.remaining_bytes
+}
+
+/// How many documents the drain keeps, as JSON or as BSON.
+pub fn DrainedDocs.kept(d: DrainedDocs) -> u64 {
+    if d.keep_raw {
+        return d.raw.len()
+    }
+    d.docs.len()
+}
+
+/// True while the drain may keep another document of the `room` it was given.
+pub fn DrainedDocs.has_room(d: DrainedDocs, room: u64) -> bool {
+    DrainedDocs.kept(d) < room
+}
+
+/// True once the drain dropped a document it could not hold, so it must stop fetching.
+pub fn DrainedDocs.exhausted(d: DrainedDocs) -> bool {
+    d.byte_truncated || d.oversized_docs > 0
+}
+
+/// Decides on the wire length of a document before it is materialised: one longer than
+/// `MAX_DOCUMENT_BYTES` is dropped without ever becoming a JSON tree, and one longer than the
+/// budget that is left is dropped for that reason. Returns `false` when the drain must stop.
+pub fn DrainedDocs.admit_raw_len(mut d: DrainedDocs, raw_len: u64) -> bool {
+    if raw_len > MAX_DOCUMENT_BYTES {
+        d.oversized_docs += 1
+        return false
+    }
+    if raw_len > d.remaining_bytes {
+        d.byte_truncated = true
+        return false
+    }
+    true
+}
+
+/// Keeps `doc` after cutting its oversized strings, unless it is too large to decode or would
+/// push the result past the byte budget. Returns `false` when the drain must stop.
+pub fn DrainedDocs.admit_bson(mut d: DrainedDocs, move doc: qdx.mongo_wire.BsonDoc) -> bool {
+    let raw_len = bson_encoded_len(doc)
+    if !DrainedDocs.admit_raw_len(mut d, raw_len) {
+        return false
+    }
+    if d.keep_raw {
+        d.remaining_bytes -= raw_len
+        d.raw.push(doc)
+        return true
+    }
+    let remaining = d.remaining_bytes
+    let capped = d.capped_cells
+    let json = bson_doc_to_json_budgeted(doc, MAX_CELL_BYTES, mut remaining, mut capped)
+    match move json {
+        .None => {
+            d.byte_truncated = true
+            false
+        }
+        .Some(json) => {
+            d.remaining_bytes = remaining
+            d.capped_cells = capped
+            d.docs.push(json)
+            true
+        }
+    }
+}
+
+/// Turns drained documents into the result, reporting every reason it is incomplete: the
+/// document cap, the byte budget, a document too large to decode, and any field that had to be
+/// cut. `limit` is how many documents may be kept; the drain fetched one more to know whether
+/// the cap was hit.
+pub fn build_doc_query_result(move drained: DrainedDocs, limit: u64, elapsed_ms: u64) -> qdx.core.QueryResult {
+    let doc_truncated = drained.docs.len() > limit
+    let truncated = drained.byte_truncated || drained.oversized_docs > 0 || doc_truncated
+    let warnings: Vec<str> = []
+    if doc_truncated {
+        warnings.push("Result truncated at $limit document limit")
+    }
+    if drained.oversized_docs > 0 {
+        warnings.push("${drained.oversized_docs} document(s) exceeded the ${MAX_DOCUMENT_BYTES / (1024 * 1024)} MiB per-document limit and were dropped; project fewer or smaller fields")
+    }
+    if drained.byte_truncated {
+        warnings.push("Result truncated at the ${MAX_RESULT_BYTES / (1024 * 1024)} MiB result-size limit; narrow the query")
+    }
+    if drained.capped_cells > 0 {
+        warnings.push("${drained.capped_cells} oversized field(s) were cut to the ${MAX_CELL_BYTES / (1024 * 1024)} MiB per-field limit")
+    }
+    let documents = drained.docs
+    documents.truncate(std.num.min(documents.len(), limit))
+    let inferred_columns = infer_columns_from_docs(documents.view_of())
+    qdx.core.QueryResult {
+        statement_index: 0,
+        elapsed_ms,
+        result: .Documents(qdx.core.DocumentResult {
+            total_docs: if truncated { .None } else { .Some(documents.len()) },
+            documents,
+            inferred_columns,
+            truncated,
+        }),
+        warnings,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Namespaces
+// ---------------------------------------------------------------------------
+
+/// Longest database name MongoDB accepts.
+pub const MAX_DATABASE_NAME_BYTES: u64 = 63
+/// Longest collection name this driver accepts, so `database.collection` stays within the
+/// 255 bytes a namespace may take.
+pub const MAX_COLLECTION_NAME_BYTES: u64 = 235
+
+/// True for a byte a database name cannot hold: a control character, a space, or one of
+/// `/ \ . " $ * < > : | ?`.
+fn database_forbids(b: u8) -> bool {
+    b < 0x20 || b == 0x7f || b == ' ' || b == '/' || b == '\\' || b == '.' || b == '"' || b == '$'
+        || b == '*' || b == '<' || b == '>' || b == ':' || b == '|' || b == '?'
+}
+
+/// `name` as the database it names: trimmed, and refused when it is blank, longer than
+/// MongoDB allows, or holds a character a database name cannot.
+pub fn normalize_database(name: str) -> str fails { qdx.core.QdxError } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        fail .InvalidInput("database name must not be empty")
+    }
+    if trimmed.len() > MAX_DATABASE_NAME_BYTES {
+        fail .InvalidInput("database name is longer than $MAX_DATABASE_NAME_BYTES bytes")
+    }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        if database_forbids(trimmed.byte(i)) {
+            fail .InvalidInput("database name holds a character a MongoDB database name cannot")
+        }
+        i += 1
+    }
+    trimmed
+}
+
+/// `name` as the collection it names: trimmed, and refused when it is blank, too long for a
+/// namespace, holds a NUL byte or a `$`, or is one of the `system.` collections the server
+/// keeps to itself.
+pub fn normalize_collection(name: str) -> str fails { qdx.core.QdxError } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        fail .InvalidInput("collection name must not be empty")
+    }
+    if trimmed.len() > MAX_COLLECTION_NAME_BYTES {
+        fail .InvalidInput("collection name is longer than $MAX_COLLECTION_NAME_BYTES bytes")
+    }
+    if trimmed.starts_with("system.") {
+        fail .InvalidInput("collection names starting with 'system.' are reserved by the server")
+    }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 0 {
+            fail .InvalidInput("collection name holds a NUL byte")
+        }
+        if b == '$' {
+            fail .InvalidInput("collection name holds a '$'")
+        }
+        i += 1
+    }
+    trimmed
+}
+
+/// `name` as the field of a document an edit writes: trimmed, and refused when it is blank,
+/// holds a NUL byte, or starts with a `$`, since BSON would read that as an operator.
+pub fn normalize_field_name(name: str) -> str fails { qdx.core.QdxError } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        fail .InvalidInput("field name must not be empty")
+    }
+    if trimmed.starts_with("$") {
+        fail .InvalidInput("field name must not start with '$'")
+    }
+    if trimmed.contains("\x00") {
+        fail .InvalidInput("field name holds a NUL byte")
+    }
+    trimmed
+}
+
+/// The full namespace `database.collection`, both names normalized first.
+pub fn full_namespace(database: str, collection: str) -> str fails { qdx.core.QdxError } {
+    let db = normalize_database(database)?
+    let coll = normalize_collection(collection)?
+    "$db.$coll"
+}
+
+/// The database a caller named, or `default_db` when the name is blank.
+pub fn resolve_database(default_db: str, r#namespace: str) -> str fails { qdx.core.QdxError } {
+    if r#namespace.trim().is_empty() {
+        return normalize_database(default_db)?
+    }
+    normalize_database(r#namespace)?
+}
+
+// ---------------------------------------------------------------------------
+// Command builders
+// ---------------------------------------------------------------------------
+
+/// Clamps a policy timeout to the range a wire command accepts as `maxTimeMS`. Zero would
+/// lift the server-side bound, so it becomes the shortest real one; a budget above the
+/// ceiling is lowered to it.
+pub fn clamp_max_time_ms(timeout_ms: u64) -> i64 {
+    if timeout_ms == 0 {
+        return 1
+    }
+    if timeout_ms >= MAX_TIME_MS_CEILING.to_u64() {
+        return MAX_TIME_MS_CEILING
+    }
+    timeout_ms.to_i64()
+}
+
+/// `n` as the 64-bit integer a wire command takes, never negative.
+fn clamp_i64(n: u64) -> i64 {
+    std.num.min(n, 9_223_372_036_854_775_807).to_i64()
+}
+
+/// Puts the server-side time bound on a wire command, overwriting any `maxTimeMS` it arrived
+/// with so that only the policy decides it.
+pub fn with_max_time_ms(move doc: qdx.mongo_wire.BsonDoc, timeout_ms: u64) -> qdx.mongo_wire.BsonDoc {
+    doc.insert("maxTimeMS", .Int64(clamp_max_time_ms(timeout_ms)))
+    doc
+}
+
+/// `limit + 1`, never more than a wire command can name: the extra document proves whether
+/// the cap was hit, and is dropped from the result.
+pub fn fetch_limit(limit: u64) -> u64 {
+    std.num.min(limit, MAX_FETCH_DOCUMENTS) + 1
+}
+
+/// A JSON object as the BSON document a command takes (`what` names it in a refusal). An
+/// object whose first key is an extended JSON marker becomes that type, as
+/// `qdx.mongo_wire.json_to_bson` reads it.
+pub fn json_document(value: std.json.Value, what: str) -> qdx.mongo_wire.BsonDoc fails { qdx.core.QdxError } {
+    try {
+        qdx.mongo_wire.json_to_bson_doc(value)?
+    } catch {
+        e => fail .Query("invalid MongoDB $what document: $e")
+    }
+}
+
+/// The wire `find` on `collection`: the filter and whatever of projection, sort and skip the
+/// caller named, a `limit` and a `batchSize` of `fetch` documents, and the time bound.
+pub fn find_command(move collection: str, filter: std.json.Value, projection: Option<std.json.Value>, sort: Option<std.json.Value>, fetch: u64, skip: Option<u64>, timeout_ms: u64) -> qdx.mongo_wire.BsonDoc fails { qdx.core.QdxError } {
+    let doc = qdx.mongo_wire.BsonDoc.new()
+    doc.push("find", .String(collection))
+    doc.push("filter", .Document(json_document(filter, "filter")?))
+    if sort is .Some(order) {
+        doc.push("sort", .Document(json_document(order, "sort")?))
+    }
+    if projection is .Some(fields) {
+        doc.push("projection", .Document(json_document(fields, "projection")?))
+    }
+    if skip is .Some(count) {
+        doc.push("skip", .Int64(clamp_i64(count)))
+    }
+    doc.push("limit", .Int64(clamp_i64(fetch)))
+    doc.push("batchSize", .Int64(clamp_i64(fetch)))
+    with_max_time_ms(doc, timeout_ms)
+}
+
+/// The first key of the last stage of `pipeline`, when the pipeline ends with an object.
+fn last_stage_operator(pipeline: Vec<std.json.Value>) -> Option<str> {
+    if pipeline.is_empty() {
+        return .None
+    }
+    if pipeline.get_view(pipeline.len() - 1) is .Some(.Object { keys, .. }) {
+        if std.buf.len(keys) > 0 {
+            return .Some(std.buf.get(keys, 0).clone())
+        }
+    }
+    .None
+}
+
+/// True unless the pipeline ends in a stage that writes instead of yielding documents: `$out`
+/// and `$merge` must stay last, so no `$limit` may follow them.
+pub fn pipeline_returns_documents(pipeline: Vec<std.json.Value>) -> bool {
+    if last_stage_operator(pipeline) is .Some(op) {
+        return !(op == r#"$out"# || op == r#"$merge"#)
+    }
+    true
+}
+
+/// The wire `aggregate` on `collection`: the caller's stages, a final `$limit` of `fetch`
+/// documents (unless the pipeline writes), a cursor whose first batch holds them, and the
+/// time bound.
+pub fn aggregate_command(move collection: str, pipeline: Vec<std.json.Value>, fetch: u64, timeout_ms: u64) -> qdx.mongo_wire.BsonDoc fails { qdx.core.QdxError } {
+    let stages: Vec<qdx.mongo_wire.Bson> = []
+    for stage in pipeline {
+        stages.push(.Document(json_document(stage, "aggregation stage")?))
+    }
+    if pipeline_returns_documents(pipeline) {
+        stages.push(.Document(qdx.mongo_wire.BsonDoc.of([(r#"$limit"#, .Int64(clamp_i64(fetch)))])))
+    }
+    let doc = qdx.mongo_wire.BsonDoc.new()
+    doc.push("aggregate", .String(collection))
+    doc.push("pipeline", .Array(stages))
+    doc.push("cursor", .Document(qdx.mongo_wire.BsonDoc.of([("batchSize", .Int64(clamp_i64(fetch)))])))
+    with_max_time_ms(doc, timeout_ms)
+}
+
+/// The wire `count` of the documents of `collection` matching `filter`, under the time bound.
+pub fn count_command(move collection: str, move filter: qdx.mongo_wire.BsonDoc, timeout_ms: u64) -> qdx.mongo_wire.BsonDoc {
+    let doc = qdx.mongo_wire.BsonDoc.new()
+    doc.push("count", .String(collection))
+    doc.push("query", .Document(filter))
+    with_max_time_ms(doc, timeout_ms)
+}
+
+/// The wire `distinct` on `collection`: the values of `field` among the documents matching
+/// `filter`, under the time bound.
+pub fn distinct_command(move collection: str, move field: str, move filter: qdx.mongo_wire.BsonDoc, timeout_ms: u64) -> qdx.mongo_wire.BsonDoc {
+    let doc = qdx.mongo_wire.BsonDoc.new()
+    doc.push("distinct", .String(collection))
+    doc.push("key", .String(field))
+    doc.push("query", .Document(filter))
+    with_max_time_ms(doc, timeout_ms)
+}
+
+/// The wire form of `insertOne`, under the time bound.
+pub fn insert_command(move collection: str, move document: qdx.mongo_wire.BsonDoc, timeout_ms: u64) -> qdx.mongo_wire.BsonDoc {
+    let doc = qdx.mongo_wire.BsonDoc.new()
+    doc.push("insert", .String(collection))
+    doc.push("documents", .Array([.Document(document)]))
+    doc.push("ordered", .Boolean(true))
+    with_max_time_ms(doc, timeout_ms)
+}
+
+/// The wire form of `updateOne` (`multi` off) and `updateMany` (`multi` on), under the time
+/// bound.
+pub fn update_command(move collection: str, move filter: qdx.mongo_wire.BsonDoc, move update: qdx.mongo_wire.BsonDoc, multi: bool, timeout_ms: u64) -> qdx.mongo_wire.BsonDoc {
+    let statement = qdx.mongo_wire.BsonDoc.new()
+    statement.push("q", .Document(filter))
+    statement.push("u", .Document(update))
+    statement.push("upsert", .Boolean(false))
+    statement.push("multi", .Boolean(multi))
+    let doc = qdx.mongo_wire.BsonDoc.new()
+    doc.push("update", .String(collection))
+    doc.push("updates", .Array([.Document(statement)]))
+    doc.push("ordered", .Boolean(true))
+    with_max_time_ms(doc, timeout_ms)
+}
+
+/// The wire form of `deleteOne` (`multi` off) and `deleteMany` (`multi` on). One statement
+/// removes either a single document (`limit` 1) or every match (`limit` 0).
+pub fn delete_command(move collection: str, move filter: qdx.mongo_wire.BsonDoc, multi: bool, timeout_ms: u64) -> qdx.mongo_wire.BsonDoc {
+    let statement = qdx.mongo_wire.BsonDoc.new()
+    statement.push("q", .Document(filter))
+    statement.push("limit", .Int32(if multi { 0 } else { 1 }))
+    let doc = qdx.mongo_wire.BsonDoc.new()
+    doc.push("delete", .String(collection))
+    doc.push("deletes", .Array([.Document(statement)]))
+    doc.push("ordered", .Boolean(true))
+    with_max_time_ms(doc, timeout_ms)
+}
+
+/// The wire `getMore` that fetches the next batch of a cursor, at most `batch_size`
+/// documents, under the time bound.
+pub fn get_more_command(move collection: str, cursor_id: i64, batch_size: u64, timeout_ms: u64) -> qdx.mongo_wire.BsonDoc {
+    let doc = qdx.mongo_wire.BsonDoc.new()
+    doc.push("getMore", .Int64(cursor_id))
+    doc.push("collection", .String(collection))
+    doc.push("batchSize", .Int64(clamp_i64(std.num.max(batch_size, 1))))
+    with_max_time_ms(doc, timeout_ms)
+}
+
+/// The wire `killCursors` that makes the server forget the cursors a drain left open, under
+/// the time bound.
+pub fn kill_cursors_command(move collection: str, cursor_ids: [i64], timeout_ms: u64) -> qdx.mongo_wire.BsonDoc {
+    let ids: Vec<qdx.mongo_wire.Bson> = []
+    for id in cursor_ids {
+        ids.push(.Int64(id))
+    }
+    let doc = qdx.mongo_wire.BsonDoc.new()
+    doc.push("killCursors", .String(collection))
+    doc.push("cursors", .Array(ids))
+    with_max_time_ms(doc, timeout_ms)
+}
+
+/// The wire `ping`, under the time bound.
+pub fn ping_command(timeout_ms: u64) -> qdx.mongo_wire.BsonDoc {
+    with_max_time_ms(qdx.mongo_wire.BsonDoc.of([("ping", .Int32(1))]), timeout_ms)
+}
+
+/// The wire `buildInfo`, under the time bound.
+pub fn build_info_command(timeout_ms: u64) -> qdx.mongo_wire.BsonDoc {
+    with_max_time_ms(qdx.mongo_wire.BsonDoc.of([("buildInfo", .Int32(1))]), timeout_ms)
+}
+
+/// Wraps the command `inner` in an `explain` of `verbosity`, bounded by `maxTimeMS` so the
+/// server enforces the policy timeout even when `executionStats` runs the command for real.
+/// The inner command carries no `$db` and no time bound of its own: the outer one decides both.
+pub fn explain_command(move inner: qdx.mongo_wire.BsonDoc, verbosity: str, timeout_ms: u64) -> qdx.mongo_wire.BsonDoc {
+    let doc = qdx.mongo_wire.BsonDoc.new()
+    doc.push("explain", .Document(inner))
+    doc.push("verbosity", .String(verbosity.clone()))
+    with_max_time_ms(doc, timeout_ms)
+}
+
+/// The text `node` holds under `key`, when it holds a string there.
+pub fn json_str(node: std.json.Value, key: str) -> Option<str> {
+    if node.get_view(key) is .Some(.Str { value: s }) {
+        return .Some(s.clone())
+    }
+    .None
+}
+
+/// The number `node` holds under `key`, when it holds one.
+pub fn json_f64(node: std.json.Value, key: str) -> Option<f64> {
+    if node.get_view(key) is .Some(field) {
+        return field.as_f64()
+    }
+    .None
+}
+
+/// The whole number `node` holds under `key`, when it holds one that is not negative.
+pub fn json_u64(node: std.json.Value, key: str) -> Option<u64> {
+    if node.get_view(key) is .Some(field) {
+        return field.as_u64()
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Plans
+// ---------------------------------------------------------------------------
+
+/// What kind of write a wire command is.
+@derive(Copy, Eq, Show)
+pub enum WriteKind {
+    Insert
+    Update
+    Delete
+}
+
+/// A validated command, rebuilt as the wire command that will run. Nothing of the caller's
+/// text is left in it: every part was checked by `qdx.core` and every name normalized.
+pub enum WireCommand {
+    /// A `find` that may keep `limit` documents.
+    Find { collection: str, body: qdx.mongo_wire.BsonDoc, limit: u64 }
+    /// An `aggregate` that may keep `limit` documents.
+    Aggregate { collection: str, body: qdx.mongo_wire.BsonDoc, limit: u64 }
+    /// A `count`, answered with one document holding the number.
+    Count { body: qdx.mongo_wire.BsonDoc, limit: u64 }
+    /// A `distinct`, answered with one document per value.
+    Distinct { field: str, body: qdx.mongo_wire.BsonDoc, limit: u64 }
+    /// A write command, answered with what it changed.
+    Write { collection: str, body: qdx.mongo_wire.BsonDoc, kind: WriteKind }
+}
+
+/// The wire command a validated `command` becomes under `policy`.
+///
+/// The collection name is normalized, every document is turned into BSON, and the policy's
+/// timeout is put on the command as its server-side `maxTimeMS`. A `find` or `aggregate`
+/// fetches one document more than the policy lets it keep, so the result can say whether it was
+/// cut off.
+pub fn wire_command(command: qdx.core.MongoCommand, policy: qdx.core.ExecutionPolicy) -> WireCommand fails { qdx.core.QdxError } {
+    let timeout_ms = policy.timeout_ms
+    match command {
+        .Find { collection, filter, projection, sort, limit, skip } => {
+            let coll = normalize_collection(collection)?
+            let effective = std.num.min(limit ?? policy.max_rows, policy.max_rows)
+            let body = find_command(coll.clone(), filter, projection, sort, fetch_limit(effective), skip, timeout_ms)?
+            .Find { collection: coll, body, limit: effective }
+        }
+        .Aggregate { collection, pipeline } => {
+            let coll = normalize_collection(collection)?
+            let body = aggregate_command(coll.clone(), pipeline, fetch_limit(policy.max_rows), timeout_ms)?
+            .Aggregate { collection: coll, body, limit: policy.max_rows }
+        }
+        .Count { collection, filter } => {
+            let body = count_command(normalize_collection(collection)?, json_document(filter, "filter")?, timeout_ms)
+            .Count { body, limit: policy.max_rows }
+        }
+        .Distinct { collection, field, filter } => {
+            let coll = normalize_collection(collection)?
+            let key = field.clone()
+            let body = distinct_command(coll, key.clone(), json_document(filter, "filter")?, timeout_ms)
+            .Distinct { field: key, body, limit: policy.max_rows }
+        }
+        .InsertOne { collection, document } => {
+            let coll = normalize_collection(collection)?
+            let body = insert_command(coll.clone(), json_document(document, "document")?, timeout_ms)
+            .Write { collection: coll, body, kind: .Insert }
+        }
+        .UpdateOne { collection, filter, update } => {
+            let coll = normalize_collection(collection)?
+            let body = update_command(coll.clone(), json_document(filter, "filter")?, json_document(update, "update")?, false, timeout_ms)
+            .Write { collection: coll, body, kind: .Update }
+        }
+        .UpdateMany { collection, filter, update } => {
+            let coll = normalize_collection(collection)?
+            let body = update_command(coll.clone(), json_document(filter, "filter")?, json_document(update, "update")?, true, timeout_ms)
+            .Write { collection: coll, body, kind: .Update }
+        }
+        .DeleteOne { collection, filter } => {
+            let coll = normalize_collection(collection)?
+            let body = delete_command(coll.clone(), json_document(filter, "filter")?, false, timeout_ms)
+            .Write { collection: coll, body, kind: .Delete }
+        }
+        .DeleteMany { collection, filter } => {
+            let coll = normalize_collection(collection)?
+            let body = delete_command(coll.clone(), json_document(filter, "filter")?, true, timeout_ms)
+            .Write { collection: coll, body, kind: .Delete }
+        }
+    }
+}
+
+/// The `find` a browse request becomes: the filter and the sort are read as documents under
+/// the readonly rules (the browse bar never writes or runs JavaScript, whatever the profile),
+/// at most `limit` documents are kept, and the policy's timeout is the command's `maxTimeMS`.
+pub fn browse_wire_command(request: qdx.core.BrowseRequest, policy: qdx.core.ExecutionPolicy) -> WireCommand fails { qdx.core.QdxError } {
+    let coll = normalize_collection(request.container)?
+    let filter = browse_document(request.filter, true)?
+    let sort: Option<std.json.Value> = browse_sort(request.order_by, true)?
+    let effective = std.num.min(request.limit, policy.max_rows)
+    let body = find_command(coll.clone(), filter, .None, sort, fetch_limit(effective), .Some(request.offset), policy.timeout_ms)?
+    .Find { collection: coll, body, limit: effective }
+}
+
+/// The sort of a browse request: the document its text names, or `.None` when it names no
+/// field at all, so no empty `sort` is sent.
+fn browse_sort(raw: Option<str>, readonly: bool) -> Result<Option<std.json.Value>, qdx.core.QdxError> {
+    let order = browse_document(raw, readonly)?
+    if order.is_object() && order.len() == 0 {
+        return .Ok(.None)
+    }
+    .Ok(.Some(order))
+}
+
+/// The document a browse filter or sort text names, or an empty one when there is none.
+fn browse_document(raw: Option<str>, readonly: bool) -> Result<std.json.Value, qdx.core.QdxError> {
+    if raw is .Some(text) {
+        if !text.trim().is_empty() {
+            return try qdx.core.parse_mongo_browse_filter(text, readonly)
+        }
+    }
+    .Ok(std.json.object().finish())
+}
+
+/// The wire `count` behind `count_rows`: the collection name is normalized, the filter is read
+/// as strict JSON and held to the readonly rules (a count only reads), and the policy's
+/// timeout is on the command.
+pub fn count_filter_command(collection: str, filter: Option<str>, policy: qdx.core.ExecutionPolicy) -> qdx.mongo_wire.BsonDoc fails { qdx.core.QdxError } {
+    let doc = match filter {
+        .None => qdx.mongo_wire.BsonDoc.new(),
+        .Some(raw) => {
+            if raw.trim().is_empty() {
+                qdx.mongo_wire.BsonDoc.new()
+            } else {
+                let value = try {
+                    std.json.Value.parse(raw.trim())?
+                } catch {
+                    e => fail .Query("invalid MongoDB JSON filter: ${e.format()}")
+                }
+                if !value.is_object() {
+                    fail .Query("MongoDB filter must be a JSON object")
+                }
+                // The count only reads, so its filter is held to the readonly rules whatever the
+                // policy allows elsewhere.
+                qdx.core.validate_mongo_filter_readonly(value, qdx.core.ExecutionPolicy { readonly: true, ..policy })?
+                json_document(value, "filter")?
+            }
+        }
+    }
+    count_command(normalize_collection(collection)?, doc, policy.timeout_ms)
+}
+
+// ---------------------------------------------------------------------------
+// Execution
+// ---------------------------------------------------------------------------
+
+/// The cursor a reply opened: its identifier (0 once the server has no more) and the batch of
+/// documents that came with it under `batch_key`.
+pub fn cursor_batch(reply: qdx.mongo_wire.BsonDoc, batch_key: str) -> Result<(i64, Vec<qdx.mongo_wire.Bson>), qdx.core.QdxError> {
+    if reply.get("cursor") is .Some(.Document(cursor)) {
+        let id = qdx.mongo_wire.BsonDoc.get_i64(cursor, "id") ?? 0
+        if cursor.get(batch_key) is .Some(.Array(items)) {
+            return .Ok((id, items.clone()))
+        }
+        return .Err(.Serialization("the server sent a cursor with no '$batch_key' where one belongs"))
+    }
+    .Err(.Serialization("the server sent no cursor where one belongs"))
+}
+
+/// Drains the cursor a reply opened into `drained`, fetching further batches with `getMore`
+/// while the drain still has room for `room` documents and the cursor is open, and killing the
+/// cursor when the drain stops before the server is done. Every command carries what is left
+/// of the time budget as its `maxTimeMS`.
+pub fn drain_cursor(mut c: MongoConnection, db: str, collection: str, reply: qdx.mongo_wire.BsonDoc, room: u64, move drained: DrainedDocs, d: Deadline, secret: str) -> DrainedDocs needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CallFailure } {
+    let opened = match move cursor_batch(reply, "firstBatch") {
+        .Err(e) => fail .Failed(e),
+        .Ok(opened) => opened,
+    }
+    let batch = opened.1
+    let cursor_id = opened.0
+    loop {
+        let i: u64 = 0
+        while i < batch.len() && DrainedDocs.has_room(drained, room) && !DrainedDocs.exhausted(drained) {
+            let doc = match batch[i] {
+                .Document(doc) => doc.clone(),
+                _ => fail .Failed(.Serialization("the server sent a cursor batch element that is not a document")),
+            }
+            DrainedDocs.admit_bson(mut drained, doc)
+            i += 1
+        }
+        let open = cursor_id != 0
+        let stopping = !DrainedDocs.has_room(drained, room) || DrainedDocs.exhausted(drained)
+        if open && stopping {
+            // The server still holds documents the caller will never read: make it forget them.
+            let killed = try run_command(mut c, db, kill_cursors_command(collection.clone(), [cursor_id], Deadline.remaining_ms(d, std.sys.Clock.now())), d)
+            match move killed {
+                .Ok(_) => ()
+                // A cursor the server forgot by itself is nothing left to release.
+                .Err(.Server(_)) => ()
+                .Err(e) => fail call_failure(e, secret),
+            }
+        }
+        if !open || stopping {
+            break
+        }
+        let left = room - DrainedDocs.kept(drained)
+        let next = match try run_command(mut c, db, get_more_command(collection.clone(), cursor_id, left, Deadline.remaining_ms(d, std.sys.Clock.now())), d) {
+            .Err(e) => fail call_failure(e, secret),
+            .Ok(next) => next,
+        }
+        let more = match move cursor_batch(next, "nextBatch") {
+            .Err(e) => fail .Failed(e),
+            .Ok(more) => more,
+        }
+        batch = more.1
+        cursor_id = more.0
+    }
+    drained
+}
+
+/// Runs a `find` or `aggregate` body on `collection` and drains its cursor into a result that
+/// may keep `limit` documents.
+fn run_find(mut c: MongoConnection, db: str, collection: str, body: qdx.mongo_wire.BsonDoc, limit: u64, d: Deadline, started: u64, secret: str) -> qdx.core.QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CallFailure } {
+    let reply = match try run_command(mut c, db, body, d) {
+        .Err(e) => fail call_failure(e, secret),
+        .Ok(reply) => reply,
+    }
+    let drained = drain_cursor(mut c, db, collection, reply, limit + 1, DrainedDocs.with_budget(MAX_RESULT_BYTES), d, secret)?
+    build_doc_query_result(drained, limit, elapsed_ms(started, std.sys.Clock.now()))
+}
+
+/// Rejects a write command's reply when the write failed, which `run_command` alone does not
+/// do: it turns an `ok: 0` reply into an error, but `insert`, `update` and `delete` report a
+/// failed statement under `writeErrors` and an unmet write concern under `writeConcernError`,
+/// both inside an `ok: 1` reply.
+pub fn check_write_reply(reply: qdx.mongo_wire.BsonDoc, secret: str) -> Result<(), qdx.core.QdxError> {
+    if first_write_error(reply, "writeErrors") is .Some(err) {
+        return .Err(write_failure("write", err, secret))
+    }
+    if qdx.mongo_wire.BsonDoc.get_doc(reply, "writeConcernError") is .Some(err) {
+        return .Err(write_failure("write concern", err.clone(), secret))
+    }
+    // A reply that is not `ok` got past `run_command` somehow: report it rather than count
+    // the write as done.
+    if !qdx.mongo_wire.BsonDoc.is_ok(reply) {
+        return .Err(write_failure("write", reply, secret))
+    }
+    .Ok(())
+}
+
+/// The first entry of the `writeErrors` array of `reply`, as the server describes a failed
+/// statement.
+pub fn first_write_error(reply: qdx.mongo_wire.BsonDoc, key: str) -> Option<qdx.mongo_wire.BsonDoc> {
+    if reply.get(key) is .Some(.Array(items)) {
+        if items.get_view(0) is .Some(.Document(err)) {
+            return .Some(err.clone())
+        }
+    }
+    .None
+}
+
+/// The error for a write the server reports as failed, quoting its description of the failure
+/// (`code`, `codeName` and `errmsg`, minus the connection secret) for the user to act on.
+pub fn write_failure(kind: str, err: qdx.mongo_wire.BsonDoc, secret: str) -> qdx.core.QdxError {
+    scrub(format_mongo_error(kind, MongoDbError.from_doc(err)), secret)
+}
+
+/// Reads a document count out of a wire reply. MongoDB sends counts as `int` on some server
+/// versions and `long` on others; `.None` covers a reply that does not carry the field.
+pub fn reply_count(reply: qdx.mongo_wire.BsonDoc, key: str) -> Option<u64> {
+    bson_u64(reply, key)
+}
+
+/// Result of a write reply: what the server says the write changed.
+pub fn write_result(kind: WriteKind, reply: qdx.mongo_wire.BsonDoc, collection: str, elapsed_ms: u64) -> qdx.core.QueryResult {
+    let mutation = match kind {
+        .Insert => qdx.core.MutationResult { affected_rows: 1, summary: "Inserted 1 document into '$collection'" }
+        // The reply has passed `check_write_reply`, so the write is done: a count it does not
+        // carry is reported as zero rather than as a failure, which would invite repeating a
+        // write that already happened.
+        .Update => {
+            let matched = reply_count(reply, "n") ?? 0
+            let modified = reply_count(reply, "nModified") ?? 0
+            qdx.core.MutationResult { affected_rows: modified, summary: "Matched $matched document(s), modified $modified in '$collection'" }
+        }
+        .Delete => {
+            let deleted = reply_count(reply, "n") ?? 0
+            qdx.core.MutationResult { affected_rows: deleted, summary: "Deleted $deleted document(s) from '$collection'" }
+        }
+    }
+    qdx.core.QueryResult { statement_index: 0, elapsed_ms, result: .Mutation(mutation), warnings: [] }
+}
+
+/// Runs a validated `plan` on `c` against `db`, within the wall-clock budget `d`, and turns
+/// what the server answers into one result.
+pub fn execute_command(mut c: MongoConnection, db: str, plan: WireCommand, d: Deadline, started: u64, secret: str) -> qdx.core.QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CallFailure } {
+    match plan {
+        .Find { collection, body, limit } => run_find(mut c, db, collection, body, limit, d, started, secret)?,
+        .Aggregate { collection, body, limit } => run_find(mut c, db, collection, body, limit, d, started, secret)?,
+        .Count { body, limit } => {
+            let reply = match try run_command(mut c, db, body, d) {
+                .Err(e) => fail call_failure(e, secret),
+                .Ok(reply) => reply,
+            }
+            let count = match bson_u64(reply, "n") {
+                .Some(count) => count,
+                .None => fail .Failed(.Serialization("the server sent no count where one belongs")),
+            }
+            let record = std.json.object()
+            record.push("count", std.json.Value.from_u64(count))
+            let drained = DrainedDocs.with_budget(MAX_RESULT_BYTES)
+            drained.docs.push(record.finish())
+            build_doc_query_result(drained, limit, elapsed_ms(started, std.sys.Clock.now()))
+        }
+        .Distinct { field, body, limit } => {
+            let reply = match try run_command(mut c, db, body, d) {
+                .Err(e) => fail call_failure(e, secret),
+                .Ok(reply) => reply,
+            }
+            let values = match reply.get("values") {
+                .Some(.Array(values)) => values.clone(),
+                _ => fail .Failed(.Serialization("the server sent no 'values' where a distinct reply keeps them")),
+            }
+            let drained = DrainedDocs.with_budget(MAX_RESULT_BYTES)
+            let i: u64 = 0
+            while i < values.len() && DrainedDocs.has_room(drained, limit + 1) && !DrainedDocs.exhausted(drained) {
+                DrainedDocs.admit_bson(mut drained, qdx.mongo_wire.BsonDoc.of([(field.clone(), values[i].clone())]))
+                i += 1
+            }
+            build_doc_query_result(drained, limit, elapsed_ms(started, std.sys.Clock.now()))
+        }
+        .Write { collection, body, kind } => {
+            let reply = match try run_command(mut c, db, body, d) {
+                .Err(e) => fail call_failure(e, secret),
+                .Ok(reply) => reply,
+            }
+            match check_write_reply(reply, secret) {
+                .Err(err) => fail .Failed(err),
+                .Ok(_) => write_result(kind, reply, collection, elapsed_ms(started, std.sys.Clock.now())),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Explain
+// ---------------------------------------------------------------------------
+
+/// How much the server tells about a plan: the plan alone, or the plan and the statistics of
+/// running the command for real.
+pub fn explain_verbosity(analyze: bool) -> str {
+    if analyze {
+        return "executionStats"
+    }
+    "queryPlanner"
+}
+
+/// The command an `explain` runs: the read command the caller wrote, without the time bound
+/// and the `$limit` the driver would put on a result, since the outer `explain` carries the
+/// bound and returns a plan rather than documents. A write is not something this explains.
+pub fn explain_target(command: qdx.core.MongoCommand) -> qdx.mongo_wire.BsonDoc fails { qdx.core.QdxError } {
+    match command {
+        .Find { collection, filter, projection, sort, limit, skip } => {
+            let doc = qdx.mongo_wire.BsonDoc.new()
+            doc.push("find", .String(normalize_collection(collection)?))
+            doc.push("filter", .Document(json_document(filter, "filter")?))
+            if sort is .Some(order) {
+                doc.push("sort", .Document(json_document(order, "sort")?))
+            }
+            if projection is .Some(fields) {
+                doc.push("projection", .Document(json_document(fields, "projection")?))
+            }
+            if skip is .Some(count) {
+                doc.push("skip", .Int64(clamp_i64(count)))
+            }
+            // An explained find that runs for real is bounded by the caller's limit, or by
+            // a hundred documents when it named none.
+            doc.push("limit", .Int64(clamp_i64(limit ?? 100)))
+            doc
+        }
+        .Aggregate { collection, pipeline } => {
+            let stages: Vec<qdx.mongo_wire.Bson> = []
+            for stage in pipeline {
+                stages.push(.Document(json_document(stage, "aggregation stage")?))
+            }
+            let doc = qdx.mongo_wire.BsonDoc.new()
+            doc.push("aggregate", .String(normalize_collection(collection)?))
+            doc.push("pipeline", .Array(stages))
+            doc.push("cursor", .Document(qdx.mongo_wire.BsonDoc.new()))
+            doc
+        }
+        .Count { collection, filter } => {
+            let doc = qdx.mongo_wire.BsonDoc.new()
+            doc.push("count", .String(normalize_collection(collection)?))
+            doc.push("query", .Document(json_document(filter, "filter")?))
+            doc
+        }
+        .Distinct { collection, field, filter } => {
+            let doc = qdx.mongo_wire.BsonDoc.new()
+            doc.push("distinct", .String(normalize_collection(collection)?))
+            doc.push("key", .String(field.clone()))
+            doc.push("query", .Document(json_document(filter, "filter")?))
+            doc
+        }
+        .InsertOne { .. } | .UpdateOne { .. } | .UpdateMany { .. } | .DeleteOne { .. } | .DeleteMany { .. } => {
+            fail .Query("explain is supported for find, aggregate, count, and distinct commands")
+        }
+    }
+}
+
+/// The winning plan of an explain reply, where the server puts it: `queryPlanner.winningPlan`
+/// for a command, or inside the `$cursor` stage of a legacy pipeline.
+fn winning_plan_of(raw: std.json.Value) -> Option<std.json.Value> {
+    if raw.get_view("queryPlanner") is .Some(planner) {
+        if planner.get_view("winningPlan") is .Some(plan) {
+            return .Some(plan.to_owned())
+        }
+    }
+    if raw.get_view("stages") is .Some(.List { items }) {
+        if std.buf.get(items, 0).get_view(r#"$cursor"#) is .Some(cursor) {
+            if cursor.get_view("queryPlanner") is .Some(planner) {
+                if planner.get_view("winningPlan") is .Some(plan) {
+                    return .Some(plan.to_owned())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// One node of a winning plan: the stage it is, the index it uses, and its input stages.
+pub fn parse_winning_plan(plan: std.json.Value) -> qdx.core.ExplainNode {
+    let children: Vec<qdx.core.ExplainNode> = []
+    if plan.get_view("inputStage") is .Some(input) {
+        children.push(parse_winning_plan(input))
+    }
+    if plan.get_view("inputStages") is .Some(.List { items }) {
+        for input in std.buf.view_of(items) {
+            children.push(parse_winning_plan(input))
+        }
+    }
+    qdx.core.ExplainNode {
+        operation: json_str(plan, "stage") ?? "STAGE",
+        relation: .None,
+        startup_cost: .None,
+        total_cost: .None,
+        estimated_rows: .None,
+        actual_time_ms: .None,
+        actual_rows: .None,
+        detail: if json_str(plan, "indexName") is .Some(index) { .Some("Index: $index") } else { .None },
+        children,
+    }
+}
+
+/// The plan in `raw`, the JSON of an `explain` reply, as a `qdx.core.ExplainPlan`. MongoDB
+/// reports no costs, so the plan's nodes carry their stage names and, when the command was
+/// run, its time and row count.
+pub fn parse_mongo_explain(raw: std.json.Value) -> qdx.core.ExplainPlan {
+    let execution_time_ms: Option<f64> = if raw.get_view("executionStats") is .Some(stats) { json_f64(stats, "executionTimeMillis") } else { .None }
+    let actual_rows: Option<u64> = if raw.get_view("executionStats") is .Some(stats) { json_u64(stats, "nReturned") } else { .None }
+    let root = match winning_plan_of(raw) {
+        .Some(plan) => {
+            let node = parse_winning_plan(plan)
+            let time = if node.actual_time_ms is .None { execution_time_ms } else { node.actual_time_ms }
+            let rows = if node.actual_rows is .None { actual_rows } else { node.actual_rows }
+            qdx.core.ExplainNode { actual_time_ms: time, actual_rows: rows, ..node }
+        }
+        .None => qdx.core.ExplainNode {
+            operation: "Pipeline / Command",
+            relation: .None,
+            startup_cost: .None,
+            total_cost: .None,
+            estimated_rows: .None,
+            actual_time_ms: execution_time_ms,
+            actual_rows,
+            detail: .None,
+            children: [],
+        },
+    }
+    qdx.core.ExplainPlan {
+        root,
+        total_cost: .None,
+        execution_time_ms,
+        raw_json: raw.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Staged edits
+// ---------------------------------------------------------------------------
+
+/// The 12 bytes of the object identifier `hex` spells, when it spells one: exactly 24 hex
+/// digits.
+pub fn object_id_of(hex: str) -> Option<[u8; 12]> {
+    if hex.len() != 24 {
+        return .None
+    }
+    let decoded = try std.enc.hex_decode_vec(hex)
+    let bytes = match move decoded {
+        .Err(_) => return .None,
+        .Ok(bytes) => bytes,
+    }
+    if bytes.len() != 12 {
+        return .None
+    }
+    let oid: [u8; 12] = [0; 12]
+    std.slice.copy_bytes(mut oid, bytes.view_of())
+    .Some(oid)
+}
+
+/// A cell as the BSON value an update writes it as. An identifier is an object identifier, a
+/// decimal a string (BSON has no exact decimal to parse it back from), and anything JSON can
+/// show is sent as the JSON it is. A JSON value no document can hold is refused: an edit is
+/// never quietly turned into a null.
+pub fn data_value_to_bson(val: qdx.core.DataValue) -> qdx.mongo_wire.Bson fails { qdx.core.QdxError } {
+    match val {
+        .Null => .Null
+        .Bool(b) => .Boolean(b)
+        .Int(i) => .Int64(i)
+        .Float(f) => .Double(f)
+        .Decimal(text) => .String(text.clone())
+        .String(text) => .String(text.clone())
+        .Timestamp(text) => .String(text.clone())
+        .Uuid(text) => .String(text.clone())
+        .ObjectId(hex) => match object_id_of(hex) {
+            .Some(oid) => .ObjectId(oid),
+            .None => .String(hex.clone()),
+        },
+        .Bytes(bytes) => .Binary { subtype: 0, bytes: bytes.clone() },
+        .Json(value) => try {
+            qdx.mongo_wire.json_to_bson(value)?
+        } catch {
+            e => fail .Query("a JSON value cannot be stored as a document field: $e")
+        },
+    }
+}
+
+/// One staged edit, rebuilt as the `update` command that applies it, on one database.
+pub struct EditPlan {
+    pub db: str
+    pub body: qdx.mongo_wire.BsonDoc
+}
+
+/// Rejects an edit list longer than `MAX_STAGED_EDITS` before anything is sent, so one request
+/// cannot keep a pooled connection busy with an unbounded run of commands.
+pub fn check_edit_count(edits: [qdx.core.StagedEdit]) fails { qdx.core.QdxError } {
+    if edits.len() > MAX_STAGED_EDITS {
+        fail .Query("too many staged edits: ${edits.len()} exceeds the limit of $MAX_STAGED_EDITS per request")
+    }
+}
+
+/// The value of the primary key field `column` as BSON: an `_id` of 24 hex digits is an object
+/// identifier, since that is what the server stores and `bson_to_json` shows as text.
+fn primary_key_value(column: str, value: qdx.core.DataValue) -> qdx.mongo_wire.Bson fails { qdx.core.QdxError } {
+    if value is .String(text) {
+        if column == "_id" && text.len() == 24 && object_id_of(text) is .Some(_) {
+            return data_value_to_bson(value)?
+        }
+    }
+    data_value_to_bson(value)?
+}
+
+/// The staged edits as the commands that apply them, each on the database it was staged for.
+/// An edit whose object has no primary key is refused: a document cannot be picked out safely
+/// without one. The new value goes as BSON, never spliced into text.
+pub fn staged_edit_plans(edits: [qdx.core.StagedEdit], policy: qdx.core.ExecutionPolicy) -> Vec<EditPlan> fails { qdx.core.QdxError } {
+    check_edit_count(edits)?
+    let plans: Vec<EditPlan> = []
+    for edit in edits {
+        if edit.primary_key.is_empty() {
+            fail .Query("collection '${edit.r#namespace}.${edit.container}' has no primary key for safe document update")
+        }
+        let db = normalize_database(edit.r#namespace)?
+        let collection = normalize_collection(edit.container)?
+        let column = normalize_field_name(edit.column)?
+        let filter = qdx.mongo_wire.BsonDoc.new()
+        for pair in edit.primary_key {
+            filter.insert(pair.0, primary_key_value(pair.0, pair.1)?)
+        }
+        let set = qdx.mongo_wire.BsonDoc.of([(column, data_value_to_bson(edit.new_value)?)])
+        let update = qdx.mongo_wire.BsonDoc.of([(r#"$set"#, .Document(set))])
+        plans.push(EditPlan { db, body: update_command(collection, filter, update, false, policy.timeout_ms) })
+    }
+    plans
+}
+
+/// Applies the staged edit commands in `plans` one by one, each under the policy's time bound,
+/// and counts the documents they modified.
+pub fn apply_edit_commands(mut c: MongoConnection, default_db: str, plans: [EditPlan], d: Deadline, secret: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CallFailure } {
+    let total: u64 = 0
+    for plan in plans {
+        let db = if plan.db.is_empty() { default_db } else { plan.db }
+        let reply = match try run_command(mut c, db, plan.body, d) {
+            .Err(e) => fail call_failure(e, secret),
+            .Ok(reply) => reply,
+        }
+        match check_write_reply(reply, secret) {
+            .Err(err) => fail .Failed(err),
+            .Ok(_) => total += reply_count(reply, "nModified") ?? 0,
+        }
+    }
+    total
+}

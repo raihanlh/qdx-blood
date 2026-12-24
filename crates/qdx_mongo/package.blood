@@ -1,0 +1,24 @@
+/// `qdx.mongo`: the MongoDB driver `qdx` speaks with, in pure Blood over `qdx.mongo_wire`.
+///
+/// Everything the policy depends on stays under this package's control: the command a caller
+/// wrote is validated by `qdx.core.parse_and_validate_mongo_command` before a pooled connection
+/// is even taken, the command that reaches the server is rebuilt from the validated parts with
+/// the profile's `maxTimeMS` on it, and every document is sized and cut before it is kept. The
+/// wire itself (BSON, `OP_MSG`, the connection string, the SCRAM-SHA-256 calculations) is
+/// `qdx.mongo_wire`; no TLS handshake is made here, so a profile that asks for TLS fails closed
+/// until a verified transport is linked.
+///
+/// `qdx.core` reaches `qdx.crypto` and `qdx.keychain` through their C shims, and
+/// `qdx.mongo_wire` is built on `qdx.crypto`, so both edges reach FFI and are opted in with
+/// `allow_ffi: true`. The capability is declared here because the `DatabaseDriver.Mongo` layer
+/// names that extern service in its `needs`: SCRAM-SHA-256 authenticates with the SHA-256 of
+/// `qdx.crypto`. A root provides the extern service beside the layer, as in
+/// `provide { std.sys.Host, qdx.crypto.Openssl, DatabaseDriver.Mongo(driver) }`.
+Package {
+    name: "qdx.mongo"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "qdx.core", source: .Path { path: "../qdx_core" }, allow_ffi: true }
+        Dep { name: "qdx.mongo_wire", source: .Path { path: "../../deps/mongo_wire" }, allow_ffi: true }
+    ]
+}

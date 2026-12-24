@@ -1,0 +1,479 @@
+/// What the driver asks the server about itself: the databases and collections there are, the
+/// fields a collection's sampled documents share, how big a collection is, and the `$lookup`
+/// joins a field named like a reference makes possible.
+///
+/// Nothing here takes a caller's text: every command is one this file built, over a name the
+/// driver normalized, and each carries the metadata timeout as its `maxTimeMS`. Every document
+/// the server sends is sized and cut before it is kept, like the documents of a result.
+namespace qdx.mongo
+
+/// Most documents a describe samples to infer a collection's fields.
+pub const SAMPLE_LIMIT: u64 = 100
+/// Most documents a join suggestion samples, and most collections it looks at when the caller
+/// named none.
+pub const JOIN_SAMPLE_LIMIT: u64 = 25
+pub const JOIN_TARGET_LIMIT: u64 = 10
+/// Most collections one schema listing reads, and most indexes one describe reads.
+pub const MAX_COLLECTIONS: u64 = 10_000
+pub const MAX_INDEXES: u64 = 1_000
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+/// The wire `listDatabases`, names only, under the time bound.
+pub fn list_databases_command(timeout_ms: u64) -> qdx.mongo_wire.BsonDoc {
+    let doc = qdx.mongo_wire.BsonDoc.new()
+    doc.push("listDatabases", .Int32(1))
+    doc.push("nameOnly", .Boolean(true))
+    with_max_time_ms(doc, timeout_ms)
+}
+
+/// The wire `listCollections`, names only, under the time bound.
+pub fn list_collections_command(timeout_ms: u64) -> qdx.mongo_wire.BsonDoc {
+    let doc = qdx.mongo_wire.BsonDoc.new()
+    doc.push("listCollections", .Int32(1))
+    doc.push("nameOnly", .Boolean(true))
+    with_max_time_ms(doc, timeout_ms)
+}
+
+/// The wire `listIndexes` of `collection`, under the time bound.
+pub fn list_indexes_command(collection: str, timeout_ms: u64) -> qdx.mongo_wire.BsonDoc fails { qdx.core.QdxError } {
+    let doc = qdx.mongo_wire.BsonDoc.new()
+    doc.push("listIndexes", .String(normalize_collection(collection)?))
+    with_max_time_ms(doc, timeout_ms)
+}
+
+/// The wire `find` that samples `limit` documents of `collection`, every field of each, with a
+/// first batch that holds them all, under the time bound.
+pub fn sample_command(collection: str, limit: u64, timeout_ms: u64) -> qdx.mongo_wire.BsonDoc fails { qdx.core.QdxError } {
+    find_command(normalize_collection(collection)?, std.json.object().finish(), .None, .None, limit, .None, timeout_ms)?
+}
+
+/// The wire `aggregate` that reads the storage statistics of `collection` from the catalog,
+/// under the time bound. It answers with one document.
+pub fn coll_stats_command(collection: str, timeout_ms: u64) -> qdx.mongo_wire.BsonDoc fails { qdx.core.QdxError } {
+    let storage = qdx.mongo_wire.BsonDoc.of([("storageStats", .Document(qdx.mongo_wire.BsonDoc.new()))])
+    let stage = qdx.mongo_wire.BsonDoc.of([(r#"$collStats"#, .Document(storage))])
+    let doc = qdx.mongo_wire.BsonDoc.new()
+    doc.push("aggregate", .String(normalize_collection(collection)?))
+    doc.push("pipeline", .Array([.Document(stage)]))
+    doc.push("cursor", .Document(qdx.mongo_wire.BsonDoc.new()))
+    with_max_time_ms(doc, timeout_ms)
+}
+
+/// The collection a driver-built command names: the string value of its first field.
+pub fn command_collection(body: qdx.mongo_wire.BsonDoc) -> str {
+    if body.fields.get_view(0) is .Some(field) {
+        if field.1 is .String(name) {
+            return name.clone()
+        }
+    }
+    ""
+}
+
+/// Runs a driver-built command whose reply opens a cursor, and reads the documents of that
+/// cursor as BSON, at most `limit` of them, under the byte budget.
+pub fn collect_cursor(mut c: MongoConnection, db: str, body: qdx.mongo_wire.BsonDoc, limit: u64, d: Deadline, secret: str) -> Vec<qdx.mongo_wire.BsonDoc> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CallFailure } {
+    let collection = command_collection(body)
+    let reply = match try run_command(mut c, db, body, d) {
+        .Err(e) => fail call_failure(e, secret),
+        .Ok(reply) => reply,
+    }
+    let drained = drain_cursor(mut c, db, collection, reply, limit, DrainedDocs.raw_with_budget(MAX_RESULT_BYTES), d, secret)?
+    drained.raw
+}
+
+// ---------------------------------------------------------------------------
+// Catalog replies
+// ---------------------------------------------------------------------------
+
+/// The databases of a `listDatabases` reply the sidebar lists: the connection's own first,
+/// then the rest in alphabetical order, without `admin`, `local` and `config` unless one of
+/// them is the connection's own. The connection's database is always listed, since a command
+/// may create it at any time.
+pub fn list_databases_from_reply(reply: qdx.mongo_wire.BsonDoc, default_db: str) -> Vec<str> fails { qdx.core.QdxError } {
+    let own = default_db.trim()
+    let names: Vec<str> = []
+    if reply.get("databases") is .Some(.Array(list)) {
+        for entry in list {
+            if entry is .Document(doc) {
+                let name = text_of(doc, "name")
+                if name.is_empty() {
+                    continue
+                }
+                let keep = name == own || !(name == "admin" || name == "local" || name == "config")
+                if keep {
+                    let normalized = normalize_database(name)?
+                    if !names.contains(normalized.clone()) {
+                        names.push(normalized)
+                    }
+                }
+            }
+        }
+    }
+    if !own.is_empty() && !names.contains(own.clone()) {
+        names.push(own.clone())
+    }
+    let head: Vec<str> = []
+    let tail: Vec<str> = []
+    for name in move names {
+        if name == own {
+            head.push(name)
+        } else {
+            tail.push(name)
+        }
+    }
+    tail.sort()
+    head.append_move(move tail)
+    head
+}
+
+/// The collections of a `listCollections` reply: normalized, without the `system.` ones the
+/// server keeps to itself, in alphabetical order.
+pub fn collection_names(listed: Vec<qdx.mongo_wire.BsonDoc>) -> Vec<str> fails { qdx.core.QdxError } {
+    let names: Vec<str> = []
+    for entry in listed {
+        let name = text_of(entry, "name")
+        if name.is_empty() || name.starts_with("system.") {
+            continue
+        }
+        let normalized = normalize_collection(name)?
+        if !names.contains(normalized.clone()) {
+            names.push(normalized)
+        }
+    }
+    names.sort()
+    names
+}
+
+/// The indexes of a `listIndexes` reply: the fields each one covers, in its order, with the
+/// `_id_` index as the primary one.
+pub fn indexes_from_reply(listed: Vec<qdx.mongo_wire.BsonDoc>) -> Vec<qdx.core.IndexInfo> {
+    let out: Vec<qdx.core.IndexInfo> = []
+    for spec in listed {
+        let columns: Vec<str> = []
+        if spec.get("key") is .Some(.Document(key)) {
+            for field in key.fields {
+                columns.push(field.0.clone())
+            }
+        }
+        let named = text_of(spec, "name")
+        let name = if named.is_empty() { std.text.join(columns, "_") } else { named }
+        let primary = name == "_id_"
+        let unique = primary || (qdx.mongo_wire.BsonDoc.get_bool(spec, "unique") ?? false)
+        out.push(qdx.core.IndexInfo { name, columns, is_unique: unique, is_primary: primary, index_type: .Some("btree") })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Field inference
+// ---------------------------------------------------------------------------
+
+/// The name `qdx` gives a BSON value's type, in the spelling of MongoDB's `$type`.
+pub fn bson_type_name(v: qdx.mongo_wire.Bson) -> str {
+    match v {
+        .Double(_) => "double"
+        .String(_) => "string"
+        .Document(_) => "object"
+        .Array(_) => "array"
+        .Binary { .. } => "binData"
+        .ObjectId(_) => "objectId"
+        .Boolean(_) => "bool"
+        .DateTime(_) => "date"
+        .Null => "null"
+        .Regex { .. } => "regex"
+        .Int32(_) => "int32"
+        .Timestamp { .. } => "timestamp"
+        .Int64(_) => "int64"
+        .Decimal128(_) => "decimal128"
+    }
+}
+
+/// The name `qdx` gives a JSON value's type, as the documents of a result carry them.
+pub fn json_type_name(val: std.json.Value) -> str {
+    match val {
+        .Null => "null"
+        .Bool { .. } => "bool"
+        .Number { .. } => if val.as_i64() is .Some(_) { "int64" } else { "double" }
+        .Str { .. } => "string"
+        .List { .. } => "array"
+        .Object { .. } => "object"
+    }
+}
+
+/// What one field of the sampled documents showed: the types it had, and in how many
+/// documents it was there.
+struct FieldAccum {
+    name: str
+    types: Vec<str> = []
+    seen: u64 = 0
+}
+
+/// Records that the field `name` showed the type `ty` in one more document. The field is
+/// found by a scan, since the names come from server documents: nothing keyed by them is
+/// hashed, so no name can slow the lookup.
+fn accumulate(mut accs: Vec<FieldAccum>, name: str, ty: str) {
+    let i: u64 = 0
+    while i < accs.len() {
+        if accs[i].name == name {
+            if !accs[i].types.contains(ty.clone()) {
+                accs[i].types.push(ty.clone())
+            }
+            accs[i].seen += 1
+            return
+        }
+        i += 1
+    }
+    accs.push(FieldAccum { name: name.clone(), types: [ty.clone()], seen: 1 })
+}
+
+/// The fields of what was accumulated over `total` documents: `_id` first and as the primary
+/// key; every other field in alphabetical order, nullable when a document lacked it or it was
+/// null, and typed with every type it showed.
+fn fields_from(move accs: Vec<FieldAccum>, total: u64) -> Vec<qdx.core.FieldInfo> {
+    let sorted = accs
+    sorted.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    let out: Vec<qdx.core.FieldInfo> = []
+    for acc in move sorted {
+        let is_id = acc.name == "_id"
+        let nullable = !is_id && (acc.seen < total || acc.types.contains("null"))
+        let types = acc.types
+        types.sort()
+        out.push(qdx.core.FieldInfo {
+            name: acc.name,
+            data_type: std.text.join(types, " | "),
+            nullable,
+            default_value: .None,
+            is_primary_key: is_id,
+            comment: .None,
+        })
+    }
+    let head: Vec<qdx.core.FieldInfo> = []
+    let tail: Vec<qdx.core.FieldInfo> = []
+    for field in move out {
+        if field.is_primary_key {
+            head.push(field)
+        } else {
+            tail.push(field)
+        }
+    }
+    head.append_move(move tail)
+    head
+}
+
+/// The fields a collection's sampled documents share, inferred from the BSON the server sent,
+/// so an object identifier, a date and a decimal are told apart from the strings they are
+/// shown as.
+pub fn infer_fields_from_bson(docs: [qdx.mongo_wire.BsonDoc]) -> Vec<qdx.core.FieldInfo> {
+    let accs: Vec<FieldAccum> = []
+    for doc in docs {
+        for field in doc.fields {
+            accumulate(mut accs, field.0, bson_type_name(field.1))
+        }
+    }
+    fields_from(accs, docs.len())
+}
+
+/// The fields of a slice of JSON documents, as the documents of a result carry them.
+pub fn infer_fields_from_docs(docs: [std.json.Value]) -> Vec<qdx.core.FieldInfo> {
+    let accs: Vec<FieldAccum> = []
+    for doc in docs {
+        if doc is .Object { keys, values } {
+            for i in 0..std.buf.len(keys) {
+                accumulate(mut accs, std.buf.get(keys, i), json_type_name(std.buf.get(values, i)))
+            }
+        }
+    }
+    fields_from(accs, docs.len())
+}
+
+/// The columns of a table view of the documents: their inferred fields.
+pub fn infer_columns_from_docs(docs: [std.json.Value]) -> Vec<qdx.core.ColumnMeta> {
+    let columns: Vec<qdx.core.ColumnMeta> = []
+    let fields = infer_fields_from_docs(docs)
+    for f in move fields {
+        columns.push(qdx.core.ColumnMeta { name: f.name, data_type: f.data_type, nullable: f.nullable, is_primary_key: f.is_primary_key })
+    }
+    columns
+}
+
+// ---------------------------------------------------------------------------
+// Structure, size and joins
+// ---------------------------------------------------------------------------
+
+/// `a + b`, stopping at the largest number rather than wrapping.
+fn saturating_add(a: u64, b: u64) -> u64 {
+    if a > 18_446_744_073_709_551_615 - b {
+        return 18_446_744_073_709_551_615
+    }
+    a + b
+}
+
+/// The structure of `collection` in the database `namespace` names (the connection's own when
+/// blank): how many documents it holds, the fields a sample of them shares, `_id` as the
+/// primary key, and its indexes.
+pub fn describe_object_inner(mut inner: DriverInner, r#namespace: str, collection: str) -> qdx.core.ObjectSchema needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } fails { qdx.core.QdxError }{
+    let db = database_of(inner, r#namespace)?
+    let estimated = metadata_count(mut inner, db, collection)
+    let sampled = collect_metadata(mut inner, db.clone(), sample_command(collection, SAMPLE_LIMIT, METADATA_TIMEOUT_MS)?, SAMPLE_LIMIT)?
+    let fields = infer_fields_from_bson(sampled.view_of())
+    let listed = collect_metadata(mut inner, db.clone(), list_indexes_command(collection, METADATA_TIMEOUT_MS)?, MAX_INDEXES)?
+    let indexes = indexes_from_reply(listed)
+    // Every MongoDB document has an `_id`: one that was sampled shows it, and a collection
+    // that showed none has no field to say so with.
+    let has_id = !sampled.is_empty()
+    for field in fields {
+        if field.name == "_id" {
+            has_id = true
+        }
+    }
+    let primary_key: Vec<str> = []
+    if has_id {
+        primary_key.push("_id")
+    }
+    qdx.core.ObjectSchema {
+        r#namespace: db,
+        name: collection.clone(),
+        kind: .Collection,
+        fields,
+        primary_key,
+        foreign_keys: [],
+        indexes,
+        estimated_rows: estimated,
+        sampled_docs: .Some(sampled.len()),
+    }
+}
+
+/// How big the server says `collection` is, from its storage statistics; when it says nothing
+/// about storage (a view, or a server that will not tell), how many documents it holds is all
+/// there is.
+pub fn object_stats_inner(mut inner: DriverInner, r#namespace: str, collection: str) -> qdx.core.ObjectStats needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } fails { qdx.core.QdxError }{
+    let db = database_of(inner, r#namespace)?
+    let stats = collect_metadata(mut inner, db.clone(), coll_stats_command(collection, METADATA_TIMEOUT_MS)?, 1)?
+    if stats.get_view(0) is .Some(doc) {
+        if doc.get("storageStats") is .Some(.Document(storage)) {
+            let size = bson_u64(storage, "size")
+            let index_size = bson_u64(storage, "totalIndexSize")
+            let total: Option<u64> = if size is .Some(table) {
+                if index_size is .Some(indexes) { .Some(saturating_add(table, indexes)) } else { .None }
+            } else {
+                .None
+            }
+            return qdx.core.ObjectStats {
+                r#namespace: db,
+                name: collection.clone(),
+                estimated_rows: bson_u64(storage, "count"),
+                table_size_bytes: size,
+                index_size_bytes: index_size,
+                total_size_bytes: total,
+            }
+        }
+    }
+    let estimated = metadata_count(mut inner, db, collection)
+    qdx.core.ObjectStats {
+        r#namespace: db,
+        name: collection.clone(),
+        estimated_rows: estimated,
+        table_size_bytes: .None,
+        index_size_bytes: .None,
+        total_size_bytes: .None,
+    }
+}
+
+/// The collection a field named like a reference points at, when there is one: `user_id` or
+/// `userId` names `user`, or `users`.
+pub fn reference_stem(name: str) -> Option<str> {
+    let stem = ""
+    if name.ends_with("_id") && name.len() > 3 {
+        stem = name[..name.len() - 3].clone()
+    } else if name.ends_with("Id") && name.len() > 2 {
+        stem = name[..name.len() - 2].clone()
+    } else {
+        return .None
+    }
+    if stem.is_empty() {
+        return .None
+    }
+    .Some(stem)
+}
+
+/// The first collection called `lower` or `plural`.
+fn referenced_collection(collections: [str], lower: str, plural: str) -> Option<str> {
+    for coll in collections {
+        if coll == lower || coll == plural {
+            return .Some(coll.clone())
+        }
+    }
+    .None
+}
+
+/// `v` as JSON laid out for a person to paste into an editor.
+fn pretty_json(v: std.json.Value) -> str {
+    try {
+        std.json.format_pretty(std.json.Value.encode(v))?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.encode(v)
+    }
+}
+
+/// The `$lookup` joins the sampled `docs` of `from_coll` make possible, for every field named
+/// like a reference to a collection of the same database that exists. Same database only: the
+/// policy refuses a `$lookup` into another one.
+pub fn lookup_suggestions(docs: [qdx.mongo_wire.BsonDoc], ns: str, from_coll: str, collections: [str]) -> Vec<qdx.core.JoinSuggestion> {
+    let suggestions: Vec<qdx.core.JoinSuggestion> = []
+    let fields = infer_fields_from_bson(docs)
+    for field in move fields {
+        let stem = reference_stem(field.name)
+        let .Some(stem) = stem else { continue }
+        let lower = std.text.ascii_lower_str(stem)
+        let target = referenced_collection(collections, lower, "${lower}s")
+        if target is .Some(to) {
+            let lookup = std.json.object()
+            lookup.push("from", .Str { value: to.clone() })
+            lookup.push("localField", .Str { value: field.name.clone() })
+            lookup.push("foreignField", .Str { value: "_id" })
+            lookup.push("as", .Str { value: to.clone() })
+            let stage = std.json.object()
+            stage.push(r#"$lookup"#, lookup.finish())
+            suggestions.push(qdx.core.JoinSuggestion {
+                from_namespace: ns.clone(),
+                from_object: from_coll.clone(),
+                from_field: field.name.clone(),
+                to_namespace: ns.clone(),
+                to_object: to.clone(),
+                to_field: "_id",
+                constraint_name: "inferred_${from_coll}_$to",
+                snippet: pretty_json(stage.finish()),
+            })
+        }
+    }
+    suggestions
+}
+
+/// The `$lookup` joins the database `namespace` names (the connection's own when blank)
+/// makes possible from `object`, or from its first collections when none is named.
+pub fn suggest_joins_inner(mut inner: DriverInner, r#namespace: Option<str>, object: Option<str>) -> Vec<qdx.core.JoinSuggestion> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } fails { qdx.core.QdxError }{
+    let db = database_of(inner, r#namespace ?? "")?
+    let listed = collect_metadata(mut inner, db, list_collections_command(METADATA_TIMEOUT_MS), MAX_COLLECTIONS)?
+    let collections = collection_names(listed)?
+    let targets: Vec<str> = []
+    let named = if object is .Some(o) { o.trim() } else { "" }
+    if named.is_empty() {
+        let n = std.num.min(collections.len(), JOIN_TARGET_LIMIT)
+        let i: u64 = 0
+        while i < n {
+            targets.push(collections[i].clone())
+            i += 1
+        }
+    } else {
+        targets.push(normalize_collection(named)?)
+    }
+    let suggestions: Vec<qdx.core.JoinSuggestion> = []
+    for from_coll in targets {
+        let docs = collect_metadata(mut inner, db, sample_command(from_coll, JOIN_SAMPLE_LIMIT, METADATA_TIMEOUT_MS)?, JOIN_SAMPLE_LIMIT)?
+        suggestions.append_move(lookup_suggestions(docs.view_of(), db, from_coll, collections.view_of()))
+    }
+    suggestions
+}

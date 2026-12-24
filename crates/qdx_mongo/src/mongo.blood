@@ -1,0 +1,1501 @@
+/// The MongoDB driver: how a connection is configured and pooled, how the TLS mode of a
+/// profile is applied to it, the `OP_MSG` exchange every command goes through, the
+/// SCRAM-SHA-256 login, and the layer that makes a live driver a `qdx.core.DatabaseDriver`.
+///
+/// Every operation the layer answers follows the same three rules. A caller's command is
+/// validated by `qdx.core.parse_and_validate_mongo_command` before a pooled connection is even
+/// taken, and what reaches the server is rebuilt from the validated parts alone, with the
+/// policy's time on it as a server-side `maxTimeMS`. A call that outlives its wall-clock budget
+/// gets its connection thrown away: one that was left mid-reply is never handed to the next
+/// caller. And every name a caller gives a database or a collection is normalized before it is
+/// passed on, so nothing unnormalized reaches the wire.
+namespace qdx.mongo
+
+/// Client-side deadline, in milliseconds, for driver calls that carry no
+/// `qdx.core.ExecutionPolicy` of their own: health, schema and metadata calls. Each of them
+/// carries the same number as its server-side `maxTimeMS`.
+pub const METADATA_TIMEOUT_MS: u64 = 15_000
+
+/// How the driver names itself in the handshake.
+pub const DRIVER_NAME: str = "qdx"
+pub const DRIVER_VERSION: str = "0.1.0"
+
+/// Most SASL rounds one login exchanges after the one that carries the client's proof, so a
+/// server that never says `done` cannot hold the connection.
+pub const MAX_SASL_ROUNDS: u64 = 4
+
+/// Longest text kept from a MongoDB error's message (`errmsg`), on a character boundary.
+pub const MAX_MONGO_ERROR_MESSAGE_BYTES: u64 = 4096
+/// Longest text kept from a MongoDB error's code name.
+pub const MAX_MONGO_ERROR_FIELD_BYTES: u64 = 256
+/// What ends an error text that had to be cut.
+const TRUNCATED_MARK: str = "… [truncated]"
+
+// ---------------------------------------------------------------------------
+// TLS
+// ---------------------------------------------------------------------------
+
+/// Whether this build can make a TLS session at all. It cannot: no TLS transport is linked, so
+/// a connection that needs TLS fails closed rather than go on in plaintext.
+pub const TLS_TRANSPORT_AVAILABLE: bool = false
+
+/// How the TLS mode of a profile reaches a connection, decided before any credential is sent.
+@derive(Copy, Eq, Show)
+pub enum TlsPolicy {
+    /// Nothing is negotiated: the profile disabled TLS, and the login goes in plaintext.
+    Plaintext
+    /// The connection string decides. One that asks for no TLS goes in plaintext; one that
+    /// asks for TLS needs a transport this build lacks, and fails rather than downgrade.
+    Opportunistic
+    /// The session needs TLS whatever the connection string says, and nothing is sent until it
+    /// has it.
+    Mandatory
+}
+
+/// The policy of `tls_mode`.
+pub fn tls_policy(tls_mode: qdx.core.TlsMode) -> TlsPolicy {
+    if tls_mode == .Disable {
+        return .Plaintext
+    }
+    if tls_mode == .Prefer {
+        return .Opportunistic
+    }
+    .Mandatory
+}
+
+/// What a TLS session must prove about the server it talks to.
+@derive(Copy, Eq, Show)
+pub struct TlsConnector {
+    /// True when the server's certificate chain and host name are verified before the session
+    /// continues; false for an encrypted but unauthenticated session.
+    pub verify_server: bool
+}
+
+/// The connector a session of `tls_mode` would use, for when a transport is linked: `Require`
+/// and `VerifyFull` verify the server, `Prefer` is encrypted but unverified, and `Disable` is
+/// refused, since a disabled profile uses a plain socket rather than a TLS connector.
+pub fn build_tls_connector(tls_mode: qdx.core.TlsMode) -> Result<TlsConnector, qdx.core.QdxError> {
+    if tls_mode == .Disable {
+        return .Err(.Connection("TLS is disabled for this profile; no TLS connector can be built"))
+    }
+    .Ok(TlsConnector { verify_server: tls_mode == .Require || tls_mode == .VerifyFull })
+}
+
+/// The TLS a connection ends up with once the profile's mode has been applied to what the
+/// connection string asked for.
+@derive(Copy, Eq, Show)
+pub enum TlsDecision {
+    /// No TLS: the login goes in plaintext.
+    Plaintext
+    /// TLS is needed; `verify_server` says whether the certificate chain and the host name are
+    /// checked before the session continues.
+    Tls { verify_server: bool }
+}
+
+/// The TLS setting the driver must end up with for `tls_mode`, given what the connection
+/// string asked for (`uri_tls` is `.None` when it said nothing).
+///
+/// The connection string alone is not trusted to carry the profile's mode: `Require` turns TLS
+/// on even when the string omitted or disabled it; `VerifyFull` always verifies the server, so
+/// flags that would weaken verification are not inherited; `Disable` turns TLS off even when
+/// the string asked for it; `Prefer` keeps whatever the string specified.
+pub fn enforced_tls(tls_mode: qdx.core.TlsMode, uri_tls: Option<bool>) -> TlsDecision {
+    if tls_mode == .Require {
+        return .Tls { verify_server: false }
+    }
+    if tls_mode == .VerifyFull {
+        return .Tls { verify_server: true }
+    }
+    if tls_mode == .Disable {
+        return .Plaintext
+    }
+    if uri_tls == .Some(true) {
+        return .Tls { verify_server: false }
+    }
+    .Plaintext
+}
+
+/// The error a connection fails with when it needs TLS and this build has no transport to make
+/// it: nothing is sent, so nothing can leak, and the way out is an explicit `Disable`.
+pub fn tls_unavailable(tls_mode: qdx.core.TlsMode) -> qdx.core.QdxError {
+    if tls_mode == .Prefer {
+        return .Connection("the connection string asks for TLS, but this build has no TLS transport; set tls_mode to \"disable\" to connect in plaintext")
+    }
+    .Connection("TLS is required by this profile, but this build has no TLS transport")
+}
+
+/// The refusal of `decision` when it needs TLS this build cannot make, and `.None` when the
+/// connection may go ahead as it is.
+pub fn tls_transport_refusal(decision: TlsDecision, tls_mode: qdx.core.TlsMode) -> Option<qdx.core.QdxError> {
+    if TLS_TRANSPORT_AVAILABLE {
+        return .None
+    }
+    if decision is .Tls { .. } {
+        return .Some(tls_unavailable(tls_mode))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Time
+// ---------------------------------------------------------------------------
+
+/// A wall-clock instant on the monotonic clock of `std.sys.Clock`, which counts nanoseconds.
+/// A connection never waits on its socket past a deadline.
+@derive(Copy, Eq, Show)
+pub struct Deadline {
+    pub at_ns: u64
+}
+
+/// A deadline that never passes, for a connection that is driven by a script and never waits.
+pub const NO_DEADLINE: Deadline = Deadline { at_ns: 18_446_744_073_709_551_615 }
+
+/// The deadline `ms` milliseconds after `now_ns`, or the end of time were that to overflow.
+pub fn Deadline.after(now_ns: u64, ms: u64) -> Deadline {
+    let budget = ms * 1_000_000
+    if budget > 18_446_744_073_709_551_615 - now_ns {
+        return NO_DEADLINE
+    }
+    Deadline { at_ns: now_ns + budget }
+}
+
+/// True when the clock has reached or passed `d`.
+pub fn Deadline.passed(d: Deadline, now_ns: u64) -> bool {
+    now_ns >= d.at_ns
+}
+
+/// The nanoseconds until `d`, and `0` once it has passed.
+pub fn Deadline.remaining_ns(d: Deadline, now_ns: u64) -> u64 {
+    if now_ns >= d.at_ns {
+        return 0
+    }
+    d.at_ns - now_ns
+}
+
+/// The milliseconds until `d`, rounded up so a deadline that has not passed always leaves at
+/// least one: a `maxTimeMS` of 0 would switch the server-side timeout off.
+pub fn Deadline.remaining_ms(d: Deadline, now_ns: u64) -> u64 {
+    let left = Deadline.remaining_ns(d, now_ns)
+    (left + 999_999) / 1_000_000
+}
+
+/// Milliseconds between two readings of `std.sys.Clock`.
+pub fn elapsed_ms(started_ns: u64, now_ns: u64) -> u64 {
+    if now_ns > started_ns {
+        return (now_ns - started_ns) / 1_000_000
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// What the server says went wrong with a command: the fields of a reply whose `ok` is 0, or
+/// of one entry of `writeErrors`. A field the reply did not carry is empty or 0.
+@derive(Eq, Show)
+pub struct MongoDbError {
+    /// The numeric error code (`11000`, `50`), when the server sent one.
+    pub code: i64 = 0
+    /// The server's name for the code (`DuplicateKey`, `MaxTimeMSExpired`).
+    pub code_name: str = ""
+    /// The message, cut on a character boundary.
+    pub message: str = ""
+}
+
+/// The whole number stored under `key`, whatever numeric type the server sent; `.None` when
+/// the field is absent or is not a number.
+pub fn bson_integer(doc: qdx.mongo_wire.BsonDoc, key: str) -> Option<i64> {
+    if doc.get(key) is .Some(v) {
+        if v is .Int32(n) {
+            return .Some(n.to_i64())
+        }
+        if v is .Int64(n) {
+            return .Some(n)
+        }
+        if v is .Double(f) {
+            return .Some(f.to_i64())
+        }
+    }
+    .None
+}
+
+/// The non-negative whole number stored under `key`; `.None` when the field is absent, is not
+/// a number, or is negative.
+pub fn bson_u64(doc: qdx.mongo_wire.BsonDoc, key: str) -> Option<u64> {
+    if bson_integer(doc, key) is .Some(n) {
+        if n >= 0 {
+            return .Some(n.to_u64())
+        }
+    }
+    .None
+}
+
+/// The text stored under `key`, or "" when there is none or it is not a string.
+pub fn text_of(doc: qdx.mongo_wire.BsonDoc, key: str) -> str {
+    if doc.get_str(key) is .Some(text) {
+        return text.to_owned()
+    }
+    ""
+}
+
+/// The error the reply `doc` describes: its `code`, `codeName` and `errmsg`, each bounded on a
+/// character boundary so a server cannot make an unbounded allocation.
+pub fn MongoDbError.from_doc(doc: qdx.mongo_wire.BsonDoc) -> MongoDbError {
+    MongoDbError {
+        code: bson_integer(doc, "code") ?? 0,
+        code_name: truncate_utf8(text_of(doc, "codeName"), MAX_MONGO_ERROR_FIELD_BYTES, TRUNCATED_MARK),
+        message: truncate_utf8(text_of(doc, "errmsg"), MAX_MONGO_ERROR_MESSAGE_BYTES, TRUNCATED_MARK),
+    }
+}
+
+/// `err` as the text a person reads, naming what failed and how the server described it.
+pub fn format_mongo_error(what: str, err: MongoDbError) -> str {
+    let code = ""
+    if err.code != 0 && !err.code_name.is_empty() {
+        code = " (${err.code}, ${err.code_name})"
+    } else if err.code != 0 {
+        code = " (${err.code})"
+    } else if !err.code_name.is_empty() {
+        code = " (${err.code_name})"
+    }
+    "MongoDB $what failed$code: ${err.message}"
+}
+
+/// Why a call on a connection gave up, on what the server sent or on the connection.
+@derive(Eq, Show)
+pub enum WireError {
+    /// The connection could not be made, broke, or was closed by the other side.
+    Io(str)
+    /// The server sent what the wire protocol does not say.
+    Protocol(str)
+    /// The command itself could not be encoded; nothing was written and the connection is
+    /// still usable.
+    Encode(str)
+    /// A reply frame longer than `qdx.mongo_wire.MAX_OP_MSG_BYTES`.
+    TooLarge { len: u64 }
+    /// A frame shorter than its own header says it must be.
+    Truncated { what: str }
+    /// The wall-clock deadline passed while the connection waited on the server.
+    TimedOut
+    /// The login was refused, by the server or by this driver.
+    Auth(str)
+    /// A reply whose `ok` is not 1: the server refused the command.
+    Server(MongoDbError)
+}
+
+/// The failure of a frame that could not be read, from what the codec refused.
+pub fn wire_refusal(e: qdx.mongo_wire.Error) -> WireError {
+    let text = "$e"
+    match e {
+        .TooLarge { len } => .TooLarge { len }
+        .Truncated => .Truncated { what: "a reply frame" }
+        .BadLength { .. } => .Protocol("a reply whose length disagrees with its bytes")
+        .BadOpcode { opcode } => .Protocol("a reply with opcode $opcode, not OP_MSG")
+        .UnsupportedFlags { .. } => .Protocol("a reply with a checksum or a flag this driver does not know")
+        .UnsupportedSection { kind } => .Protocol("a reply with a section of kind $kind, which this driver does not read")
+        _ => .Protocol("a reply whose BSON document is malformed: $text"),
+    }
+}
+
+/// The failure of a command that could not be encoded: the caller's doing, never the
+/// connection's.
+pub fn encode_refusal(e: qdx.mongo_wire.Error) -> WireError {
+    .Encode("the command could not be encoded: $e")
+}
+
+/// An I/O failure of the host, as the connection reports it.
+priv fn wire_io(e: std.sys.IoError) -> WireError {
+    .Io(std.text.show(e))
+}
+
+/// How a call that ran on a connection ended, when it did not end well.
+pub enum CallFailure {
+    /// The server or a caller's command refused something, and the connection is still usable.
+    Failed(qdx.core.QdxError)
+    /// The wall-clock budget ran out while the call waited on the server. The server still
+    /// stops what it was given at its `maxTimeMS`, but the reply in flight is not waited for.
+    TimedOut
+    /// The connection is gone: it closed, broke, or sent what the protocol does not say.
+    Broken(qdx.core.QdxError)
+}
+
+/// The failure of a call, from what its connection reported. Everything the server said is
+/// scrubbed of `secret` first.
+pub fn call_failure(e: WireError, secret: str) -> CallFailure {
+    match e {
+        .TimedOut => .TimedOut
+        .Server(err) => .Failed(scrub(format_mongo_error("command", err), secret))
+        .Encode(message) => .Failed(.Query(message.clone()))
+        .Io(message) => .Broken(.Connection(qdx.core.redact_secrets(message, [secret.clone()])))
+        .Auth(message) => .Failed(.Auth(qdx.core.redact_secrets(message, [secret.clone()])))
+        .Protocol(message) => .Broken(.Connection("the server broke the protocol: $message"))
+        .TooLarge { len } => .Broken(.Connection("the server sent a reply of $len bytes, over the limit of ${qdx.mongo_wire.MAX_OP_MSG_BYTES}"))
+        .Truncated { what } => .Broken(.Connection("the server closed the connection inside $what")),
+    }
+}
+
+/// `message` as the query error a caller sees, with the credential `secret` redacted from it.
+pub fn scrub(message: str, secret: str) -> qdx.core.QdxError {
+    .Query(qdx.core.redact_secrets(message, [secret.clone()]))
+}
+
+/// The failure of a call, as the error a caller sees.
+fn failure_error(move failure: CallFailure) -> qdx.core.QdxError {
+    match move failure {
+        .Failed(err) => err,
+        .TimedOut => .Timeout(0),
+        .Broken(err) => err,
+    }
+}
+
+/// What a connection reported, as the text of a connection error.
+fn wire_message(e: WireError) -> str {
+    qdx.core.QdxError.display(failure_error(call_failure(e, "")))
+}
+
+/// A wire failure, in the vocabulary the pool ends calls with.
+fn to_failure<T>(move r: Result<T, WireError>, secret: str) -> Result<T, CallFailure> {
+    match move r {
+        .Ok(value) => .Ok(value),
+        .Err(e) => .Err(call_failure(e, secret)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connection
+// ---------------------------------------------------------------------------
+
+/// The bytes of `text`.
+pub fn str_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out
+}
+
+/// The text of `bytes`, with a byte that is not UTF-8 read as U+FFFD rather than refused:
+/// the server's own strings are what these are.
+pub fn lossy_text(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// One connection to a MongoDB server: what it reaches the server through, the bytes received
+/// and not yet parsed, and the identifier of the request it sends next.
+///
+/// A connection over a socket is `linear` in spirit: call `close` on it once, or `discard`
+/// when it timed out. A scripted connection reads its server's answers from a script and
+/// writes into a buffer its test reads.
+pub struct MongoConnection {
+    /// The socket of a connection over TCP, in non-blocking mode.
+    priv fd: Option<std.os.Fd> = .None
+    /// What the "server" of a scripted connection sends, read up to `read`.
+    priv inbound: Vec<u8> = []
+    priv read: u64 = 0
+    /// What a scripted connection wrote, for its test to read.
+    priv outbound: Vec<u8> = []
+    /// True when a scripted connection, once its script is used up, waits like a server that
+    /// stopped answering instead of closing the connection: it lets the clock run to the
+    /// deadline and then reports the timeout.
+    priv stall_at_end: bool = false
+    priv rx: std.bytes.Bytes
+    priv rx_pos: u64 = 0
+    /// The identifier of the next request this connection sends. A reply must name back the
+    /// request it answers, so a frame that belongs to no request is refused.
+    pub next_request_id: u32 = 1
+    /// The largest BSON document the server says it reads, from its handshake.
+    pub max_bson_object_size: u64 = qdx.mongo_wire.MAX_BSON_DOC_BYTES
+    /// True once the connection is encrypted; no transport is linked, so always false here.
+    pub tls: bool = false
+}
+
+/// A connection over the connected socket `fd`, which must be in non-blocking mode.
+pub fn MongoConnection.over_socket(move fd: std.os.Fd) -> MongoConnection {
+    MongoConnection { fd: .Some(fd), rx: std.bytes.Bytes.with_capacity(8192) }
+}
+
+/// A connection a test drives: the "server" answers with `script`, in the order it is written,
+/// and the end of `script` is the end of the stream.
+pub fn MongoConnection.scripted(move script: Vec<u8>) -> MongoConnection {
+    MongoConnection { inbound: script, rx: std.bytes.Bytes.with_capacity(8192) }
+}
+
+/// A scripted connection whose "server" stops answering once `script` is used up: the next
+/// read waits for its deadline, like a read on a socket nobody writes to, and then times out.
+pub fn MongoConnection.stalling(move script: Vec<u8>) -> MongoConnection {
+    MongoConnection { inbound: script, rx: std.bytes.Bytes.with_capacity(8192), stall_at_end: true }
+}
+
+/// Everything a scripted connection wrote so far.
+pub fn MongoConnection.sent(c: MongoConnection) -> Vec<u8> {
+    c.outbound.clone()
+}
+
+/// True when a scripted connection has no more bytes to give.
+pub fn MongoConnection.script_exhausted(c: MongoConnection) -> bool {
+    c.read >= c.inbound.len()
+}
+
+/// Moves the bytes not yet parsed to the front of the buffer, once what was parsed is at
+/// least as long as what remains: reads address the buffer through `rx_pos` either way, so the
+/// shift only reclaims space, and is not worth it on every frame.
+priv fn MongoConnection.compact(mut c: MongoConnection) {
+    let consumed = c.rx_pos
+    let remaining = c.rx.len() - consumed
+    if consumed == 0 || consumed < remaining {
+        return
+    }
+    if remaining == 0 {
+        c.rx.clear()
+    } else {
+        c.rx.copy_within(0, c.rx_pos, remaining)
+        c.rx.truncate(remaining)
+    }
+    c.rx_pos = 0
+}
+
+/// The bytes received and not yet parsed.
+priv fn MongoConnection.buffered(c: MongoConnection) -> u64 {
+    c.rx.len() - c.rx_pos
+}
+
+/// True when the host reported that the operation would block on a non-blocking socket.
+priv fn would_block(e: std.sys.IoError) -> bool {
+    e.kind is std.sys.IoKind.WouldBlock
+}
+
+/// Waits until `fd` can be written to or read from, or `d` passes. Returns `false` at the
+/// deadline. A socket the peer hung up on is reported ready: the read or the write that
+/// follows is what says so.
+fn wait_ready(fd: std.os.Fd, write: bool, d: Deadline) -> bool needs { std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let opened = try std.sys.Poll.open()
+    let poller = match move opened {
+        .Err(e) => fail wire_io(e),
+        .Ok(poller) => poller,
+    }
+    let interest = if write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let registered = try std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, interest)
+    match move registered {
+        .Err(e) => {
+            let _ = try std.sys.Poll.close(mut poller)
+            fail wire_io(e)
+        }
+        .Ok(_) => ()
+    }
+    let ready = false
+    loop {
+        let now = std.sys.Clock.now()
+        if Deadline.passed(d, now) {
+            break
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let waited = try std.sys.Poll.wait(mut poller, mut events, .Some(Deadline.remaining_ns(d, now)))
+        match move waited {
+            .Err(e) => {
+                if std.sys.IoError.is_interrupted(e) {
+                    continue
+                }
+                let _ = try std.sys.Poll.close(mut poller)
+                fail wire_io(e)
+            }
+            .Ok(_) => ()
+        }
+        for event in events {
+            if event.error || event.hangup {
+                ready = true
+            }
+            if event.writable && write {
+                ready = true
+            }
+            if event.readable && !write {
+                ready = true
+            }
+        }
+        if ready {
+            break
+        }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    ready
+}
+
+/// Writes every byte of `data`, waiting on the socket as long as the deadline allows.
+fn connection_write(mut c: MongoConnection, data: [u8], d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    if c.fd is .None {
+        c.outbound.append_move(data.to_vec())
+        return
+    }
+    if c.fd is .Some(fd) {
+        let tx = std.bytes.Bytes.from_vec(data.to_vec())
+        let sent: u64 = 0
+        while sent < tx.len() {
+            let n = try std.sys.Net.send_from(fd, tx, sent)
+            match move n {
+                .Ok(count) => sent += count,
+                .Err(e) => {
+                    if !(would_block(e) || std.sys.IoError.is_interrupted(e)) {
+                        fail wire_io(e)
+                    }
+                }
+            }
+            if sent < tx.len() && !wait_ready(fd, true, d)? {
+                fail .TimedOut
+            }
+        }
+    }
+}
+
+/// Reads more of what the server sent into the buffer. Returns `false` at the end of the
+/// stream.
+fn connection_fill(mut c: MongoConnection, d: Deadline) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    if c.fd is .None {
+        let left = c.inbound.len() - c.read
+        if left == 0 {
+            if c.stall_at_end {
+                stall_until(d)?
+            }
+            return false
+        }
+        let take = std.num.min(left, 65_536)
+        c.rx.push_bytes(c.inbound.view_of()[c.read..c.read + take])
+        c.read += take
+        return true
+    }
+    if c.fd is .Some(fd) {
+        loop {
+            c.rx.reserve(65_536)
+            let n = try std.sys.Net.recv(fd, mut c.rx)
+            match move n {
+                .Ok(count) => return count > 0,
+                .Err(e) => {
+                    if !(would_block(e) || std.sys.IoError.is_interrupted(e)) {
+                        fail wire_io(e)
+                    }
+                }
+            }
+            if !wait_ready(fd, false, d)? {
+                fail .TimedOut
+            }
+        }
+    }
+    false
+}
+
+/// Lets the clock run to `d` for a scripted connection that stalls, then reports the timeout a
+/// socket read would report at the same point.
+fn stall_until(d: Deadline) needs { std.sys.Clock } fails { WireError } {
+    let now = std.sys.Clock.now()
+    if Deadline.passed(d, now) {
+        fail .TimedOut
+    }
+    std.sys.Clock.sleep(std.time.Duration { ns: Deadline.remaining_ns(d, now).to_i64() + 1_000_000 })
+    fail .TimedOut
+}
+
+/// The next `OP_MSG` frame of the server, read until it is whole. Its length is judged on the
+/// header alone before its body is waited for, so a frame is never longer than
+/// `qdx.mongo_wire.MAX_OP_MSG_BYTES`, and a read never waits on the socket past `d`.
+pub fn MongoConnection.next_frame(mut c: MongoConnection, d: Deadline) -> qdx.mongo_wire.OpMsgFrame needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    MongoConnection.compact(mut c)
+    while MongoConnection.buffered(c) < qdx.mongo_wire.MSG_HEADER_BYTES {
+        if !connection_fill(mut c, d)? {
+            fail .Io("the server closed the connection")
+        }
+    }
+    let peeked = try qdx.mongo_wire.peek_op_msg_length(c.rx.view_range(c.rx_pos, c.rx.len()))
+    let len = match move peeked {
+        .Err(e) => fail wire_refusal(e),
+        .Ok(len) => len,
+    }
+    while MongoConnection.buffered(c) < len {
+        if !connection_fill(mut c, d)? {
+            fail .Truncated { what: "a reply" }
+        }
+    }
+    let decoded = try qdx.mongo_wire.decode_op_msg(c.rx.view_range(c.rx_pos, c.rx_pos + len))
+    c.rx_pos += len
+    match move decoded {
+        .Err(e) => fail wire_refusal(e),
+        .Ok(frame) => frame,
+    }
+}
+
+/// Sends `body` to `db` as one `OP_MSG` request and reads its reply.
+///
+/// `$db` is put on the command here and nowhere else, so the driver alone decides which
+/// database a command runs against. A reply must name back the request it answers, and one
+/// that says more frames follow is refused: this driver never asks for them, and a frame that
+/// belongs to no request cannot be read safely.
+pub fn MongoConnection.request(mut c: MongoConnection, db: str, move body: qdx.mongo_wire.BsonDoc, d: Deadline) -> qdx.mongo_wire.BsonDoc needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    body.insert(r#"$db"#, .String(db.clone()))
+    let request_id = c.next_request_id
+    let encoded = try qdx.mongo_wire.encode_op_msg(request_id, 0, body)
+    let frame = match move encoded {
+        .Err(e) => fail encode_refusal(e),
+        .Ok(frame) => frame,
+    }
+    // The frame is the document plus 21 bytes of header, flags and section kind.
+    if frame.len() - 21 > c.max_bson_object_size {
+        fail .Encode("the command is larger than the ${c.max_bson_object_size} bytes the server says it reads")
+    }
+    connection_write(mut c, frame.view_of(), d)?
+    if c.next_request_id == std.u32.MAX {
+        c.next_request_id = 1
+    } else {
+        c.next_request_id += 1
+    }
+    let reply = MongoConnection.next_frame(mut c, d)?
+    if reply.response_to != request_id {
+        fail .Protocol("the server answered request $request_id with the reply to another (${reply.response_to})")
+    }
+    if reply.flags & qdx.mongo_wire.FLAG_MORE_TO_COME != 0 {
+        fail .Protocol("the server set moreToCome on its reply, which this driver did not ask for")
+    }
+    reply.body
+}
+
+/// Closes the connection and lets the socket go. This is what consumes a connection a caller
+/// is done with; one that timed out gets `discard` instead.
+pub fn MongoConnection.close(move c: MongoConnection) needs { std.sys.Net } {
+    match move c.fd {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => ()
+    }
+}
+
+/// Drops the connection without a word, which is what a connection that timed out gets: the
+/// reply it was waiting for is never waited for, and it is never handed to anyone again.
+pub fn MongoConnection.discard(move c: MongoConnection) needs { std.sys.Net } {
+    match move c.fd {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => ()
+    }
+}
+
+/// The addresses of `host:port`: the host itself when it is an address, and what DNS says
+/// otherwise.
+fn resolve_addresses(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { WireError } {
+    let literal = try std.sys.SocketAddr.parse_ip(host, port)
+    if literal is .Ok(addr) {
+        return [addr]
+    }
+    let resolved = try std.sys.Dns.resolve(host)
+    let hosts = match move resolved {
+        .Ok(hosts) => hosts,
+        .Err(_) => fail .Io("could not resolve '$host'"),
+    }
+    let addresses = try std.sys.SocketAddr.from_dns(hosts, port)
+    match move addresses {
+        .Ok(list) => list,
+        .Err(_) => fail .Io("could not resolve '$host'"),
+    }
+}
+
+/// Opens a TCP connection to `host:port` before `deadline`, from the first address that takes
+/// one, and leaves the socket in non-blocking mode.
+fn tcp_connect(host: str, port: u16, deadline: Deadline) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { WireError } {
+    let addresses = resolve_addresses(host, port)?
+    for addr in addresses {
+        let left = Deadline.remaining_ns(deadline, std.sys.Clock.now())
+        let timeout = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+        let opened = try std.sys.Net.connect(addr, .Some(timeout))
+        match move opened {
+            .Ok(fd) => {
+                let _ = try std.sys.Net.set_nonblocking(fd, true)
+                return fd
+            }
+            .Err(_) => ()
+        }
+    }
+    fail .Io("could not connect to '$host':$port")
+}
+
+// ---------------------------------------------------------------------------
+// Login
+// ---------------------------------------------------------------------------
+
+/// What a connection logs in as.
+pub struct MongoLogin {
+    pub username: str
+    /// The password as the connection string carried it, decoded.
+    pub password: str
+    /// The database the user is defined in (`authSource`).
+    pub auth_source: str
+    pub application_name: str
+    /// The client nonce of the SCRAM exchange. A real login leaves it `.None` and draws a
+    /// fresh random one; a connection driven by a script names it, so the script can answer it.
+    pub scram_nonce: Option<str> = .None
+}
+
+/// The SASL payload of `reply`: the bytes of its `payload` binary, read as text.
+fn payload_text(reply: qdx.mongo_wire.BsonDoc, what: str) -> str fails { WireError } {
+    if reply.get("payload") is .Some(.Binary { bytes, .. }) {
+        return lossy_text(bytes)
+    }
+    fail .Protocol("the server sent no SASL payload where $what belongs")
+}
+
+/// The command the login opens with: `hello`, with the client it names.
+fn hello_command(application_name: str) -> qdx.mongo_wire.BsonDoc {
+    let hello = qdx.mongo_wire.BsonDoc.new()
+    hello.push("hello", .Int32(1))
+    hello.push("helloOk", .Boolean(true))
+    let client = qdx.mongo_wire.BsonDoc.new()
+    client.push("application", .Document(qdx.mongo_wire.BsonDoc.of([("name", .String(application_name.clone()))])))
+    client.push("driver", .Document(qdx.mongo_wire.BsonDoc.of([("name", .String(DRIVER_NAME.clone())), ("version", .String(DRIVER_VERSION.clone()))])))
+    hello.push("client", .Document(client))
+    hello
+}
+
+/// True when the server's handshake lists `SCRAM-SHA-256` among the mechanisms the user may
+/// use. A handshake that lists none at all says nothing, and is not a refusal.
+fn offers_scram_sha_256(reply: qdx.mongo_wire.BsonDoc) -> bool {
+    if reply.get("saslSupportedMechs") is .Some(.Array(mechanisms)) {
+        let found = false
+        for mechanism in mechanisms {
+            if mechanism is .String(name) {
+                if name == "SCRAM-SHA-256" {
+                    found = true
+                }
+            }
+        }
+        return found
+    }
+    true
+}
+
+/// Says hello to the server and, when the login names a user, authenticates with
+/// SCRAM-SHA-256, until the connection may run commands.
+///
+/// The handshake tells the server the client and asks whether it takes `hello`; the answer
+/// says which SASL mechanisms the user may use. Only SCRAM-SHA-256 is spoken: anything else is
+/// refused by name, and this driver never answers a mechanism it does not know. The server must
+/// prove it knows the password in its last message; without that proof the login is refused,
+/// whatever it says next.
+pub fn MongoConnection.startup(mut c: MongoConnection, login: MongoLogin, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl } fails { WireError } {
+    let reply = MongoConnection.request(mut c, "admin", hello_command(login.application_name), d)?
+    if !qdx.mongo_wire.BsonDoc.is_ok(reply) {
+        fail .Server(MongoDbError.from_doc(reply))
+    }
+    if bson_u64(reply, "maxBsonObjectSize") is .Some(limit) {
+        c.max_bson_object_size = limit
+    }
+    if login.username.is_empty() {
+        return
+    }
+    if !offers_scram_sha_256(reply) {
+        fail .Auth("the server offers no SCRAM-SHA-256")
+    }
+    scram_authenticate(mut c, login, d)?
+}
+
+/// One `saslContinue` round of the conversation `conversation`, carrying `payload`.
+fn sasl_continue(conversation: i64, move payload: Vec<u8>) -> qdx.mongo_wire.BsonDoc {
+    let continued = qdx.mongo_wire.BsonDoc.new()
+    continued.push("saslContinue", .Int32(1))
+    continued.push("conversationId", .Int32(conversation.to_i32()))
+    continued.push("payload", .Binary { subtype: 0, bytes: payload })
+    continued
+}
+
+/// The SCRAM-SHA-256 exchange (RFC 5802 with RFC 7677) over `saslStart` and `saslContinue`
+/// against `login.auth_source`. The channel is not bound and no authorization identity is
+/// named; the password is taken as its UTF-8 bytes, not SASLprep'd, as MongoDB specifies for
+/// this mechanism.
+fn scram_authenticate(mut c: MongoConnection, login: MongoLogin, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl } fails { WireError } {
+    let nonce = match login.scram_nonce {
+        .Some(fixed) => fixed.clone(),
+        .None => try {
+            qdx.mongo_wire.scram_generate_nonce()?
+        } catch {
+            _ => fail .Auth("the system entropy source refused a client nonce")
+        },
+    }
+    let client_first_bare = try {
+        qdx.mongo_wire.scram_client_first_message(login.username, nonce)?
+    } catch {
+        e => fail .Auth("the user name cannot be sent to the server: $e")
+    }
+    let start = qdx.mongo_wire.BsonDoc.new()
+    start.push("saslStart", .Int32(1))
+    start.push("mechanism", .String("SCRAM-SHA-256"))
+    start.push("payload", .Binary { subtype: 0, bytes: str_bytes("${qdx.mongo_wire.SCRAM_GS2_HEADER}$client_first_bare") })
+    start.push("options", .Document(qdx.mongo_wire.BsonDoc.of([("skipEmptyExchange", .Boolean(true))])))
+    let first = MongoConnection.request(mut c, login.auth_source, start, d)?
+    if !qdx.mongo_wire.BsonDoc.is_ok(first) {
+        fail .Server(MongoDbError.from_doc(first))
+    }
+    let conversation = qdx.mongo_wire.BsonDoc.get_i64(first, "conversationId") ?? 1
+    let server_first = payload_text(first, "the server's first SCRAM message belongs")?
+    let exchange = try {
+        qdx.mongo_wire.scram_client_final_message(login.password, client_first_bare, server_first, nonce)?
+    } catch {
+        e => fail .Auth("the server's first SCRAM message cannot be answered: $e")
+    }
+    let (client_final, server_signature) = exchange
+
+    let second = MongoConnection.request(mut c, login.auth_source, sasl_continue(conversation, str_bytes(client_final)), d)?
+    if !qdx.mongo_wire.BsonDoc.is_ok(second) {
+        fail .Server(MongoDbError.from_doc(second))
+    }
+    if !qdx.mongo_wire.scram_server_signature_matches(server_signature, payload_text(second, "the server's last SCRAM message belongs")?) {
+        fail .Auth("the server did not prove it knows the password")
+    }
+    // With `skipEmptyExchange` the server ends the exchange here. One that has not said `done`
+    // gets the empty last round it asks for, a bounded number of times.
+    let finished = qdx.mongo_wire.BsonDoc.get_bool(second, "done") ?? false
+    let rounds: u64 = 1
+    while !finished && rounds < MAX_SASL_ROUNDS {
+        let last = MongoConnection.request(mut c, login.auth_source, sasl_continue(conversation, []), d)?
+        if !qdx.mongo_wire.BsonDoc.is_ok(last) {
+            fail .Server(MongoDbError.from_doc(last))
+        }
+        finished = qdx.mongo_wire.BsonDoc.get_bool(last, "done") ?? false
+        rounds += 1
+    }
+    if !finished {
+        fail .Protocol("the server never finished the SASL exchange")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+/// The pool settings of one profile.
+@derive(Copy, Eq, Show)
+pub struct MongoPoolConfig {
+    /// The most connections one driver keeps, in use and idle together.
+    pub max_size: u64 = 8
+}
+
+/// How one connection is made: what it connects to, with which TLS, how long it may take, and
+/// how its connections are pooled.
+pub struct MongoConfig {
+    pub host: str
+    pub port: u16 = qdx.mongo_wire.DEFAULT_PORT
+    /// Empty when the connection string named no user: the login then authenticates nothing.
+    pub username: str = ""
+    /// The password as the connection string carried it, decoded.
+    pub password: qdx.crypto.SecretString
+    /// The database commands run against when a caller names none, normalized.
+    pub database: str = "test"
+    /// The database the user is defined in, normalized.
+    pub auth_source: str = "admin"
+    /// The TLS the profile's mode and the connection string add up to.
+    pub tls: TlsDecision = .Plaintext
+    /// The TLS mode of the profile the connection belongs to.
+    pub tls_mode: qdx.core.TlsMode = .Require
+    pub application_name: str = "qdx"
+    pub connect_timeout_ms: u64 = 8_000
+    pub pool: MongoPoolConfig = MongoPoolConfig {}
+}
+
+/// The refusal of a connection URI. It says what is wrong and never repeats the URI: the URI
+/// carries the password.
+fn bad_uri(detail: str) -> qdx.core.QdxError {
+    .Config("invalid MongoDB connection URI: $detail")
+}
+
+/// What the codec refused in a connection string, as a fixed description: never a byte of the
+/// string, since a host or an option value may be the password itself.
+pub fn uri_refusal(e: qdx.mongo_wire.Error) -> str {
+    match e {
+        .TooLarge { .. } => "it is longer than ${qdx.mongo_wire.MAX_URI_BYTES} bytes"
+        .NulByte { .. } => "it holds a NUL byte"
+        .BadScheme { .. } => "it does not start with mongodb://"
+        .MissingHost => "it names no host"
+        .BadHost { .. } => "it names a host that cannot be read"
+        .BadPort { .. } => "its port is not a number from 1 to 65535"
+        .BadUserinfo => "its user information is empty, or names a password without a user"
+        .BadPercentEncoding { .. } => "it holds a malformed percent escape"
+        .BadDatabase { .. } => "it names a database with a character a database name cannot hold"
+        .BadOption { .. } => "it names an option with an empty name"
+        .DuplicateOption { .. } => "it names one option twice"
+        .ConflictingTlsOptions => "it names both tls and ssl"
+        .BadBoolOption { .. } => "its tls option is neither true nor false"
+        .SrvMultipleHosts { .. } | .SrvPortNotAllowed | .SrvHostNotName { .. } | .SrvTlsDisabled => "its mongodb+srv:// form cannot be read"
+        _ => "it cannot be read",
+    }
+}
+
+/// An option name as a refusal may repeat it: at most 32 bytes of printable ASCII, and
+/// `<option>` for anything else.
+fn echoed_option(name: str) -> str {
+    if name.is_empty() || name.len() > 32 {
+        return "<option>"
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if b < 0x20 || b > 0x7e {
+            return "<option>"
+        }
+        i += 1
+    }
+    name.clone()
+}
+
+/// The whole number `value` names, within `lo..=hi`, or `.None` when it names none.
+fn bounded_number(value: str, lo: u64, hi: u64) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(value.trim())
+    if n is .Some(count) {
+        if count >= lo && count <= hi {
+            return .Some(count)
+        }
+    }
+    .None
+}
+
+/// True when the option `key` is `name`, in any letter case.
+fn eq_option(key: str, name: str) -> bool {
+    std.text.eq_ignore_ascii_case(key, name)
+}
+
+/// The configuration of the connection `secret_uri` names, for a profile of `tls_mode`.
+///
+/// The profile's TLS mode always wins over the connection string (see `enforced_tls`). The
+/// string must name exactly one host: no `mongodb+srv://` name, which needs DNS SRV records
+/// this driver does not resolve, and no host list, since this driver speaks to one server.
+/// Every option is either applied, tuned to a value of the driver's own (timeouts, pool
+/// sizes, retries: it never retries), or refused: nothing is ignored, since an ignored option
+/// could change where or how the connection is made. A string that cannot be read is refused
+/// without one byte of its password in the refusal.
+pub fn MongoConfig.from_uri(tls_mode: qdx.core.TlsMode, secret_uri: qdx.crypto.SecretString, fallback_database: Option<str>) -> MongoConfig fails { qdx.core.QdxError } {
+    let parsed = try {
+        qdx.mongo_wire.parse_mongo_uri(qdx.crypto.SecretString.expose(secret_uri))?
+    } catch {
+        e => fail bad_uri(uri_refusal(e))
+    }
+    if parsed.is_srv {
+        fail bad_uri("a mongodb+srv:// connection string needs DNS SRV records, which this driver does not resolve")
+    }
+    if parsed.hosts.len() != 1 {
+        fail bad_uri("it names ${parsed.hosts.len()} hosts; this driver speaks to exactly one")
+    }
+    let host = parsed.hosts[0].0.clone()
+    let port = parsed.hosts[0].1
+
+    let application_name: Option<str> = .None
+    let connect_timeout_ms: Option<u64> = .None
+    let max_pool_size: Option<u64> = .None
+    for pair in parsed.options {
+        let key = pair.0
+        let value = pair.1
+        if eq_option(key, "appName") {
+            application_name = .Some(value.clone())
+        } else if eq_option(key, "connectTimeoutMS") {
+            let count = bounded_number(value, 1, 3_600_000)
+            let .Some(count) = count else { fail bad_uri("its connectTimeoutMS is not a number of milliseconds from 1 to 3600000") }
+            connect_timeout_ms = .Some(count)
+        } else if eq_option(key, "maxPoolSize") {
+            let size = bounded_number(value, 1, 1_000)
+            let .Some(size) = size else { fail bad_uri("its maxPoolSize is not a number from 1 to 1000") }
+            max_pool_size = .Some(size)
+        } else if eq_option(key, "authMechanism") {
+            if value != "SCRAM-SHA-256" {
+                fail bad_uri("it asks for an authentication mechanism this driver does not speak")
+            }
+        } else if eq_option(key, "directConnection") {
+            if !std.text.eq_ignore_ascii_case(value.trim(), "true") {
+                fail bad_uri("it names directConnection=false; this driver speaks to exactly one host")
+            }
+        } else if !applied_or_tuned_option(key) {
+            fail bad_uri("it holds an option this driver does not apply: '${echoed_option(key)}'")
+        }
+    }
+
+    // The user is looked up where `authSource` says, else in the database the string names,
+    // else in `admin`, as the specification defaults it.
+    let named: Option<str> = if parsed.auth_source is .Some(source) { .Some(source.clone()) } else { parsed.database.clone() }
+    let auth_source = match try normalize_database(named ?? "admin") {
+        .Err(_) => fail bad_uri("it names an authSource with a character a database name cannot hold"),
+        .Ok(source) => source,
+    }
+    let named: Option<str> = if parsed.database is .Some(d) { .Some(d.clone()) } else { fallback_database.clone() }
+    let database = match try normalize_database(named ?? "test") {
+        .Err(_) => fail bad_uri("it names a database with a character a database name cannot hold"),
+        .Ok(database) => database,
+    }
+    let plain = parsed.password ?? ""
+    let password = qdx.crypto.SecretString.new(plain)
+    std.text.zeroize(mut plain)
+
+    MongoConfig {
+        host,
+        port,
+        username: parsed.username ?? "",
+        password,
+        database,
+        auth_source,
+        tls: enforced_tls(tls_mode, parsed.tls),
+        tls_mode,
+        application_name: application_name ?? "qdx",
+        connect_timeout_ms: connect_timeout_ms ?? 8_000,
+        pool: MongoPoolConfig { max_size: max_pool_size ?? 8 },
+    }
+}
+
+/// True for an option this driver applies itself (`authSource`, `tls`, `ssl`) or tunes to a
+/// value of its own: server selection and idle timeouts, the minimum pool size, and the
+/// retry switches, since it never retries a command.
+fn applied_or_tuned_option(key: str) -> bool {
+    eq_option(key, "authSource") || eq_option(key, "tls") || eq_option(key, "ssl")
+        || eq_option(key, "serverSelectionTimeoutMS") || eq_option(key, "minPoolSize") || eq_option(key, "maxIdleTimeMS")
+        || eq_option(key, "retryWrites") || eq_option(key, "retryReads")
+}
+
+/// What the connections of `config` log in as. This is the one place the password leaves its
+/// wrapper on the way to the server.
+pub fn MongoConfig.login(config: MongoConfig) -> MongoLogin {
+    MongoLogin {
+        username: config.username.clone(),
+        password: qdx.crypto.SecretString.expose(config.password).to_owned(),
+        auth_source: config.auth_source.clone(),
+        application_name: config.application_name.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Driver
+// ---------------------------------------------------------------------------
+
+/// The password of the connection: the text every server message is scrubbed of before a
+/// caller sees it.
+fn secret_of(inner: DriverInner) -> str {
+    qdx.crypto.SecretString.expose(inner.config.password).to_owned()
+}
+
+/// Opens a connection to the server of `config`, unless its TLS cannot be made, and logs in.
+/// Nothing of the login is sent before the channel is what the profile asked for, and whatever
+/// the server says on the way is scrubbed of the password.
+fn open_session(config: MongoConfig) -> Result<MongoConnection, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+    match move tls_transport_refusal(config.tls, config.tls_mode) {
+        .Some(refusal) => return .Err(refusal),
+        .None => ()
+    }
+    // One budget for reaching the server and for logging in to it.
+    let d = Deadline.after(std.sys.Clock.now(), config.connect_timeout_ms)
+    let connected = try tcp_connect(config.host, config.port, d)
+    let c = match move connected {
+        .Ok(fd) => MongoConnection.over_socket(move fd),
+        .Err(e) => return .Err(.Connection(wire_message(e))),
+    }
+    let login = MongoConfig.login(config)
+    let started = try MongoConnection.startup(mut c, login, d)
+    let outcome: Result<(), CallFailure> = match move started {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(call_failure(e, login.password)),
+    }
+    std.text.zeroize(mut login.password)
+    match move outcome {
+        .Ok(_) => .Ok(c),
+        .Err(failure) => {
+            MongoConnection.discard(move c)
+            .Err(.Connection(qdx.core.QdxError.display(failure_error(failure))))
+        }
+    }
+}
+
+/// A connection to run something on: an idle one, or a new one while the pool has room. A
+/// connection the pool has no room for is not opened, and the caller is told so.
+fn acquire_session(mut inner: DriverInner) -> Result<MongoConnection, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+    let idle = try inner.idle.pop_linear()
+    match move idle {
+        .Ok(c) => {
+            inner.in_use += 1
+            return .Ok(c)
+        }
+        .Err(_) => ()
+    }
+    if inner.in_use >= inner.config.pool.max_size {
+        return .Err(.Connection("connection pool timeout: ${inner.config.pool.max_size} connections are already in use"))
+    }
+    let opened = open_session(inner.config)?
+    inner.in_use += 1
+    .Ok(opened)
+}
+
+/// Hands a healthy connection back to the pool, or closes it when the pool has no room for it.
+fn return_session(mut inner: DriverInner, move c: MongoConnection) needs { std.sys.Net } {
+    if inner.in_use > 0 {
+        inner.in_use -= 1
+    }
+    if inner.idle.len_linear() >= inner.config.pool.max_size {
+        MongoConnection.close(move c)
+    } else {
+        inner.idle.push_linear(move c)
+    }
+}
+
+/// Throws a connection away for good, so nothing of what it was in the middle of reaches the
+/// next caller. One a call timed out on is simply closed: the server still stops the command
+/// at its own `maxTimeMS`, and the reply in flight is never read as the next caller's.
+fn evict_session(mut inner: DriverInner, move c: MongoConnection) needs { std.sys.Net } {
+    if inner.in_use > 0 {
+        inner.in_use -= 1
+    }
+    inner.evicted += 1
+    MongoConnection.discard(move c)
+}
+
+/// Ends a call that ran on a connection. A healthy connection goes back to the pool; one the
+/// call timed out on or lost is thrown away, and the caller is told `timeout_error` for a
+/// timeout. Returns what the caller is told.
+fn finish<T>(mut inner: DriverInner, move ran: (MongoConnection, Result<T, CallFailure>), move timeout_error: qdx.core.QdxError) -> Result<T, qdx.core.QdxError> needs { std.sys.Net } {
+    let c = ran.0
+    let outcome = ran.1
+    match move outcome {
+        .Ok(value) => {
+            return_session(mut inner, c)
+            .Ok(value)
+        }
+        .Err(failure) => match move failure {
+            .Failed(err) => {
+                return_session(mut inner, c)
+                .Err(err)
+            }
+            .TimedOut => {
+                evict_session(mut inner, c)
+                .Err(timeout_error)
+            }
+            .Broken(err) => {
+                evict_session(mut inner, c)
+                .Err(err)
+            }
+        },
+    }
+}
+
+/// The pool behind a driver, behind a lock: what every operation of the layer reads and writes.
+priv struct DriverInner {
+    config: MongoConfig
+    /// Connections handed back and waiting to be handed out again, the latest first.
+    idle: Vec<MongoConnection>
+    /// Connections handed out right now.
+    in_use: u64
+    /// Connections thrown away because a call timed out on them or lost them.
+    evicted: u64
+}
+
+/// A live MongoDB driver: a bounded pool of connections to one server, built from one
+/// `MongoConfig`.
+///
+/// The driver is the connection type a `qdx.core.ConnectionManager` pools: a root opens one
+/// with `MongoDriver.connect` (or `MongoDriver.open`, which also keeps the profile's TLS mode),
+/// hands it to `DatabaseDriver.Mongo`, and calls `MongoDriver.close` on it once, when the
+/// profile is disconnected. Blood has no destructors, so a driver that is simply dropped leaks
+/// its sockets.
+///
+/// Every operation takes a connection from the pool, runs on it, and hands it back, or throws it
+/// away when the call timed out on it: the reply it was waiting for would otherwise be read as
+/// the answer to the next caller's command.
+pub struct MongoDriver {
+    priv inner: std.sync.Shared<std.sync.Mutex<DriverInner>>
+}
+
+/// Opens a driver for `config`: one connection is made and logged in now, to verify the
+/// credentials and the channel before the driver exists, and it is pooled as the first idle
+/// one.
+pub fn MongoDriver.connect(move config: MongoConfig) -> MongoDriver needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } fails { qdx.core.QdxError } {
+    let opened = open_session(config)?
+    let idle = Vec.new_linear<MongoConnection>()
+    idle.push_linear(opened)
+    let inner = DriverInner { config, idle, in_use: 0, evicted: 0 }
+    MongoDriver { inner: std.sync.Shared.new_mutex(inner) }
+}
+
+/// Opens a driver for the profile of `tls_mode` whose connection is `secret_uri`: the
+/// configuration is read from the URI, and the connection is made as `MongoDriver.connect`
+/// makes it. `fallback_database` is the profile's own database, used when the URI names none.
+pub fn MongoDriver.open(tls_mode: qdx.core.TlsMode, secret_uri: qdx.crypto.SecretString, fallback_database: Option<str>) -> MongoDriver needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } fails { qdx.core.QdxError } {
+    MongoDriver.connect(MongoConfig.from_uri(tls_mode, secret_uri, fallback_database)?)?
+}
+
+/// A driver whose pool holds exactly one connection and opens no other: what a test builds
+/// around a scripted connection.
+pub fn MongoDriver.over(move config: MongoConfig, move connection: MongoConnection) -> MongoDriver {
+    let idle = Vec.new_linear<MongoConnection>()
+    idle.push_linear(connection)
+    let inner = DriverInner { config, idle, in_use: 0, evicted: 0 }
+    MongoDriver { inner: std.sync.Shared.new_mutex(inner) }
+}
+
+/// A driver whose one connection is scripted: the "server" answers with `script`, in the order
+/// it is written, and a connection thrown away is not replaced by a real one.
+pub fn MongoDriver.scripted(move script: Vec<u8>) -> MongoDriver {
+    MongoDriver.over(scripted_config(), MongoConnection.scripted(move script))
+}
+
+/// A driver whose one connection is scripted and then stalls, for a call that must time out.
+pub fn MongoDriver.stalling(move script: Vec<u8>) -> MongoDriver {
+    MongoDriver.over(scripted_config(), MongoConnection.stalling(move script))
+}
+
+/// The configuration of a scripted driver: a server called "scripted", which no DNS name
+/// resolves to.
+pub fn scripted_config() -> MongoConfig {
+    MongoConfig { host: "scripted", database: "test", password: qdx.crypto.SecretString.new(""), tls_mode: .Disable }
+}
+
+/// Everything the pooled connection of a scripted driver wrote, for its test to read.
+pub fn MongoDriver.sent(d: MongoDriver) -> Vec<u8> {
+    d.inner.with_mutex { mut inner =>
+        let out: Vec<u8> = []
+        let idle = try inner.idle.pop_linear()
+        match move idle {
+            .Ok(connection) => {
+                out.append_move(MongoConnection.sent(connection))
+                inner.idle.push_linear(connection)
+            }
+            .Err(_) => ()
+        }
+        out
+    }
+}
+
+/// True when the driver holds no connection at all, as after one was thrown away.
+pub fn MongoDriver.is_empty(d: MongoDriver) -> bool {
+    d.inner.with_mutex { inner => inner.idle.len_linear() == 0 }
+}
+
+/// Closes the driver: every idle connection is closed and the pool is let go. A root calls
+/// this once, when the profile is disconnected; a driver that is dropped without it leaks its
+/// sockets.
+pub fn MongoDriver.close(move d: MongoDriver) needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with(move d.inner) { move inner =>
+        for c in move inner.idle {
+            MongoConnection.close(move c)
+        }
+    }
+}
+
+/// How many connections are pooled and waiting.
+pub fn MongoDriver.idle(d: MongoDriver) -> u64 {
+    d.inner.with_mutex { inner => inner.idle.len_linear() }
+}
+
+/// How many connections were thrown away because a call timed out on them or lost them.
+pub fn MongoDriver.evicted(d: MongoDriver) -> u64 {
+    d.inner.with_mutex { inner => inner.evicted }
+}
+
+/// The database the connection's commands run against when a caller names none.
+pub fn MongoDriver.default_database(d: MongoDriver) -> str {
+    d.inner.with_mutex { inner => inner.config.database.clone() }
+}
+
+/// What the MongoDB driver package offers before any connection is open.
+@derive(Copy, Eq, Show)
+pub struct MongoDriverFactory {}
+
+impl qdx.core.DriverFactory for MongoDriverFactory {
+    fn kind(f: MongoDriverFactory) -> qdx.core.DriverKind {
+        .Mongo
+    }
+
+    fn capabilities(f: MongoDriverFactory) -> qdx.core.DriverCapabilities {
+        mongo_capabilities()
+    }
+}
+
+/// What a MongoDB driver can do: it stores documents, and returns an execution plan.
+pub fn mongo_capabilities() -> qdx.core.DriverCapabilities {
+    qdx.core.DriverCapabilities.of(.DOCUMENT).with(.EXPLAIN)
+}
+
+/// The reply to `body`, or the failure of the connection it ran on. `ok: 0` is a failure too.
+pub fn run_command(mut c: MongoConnection, db: str, body: qdx.mongo_wire.BsonDoc, d: Deadline) -> qdx.mongo_wire.BsonDoc needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let reply = MongoConnection.request(mut c, db, body.clone(), d)?
+    if !qdx.mongo_wire.BsonDoc.is_ok(reply) {
+        fail .Server(MongoDbError.from_doc(reply))
+    }
+    reply
+}
+
+/// Runs one of the driver's own metadata commands on a pooled connection, bounded by
+/// `METADATA_TIMEOUT_MS` on the server and on the clock. The connection goes back to the
+/// pool, or is thrown away when the call timed out.
+fn metadata_call(mut inner: DriverInner, db: str, body: qdx.mongo_wire.BsonDoc) -> Result<qdx.mongo_wire.BsonDoc, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+    let d = Deadline.after(std.sys.Clock.now(), METADATA_TIMEOUT_MS)
+    let secret = secret_of(inner)
+    let c = acquire_session(mut inner)?
+    let ran = try run_command(mut c, db, body, d)
+    finish(mut inner, (c, to_failure(move ran, secret)), .Timeout(METADATA_TIMEOUT_MS))
+}
+
+/// Reads the documents a metadata command's cursor holds, at most `limit` of them, on a pooled
+/// connection bounded by `METADATA_TIMEOUT_MS`.
+fn collect_metadata(mut inner: DriverInner, db: str, body: qdx.mongo_wire.BsonDoc, limit: u64) -> Result<Vec<qdx.mongo_wire.BsonDoc>, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+    let d = Deadline.after(std.sys.Clock.now(), METADATA_TIMEOUT_MS)
+    let secret = secret_of(inner)
+    let c = acquire_session(mut inner)?
+    let docs = try collect_cursor(mut c, db, body, limit, d, secret)
+    finish(mut inner, (c, docs), .Timeout(METADATA_TIMEOUT_MS))
+}
+
+/// Runs one of the driver's own commands on a pooled connection under the `policy`'s timeout.
+fn policy_call(mut inner: DriverInner, db: str, body: qdx.mongo_wire.BsonDoc, policy: qdx.core.ExecutionPolicy) -> Result<qdx.mongo_wire.BsonDoc, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+    let d = Deadline.after(std.sys.Clock.now(), policy.timeout_ms)
+    let secret = secret_of(inner)
+    let c = acquire_session(mut inner)?
+    let ran = try run_command(mut c, db, body, d)
+    finish(mut inner, (c, to_failure(move ran, secret)), .Timeout(policy.timeout_ms))
+}
+
+/// The database a caller named, or the connection's own when the name is blank.
+fn database_of(inner: DriverInner, r#namespace: str) -> Result<str, qdx.core.QdxError> {
+    try resolve_database(inner.config.database, r#namespace)
+}
+
+/// The database a caller named, or the driver's own when the name is blank.
+fn database_of_driver(d: MongoDriver, r#namespace: str) -> Result<str, qdx.core.QdxError> {
+    try resolve_database(MongoDriver.default_database(d), r#namespace)
+}
+
+/// How many documents `collection` holds, by a `count` under the metadata timeout; `.None`
+/// when the server would not say.
+fn metadata_count(mut inner: DriverInner, db: str, collection: str) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+    match move metadata_call(mut inner, db, count_command(collection.clone(), qdx.mongo_wire.BsonDoc.new(), METADATA_TIMEOUT_MS)) {
+        .Ok(reply) => bson_u64(reply, "n"),
+        .Err(_) => .None,
+    }
+}
+
+/// `qdx.core.DatabaseDriver` over a live `MongoDriver`.
+///
+/// A root provides it with the host services its connections need and the SHA-256 SCRAM
+/// authenticates with, as in
+/// `provide { std.sys.Host, qdx.crypto.Openssl, DatabaseDriver.Mongo(driver) }`.
+pub layer qdx.core.DatabaseDriver.Mongo(driver: MongoDriver): qdx.core.DatabaseDriver needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+    fn kind() -> qdx.core.DriverKind {
+        .Mongo
+    }
+
+    fn capabilities() -> qdx.core.DriverCapabilities {
+        mongo_capabilities()
+    }
+
+    fn health_check() -> qdx.core.ConnectionHealth fails { qdx.core.QdxError } {
+        let started = std.sys.Clock.now()
+        let db = MongoDriver.default_database(driver)
+        driver.inner.with_mutex { mut inner => metadata_call(mut inner, db, ping_command(METADATA_TIMEOUT_MS))? }
+        // The version is a courtesy: a server that refuses to say is still a healthy one.
+        let version = driver.inner.with_mutex { mut inner =>
+            match move metadata_call(mut inner, "admin", build_info_command(METADATA_TIMEOUT_MS)) {
+                .Ok(reply) => text_of(reply, "version"),
+                .Err(_) => "",
+            }
+        }
+        qdx.core.ConnectionHealth {
+            driver_version: if version.is_empty() { "MongoDB" } else { "MongoDB $version" },
+            latency_ms: elapsed_ms(started, std.sys.Clock.now()),
+        }
+    }
+
+    fn list_databases() -> Vec<str> fails { qdx.core.QdxError } {
+        let db = MongoDriver.default_database(driver)
+        let reply = driver.inner.with_mutex { mut inner => metadata_call(mut inner, "admin", list_databases_command(METADATA_TIMEOUT_MS))? }
+        list_databases_from_reply(reply, db)?
+    }
+
+    fn introspect_schema() -> qdx.core.SchemaTree fails { qdx.core.QdxError } {
+        let db = MongoDriver.default_database(driver)
+        let listed = driver.inner.with_mutex { mut inner => collect_metadata(mut inner, db.clone(), list_collections_command(METADATA_TIMEOUT_MS), MAX_COLLECTIONS)? }
+        let containers: Vec<qdx.core.ContainerNode> = []
+        let names = collection_names(listed)?
+        for name in move names {
+            // One count per collection, each its own bounded call.
+            let estimated = driver.inner.with_mutex { mut inner => metadata_count(mut inner, db, name) }
+            containers.push(qdx.core.ContainerNode { name, kind: .Collection, estimated_rows: estimated })
+        }
+        qdx.core.SchemaTree {
+            namespaces: [qdx.core.NamespaceNode { name: db, kind: .Database, containers }],
+        }
+    }
+
+    fn describe_object(r#namespace: str, name: str) -> qdx.core.ObjectSchema fails { qdx.core.QdxError } {
+        let collection = normalize_collection(name)?
+        driver.inner.with_mutex { mut inner => describe_object_inner(mut inner, r#namespace, collection)? }
+    }
+
+    fn object_stats(r#namespace: str, name: str) -> qdx.core.ObjectStats fails { qdx.core.QdxError } {
+        let collection = normalize_collection(name)?
+        driver.inner.with_mutex { mut inner => object_stats_inner(mut inner, r#namespace, collection)? }
+    }
+
+    fn count_rows(r#namespace: str, name: str, filter: Option<str>, policy: qdx.core.ExecutionPolicy) -> u64 fails { qdx.core.QdxError } {
+        // The filter is validated as a whole before a connection is taken.
+        let body = count_filter_command(name, filter, policy)?
+        let db = database_of_driver(driver, r#namespace)?
+        let reply = driver.inner.with_mutex { mut inner => policy_call(mut inner, db, body, policy)? }
+        match bson_u64(reply, "n") {
+            .Some(count) => count,
+            .None => fail .Serialization("the server sent no count where one belongs"),
+        }
+    }
+
+    fn suggest_joins(r#namespace: Option<str>, object: Option<str>) -> Vec<qdx.core.JoinSuggestion> fails { qdx.core.QdxError } {
+        driver.inner.with_mutex { mut inner => suggest_joins_inner(mut inner, r#namespace, object)? }
+    }
+
+    fn execute_query(query: str, policy: qdx.core.ExecutionPolicy) -> Vec<qdx.core.QueryResult> fails { qdx.core.QdxError } {
+        // Validate before a connection is checked out, so a refused command never holds one.
+        let command = qdx.core.parse_and_validate_mongo_command(query, policy)?
+        let plan = wire_command(command, policy)?
+        let db = MongoDriver.default_database(driver)
+        let result = driver.inner.with_mutex { mut inner => run_planned(mut inner, db, plan, policy)? }
+        [result]
+    }
+
+    fn browse_object(request: qdx.core.BrowseRequest, policy: qdx.core.ExecutionPolicy) -> qdx.core.QueryResult fails { qdx.core.QdxError } {
+        // The browse bar never writes, whatever the profile: the filter and the sort are read
+        // as documents under the readonly rules before a connection is taken.
+        let plan = browse_wire_command(request, policy)?
+        let db = database_of_driver(driver, request.r#namespace)?
+        driver.inner.with_mutex { mut inner => run_planned(mut inner, db, plan, policy)? }
+    }
+
+    fn explain_query(query: str, analyze: bool, policy: qdx.core.ExecutionPolicy) -> qdx.core.ExplainPlan fails { qdx.core.QdxError } {
+        // The command is validated under the policy, whatever `analyze` says: run for real it
+        // executes, so a write is refused under a readonly policy here as anywhere else.
+        let command = qdx.core.parse_and_validate_mongo_command(query, policy)?
+        let body = explain_command(explain_target(command)?, explain_verbosity(analyze), policy.timeout_ms)
+        let db = MongoDriver.default_database(driver)
+        let raw = driver.inner.with_mutex { mut inner => policy_call(mut inner, db, body, policy)? }
+        parse_mongo_explain(reply_to_json(raw)?)
+    }
+
+    fn apply_staged_edits(edits: [qdx.core.StagedEdit], policy: qdx.core.ExecutionPolicy) -> qdx.core.MutationResult fails { qdx.core.QdxError } {
+        if policy.readonly {
+            fail .ReadOnlyViolation("cannot apply staged edits while connection is readonly")
+        }
+        if edits.is_empty() {
+            return qdx.core.MutationResult { affected_rows: 0, summary: "No staged edits to apply" }
+        }
+        let plans = staged_edit_plans(edits, policy)?
+        let default_db = MongoDriver.default_database(driver)
+        let modified = driver.inner.with_mutex { mut inner =>
+            let secret = secret_of(inner)
+            let d = Deadline.after(std.sys.Clock.now(), policy.timeout_ms)
+            let c = acquire_session(mut inner)?
+            let total = try apply_edit_commands(mut c, default_db, plans, d, secret)
+            finish(mut inner, (c, total), .Timeout(policy.timeout_ms))?
+        }
+        qdx.core.MutationResult { affected_rows: modified, summary: "Applied ${edits.len()} staged edit(s); $modified document(s) modified" }
+    }
+}
+
+/// Runs a validated `plan` on a pooled connection under the `policy`'s timeout: the one
+/// budget bounds the server-side `maxTimeMS` of every command and every client-side wait.
+fn run_planned(mut inner: DriverInner, db: str, plan: WireCommand, policy: qdx.core.ExecutionPolicy) -> Result<qdx.core.QueryResult, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl } {
+    let secret = secret_of(inner)
+    let started = std.sys.Clock.now()
+    let d = Deadline.after(started, policy.timeout_ms)
+    let c = acquire_session(mut inner)?
+    let result = try execute_command(mut c, db, plan, d, started, secret)
+    finish(mut inner, (c, result), .Timeout(policy.timeout_ms))
+}
