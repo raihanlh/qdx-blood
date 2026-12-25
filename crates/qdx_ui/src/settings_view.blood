@@ -1,0 +1,198 @@
+/// The settings, `⌘,`: the list of pages on the left, General, Editor, Table, Security, MCP,
+/// Remote Access and About, and on the right the page that is chosen, with its switches, its
+/// numbers and the buttons that install the MCP server for a coding agent, over `Cancel` and
+/// `Save`.
+///
+/// The sheet is a modal over the workbench. It is one function that draws into the
+/// `ui.View<Msg>` it is handed, in the colors of the `Palette` it is given, from the draft of
+/// the settings the `UiState` holds. Nothing here writes `settings.toml`, starts a server or
+/// touches a coding agent's configuration: `Save`, `Add` and `Remove` only ask, through the
+/// `Effect` the state hands back. The ports are shown as the defaults of `qdx.core`, 28430
+/// for the MCP server and 28431 for the remote API, until the settings say otherwise.
+namespace qdx.ui
+
+/// The width of the card of the settings, in points.
+pub const SETTINGS_WIDTH: f32 = 720.0
+
+/// The width of the list of pages, in points.
+pub const SETTINGS_PAGE_LIST_WIDTH: f32 = 172.0
+
+priv fn row_limit_typed(move text: str) -> Msg {
+    Msg.SettingNumber { which: SettingsNumber.RowLimit, text: move text }
+}
+
+priv fn timeout_typed(move text: str) -> Msg {
+    Msg.SettingNumber { which: SettingsNumber.TimeoutMs, text: move text }
+}
+
+priv fn mcp_port_typed(move text: str) -> Msg {
+    Msg.SettingNumber { which: SettingsNumber.McpPort, text: move text }
+}
+
+priv fn remote_port_typed(move text: str) -> Msg {
+    Msg.SettingNumber { which: SettingsNumber.RemotePort, text: move text }
+}
+
+/// One page on the list, the chosen one lifted out of it. Pressing it shows the page.
+priv fn page_row(mut v: ui.View<Msg>, p: Palette, ix: u64, category: SettingsCategory, chosen: bool) {
+    let ground = v.style(ui.Style.plain().with_bg(if chosen { p.selection } else { p.popover }).with_hover_bg(if chosen { p.selection } else { p.hover }).with_radius(RADIUS))
+    let text = v.style(if chosen { Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM) } else { Palette.text(p, TEXT_BODY, ui.FACE_REGULAR) })
+    v.row_at("category", ix, ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 6.0), style: ground }) { mut v =>
+        v.text("label", SettingsCategory.label(category), text)
+    }
+    v.on_click(Msg.SettingsShow(category))
+}
+
+/// The heading of a group of a page.
+priv fn heading(mut v: ui.View<Msg>, key: str, p: Palette, text: str) {
+    v.text(key, text, v.style(Palette.text(p, TEXT_SMALL, ui.FACE_SEMIBOLD)))
+}
+
+/// A line of the quiet text.
+priv fn note(mut v: ui.View<Msg>, key: str, p: Palette, text: str) {
+    v.text_box(key, text, .Fill, .Hug, v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR)))
+}
+
+/// The port of the MCP server as the sheet holds it: the number it names, or what was typed
+/// while it names none.
+priv fn mcp_port_text(d: SettingsDraft) -> str {
+    if parse_port(d.mcp_port) is .Some(port) {
+        "$port"
+    } else {
+        d.mcp_port.trim()
+    }
+}
+
+/// General: what the workbench does when it opens, and how far a query may go by default.
+priv fn general_page(mut v: ui.View<Msg>, p: Palette, d: SettingsDraft) {
+    heading(mut v, "startup", p, "Startup")
+    switch_row(mut v, "restore-tabs", p, "Restore tabs on launch", "Opens the workbench on the tabs that were open when it was closed.", SettingsDraft.on(d, .RestoreTabs), Msg.SettingPressed(.RestoreTabs))
+    heading(mut v, "defaults", p, "Defaults")
+    labeled_field(mut v, "row-limit", p, "Default row limit", "1000", d.row_limit, false, row_limit_typed)
+    labeled_field(mut v, "timeout", p, "Default timeout in milliseconds", "10000", d.timeout_ms, false, timeout_typed)
+}
+
+/// Editor: the line numbers and whether a query is formatted before it is planned.
+priv fn editor_page(mut v: ui.View<Msg>, p: Palette, d: SettingsDraft) {
+    switch_row(mut v, "line-numbers", p, "Show line numbers", "A number to a line of the editor.", SettingsDraft.on(d, .LineNumbers), Msg.SettingPressed(.LineNumbers))
+    switch_row(mut v, "auto-format", p, "Format before explain", "Puts the clauses of the query on lines of their own before the plan is asked for.", SettingsDraft.on(d, .AutoFormat), Msg.SettingPressed(.AutoFormat))
+    note(mut v, "tab-size", p, "Tab size: ${d.settings.editor.tab_size}")
+}
+
+/// Table: how the grid draws a result.
+priv fn table_page(mut v: ui.View<Msg>, p: Palette, d: SettingsDraft) {
+    switch_row(mut v, "compact", p, "Compact density", "Less room around a cell, so more rows fit.", SettingsDraft.on(d, .CompactDensity), Msg.SettingPressed(.CompactDensity))
+    switch_row(mut v, "striped", p, "Striped rows", "Every other row a shade apart.", SettingsDraft.on(d, .StripedRows), Msg.SettingPressed(.StripedRows))
+    switch_row(mut v, "null-badges", p, "Show NULL badges", "A NULL cell is marked rather than left blank.", SettingsDraft.on(d, .NullBadges), Msg.SettingPressed(.NullBadges))
+}
+
+/// Security: what `qdx` refuses to do without the person at the screen. Every one is on the
+/// safe side, and a switch that is turned off is a choice that is kept.
+priv fn security_page(mut v: ui.View<Msg>, p: Palette, d: SettingsDraft) {
+    switch_row(mut v, "approval", p, "Approval needed for unsafe query", "A mutation or a destruction asks before it runs.", SettingsDraft.on(d, .ApprovalNeeded), Msg.SettingPressed(.ApprovalNeeded))
+    switch_row(mut v, "redact", p, "Redact URIs", "A connection URI is shown without its password, everywhere.", SettingsDraft.on(d, .RedactUris), Msg.SettingPressed(.RedactUris))
+    switch_row(mut v, "prod-readonly", p, "Production profiles readonly by default", "A connection saved for production starts out locked to readonly.", SettingsDraft.on(d, .ProdReadonly), Msg.SettingPressed(.ProdReadonly))
+}
+
+/// One coding agent on a row: its name, `Add` to write the MCP server's entry into its
+/// configuration, and `Remove` to take the entry out.
+priv fn client_row(mut v: ui.View<Msg>, p: Palette, ix: u64, client: McpClient) {
+    let name = v.style(Palette.text(p, TEXT_BODY, ui.FACE_REGULAR))
+    let compact = v.style(Palette.compact_button(p, p.button, p.text))
+    v.row_at("client", ix, ui.Box { w: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+        v.text("name", McpClient.display_name(client), name)
+        v.spacer("gap", .Fill, .Hug)
+        v.button_styled("add", "Add", compact, Msg.McpClientInstall(client))
+        v.button_styled("remove", "Remove", compact, Msg.McpClientRemove(client))
+    }
+}
+
+/// MCP: the server and its port, the two switches that decide who may reach it, and the
+/// coding agents its entry can be written for.
+priv fn mcp_page(mut v: ui.View<Msg>, p: Palette, d: SettingsDraft) {
+    heading(mut v, "server", p, "MCP Server")
+    switch_row(mut v, "enabled", p, "Enable MCP Server", "Serves the safe tools of qdx to coding agents, over stdio and over HTTP.", SettingsDraft.on(d, .McpEnabled), Msg.SettingPressed(.McpEnabled))
+    labeled_field(mut v, "port", p, "Preferred port", "28430", d.mcp_port, false, mcp_port_typed)
+    note(mut v, "status", p, "Listens on 127.0.0.1:${mcp_port_text(d)} while it is enabled.")
+    heading(mut v, "security", p, "Security")
+    switch_row(mut v, "tls", p, "Allow remote access (TLS)", "Off, it answers this machine only. On, it listens for other machines, over TLS.", SettingsDraft.on(d, .McpTls), Msg.SettingPressed(.McpTls))
+    switch_row(mut v, "approval", p, "Approval needed for unsafe query", "A mutation or a destruction asks before it runs.", SettingsDraft.on(d, .ApprovalNeeded), Msg.SettingPressed(.ApprovalNeeded))
+    heading(mut v, "clients", p, "Client Setup")
+    switch_row(mut v, "token", p, "Auto-generate access token", "Keeps a bearer token for the server in the OS keychain.", SettingsDraft.on(d, .McpToken), Msg.SettingPressed(.McpToken))
+    for ix in 0..MCP_CLIENTS.len() {
+        client_row(mut v, p, ix, MCP_CLIENTS[ix])
+    }
+}
+
+/// Remote Access: the remote API and its port, and the two switches that decide how other
+/// machines may reach it.
+priv fn remote_page(mut v: ui.View<Msg>, p: Palette, d: SettingsDraft) {
+    heading(mut v, "api", p, "Remote API")
+    switch_row(mut v, "enabled", p, "Enable Remote Access", "Lets other qdx instances reach the connections of this one over HTTP or HTTPS.", SettingsDraft.on(d, .RemoteEnabled), Msg.SettingPressed(.RemoteEnabled))
+    labeled_field(mut v, "port", p, "Preferred port", "28431", d.remote_port, false, remote_port_typed)
+    heading(mut v, "security", p, "Security")
+    switch_row(mut v, "tls", p, "Allow remote access (TLS)", "Off, it answers this machine only. On, it listens for other machines, over TLS.", SettingsDraft.on(d, .RemoteTls), Msg.SettingPressed(.RemoteTls))
+    switch_row(mut v, "http", p, "Allow insecure HTTP", "Sends the bearer key and every result unencrypted: only for a network that is trusted.", SettingsDraft.on(d, .RemoteHttp), Msg.SettingPressed(.RemoteHttp))
+}
+
+/// About: the program, its version, and where it keeps what.
+priv fn about_page(mut v: ui.View<Msg>, p: Palette, version: str) {
+    let title = v.style(Palette.text(p, TEXT_TITLE, ui.FACE_SEMIBOLD))
+    let body = v.style(Palette.text(p, TEXT_BODY, ui.FACE_REGULAR))
+    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let said = if version.is_empty() { "Fast, safe universal database connector for PostgreSQL and MongoDB." } else { "Version $version. Fast, safe universal database connector for PostgreSQL and MongoDB." }
+    v.text("name", "qdx", title)
+    v.text_box("about", said, .Fill, .Hug, body)
+    v.text_box("keeps", "Profiles stay in connections.toml; credentials stay in the OS keychain. A statement is judged before a driver hears of it.", .Fill, .Hug, quiet)
+}
+
+/// The settings: under the title the list of pages and, beside it, the page that is chosen;
+/// a line that says why the settings cannot be saved when they cannot; and at the bottom
+/// `Cancel`, which throws the changes away, and `Save`, which keeps them.
+pub fn settings_view(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
+    let draft = s.settings_draft
+    let page = s.settings_category
+    let refusal = v.style(ui.Style { text_trim: .Cap, ..Palette.ink_text(p, p.danger.ink, TEXT_SMALL, ui.FACE_REGULAR) })
+    let plain = v.style(Palette.plain_button(p))
+    let save = v.style(Palette.primary_button(p))
+    let plain = v.style(Palette.plain_button(p))
+    let save = v.style(Palette.primary_button(p))
+    let scrim = v.style(Palette.scrim(p))
+    let card = v.style(Palette.dialog(p))
+    // The sheet is a modal: its scrim covers the window and takes every press on it.
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        sheet_escape(mut v)
+        v.col("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+            v.col("card", ui.Box { w: .Fixed { pt: SETTINGS_WIDTH }, max_h: SHEET_MAX_HEIGHT, gap: 12.0, style: card }) { mut v =>
+                v.describe_dialog()
+                sheet_heading(mut v, p, "Settings", Msg.SheetClosed)
+                v.row("body", ui.Box { w: .Fill, gap: 16.0, align: .Start }) { mut v =>
+                    v.col("pages", ui.Box { w: .Fixed { pt: SETTINGS_PAGE_LIST_WIDTH }, gap: 2.0 }) { mut v =>
+                        for ix in 0..SETTINGS_CATEGORIES.len() {
+                            page_row(mut v, p, ix, SETTINGS_CATEGORIES[ix], SETTINGS_CATEGORIES[ix] == page)
+                        }
+                    }
+                    v.col("page", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                        match page {
+                            .General => general_page(mut v, p, draft)
+                            .Editor => editor_page(mut v, p, draft)
+                            .Table => table_page(mut v, p, draft)
+                            .Security => security_page(mut v, p, draft)
+                            .Mcp => mcp_page(mut v, p, draft)
+                            .RemoteAccess => remote_page(mut v, p, draft)
+                            .About => about_page(mut v, p, s.version)
+                        }
+                    }
+                }
+                if draft.error is .Some(reason) {
+                    v.text_box("error", reason, .Fill, .Hug, refusal)
+                }
+                v.row("buttons", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    v.button_styled("cancel", "Cancel", plain, Msg.SheetClosed)
+                    v.spacer("gap", .Fill, .Hug)
+                    v.button_styled("save", "Save", save, Msg.SettingsSave)
+                }
+            }
+        }
+    }
+}

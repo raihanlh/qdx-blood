@@ -161,6 +161,81 @@ test "connections list over an empty config dir says so, and a missing profile i
     }
 }
 
+test "qdx with no argument is the desktop workbench, opened over the local profiles, the settings and the waiting drafts" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        let dir = std.test.TempDir.with_prefix("qdx-root-desktop")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
+            // Only a bare `qdx` asks for the desktop. Anything else names a command, an option
+            // or a subcommand, and stays on the headless path.
+            let none: Vec<str> = []
+            assert desktop_requested(none)
+            assert !desktop_requested(std.slice.to_vec(["--help"])) && !desktop_requested(std.slice.to_vec(["--version"]))
+            assert !desktop_requested(std.slice.to_vec(["mcp"])) && !desktop_requested(std.slice.to_vec(["serve"]))
+            assert !desktop_requested(std.slice.to_vec(["connections", "list"])) && !desktop_requested(std.slice.to_vec(["query", "local-pg"]))
+
+            // Two profiles in the config directory: a local one that may write, and one for
+            // production, which starts out locked to readonly and verifying the server.
+            let config_dir = std.test.TempDir.path(dir)
+            std.sys.Env.Test.set("QDX_CONFIG_DIR", config_dir)
+            let store = qdx.core.ProfileStore.with_path(std.path.join(config_dir, "connections.toml"))
+            let local = store.add_profile(qdx.core.AddProfileRequest { name: "local-pg", driver: .Postgres, uri: qdx.crypto.SecretString.new("postgres://ada:secret@localhost:5432/app"), env: .Local, readonly: .Some(false) })?
+            let prod = store.add_profile(qdx.core.AddProfileRequest { name: "prod-pg", driver: .Postgres, uri: qdx.crypto.SecretString.new("postgres://ro@db.example.com:5432/app"), env: .Prod })?
+            assert prod.readonly && prod.tls_mode == .VerifyFull
+            // The settings choose the light mode and turn the MCP server on, and two drafts are
+            // left, one of them already run.
+            qdx.core.SettingsStore.with_dir(config_dir).save(qdx.core.AppSettings { appearance: qdx.core.AppearanceSettings { dark_mode: false }, mcp: qdx.core.McpSettings { enabled: true, preferred_port: 28440 } })?
+            let drafts = qdx.core.DraftStore.with_dir(config_dir)
+            let waiting = drafts.create(local, qdx.core.CreateDraftRequest { title: "Recent users", query: "SELECT *\nFROM users\nORDER BY id DESC\nLIMIT :n" })?
+            let run_already = drafts.create(local, qdx.core.CreateDraftRequest { title: "Old one", query: "SELECT 1" })?
+            let _ = qdx.core.DraftStore.update_status(drafts, run_already.id, .Executed)?
+
+            // What the desktop opens on: both profiles as connections, not yet asked anything;
+            // the settings with the mode they choose; and only the draft that waits.
+            let app = App {
+                store: store,
+                remotes: qdx.core.RemoteHostStore.with_path("unused-remotes.yaml"),
+                registry: qdx.core.DriverRegistry.new<Factory>(),
+                interactive: false,
+            }
+            app.registry.register(.Postgres)
+            let state = desktop_launch_state(mut app)?
+            assert state.connections.len() == 2 && state.connections[0].name == "local-pg" && state.connections[1].name == "prod-pg"
+            assert state.connections[0].env is .Local && !state.connections[0].readonly && state.connections[0].tls_mode == .Require
+            assert state.connections[0].database is .Some(db) && db == "app" && state.connections[0].latency_ms is .None
+            assert state.connections[1].env is .Prod && state.connections[1].readonly && state.connections[1].tls_mode == .VerifyFull
+            assert state.theme == qdx.ui.ThemeMode.Light && state.settings.mcp.enabled && state.settings.mcp.preferred_port == 28440u16
+            assert state.drafts.len() == 1 && state.drafts[0].id == waiting.id && state.drafts[0].title == "Recent users"
+            assert state.version == qdx.cli.VERSION && state.tabs.is_empty() && !qdx.ui.UiState.sheet_open(state)
+
+            // A profile a remote host exposed is not this machine's to list, and nothing read
+            // is the dark mode with every default.
+            let federated = qdx.core.ConnectionProfile {
+                name: "box/replica",
+                driver: .Postgres,
+                env: .Staging,
+                readonly: true,
+                host: "db.example.com",
+                port: .Some(5432),
+                database: .None,
+                username: .None,
+                tls_mode: .Require,
+                secret_key: "remote:box:api_key",
+                remote: .Some(qdx.core.RemoteOrigin { remote_name: "box", connection_name: "replica", base_url: "https://box:28431" }),
+                created_at: "",
+                updated_at: "",
+            }
+            let profiles: Vec<qdx.core.ConnectionProfile> = [local, federated]
+            let no_drafts: Vec<qdx.core.QueryDraft> = []
+            let bare = desktop_state(profiles, qdx.core.AppSettings {}, no_drafts)
+            assert bare.connections.len() == 1 && bare.connections[0].name == "local-pg" && bare.theme == qdx.ui.ThemeMode.Dark
+            assert bare.drafts.is_empty() && !bare.settings.mcp.enabled
+        }
+    }
+}
+
 test "an API key is minted with its raw form shown once, then listed without it" {
     let mem = qdx.core.MemorySecretStore.new()
     defer qdx.core.MemorySecretStore.release(move mem)

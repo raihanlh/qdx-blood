@@ -1,13 +1,26 @@
-/// The workbench: the three zones of the desktop window put together, and the two functions a
-/// window loop needs, `workbench_draw` and `workbench_update`.
+/// The workbench: the three zones of the desktop window put together, the sheets over them,
+/// and the functions a window loop needs, `workbench_draw`, `workbench_update` and the
+/// desktop entry `run_desktop`.
 ///
 /// The zones are the sidebar on the left, the query pane in the middle with its tab strip,
 /// editor and results, and the inspector on the right, with the status bar under all three.
-/// The staged bar floats over them while cell edits wait, and a confirmation covers everything
-/// while one is open. Every chord of every action is bound at the root. Nothing here owns
-/// state or talks to a database: the window is drawn from the `UiState` it is handed, and what
-/// a message asks for beyond the state comes back as an `Effect`, for the program to carry out.
+/// The staged bar floats over them while cell edits wait, a confirmation covers everything
+/// while one is open, and so does a sheet: the palette, the settings, or the sheet of a
+/// connection, of a DBeaver import or of an export. Every chord of every action is bound at
+/// the root, and the keys of a sheet inside the sheet. Nothing here owns state or talks to a
+/// database: the window is drawn from the `UiState` it is handed, and what a message asks for
+/// beyond the state comes back as an `Effect`, for the program to carry out.
 namespace qdx.ui
+
+/// What the desktop window is called.
+pub const DESKTOP_TITLE: str = "qdx"
+
+/// The size the desktop window opens at, in points.
+pub const DESKTOP_WIDTH: f32 = 1360.0
+pub const DESKTOP_HEIGHT: f32 = 840.0
+
+/// The status of the desktop window when none could be opened.
+pub const WINDOW_OPEN_FAILED: u8 = 2
 
 priv fn action_msg(a: Action) -> Msg {
     Msg.Action(a)
@@ -35,9 +48,34 @@ pub fn status_of(s: UiState) -> StatusModel {
     StatusModel {}
 }
 
+/// The sheet that is open, if one is, over everything else: at most one is, since opening a
+/// sheet closes the one that was open.
+priv fn open_sheet(mut v: ui.View<Msg>, pal: Palette, s: UiState) {
+    if s.connection_sheet_open {
+        connection_sheet(mut v, "connection-sheet", pal, s)
+    }
+    if s.import_sheet_open {
+        dbeaver_import_sheet(mut v, "dbeaver-import", pal, s)
+    }
+    if s.export_sheet_open {
+        export_sheet(mut v, "export-sheet", pal, s)
+    }
+    if s.settings_open {
+        settings_view(mut v, "settings", pal, s)
+    }
+    if s.palette_open {
+        command_palette(mut v, "palette", pal, s)
+    }
+}
+
 /// The workbench window, drawn from `s`: the sidebar, the query pane and the inspector side by
 /// side, each in its place only while it is toggled on; the status bar under them; the staged
-/// bar floating over the bottom; and the confirmation over everything while one is open.
+/// bar floating over the bottom; the confirmation over everything while one is open; and over
+/// that again the sheet that is open, if one is.
+///
+/// The keys of a sheet are bound inside the sheet, never at this root: a sheet's backdrop
+/// covers the whole window and bars what is bound behind it, which is what keeps the chords of
+/// the workbench from moving anything under a sheet.
 pub fn workbench_draw(s: UiState, mut v: ui.View<Msg>) {
     bind(mut v, action_msg)
     let pal = ThemeMode.palette(s.theme)
@@ -61,6 +99,7 @@ pub fn workbench_draw(s: UiState, mut v: ui.View<Msg>) {
         if s.pending_confirm is .Some(d) {
             alert_dialog(mut v, "confirm", pal, d, confirm_typed, Msg.ConfirmAccepted, Msg.ConfirmCancelled)
         }
+        open_sheet(mut v, pal, s)
     }
 }
 
@@ -84,11 +123,54 @@ pub fn workbench_update(mut s: UiState, move msg: Msg) -> Effect {
     }
 }
 
-/// The `on` of the workbench for a window loop that carries out no effect, as a test's does:
-/// the message goes through `workbench_update`, and what it asks for beyond the state is let
-/// go. A program that runs queries writes its own `on` around `workbench_update`, and does
-/// there what the `Effect` asks for.
+/// Lets an effect go, as a loop that carries nothing out does. The URI the sheet of a
+/// connection drew up is wiped rather than only dropped: it holds a credential, and nothing
+/// past this holds it any more. A program that saves what the sheet drew up does so before
+/// the effect reaches this.
+priv fn let_go(move effect: Effect) {
+    match move effect {
+        .SaveConnection { sheet } => std.text.zeroize(mut sheet.uri)
+        _ => ()
+    }
+}
+
+/// The `on` of the workbench for a window loop that carries out no effect: the message goes
+/// through `workbench_update`, and what it asks for beyond the state is let go. A program that
+/// runs queries or saves what a sheet drew up writes its own `on` around
+/// `workbench_update`, and does there what the `Effect` asks for.
 pub fn workbench_on(mut s: UiState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    let _ = workbench_update(mut s, move msg)
+    let effect = workbench_update(mut s, move msg)
+    let_go(move effect)
     cmds
+}
+
+/// The `on` of the desktop window: the workbench's own, and the focus asked for the field of
+/// the palette as the palette opens, so that `⌘K` is typed into at once.
+///
+/// What a message asks for beyond the state is let go here, since this window has no program
+/// behind it to save a connection or run a query: the workbench shows the change, and nothing
+/// is written anywhere.
+priv fn desktop_on(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let palette_was_open = s.palette_open
+    let effect = workbench_update(mut s, move msg)
+    let_go(move effect)
+    if !palette_was_open && s.palette_open {
+        cmds.focus(palette_field_id())
+    }
+}
+
+/// The desktop workbench: one window, called `qdx`, drawn from `state` until the person
+/// closes it.
+///
+/// The window is the workbench of `workbench_draw`, and a message does to `state` what
+/// `workbench_update` says. What a message asks for beyond the state is let go, as it is in a
+/// test's loop: nothing here reaches a database, a store or a file, so a connection saved from
+/// its sheet is shown but not written, and a query asked for is judged but not run. A program
+/// that saves what the sheets draw up or runs what the editor asks for writes its own loop
+/// around `workbench_draw` and `workbench_update`.
+///
+/// The status is `0` once the window was closed, and `WINDOW_OPEN_FAILED` when none could be
+/// opened.
+pub fn run_desktop(move state: UiState) -> u8 needs { ui.WindowHost } {
+    ui.app.run<UiState, Msg>(DESKTOP_TITLE, DESKTOP_WIDTH, DESKTOP_HEIGHT, move state, workbench_draw, desktop_on)
 }

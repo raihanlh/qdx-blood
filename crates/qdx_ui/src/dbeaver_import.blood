@@ -1,0 +1,127 @@
+/// The sheet that imports the connections of a DBeaver workspace: the folder of the
+/// workspace and `Scan`, the list of what the scan found with every connection that can be
+/// imported checked, and the switches for saved passwords and for replacing profiles of the
+/// same name, with `Import` and `Cancel`.
+///
+/// The sheet is a modal over the workbench. It is one function that draws into the
+/// `ui.View<Msg>` it is handed, in the colors of the `Palette` it is given, from what the
+/// `UiState` holds for it. Nothing here reads a workspace or writes a profile: `Scan` and
+/// `Import` only ask, through the `Effect` the state hands back. What a scan found is given
+/// to the state by the program, and a password is never part of it, only whether one was
+/// saved.
+namespace qdx.ui
+
+/// The height of one connection of the list, in points: two lines of the small text and the
+/// padding of the row. The most the list shows before it scrolls.
+pub const CANDIDATE_ROW_HEIGHT: u64 = 38
+pub const MAX_SHOWN_CANDIDATES: u64 = 8
+
+priv fn import_path(move text: str) -> Msg {
+    Msg.ImportPath(move text)
+}
+
+/// The height of the list of `count` connections: a row each, and no more than the most the
+/// list shows.
+pub fn candidate_list_height(count: u64) -> f32 {
+    (std.num.min(count, MAX_SHOWN_CANDIDATES) * CANDIDATE_ROW_HEIGHT).to_f32()
+}
+
+/// One connection of the list, as the scan found it: a mark that says whether it is checked
+/// for import, the profile name it would be imported under, its driver and endpoint, the
+/// pill of its environment, and a word when DBeaver saved a password for it. A connection
+/// this build cannot open is listed for what it is and takes no press.
+priv fn candidate_row(mut v: ui.View<Msg>, p: Palette, ix: u64, c: qdx.core.DbeaverConnectionCandidate, checked: bool) {
+    let supported = c.driver_kind is .Some(_)
+    let driver = if c.driver_kind is .Some(kind) { qdx.core.DriverKind.display_name(kind) } else { c.raw_driver.clone() }
+    let endpoint = if c.port is .Some(port) { "${c.host}:$port" } else { c.host.clone() }
+    let ground = v.style(ui.Style.plain().with_bg(if checked { p.selection } else { p.table }).with_hover_bg(if supported { p.table_hover } else { p.table }).with_radius(RADIUS))
+    let mark = v.style(Palette.ink_text(p, if supported { p.success.ink } else { p.text_faint }, TEXT_BODY, ui.FACE_MEDIUM))
+    let name = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM))
+    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let env = v.style(Palette.pill(p, environment_tone(c.env)))
+    let detail = if supported { "$driver · $endpoint" } else { "driver '$driver' is not supported for import" }
+    v.row_at("candidate", ix, ui.Box { w: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 4.0), style: ground }) { mut v =>
+        v.text("check", if checked { "☑" } else { "☐" }, mark)
+        v.col("text", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+            v.text("name", c.suggested_profile_name, name)
+            v.text("detail", detail, quiet)
+        }
+        v.text("env", qdx.core.EnvironmentTag.display_name(c.env), env)
+        if c.has_saved_password {
+            v.text("password", "saved password", quiet)
+        }
+    }
+    if supported {
+        v.on_click(Msg.ImportToggle(c.id.clone()))
+    }
+}
+
+/// The sheet of a DBeaver import: under its title a word about what is read, the folder of
+/// the workspace and `Scan`; what the last scan found, a row for each connection, or the
+/// reason a scan was refused; the switch that takes saved passwords into the OS keychain, and
+/// the one that replaces a profile of the same name once something was found; and at the
+/// bottom `Cancel` and `Import`, saying how many connections are checked.
+pub fn dbeaver_import_sheet(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
+    let sheet = s.dbeaver
+    let candidates = dbeaver_candidates(s)
+    let checked = UiState.dbeaver_selection(s).len()
+    let scanned = sheet.discovery is .Some(_)
+    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let body = v.style(Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM))
+    let warning = v.style(Palette.ink_text(p, p.warning.ink, TEXT_SMALL, ui.FACE_REGULAR))
+    let refusal = v.style(ui.Style { text_trim: .Cap, ..Palette.ink_text(p, p.danger.ink, TEXT_SMALL, ui.FACE_REGULAR) })
+    let scan = v.style(Palette.compact_button(p, p.primary, p.on_accent))
+    let plain = v.style(Palette.plain_button(p))
+    let save = v.style(Palette.primary_button(p))
+    let plain = v.style(Palette.plain_button(p))
+    let save = v.style(Palette.primary_button(p))
+    let scrim = v.style(Palette.scrim(p))
+    let card = v.style(Palette.dialog(p))
+    // The sheet is a modal: its scrim covers the window and takes every press on it.
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        sheet_escape(mut v)
+        v.col("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+            v.col("card", ui.Box { w: .Fixed { pt: SHEET_WIDTH }, max_h: SHEET_MAX_HEIGHT, gap: 12.0, style: card }) { mut v =>
+                v.describe_dialog()
+                sheet_heading(mut v, p, "Import from DBeaver", Msg.SheetClosed)
+                v.text_box("intro", "Reads the connections a DBeaver workspace keeps in data-sources.json. PostgreSQL and MongoDB connections import; a connection of any other driver is listed and skipped.", .Fill, .Hug, quiet)
+                labeled_field(mut v, "path", p, "Workspace folder", "Leave blank to look where DBeaver keeps it by default", sheet.path, false, import_path)
+                v.row("scan-row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    v.button_styled("scan", if scanned { "Scan again" } else { "Scan" }, scan, Msg.ImportScan)
+                    if sheet.scanning {
+                        v.text("scanning", "Scanning…", quiet)
+                    }
+                }
+                if sheet.discovery is .Some(d) {
+                    v.text("summary", "${d.candidates.len()} connections in ${capped(d.workspace_dir, 240)}", body)
+                    if d.credentials_note is .Some(note) {
+                        v.text_box("note", note, .Fill, .Hug, warning)
+                    }
+                    if d.candidates.is_empty() {
+                        v.text("none", "No connections found in data-sources.json.", quiet)
+                    } else {
+                        v.scroll("candidates", ui.Box { w: .Fill, h: .Fixed { pt: candidate_list_height(candidates.len()) }, gap: 2.0 }) { mut v =>
+                            for ix in 0..candidates.len() {
+                                candidate_row(mut v, p, ix, candidates[ix], UiState.dbeaver_checked(s, candidates[ix].id.clone()))
+                            }
+                        }
+                    }
+                } else if !sheet.scanning {
+                    v.text("hint", "No workspace read yet. Press Scan, or give the folder that holds data-sources.json first.", quiet)
+                }
+                switch_row(mut v, "passwords", p, "Import saved passwords to OS Keychain", "The passwords DBeaver saved go into the keychain with their connections. Without it only the connections are imported.", sheet.import_passwords, Msg.ImportPasswords)
+                if scanned {
+                    switch_row(mut v, "replace", p, "Replace profiles with the same name", "An imported connection replaces a profile of the name it is imported under.", sheet.replace, Msg.ImportReplace)
+                }
+                if sheet.error is .Some(reason) {
+                    v.text_box("error", reason, .Fill, .Hug, refusal)
+                }
+                v.row("buttons", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    v.button_styled("cancel", "Cancel", plain, Msg.SheetClosed)
+                    v.spacer("gap", .Fill, .Hug)
+                    v.button_styled("import", "Import ($checked)", save, Msg.ImportConfirm)
+                }
+            }
+        }
+    }
+}

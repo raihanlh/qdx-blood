@@ -1,9 +1,10 @@
 /// `qdx`: the program. It reads the command line through `qdx.cli`, opens the stores of the
 /// config directory, and runs the command that was asked for: a headless command, the MCP
-/// server, or the remote API. Nothing is decided here that a package decides: a statement is
-/// judged by the policy of `qdx.core` before a driver hears of it, a result is laid out by
-/// `qdx.cli`, and a request is answered by `qdx.mcp` or `qdx.remote`. The root lends what only
-/// a program can.
+/// server, or the remote API; and with no argument at all, the desktop workbench of `qdx.ui`.
+/// Nothing is decided here that a package decides: a statement is judged by the policy of
+/// `qdx.core` before a driver hears of it, a result is laid out by `qdx.cli`, a request is
+/// answered by `qdx.mcp` or `qdx.remote`, and a window is drawn by `qdx.ui`. The root lends
+/// what only a program can.
 ///
 /// A driver is a service in Blood, so a live connection is lent to the code that needs it:
 /// `Conn` holds one connection of any driver this build links, and `lend` runs a job on it under
@@ -1347,10 +1348,88 @@ fn jbool_text(value: bool) -> str {
     }
 }
 
+/// True when `args`, without the name of the program, ask for the desktop workbench: that is
+/// `qdx` with no argument at all. Every other way of running it names a command, an option or
+/// a subcommand, and stays on the headless path.
+pub fn desktop_requested(args: Vec<str>) -> bool {
+    args.is_empty()
+}
+
+/// The state the desktop workbench opens on, from what was read: every profile that is not a
+/// federated one as a connection, the settings as they are saved with the dark or the light
+/// mode they choose, the drafts that were given, and the version of the program.
+///
+/// A profile a remote host exposed is left out: it belongs to a host that has to be asked for
+/// it first, and the workbench lists what this machine holds.
+pub fn desktop_state(profiles: Vec<qdx.core.ConnectionProfile>, move settings: qdx.core.AppSettings, move drafts: Vec<qdx.core.QueryDraft>) -> qdx.ui.UiState {
+    let state = qdx.ui.UiState {}
+    state.version = qdx.cli.VERSION
+    for profile in profiles {
+        if !profile.is_remote() {
+            state.connections.push(qdx.ui.ConnectionSummary.of(profile))
+        }
+    }
+    qdx.ui.UiState.set_settings(mut state, move settings)
+    qdx.ui.UiState.set_drafts(mut state, move drafts)
+    state
+}
+
+/// What the desktop workbench opens on, read from the stores of `app`: the local profiles, the
+/// settings and the drafts that still wait for review.
+///
+/// Each is read the way a command reads it, and a file that cannot be read is the failure it
+/// would be for that command: the window does not open over settings that were guessed at.
+pub fn desktop_launch_state(mut app: App) -> qdx.ui.UiState needs { std.sys.Fs, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let dir = app.store.config_dir()
+    let profiles = app.store.list_profiles()?
+    let settings = qdx.core.SettingsStore.with_dir(dir.clone()).load()?
+    let drafts = qdx.core.DraftStore.with_dir(dir).list(true)?
+    desktop_state(profiles, move settings, move drafts)
+}
+
+/// `qdx` with no argument: the desktop workbench, one window over the local profiles, the
+/// settings and the drafts an agent left, until the person closes it.
+///
+/// The status is the one the window gives: `0` once it was closed, and the usage status when
+/// none could be opened, with a line on stderr saying so. The window host this needs is
+/// provided by `main` on the no-argument branch alone, so a headless command, the MCP server
+/// and the remote API never hold it: they start as fast as before and touch nothing of the
+/// desktop.
+pub fn launch_desktop() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, qdx.core.SecretStore, ui.WindowHost } fails { qdx.core.QdxError } {
+    let app = App.open(false)?
+    let state = desktop_launch_state(mut app)?
+    let status = qdx.ui.run_desktop(move state)
+    if status == qdx.ui.WINDOW_OPEN_FAILED {
+        std.sys.Stdio.eprintln("error: could not open the desktop window; `qdx --help` lists the commands")
+    }
+    status
+}
+
+/// The desktop, as `main` runs it. A failure before the window opens is reported the way the
+/// CLI reports one and becomes the status `qdx.cli.exit_code_for_error` gives.
+pub fn desktop() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, qdx.core.SecretStore, ui.WindowHost } {
+    try {
+        launch_desktop()?
+    } catch {
+        e => exit_with_error(e),
+    }
+}
+
 /// The program. The services are wired here, once; the status is the exit code.
+///
+/// `qdx` with no argument at all is the desktop workbench, and only on that branch is the
+/// window host provided: every command, the MCP server and the remote API run without it, on
+/// the same headless path as before a desktop existed.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.keychain.Security, qdx.tls.OpensslTls, qdx.core.SecretStore.OsKeychain(qdx.core.OsKeychainStore.new()), qdx.core.QueryClassifier.Policy } {
-        run()
+    let args = provide { std.sys.Host } { std.os.args() }
+    if desktop_requested(args) {
+        provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.keychain.Security, qdx.tls.OpensslTls, qdx.core.SecretStore.OsKeychain(qdx.core.OsKeychainStore.new()), qdx.core.QueryClassifier.Policy, ui.WindowHost } {
+            desktop()
+        }
+    } else {
+        provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.keychain.Security, qdx.tls.OpensslTls, qdx.core.SecretStore.OsKeychain(qdx.core.OsKeychainStore.new()), qdx.core.QueryClassifier.Policy } {
+            run()
+        }
     }
 }
 

@@ -1,10 +1,12 @@
 /// `qdx`: the program behind the command line, the root binary of the workspace.
 ///
 /// It reads the arguments through `qdx.cli`, opens the stores of the config directory, and runs
-/// the command that was asked for: a headless command, the MCP server, or the remote API.
-/// Nothing is decided here that a package decides: a statement is judged by the policy of
-/// `qdx.core` before a driver hears of it, a result is laid out by `qdx.cli`, and a request is
-/// answered by `qdx.mcp` or `qdx.remote`. The root lends what only a program can.
+/// the command that was asked for: a headless command, the MCP server, or the remote API. With
+/// no argument at all it is the desktop workbench of `qdx.ui`, opened over the local profiles,
+/// the settings and the drafts. Nothing is decided here that a package decides: a statement is
+/// judged by the policy of `qdx.core` before a driver hears of it, a result is laid out by
+/// `qdx.cli`, a request is answered by `qdx.mcp` or `qdx.remote`, and a window is drawn by
+/// `qdx.ui`. The root lends what only a program can.
 ///
 /// A driver is a service in Blood, so a live connection is lent to the code that needs it: one
 /// closed `enum` holds a connection of any driver this build links, and a job runs on it under
@@ -17,7 +19,9 @@
 /// package declares an empty `ffi`. The root wires the services once, in `main`:
 /// `provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.keychain.Security,
 /// qdx.tls.OpensslTls, qdx.core.SecretStore.OsKeychain(..), qdx.core.QueryClassifier.Policy }`.
-/// This package compiles no C of its own.
+/// The window host of the desktop, `ui.WindowHost`, is an extern service, which only a root can
+/// provide: `main` provides it on its no-argument branch alone, so that a headless command, the
+/// MCP server and the remote API run without it. This package compiles no C of its own.
 Package {
     name: "qdx"
     entry: "qdx.main"
@@ -32,5 +36,8 @@ Package {
         Dep { name: "qdx.cli", source: .Path { path: "../qdx_cli" }, allow_ffi: true }
         Dep { name: "qdx.mcp", source: .Path { path: "../qdx_mcp" }, allow_ffi: true }
         Dep { name: "qdx.remote", source: .Path { path: "../qdx_remote" }, allow_ffi: true }
+        Dep { name: "qdx.ui", source: .Path { path: "../qdx_ui" }, allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
     ]
 }

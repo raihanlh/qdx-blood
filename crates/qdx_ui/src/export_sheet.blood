@@ -1,0 +1,97 @@
+/// The sheet that exports what the open tab shows: the layout, CSV, JSON, JSON lines, SQL,
+/// Markdown or HTML; for a CSV the field delimiter, how a NULL cell is written and whether
+/// the column headers are written; the file to write; and `Export` and `Cancel`.
+///
+/// The sheet is a modal over the workbench. It is one function that draws into the
+/// `ui.View<Msg>` it is handed, in the colors of the `Palette` it is given, from what the
+/// `UiState` holds for it. Nothing here writes a file: `Export` only asks, through the
+/// `Effect` the state hands back, and says why it cannot until it can. The rows are the ones
+/// the tab shows, and they are laid out by `qdx.core` when they are written, never here.
+namespace qdx.ui
+
+priv fn export_path(move text: str) -> Msg {
+    Msg.ExportPath(move text)
+}
+
+/// The name of a way of writing a NULL cell on the switch that picks it.
+pub fn export_null_label(null: qdx.core.NullRepresentation) -> str {
+    match null {
+        .Empty => "Empty"
+        .UpperNull => "NULL"
+        .LowerNull => "null"
+        .Dash => "-"
+    }
+}
+
+/// The sheet of an export: under its title how much the open tab shows, the layout, and for
+/// a CSV the delimiter, the NULL and the headers under it; then the file to write; and at
+/// the bottom `Cancel` and `Export`. A sheet that cannot go ahead says why above its
+/// buttons, in the color of a failure.
+///
+/// Picking a layout gives the file the extension of it, in place of the extension of another
+/// layout: the state does it, so that a file named for a CSV is not written as JSON.
+pub fn export_sheet(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
+    let sheet = s.export_sheet
+    let options = sheet.options
+    let facts = if export_counts(s) is .Some(counted) { "${counted.0} rows and ${counted.1} columns" } else { "nothing" }
+    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let refusal = v.style(ui.Style { text_trim: .Cap, ..Palette.ink_text(p, p.danger.ink, TEXT_SMALL, ui.FACE_REGULAR) })
+    let plain = v.style(Palette.plain_button(p))
+    let save = v.style(Palette.primary_button(p))
+    let plain = v.style(Palette.plain_button(p))
+    let save = v.style(Palette.primary_button(p))
+    let scrim = v.style(Palette.scrim(p))
+    let card = v.style(Palette.dialog(p))
+    // The sheet is a modal: its scrim covers the window and takes every press on it.
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        sheet_escape(mut v)
+        v.col("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+            v.col("card", ui.Box { w: .Fixed { pt: SHEET_WIDTH }, max_h: SHEET_MAX_HEIGHT, gap: 12.0, style: card }) { mut v =>
+                v.describe_dialog()
+                sheet_heading(mut v, p, "Export Results", Msg.SheetClosed)
+                v.text("intro", "Writes $facts of the open tab to a file.", quiet)
+                v.row("format", ui.Box { w: .Fill, gap: 12.0, align: .Start }) { mut v =>
+                    choice_label(mut v, p, "Format")
+                    v.col("choices", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        segment(mut v, "csv", p, export_format_label(.Csv), options.format == .Csv, Msg.ExportFormat(.Csv))
+                        segment(mut v, "json", p, export_format_label(.Json), options.format == .Json, Msg.ExportFormat(.Json))
+                        segment(mut v, "jsonl", p, export_format_label(.Jsonl), options.format == .Jsonl, Msg.ExportFormat(.Jsonl))
+                        segment(mut v, "sql", p, export_format_label(.Sql), options.format == .Sql, Msg.ExportFormat(.Sql))
+                        segment(mut v, "markdown", p, export_format_label(.Markdown), options.format == .Markdown, Msg.ExportFormat(.Markdown))
+                        segment(mut v, "html", p, export_format_label(.Html), options.format == .Html, Msg.ExportFormat(.Html))
+                    }
+                }
+                if options.format is .Csv {
+                    v.row("delimiter", ui.Box { w: .Fill, gap: 12.0, align: .Start }) { mut v =>
+                        choice_label(mut v, p, "Delimiter")
+                        v.col("choices", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                            segment(mut v, "comma", p, export_delimiter_label(.Comma), options.delimiter == .Comma, Msg.ExportDelimiter(.Comma))
+                            segment(mut v, "semicolon", p, export_delimiter_label(.Semicolon), options.delimiter == .Semicolon, Msg.ExportDelimiter(.Semicolon))
+                            segment(mut v, "pipe", p, export_delimiter_label(.Pipe), options.delimiter == .Pipe, Msg.ExportDelimiter(.Pipe))
+                            segment(mut v, "tab", p, export_delimiter_label(.Tab), options.delimiter == .Tab, Msg.ExportDelimiter(.Tab))
+                        }
+                    }
+                    v.row("null", ui.Box { w: .Fill, gap: 12.0, align: .Start }) { mut v =>
+                        choice_label(mut v, p, "NULL as")
+                        v.col("choices", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                            segment(mut v, "empty", p, export_null_label(.Empty), options.null_repr == .Empty, Msg.ExportNull(.Empty))
+                            segment(mut v, "upper", p, export_null_label(.UpperNull), options.null_repr == .UpperNull, Msg.ExportNull(.UpperNull))
+                            segment(mut v, "lower", p, export_null_label(.LowerNull), options.null_repr == .LowerNull, Msg.ExportNull(.LowerNull))
+                            segment(mut v, "dash", p, export_null_label(.Dash), options.null_repr == .Dash, Msg.ExportNull(.Dash))
+                        }
+                    }
+                    switch_row(mut v, "headers", p, "Include column headers", "The first record of the file names each column.", options.include_headers, Msg.ExportHeaders)
+                }
+                labeled_field(mut v, "output", p, "Output file", "where to write the file", sheet.path, true, export_path)
+                if sheet.error is .Some(reason) {
+                    v.text_box("error", reason, .Fill, .Hug, refusal)
+                }
+                v.row("buttons", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    v.button_styled("cancel", "Cancel", plain, Msg.SheetClosed)
+                    v.spacer("gap", .Fill, .Hug)
+                    v.button_styled("export", "Export", save, Msg.ExportConfirm)
+                }
+            }
+        }
+    }
+}

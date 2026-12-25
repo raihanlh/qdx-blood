@@ -1,0 +1,137 @@
+/// The sheet of a connection, a new one or one being changed: its name, its driver, its
+/// environment, its TLS mode, whether it may only read, and its URI, with `Save` and `Cancel`,
+/// and a way over to the sheet that imports the connections of a DBeaver workspace.
+///
+/// The sheet is a modal over the workbench. It is one function that draws into the
+/// `ui.View<Msg>` it is handed, in the colors of the `Palette` it is given, from the fields
+/// the `UiState` holds for it. Nothing here writes a profile or touches the keychain: `Save`
+/// only asks, through the `Effect` the state hands back, and the sheet says why it cannot
+/// until it can. The URI is repeated only as `qdx.core` redacts it, so the password that was
+/// pasted into the field never reaches a label.
+namespace qdx.ui
+
+priv fn connection_name(move text: str) -> Msg {
+    Msg.ConnectionName(move text)
+}
+
+priv fn connection_uri(move text: str) -> Msg {
+    Msg.ConnectionUri(move text)
+}
+
+/// The name of an environment on the switch that picks it.
+pub fn env_short_label(env: qdx.core.EnvironmentTag) -> str {
+    match env {
+        .Local => "Local"
+        .Staging => "Staging"
+        .Prod => "Production"
+    }
+}
+
+/// One environment on the switch that picks it, with the dot the status bar gives it: green
+/// for what is local, amber for staging and red for production. Pressing it picks the
+/// environment, and nothing else.
+priv fn env_segment(mut v: ui.View<Msg>, key: str, p: Palette, env: qdx.core.EnvironmentTag, current: qdx.core.EnvironmentTag) {
+    let chosen = env == current
+    let ground = v.style(Palette.segment(p, chosen))
+    let dot = v.style(Palette.dot(p, environment_tone(env)))
+    let text = v.style(if chosen { Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM) } else { Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR) })
+    v.row(key, ui.Box { gap: 6.0, align: .Center, style: ground }) { mut v =>
+        v.rect("dot", ui.Box.fixed(8.0, 8.0).with_style(dot))
+        v.text("label", env_short_label(env), text)
+    }
+    v.on_click(Msg.ConnectionEnv(env))
+}
+
+/// The sheet of the connection: under its title a word about where the credential goes, then
+/// the name, the driver, the environment, the TLS mode with a line on what the mode does, the
+/// readonly switch and the URI; under the URI the redacted form it is saved in; and at the
+/// bottom `Import from DBeaver…` for a new connection, `Cancel` and `Save`.
+///
+/// Picking production turns the readonly switch on by itself, and moves the TLS mode to the
+/// one production fails closed to for as long as it was not picked by hand: the state does
+/// both, and the sheet shows it. A sheet that cannot be saved says why above its buttons, in
+/// the color of a failure.
+pub fn connection_sheet(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
+    let sheet = s.connection
+    let editing = ConnectionSheet.is_editing(sheet)
+    let name = sheet.name.trim()
+    let intro = if editing {
+        "Change '$name'. Leave the URI blank to keep the credential that is stored for it."
+    } else {
+        "The URI names the host, the port, the database and the user. Its password goes to the OS keychain: qdx keeps no credential on disk."
+    }
+    let uri = sheet.uri.trim()
+    let shown = if uri.is_empty() { "" } else { qdx.core.sanitize_uri(uri) }
+    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let fact = v.style(Palette.ink_text(p, p.info.ink, TEXT_SMALL, ui.FACE_REGULAR))
+    let warning = v.style(Palette.ink_text(p, p.warning.ink, TEXT_SMALL, ui.FACE_REGULAR))
+    let mono = v.style(ui.Style { text_trim: .Cap, ..Palette.text(p, TEXT_SMALL, ui.FACE_MONO) })
+    let refusal = v.style(ui.Style { text_trim: .Cap, ..Palette.ink_text(p, p.danger.ink, TEXT_SMALL, ui.FACE_REGULAR) })
+    let plain = v.style(Palette.plain_button(p))
+    let save = v.style(Palette.primary_button(p))
+    let well = v.style(Palette.well(p))
+    let scrim = v.style(Palette.scrim(p))
+    let card = v.style(Palette.dialog(p))
+    // The sheet is a modal: its scrim covers the window and takes every press on it, so what
+    // is beneath it cannot be reached and nothing typed here is thrown away by a stray click.
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        sheet_escape(mut v)
+        v.col("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+            v.col("card", ui.Box { w: .Fixed { pt: SHEET_WIDTH }, max_h: SHEET_MAX_HEIGHT, gap: 12.0, style: card }) { mut v =>
+                v.describe_dialog()
+                sheet_heading(mut v, p, ConnectionSheet.title(sheet), Msg.SheetClosed)
+                v.text_box("intro", intro, .Fill, .Hug, quiet)
+                labeled_field(mut v, "name", p, "Name", "lower-case letters, digits, - and _", sheet.name, false, connection_name)
+                v.row("driver", ui.Box { w: .Fill, gap: 12.0, align: .Start }) { mut v =>
+                    choice_label(mut v, p, "Driver")
+                    v.col("choices", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        segment(mut v, "postgres", p, "PostgreSQL", sheet.driver == .Postgres, Msg.ConnectionDriver(.Postgres))
+                        segment(mut v, "mongo", p, "MongoDB", sheet.driver == .Mongo, Msg.ConnectionDriver(.Mongo))
+                    }
+                }
+                v.row("env", ui.Box { w: .Fill, gap: 12.0, align: .Start }) { mut v =>
+                    choice_label(mut v, p, "Environment")
+                    v.col("choices", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        env_segment(mut v, "local", p, .Local, sheet.env)
+                        env_segment(mut v, "staging", p, .Staging, sheet.env)
+                        env_segment(mut v, "prod", p, .Prod, sheet.env)
+                        if sheet.env is .Prod {
+                            v.text("note", "A production connection is readonly until the switch below says otherwise.", warning)
+                        }
+                    }
+                }
+                v.row("tls", ui.Box { w: .Fill, gap: 12.0, align: .Start }) { mut v =>
+                    choice_label(mut v, p, "TLS")
+                    v.col("choices", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        segment(mut v, "disable", p, tls_short_label(.Disable), sheet.tls_mode == .Disable, Msg.ConnectionTls(.Disable))
+                        segment(mut v, "prefer", p, tls_short_label(.Prefer), sheet.tls_mode == .Prefer, Msg.ConnectionTls(.Prefer))
+                        segment(mut v, "require", p, tls_short_label(.Require), sheet.tls_mode == .Require, Msg.ConnectionTls(.Require))
+                        segment(mut v, "verify-full", p, tls_short_label(.VerifyFull), sheet.tls_mode == .VerifyFull, Msg.ConnectionTls(.VerifyFull))
+                        v.text("hint", tls_hint(sheet.tls_mode), quiet)
+                    }
+                }
+                switch_row(mut v, "readonly", p, "Readonly", "Nothing that changes data runs on this connection.", sheet.readonly, Msg.ConnectionReadonly)
+                labeled_field(mut v, "uri", p, "Connection URI", uri_placeholder(sheet.driver), sheet.uri, true, connection_uri)
+                if !shown.is_empty() {
+                    v.col("preview", ui.Box { w: .Fill, gap: 2.0, style: well }) { mut v =>
+                        v.text("label", "Saves as", quiet)
+                        v.text("uri", shown, mono)
+                    }
+                } else if editing {
+                    v.text("kept", "The credential that is stored for '$name' is kept.", fact)
+                }
+                if sheet.error is .Some(reason) {
+                    v.text_box("error", reason, .Fill, .Hug, refusal)
+                }
+                v.row("buttons", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    if !editing {
+                        v.button_styled("import", "Import from DBeaver…", plain, Msg.OpenDbeaverImport)
+                    }
+                    v.spacer("gap", .Fill, .Hug)
+                    v.button_styled("cancel", "Cancel", plain, Msg.SheetClosed)
+                    v.button_styled("save", "Save", save, Msg.ConnectionSave)
+                }
+            }
+        }
+    }
+}

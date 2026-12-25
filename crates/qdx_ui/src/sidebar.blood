@@ -150,11 +150,12 @@ priv fn switcher(mut v: ui.View<Msg>, key: str, p: Palette, c: ConnectionSummary
 }
 
 /// Every connection, the one the sidebar shows lifted out of the list. Pressing one makes it
-/// the shown connection.
+/// the shown connection; `Edit` at the end of a row opens that connection in its sheet.
 priv fn connection_list(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
     let name = v.style(Palette.text(p, TEXT_BODY, ui.FACE_REGULAR))
     let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
     let locked = v.style(Palette.ink_text(p, p.warning.ink, TEXT_SMALL, ui.FACE_MEDIUM))
+    let edit = v.style(Palette.compact_button(p, p.button, p.text))
     let current: Option<str> = if UiState.selected(s) is .Some(c) { .Some(c.name.clone()) } else { .None }
     v.col(key, ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
         for ix in 0..s.connections.len() {
@@ -169,6 +170,8 @@ priv fn connection_list(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
                 if c.readonly {
                     v.text("mode", "· readonly", locked)
                 }
+                v.spacer("gap", .Fill, .Hug)
+                v.button_styled("edit", "Edit", edit, Msg.EditConnection(c.name.clone()))
             }
             v.on_click(Msg.PickConnection(c.name.clone()))
         }

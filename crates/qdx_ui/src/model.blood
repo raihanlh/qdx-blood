@@ -45,10 +45,26 @@ pub struct ConnectionSummary {
     pub database: Option<str> = .None
     /// True when the profile may only read.
     pub readonly: bool = false
+    /// The TLS the connection was saved with, and `Require` when nothing says: the fail-closed
+    /// default of every environment but production.
+    pub tls_mode: qdx.core.TlsMode = .Require
     /// How long the last round trip took, in milliseconds, once the server answered one.
     pub latency_ms: Option<u64> = .None
     /// What the server said it is, once it answered.
     pub driver_version: Option<str> = .None
+}
+
+/// The connection of `profile`, as the workbench lists it: not yet asked anything, so it has
+/// no latency and no server version until the first round trip.
+pub fn ConnectionSummary.of(profile: qdx.core.ConnectionProfile) -> ConnectionSummary {
+    ConnectionSummary {
+        name: profile.name.clone(),
+        driver: profile.driver,
+        env: profile.env,
+        database: profile.database.clone(),
+        readonly: profile.readonly,
+        tls_mode: profile.tls_mode,
+    }
 }
 
 /// True when `c` answered a health check.
@@ -366,6 +382,28 @@ pub enum Effect {
     ApplyStaged { connection: str, database: Option<str>, edits: Vec<qdx.core.StagedEdit> }
     /// The draft `draft_id` was dismissed in the workbench: mark it dismissed in the store.
     DraftDismissed { draft_id: str }
+
+    // The sheets.
+    /// Save the connection the sheet drew up: a new profile, or the one it edits, under the
+    /// name it was saved as. The workbench shows it already; a program that cannot save it
+    /// opens the sheet on it again, with the reason in the sheet. The sheet carries the URI
+    /// with its credential, so the program wraps it in a `SecretString` and wipes it; a loop
+    /// that lets the effect go wipes it too.
+    SaveConnection { sheet: ConnectionSheet }
+    /// Read the DBeaver workspace at `path`, or the first standard location when it is
+    /// `.None`, and give what it holds to `UiState.dbeaver_scanned`, or the refusal to
+    /// `UiState.dbeaver_scan_failed`.
+    ScanDbeaver { path: Option<str> }
+    /// Import the connections `selected` names of `discovery` as profiles, and give the
+    /// profiles there are then to `UiState.set_connections`.
+    ImportDbeaver { discovery: qdx.core.DbeaverDiscoveryResult, selected: Vec<str>, import_passwords: bool, replace: bool }
+    /// Write what the tab `tab_id` shows to the file at `path`, in the layout `options` names.
+    ExportRows { tab_id: u64, options: qdx.core.ExportOptions, path: str }
+    /// Keep `settings` as the settings of the program.
+    SaveSettings { settings: qdx.core.AppSettings }
+    /// Write the MCP server's entry into the configuration of `client`, or take it out when
+    /// `remove` is true.
+    InstallMcpClient { client: McpClient, remove: bool }
 }
 
 /// What a widget tells the workbench.
@@ -456,6 +494,85 @@ pub enum Msg {
     StagedConfirm
     /// `Apply` was not confirmed after all.
     StagedCancel
+
+    // The sheets. Each is a modal: while one is open, nothing beneath it is applied.
+    /// Escape, or the `×` of a sheet: whichever sheet is open closes. A confirmation of a run
+    /// is not a sheet, and is never closed by it.
+    SheetClosed
+    /// The connection `name` was asked for its sheet, with its fields as it has them.
+    EditConnection(str)
+    /// The sheet of a DBeaver import was asked for, from the sheet of a connection.
+    OpenDbeaverImport
+
+    // The sheet of a connection.
+    /// `text` was typed into the name of the connection.
+    ConnectionName(str)
+    /// The driver `driver` was picked for the connection.
+    ConnectionDriver(qdx.core.DriverKind)
+    /// The environment `env` was picked for the connection. Production turns readonly on.
+    ConnectionEnv(qdx.core.EnvironmentTag)
+    /// The TLS mode `mode` was picked for the connection.
+    ConnectionTls(qdx.core.TlsMode)
+    /// The readonly switch of the connection was pressed.
+    ConnectionReadonly
+    /// `text` was typed or pasted into the URI of the connection.
+    ConnectionUri(str)
+    /// `Save` was pressed: the connection is kept, and asked to be saved.
+    ConnectionSave
+
+    // The sheet of a DBeaver import.
+    /// `text` was typed into the path of the workspace.
+    ImportPath(str)
+    /// `Scan` was pressed: the workspace is asked for what it holds.
+    ImportScan
+    /// The connection `id` of the list was pressed: it is checked for import, or unchecked.
+    ImportToggle(str)
+    /// The switch that imports saved passwords to the OS keychain was pressed.
+    ImportPasswords
+    /// The switch that replaces a profile of the same name was pressed.
+    ImportReplace
+    /// `Import` was pressed: the checked connections are asked to be imported.
+    ImportConfirm
+
+    // The sheet of an export.
+    /// The layout `format` was picked for the export.
+    ExportFormat(qdx.core.ExportFormat)
+    /// The field delimiter `delimiter` was picked for a CSV export.
+    ExportDelimiter(qdx.core.CsvDelimiter)
+    /// The way `null` writes a NULL cell was picked.
+    ExportNull(qdx.core.NullRepresentation)
+    /// The switch that writes the column headers was pressed.
+    ExportHeaders
+    /// `text` was typed into the path of the file.
+    ExportPath(str)
+    /// `Export` was pressed: the rows are asked to be written.
+    ExportConfirm
+
+    // The command palette.
+    /// `text` was typed into the palette.
+    PaletteQuery(str)
+    /// The marked entry of the palette moves `delta` places, down for a positive number.
+    PaletteMove(i64)
+    /// Return was pressed in the palette: the entry it marks is run.
+    PaletteAccept
+    /// The entry for `command` was pressed, or otherwise chosen: it is run.
+    PaletteRun(PaletteCommand)
+
+    // The sheet of the settings.
+    /// The page `category` of the settings was pressed.
+    SettingsShow(SettingsCategory)
+    /// The switch `which` of the settings was pressed.
+    SettingPressed(SettingsToggle)
+    /// `text` was typed into the number `which` of the settings.
+    SettingNumber { which: SettingsNumber, text: str }
+    /// `Save` was pressed: the settings as the sheet holds them are kept, and asked to be saved.
+    SettingsSave
+    /// `Add` was pressed for the coding agent `client`: the MCP server's entry is asked to be
+    /// written into its configuration.
+    McpClientInstall(McpClient)
+    /// `Remove` was pressed for the coding agent `client`: the MCP server's entry is asked to
+    /// be taken out of its configuration.
+    McpClientRemove(McpClient)
 }
 
 /// The state a workbench window is drawn from.
@@ -470,12 +587,31 @@ pub struct UiState {
     pub sidebar: ResizableState = ResizableState.new(SIDEBAR_WIDTH, SIDEBAR_MIN, SIDEBAR_MAX)
     pub inspector: ResizableState = ResizableState.new(INSPECTOR_WIDTH, INSPECTOR_MIN, INSPECTOR_MAX)
     pub editor: ResizableState = ResizableState.new(EDITOR_HEIGHT, EDITOR_MIN, EDITOR_MAX)
-    /// True while the command palette is open.
+    /// The sheets. Each is a modal, and only one is open at a time: opening one closes the
+    /// others. True while the command palette is open, and what was typed into it and which
+    /// of its entries is marked.
     pub palette_open: bool = false
-    /// True while the settings are open.
+    pub palette_query: str = ""
+    pub palette_cursor: u64 = 0
+    /// True while the settings are open, the page they show, the settings as they are saved,
+    /// and the copy of them the sheet changes until `Save`.
     pub settings_open: bool = false
-    /// True while the sheet of a new connection is open.
+    pub settings_category: SettingsCategory = .General
+    pub settings: qdx.core.AppSettings = qdx.core.AppSettings {}
+    pub settings_draft: SettingsDraft = SettingsDraft {}
+    /// True while the sheet of a connection is open, a new one or one being changed, and what
+    /// it holds.
     pub connection_sheet_open: bool = false
+    pub connection: ConnectionSheet = ConnectionSheet {}
+    /// True while the sheet of a DBeaver import is open, and what it holds.
+    pub import_sheet_open: bool = false
+    pub dbeaver: DbeaverSheet = DbeaverSheet {}
+    /// True while the sheet of an export is open, and what it holds.
+    pub export_sheet_open: bool = false
+    pub export_sheet: ExportSheet = ExportSheet {}
+    /// The version of the program, as the About page of the settings says it. The program that
+    /// opens the window gives it.
+    pub version: str = ""
     /// The confirmation that is open, while one is.
     pub pending_confirm: Option<PendingConfirmDialog> = .None
     /// The id the next tab gets.
@@ -1404,6 +1540,1239 @@ pub fn UiState.toggle_readonly(mut s: UiState) {
     }
 }
 
+// The sheets.
+
+/// True while one of the five sheets is open: the palette, the settings, or the sheet of a
+/// connection, of a DBeaver import or of an export. A confirmation of a run is not a sheet.
+pub fn UiState.sheet_open(s: UiState) -> bool {
+    s.palette_open || s.settings_open || s.connection_sheet_open || s.import_sheet_open || s.export_sheet_open
+}
+
+/// Closes whichever sheet is open and forgets what it held. The URI typed into the sheet of a
+/// connection is wiped rather than dropped. A confirmation of a run is left as it is: it
+/// closes only through its own buttons.
+pub fn UiState.close_sheet(mut s: UiState) {
+    std.text.zeroize(mut s.connection.uri)
+    s.connection = ConnectionSheet {}
+    s.connection_sheet_open = false
+    s.dbeaver = DbeaverSheet {}
+    s.import_sheet_open = false
+    s.export_sheet = ExportSheet {}
+    s.export_sheet_open = false
+    s.settings_draft = SettingsDraft {}
+    s.settings_open = false
+    s.palette_open = false
+    s.palette_query = ""
+    s.palette_cursor = 0
+}
+
+/// True when `msg` is one the sheets speak, the chords that open or close a sheet included.
+pub fn sheet_message(msg: Msg) -> bool {
+    match msg {
+        Msg.SheetClosed => true
+        Msg.EditConnection(_) => true
+        Msg.OpenDbeaverImport => true
+        Msg.ConnectionName(_) => true
+        Msg.ConnectionDriver(_) => true
+        Msg.ConnectionEnv(_) => true
+        Msg.ConnectionTls(_) => true
+        Msg.ConnectionReadonly => true
+        Msg.ConnectionUri(_) => true
+        Msg.ConnectionSave => true
+        Msg.ImportPath(_) => true
+        Msg.ImportScan => true
+        Msg.ImportToggle(_) => true
+        Msg.ImportPasswords => true
+        Msg.ImportReplace => true
+        Msg.ImportConfirm => true
+        Msg.ExportFormat(_) => true
+        Msg.ExportDelimiter(_) => true
+        Msg.ExportNull(_) => true
+        Msg.ExportHeaders => true
+        Msg.ExportPath(_) => true
+        Msg.ExportConfirm => true
+        Msg.PaletteQuery(_) => true
+        Msg.PaletteMove(_) => true
+        Msg.PaletteAccept => true
+        Msg.PaletteRun(_) => true
+        Msg.SettingsShow(_) => true
+        Msg.SettingPressed(_) => true
+        Msg.SettingNumber { which: _, text: _ } => true
+        Msg.SettingsSave => true
+        Msg.McpClientInstall(_) => true
+        Msg.McpClientRemove(_) => true
+        Msg.Action(a) => a == .CommandPalette || a == .OpenSettings || a == .NewConnection
+        _ => false
+    }
+}
+
+// The sheet of a connection.
+
+/// What the sheet of a connection holds while it is open: a connection that does not exist
+/// yet, or one that exists and is being changed.
+pub struct ConnectionSheet {
+    /// The name of the profile the sheet edits. `.None` while the sheet is for a connection
+    /// that does not exist yet.
+    pub editing: Option<str> = .None
+    pub name: str = ""
+    /// The database the connection is to. This build connects to PostgreSQL and MongoDB.
+    pub driver: qdx.core.DriverKind = .Postgres
+    pub env: qdx.core.EnvironmentTag = .Local
+    /// True when the connection may only read. Picking production turns it on, and only the
+    /// switch turns it off: a change of environment never loosens a lock.
+    pub readonly: bool = false
+    /// The TLS the connection is made with, and true once it was picked by hand. Until then
+    /// it follows the environment, to the mode that environment fails closed to.
+    pub tls_mode: qdx.core.TlsMode = .Require
+    pub tls_chosen: bool = false
+    /// The connection URI as it was typed or pasted, its credential included. It lives only
+    /// as long as the sheet is open and is wiped when the sheet closes. Blank while a
+    /// connection is edited keeps the credential that is stored for it.
+    pub uri: str = ""
+    /// Why the sheet cannot be saved, when it cannot.
+    pub error: Option<str> = .None
+}
+
+/// The sheet that changes `c`, with its fields as the connection has them. The URI starts
+/// blank: the credential stays in the keychain unless another URI is typed.
+pub fn ConnectionSheet.editing(c: ConnectionSummary) -> ConnectionSheet {
+    ConnectionSheet {
+        editing: .Some(c.name.clone()),
+        name: c.name.clone(),
+        driver: c.driver,
+        env: c.env,
+        readonly: c.readonly,
+        tls_mode: c.tls_mode,
+        tls_chosen: true,
+    }
+}
+
+/// True when the sheet is for a connection that exists already.
+pub fn ConnectionSheet.is_editing(sheet: ConnectionSheet) -> bool {
+    sheet.editing is .Some(_)
+}
+
+/// What the sheet is called.
+pub fn ConnectionSheet.title(sheet: ConnectionSheet) -> str {
+    if ConnectionSheet.is_editing(sheet) {
+        "Edit Connection"
+    } else {
+        "New Connection"
+    }
+}
+
+/// The placeholder of the URI field for `driver`.
+pub fn uri_placeholder(driver: qdx.core.DriverKind) -> str {
+    match driver {
+        .Postgres => "postgres://user@host:5432/database"
+        .Mongo => "mongodb://user@host:27017/database"
+        .Redis => "redis://host:6379"
+        .Sqlite => "sqlite:///path/to/database.db"
+    }
+}
+
+/// What a TLS mode does, as the sheet says under the switch that picks it.
+pub fn tls_hint(mode: qdx.core.TlsMode) -> str {
+    match mode {
+        .Disable => "No encryption: only for a server on a network that is trusted."
+        .Prefer => "Encrypts when the server offers TLS, and falls back to plaintext when it does not."
+        .Require => "Encrypts, without checking who is on the other end."
+        .VerifyFull => "Encrypts, and checks the server's certificate and host name."
+    }
+}
+
+/// The name of `mode` on the switch that picks it.
+pub fn tls_short_label(mode: qdx.core.TlsMode) -> str {
+    match mode {
+        .Disable => "Disable"
+        .Prefer => "Prefer"
+        .Require => "Require"
+        .VerifyFull => "Verify Full"
+    }
+}
+
+/// Why the sheet cannot be saved, when it cannot: a name that is missing, that is no profile
+/// name or that another connection has; a driver this build does not speak to; or a URI that
+/// a new connection is missing or that is not one of its driver's. `.None` when it can.
+pub fn ConnectionSheet.refusal(sheet: ConnectionSheet, connections: [ConnectionSummary]) -> Option<str> {
+    let name = sheet.name.trim()
+    if name.is_empty() {
+        return .Some("Give the connection a name.")
+    }
+    let checked = try { qdx.core.validate_profile_name(name)? }
+    if checked is .Err(_) {
+        return .Some("'$name' is not a profile name: use 1 to 64 bytes of lower-case letters, digits, - or _, starting with a letter or a digit.")
+    }
+    let keeps_name = sheet.editing is .Some(own) && own == name
+    if !keeps_name {
+        for c in connections {
+            if c.name == name {
+                return .Some("A connection called '$name' exists already: edit it, or choose another name.")
+            }
+        }
+    }
+    if sheet.driver is .Redis | .Sqlite {
+        return .Some("This build connects to PostgreSQL and MongoDB only.")
+    }
+    let uri = sheet.uri.trim()
+    if uri.is_empty() {
+        if !ConnectionSheet.is_editing(sheet) {
+            return .Some("Paste the connection URI: it names the host, the port, the database and the user, and its password goes to the OS keychain.")
+        }
+        return .None
+    }
+    let parsed = try { qdx.core.parse_connection_uri(sheet.driver, uri)? }
+    if parsed is .Err(e) {
+        return .Some(qdx.core.QdxError.display(e))
+    }
+    .None
+}
+
+/// Opens the sheet of a connection that does not exist yet, in place of any sheet that is
+/// open.
+pub fn UiState.open_new_connection(mut s: UiState) {
+    UiState.close_sheet(mut s)
+    s.connection_sheet_open = true
+}
+
+/// Opens the sheet on the connection called `name`, with its fields as the connection has
+/// them. False, and nothing opens, when no connection has that name.
+pub fn UiState.open_edit_connection(mut s: UiState, name: str) -> bool {
+    let found: Option<ConnectionSummary> = if UiState.connection(s, name) is .Some(c) { .Some(c.to_owned()) } else { .None }
+    let .Some(c) = found else { return false }
+    UiState.close_sheet(mut s)
+    s.connection = ConnectionSheet.editing(c)
+    s.connection_sheet_open = true
+    true
+}
+
+/// Opens the sheet of a connection, or closes it when it is open.
+pub fn UiState.toggle_new_connection(mut s: UiState) {
+    if s.connection_sheet_open {
+        UiState.close_sheet(mut s)
+        return
+    }
+    UiState.open_new_connection(mut s)
+}
+
+/// Writes `text` into the name of the connection.
+pub fn UiState.set_connection_name(mut s: UiState, move text: str) {
+    if s.connection_sheet_open {
+        s.connection.name = move text
+        s.connection.error = .None
+    }
+}
+
+/// Picks the driver `driver`, and with it the URI field's placeholder.
+pub fn UiState.pick_connection_driver(mut s: UiState, driver: qdx.core.DriverKind) {
+    if s.connection_sheet_open {
+        s.connection.driver = driver
+        s.connection.error = .None
+    }
+}
+
+/// Picks the environment `env`. Production turns readonly on, and nothing but the switch
+/// turns it off. The TLS mode follows the environment for as long as it was not picked by
+/// hand, so that a production connection verifies the server unless a person said otherwise.
+pub fn UiState.pick_connection_env(mut s: UiState, env: qdx.core.EnvironmentTag) {
+    if !s.connection_sheet_open {
+        return
+    }
+    s.connection.env = env
+    if env is .Prod {
+        s.connection.readonly = true
+    }
+    if !s.connection.tls_chosen {
+        s.connection.tls_mode = qdx.core.TlsMode.default_for_env(env)
+    }
+    s.connection.error = .None
+}
+
+/// Picks the TLS mode `mode`, which from now on a change of environment leaves alone.
+pub fn UiState.pick_connection_tls(mut s: UiState, mode: qdx.core.TlsMode) {
+    if s.connection_sheet_open {
+        s.connection.tls_mode = mode
+        s.connection.tls_chosen = true
+        s.connection.error = .None
+    }
+}
+
+/// Pressing the readonly switch of the connection.
+pub fn UiState.toggle_connection_readonly(mut s: UiState) {
+    if s.connection_sheet_open {
+        s.connection.readonly = !s.connection.readonly
+        s.connection.error = .None
+    }
+}
+
+/// Writes `text` into the URI of the connection.
+pub fn UiState.set_connection_uri(mut s: UiState, move text: str) {
+    if s.connection_sheet_open {
+        s.connection.uri = move text
+        s.connection.error = .None
+    }
+}
+
+/// `Save` of the sheet of a connection.
+///
+/// The sheet has to be able to save: when it cannot, the reason is said in it and nothing
+/// changes. When it can, the connection joins the workbench, or is changed where it is, the
+/// tabs that were on it follow a new name, the sheet closes, and the connection comes back to
+/// be saved where a program keeps it.
+pub fn UiState.save_connection(mut s: UiState) -> Effect {
+    if !s.connection_sheet_open {
+        return .None
+    }
+    if ConnectionSheet.refusal(s.connection, s.connections.view_of()) is .Some(reason) {
+        s.connection.error = .Some(reason)
+        return .None
+    }
+    let editing: Option<str> = if s.connection.editing is .Some(own) { .Some(own.clone()) } else { .None }
+    let name = s.connection.name.trim()
+    let driver = s.connection.driver
+    let env = s.connection.env
+    let readonly = s.connection.readonly
+    let tls_mode = s.connection.tls_mode
+    let saved = ConnectionSheet {
+        editing: editing.clone(),
+        name: name.clone(),
+        driver: driver,
+        env: env,
+        readonly: readonly,
+        tls_mode: tls_mode,
+        tls_chosen: true,
+        uri: s.connection.uri.trim(),
+    }
+    // The database the connection is for: the one the URI names, and otherwise the one the
+    // connection kept, since a blank URI keeps its credential and all.
+    let parsed: Option<qdx.core.ParsedUriMetadata> = try { .Some(qdx.core.parse_connection_uri(driver, saved.uri.clone())?) } catch { _ => .None }
+    let from_uri: Option<str> = if parsed is .Some(meta) { meta.database.clone() } else { .None }
+    let kept: Option<str> = if editing is .Some(own) {
+        if UiState.connection(s, own) is .Some(c) { c.database.clone() } else { .None }
+    } else {
+        .None
+    }
+    let summary = ConnectionSummary {
+        name: name.clone(),
+        driver: driver,
+        env: env,
+        database: if from_uri is .None { kept } else { from_uri },
+        readonly: readonly,
+        tls_mode: tls_mode,
+    }
+    let at: Option<u64> = .None
+    for i in 0..s.connections.len() {
+        if editing is .Some(own) && s.connections[i].name == own {
+            at = .Some(i)
+        }
+    }
+    if at is .Some(i) {
+        s.connections[i] = summary
+        // A connection that was renamed is still the one its tabs were opened on.
+        if editing is .Some(own) && own != name {
+            for tab in mut s.tabs {
+                if tab.connection == own {
+                    tab.connection = name.clone()
+                }
+            }
+            if s.selected_connection is .Some(shown) && shown == own {
+                s.selected_connection = .Some(name.clone())
+            }
+        }
+    } else {
+        s.connections.push(summary)
+        s.selected_connection = .Some(name.clone())
+    }
+    UiState.close_sheet(mut s)
+    .SaveConnection { sheet: saved }
+}
+
+// The sheet of a DBeaver import.
+
+/// What the sheet of a DBeaver import holds while it is open.
+pub struct DbeaverSheet {
+    /// The folder of the workspace as it was typed. Blank looks in the standard locations.
+    pub path: str = ""
+    /// What the last scan found, once a program gave it.
+    pub discovery: Option<qdx.core.DbeaverDiscoveryResult> = .None
+    /// The ids of the connections that are checked for import.
+    pub selected: Vec<str> = []
+    /// True when the passwords DBeaver saved go into the OS keychain with their connections.
+    pub import_passwords: bool = false
+    /// True when an imported connection replaces a profile of the same name.
+    pub replace: bool = false
+    /// True while a program is waited for to read the workspace.
+    pub scanning: bool = false
+    /// Why the last scan or import was refused, when it was.
+    pub error: Option<str> = .None
+}
+
+/// Opens the sheet of a DBeaver import, with nothing scanned yet, in place of any sheet that
+/// is open.
+pub fn UiState.open_dbeaver_import(mut s: UiState) {
+    UiState.close_sheet(mut s)
+    s.import_sheet_open = true
+}
+
+/// Writes `text` into the path of the workspace.
+pub fn UiState.set_dbeaver_path(mut s: UiState, move text: str) {
+    if s.import_sheet_open {
+        s.dbeaver.path = move text
+        s.dbeaver.error = .None
+    }
+}
+
+/// The folder of the workspace as the sheet holds it: `.None` for a blank one, which is the
+/// standard locations.
+pub fn dbeaver_path(s: UiState) -> Option<str> {
+    let path = s.dbeaver.path.trim()
+    if path.is_empty() {
+        .None
+    } else {
+        .Some(path)
+    }
+}
+
+/// `Scan`: a program is asked to read the workspace. Until it answers, the sheet says it is
+/// waiting.
+pub fn UiState.scan_dbeaver(mut s: UiState) -> Effect {
+    if !s.import_sheet_open {
+        return .None
+    }
+    s.dbeaver.error = .None
+    s.dbeaver.scanning = true
+    .ScanDbeaver { path: dbeaver_path(s) }
+}
+
+/// What a program found in the workspace. Every connection this build can open is checked
+/// for import; the others are listed and left alone.
+pub fn UiState.dbeaver_scanned(mut s: UiState, move discovery: qdx.core.DbeaverDiscoveryResult) {
+    let checked: Vec<str> = []
+    for c in discovery.candidates {
+        if c.driver_kind is .Some(_) {
+            checked.push(c.id.clone())
+        }
+    }
+    s.dbeaver.discovery = .Some(move discovery)
+    s.dbeaver.selected = move checked
+    s.dbeaver.scanning = false
+    s.dbeaver.error = .None
+}
+
+/// Why a program could not read the workspace. The sheet stays open and says so.
+pub fn UiState.dbeaver_scan_failed(mut s: UiState, reason: str) {
+    s.dbeaver.scanning = false
+    s.dbeaver.error = .Some(reason.clone())
+}
+
+/// The connections the last scan found, in the order it listed them.
+pub fn dbeaver_candidates(s: UiState) -> Vec<qdx.core.DbeaverConnectionCandidate> {
+    if s.dbeaver.discovery is .Some(d) {
+        return d.candidates.clone()
+    }
+    []
+}
+
+/// The connection `id` of the last scan, when it is one.
+pub fn dbeaver_candidate(s: UiState, id: str) -> Option<view qdx.core.DbeaverConnectionCandidate> {
+    if s.dbeaver.discovery is .Some(d) {
+        for c in d.candidates {
+            if c.id == id {
+                return .Some(c)
+            }
+        }
+    }
+    .None
+}
+
+/// True when the connection `id` is checked for import.
+pub fn UiState.dbeaver_checked(s: UiState, id: str) -> bool {
+    s.dbeaver.selected.contains(id.clone())
+}
+
+/// Pressing the connection `id` of the list: it is checked for import, or unchecked. A
+/// connection this build cannot open is never checked.
+pub fn UiState.toggle_dbeaver_candidate(mut s: UiState, id: str) {
+    if !s.import_sheet_open {
+        return
+    }
+    let supported = dbeaver_candidate(s, id) is .Some(c) && c.driver_kind is .Some(_)
+    if !supported {
+        return
+    }
+    if s.dbeaver.selected.contains(id.clone()) {
+        s.dbeaver.selected.retain { checked => checked != id }
+    } else {
+        s.dbeaver.selected.push(id.clone())
+    }
+    s.dbeaver.error = .None
+}
+
+/// Pressing the switch that imports saved passwords to the OS keychain.
+pub fn UiState.toggle_dbeaver_passwords(mut s: UiState) {
+    if s.import_sheet_open {
+        s.dbeaver.import_passwords = !s.dbeaver.import_passwords
+    }
+}
+
+/// Pressing the switch that replaces a profile of the same name.
+pub fn UiState.toggle_dbeaver_replace(mut s: UiState) {
+    if s.import_sheet_open {
+        s.dbeaver.replace = !s.dbeaver.replace
+    }
+}
+
+/// The connections checked for import, in the order the scan listed them: only those this
+/// build can open.
+pub fn UiState.dbeaver_selection(s: UiState) -> Vec<str> {
+    let ids: Vec<str> = []
+    if s.dbeaver.discovery is .Some(d) {
+        for c in d.candidates {
+            if c.driver_kind is .Some(_) && s.dbeaver.selected.contains(c.id.clone()) {
+                ids.push(c.id.clone())
+            }
+        }
+    }
+    ids
+}
+
+/// `Import` of the DBeaver sheet.
+///
+/// Nothing is asked when no workspace was scanned or nothing is checked: the sheet says why
+/// and stays. Otherwise the sheet closes, and what the scan found comes back with the ids of
+/// the connections to import.
+pub fn UiState.import_dbeaver(mut s: UiState) -> Effect {
+    if !s.import_sheet_open {
+        return .None
+    }
+    let found: Option<qdx.core.DbeaverDiscoveryResult> = if s.dbeaver.discovery is .Some(d) { .Some(d.clone()) } else { .None }
+    let .Some(discovery) = found else {
+        s.dbeaver.error = .Some("Scan a workspace first: nothing was found yet.")
+        return .None
+    }
+    let selected = UiState.dbeaver_selection(s)
+    if selected.is_empty() {
+        s.dbeaver.error = .Some("Check at least one connection to import.")
+        return .None
+    }
+    let import_passwords = s.dbeaver.import_passwords
+    let replace = s.dbeaver.replace
+    UiState.close_sheet(mut s)
+    .ImportDbeaver { discovery: move discovery, selected: move selected, import_passwords: import_passwords, replace: replace }
+}
+
+// The sheet of an export.
+
+/// What the sheet of an export holds while it is open.
+pub struct ExportSheet {
+    /// The tab whose rows are written.
+    pub tab_id: u64 = NO_TAB
+    /// The layout they are written in, with its options.
+    pub options: qdx.core.ExportOptions = qdx.core.ExportOptions {}
+    /// The file to write, as it was typed.
+    pub path: str = ""
+    /// Why the export cannot go ahead, when it cannot.
+    pub error: Option<str> = .None
+}
+
+/// The extension of a file written in `format`.
+pub fn export_extension(format: qdx.core.ExportFormat) -> str {
+    match format {
+        .Csv => "csv"
+        .Json => "json"
+        .Jsonl => "jsonl"
+        .Sql => "sql"
+        .Markdown => "md"
+        .Html => "html"
+    }
+}
+
+/// What a layout is called on the sheet.
+pub fn export_format_label(format: qdx.core.ExportFormat) -> str {
+    match format {
+        .Csv => "CSV"
+        .Json => "JSON"
+        .Jsonl => "JSON Lines"
+        .Sql => "SQL"
+        .Markdown => "Markdown"
+        .Html => "HTML"
+    }
+}
+
+/// What a field delimiter is called on the sheet.
+pub fn export_delimiter_label(delimiter: qdx.core.CsvDelimiter) -> str {
+    match delimiter {
+        .Comma => "Comma ,"
+        .Semicolon => "Semicolon ;"
+        .Pipe => "Pipe |"
+        .Tab => "Tab"
+    }
+}
+
+/// `path` as the name of a file in `format`: the extension of another layout gives way to the
+/// one of `format`, and a name with no such extension gets one.
+pub fn with_export_extension(path: str, format: qdx.core.ExportFormat) -> str {
+    let known = [".jsonl", ".csv", ".json", ".sql", ".md", ".html"]
+    let parts = path.split("/")
+    let file = std.text.ascii_lower_str(parts[parts.len() - 1].clone())
+    for ext in known {
+        if file.ends_with(ext) {
+            let stem = path[..path.len() - ext.len()].clone()
+            return "$stem.${export_extension(format)}"
+        }
+    }
+    if path.is_empty() {
+        export_extension(format)
+    } else {
+        "$path.${export_extension(format)}"
+    }
+}
+
+/// The file an export of `title` opens with: the title made safe for a file name, as a CSV.
+pub fn default_export_path(move title: str, format: qdx.core.ExportFormat) -> str {
+    let stem = qdx.core.sanitize_export_filename(title)
+    "$stem.${export_extension(format)}"
+}
+
+/// Opens the sheet that exports what the open tab shows, with a file name made from the
+/// tab's title. False, and nothing opens, when no tab is open or the open tab shows no rows.
+pub fn UiState.open_export(mut s: UiState) -> bool {
+    let exportable: Option<(u64, str)> = if UiState.active(s) is .Some(tab) {
+        if tab.result.rows is .Some(t) && !t.rows.is_empty() {
+            .Some((tab.id, tab.title.clone()))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some((tab_id, title)) = exportable else { return false }
+    UiState.close_sheet(mut s)
+    s.export_sheet = ExportSheet { tab_id: tab_id, path: default_export_path(title, .Csv) }
+    s.export_sheet_open = true
+    true
+}
+
+/// The rows the sheet would write, counted: those of the tab it was opened for, while that
+/// tab still shows them, as the rows and the columns.
+pub fn export_counts(s: UiState) -> Option<(u64, u64)> {
+    if UiState.tab(s, s.export_sheet.tab_id) is .Some(tab) {
+        if tab.result.rows is .Some(t) {
+            return .Some((t.rows.len(), t.columns.len()))
+        }
+    }
+    .None
+}
+
+/// Picks the layout `format`, and gives the file the extension of it when its name had the
+/// extension of another.
+pub fn UiState.set_export_format(mut s: UiState, format: qdx.core.ExportFormat) {
+    if !s.export_sheet_open {
+        return
+    }
+    let renamed = with_export_extension(s.export_sheet.path.clone(), format)
+    s.export_sheet.options.format = format
+    s.export_sheet.path = renamed
+    s.export_sheet.error = .None
+}
+
+/// Picks the field delimiter of a CSV export.
+pub fn UiState.set_export_delimiter(mut s: UiState, delimiter: qdx.core.CsvDelimiter) {
+    if s.export_sheet_open {
+        s.export_sheet.options.delimiter = delimiter
+        s.export_sheet.error = .None
+    }
+}
+
+/// Picks how a NULL cell is written.
+pub fn UiState.set_export_null(mut s: UiState, null: qdx.core.NullRepresentation) {
+    if s.export_sheet_open {
+        s.export_sheet.options.null_repr = null
+        s.export_sheet.error = .None
+    }
+}
+
+/// Pressing the switch that writes the column headers.
+pub fn UiState.toggle_export_headers(mut s: UiState) {
+    if s.export_sheet_open {
+        s.export_sheet.options.include_headers = !s.export_sheet.options.include_headers
+        s.export_sheet.error = .None
+    }
+}
+
+/// Writes `text` into the path of the file.
+pub fn UiState.set_export_path(mut s: UiState, move text: str) {
+    if s.export_sheet_open {
+        s.export_sheet.path = move text
+        s.export_sheet.error = .None
+    }
+}
+
+/// `Export` of the sheet.
+///
+/// The file has to be named, and the tab still has to show rows: otherwise the sheet says why
+/// and stays. Otherwise the sheet closes, and the rows are asked to be written as the options
+/// say.
+pub fn UiState.confirm_export(mut s: UiState) -> Effect {
+    if !s.export_sheet_open {
+        return .None
+    }
+    if export_counts(s) is .None {
+        s.export_sheet.error = .Some("The tab shows no rows to export any more.")
+        return .None
+    }
+    let path = s.export_sheet.path.trim()
+    if path.is_empty() {
+        s.export_sheet.error = .Some("Say where to write the file.")
+        return .None
+    }
+    let tab_id = s.export_sheet.tab_id
+    let options = s.export_sheet.options.clone()
+    UiState.close_sheet(mut s)
+    .ExportRows { tab_id: tab_id, options: move options, path: path }
+}
+
+// The command palette.
+
+/// The most entries the palette lists. What a filter leaves out beyond these is reached by
+/// typing more.
+pub const MAX_PALETTE_ENTRIES: u64 = 12
+
+/// What one entry of the command palette does.
+pub enum PaletteCommand {
+    /// A keyboard action of the workbench.
+    Action(Action)
+    /// Makes the connection `name` the one the sidebar shows.
+    SwitchConnection(str)
+    /// Opens the sheet on the connection `name`.
+    EditConnection(str)
+    /// Turns the readonly lock of the connection the sidebar shows.
+    ToggleReadonly
+    /// Opens the sheet that imports the connections of a DBeaver workspace.
+    ImportDbeaver
+    /// Opens the sheet that exports what the open tab shows.
+    ExportResults
+    /// Opens the container `container` of the namespace `namespace` of the connection
+    /// `connection` in a browse tab.
+    OpenObject { connection: str, r#namespace: str, container: str }
+    /// Opens the draft at `ix` of the sidebar's list for review.
+    OpenDraft(u64)
+    /// Asks for the MCP server's entry to be written into the configuration of `client`.
+    InstallMcpClient(McpClient)
+}
+
+/// One entry of the command palette: what it does, what it is called, where it comes from,
+/// and the keys it is bound to when it is an action.
+pub struct PaletteEntry {
+    pub command: PaletteCommand
+    pub label: str
+    /// Where the entry comes from: an action, a connection, an object, a draft or an MCP client.
+    pub hint: str
+    pub chord: str = ""
+    /// The label and the origin in lower case, which is what a filter is matched against.
+    priv search: str = ""
+}
+
+priv fn palette_entry(move command: PaletteCommand, move label: str, move hint: str, move chord: str) -> PaletteEntry {
+    let search = std.text.ascii_lower_str("$label $hint")
+    PaletteEntry { command: move command, label: move label, hint: move hint, chord: move chord, search: search }
+}
+
+/// Every command the palette offers, in the order it lists them: the actions of the
+/// workbench first, then what can be done with a connection, each connection, each object of
+/// each schema the workbench was given, each draft, and each coding agent the MCP server can
+/// be installed for.
+pub fn palette_commands(s: UiState) -> Vec<PaletteEntry> {
+    let out: Vec<PaletteEntry> = []
+    let actions: Vec<Action> = [Action.NewQuery, Action.RunQuery, Action.FormatQuery, Action.ExplainQuery, Action.ToggleSidebar, Action.ToggleInspector, Action.OpenSettings, Action.NewConnection]
+    for a in actions {
+        out.push(palette_entry(.Action(a), Action.label(a), "Action", Binding.label(a.binding())))
+    }
+    out.push(palette_entry(.ImportDbeaver, "Import Connections from DBeaver…", "Action", ""))
+    out.push(palette_entry(.ExportResults, "Export Results…", "Action", ""))
+    out.push(palette_entry(.ToggleReadonly, "Toggle Readonly Lock", "Action", ""))
+    for c in s.connections {
+        out.push(palette_entry(.SwitchConnection(c.name.clone()), "Switch to ${c.name}", "Connection", ""))
+        out.push(palette_entry(.EditConnection(c.name.clone()), "Edit Connection ${c.name}", "Connection", ""))
+    }
+    for held in s.schemas {
+        for ns in held.tree.namespaces {
+            for c in ns.containers {
+                let command = PaletteCommand.OpenObject { connection: held.connection.clone(), r#namespace: ns.name.clone(), container: c.name.clone() }
+                out.push(palette_entry(move command, "${ns.name}.${c.name}", "${held.connection} · ${qdx.core.ContainerKind.label(c.kind)}", ""))
+            }
+        }
+    }
+    for ix in 0..s.drafts.len() {
+        out.push(palette_entry(.OpenDraft(ix), s.drafts[ix].title.clone(), "MCP Draft", ""))
+    }
+    for client in MCP_CLIENTS {
+        out.push(palette_entry(.InstallMcpClient(client), "Add MCP Server to ${McpClient.display_name(client)}", "MCP Client", ""))
+    }
+    out
+}
+
+/// The commands of the palette as `query` leaves them, at most `MAX_PALETTE_ENTRIES`: every
+/// one for a blank query, and for any other the ones whose name or origin holds each of its
+/// words, whatever their letter case.
+pub fn palette_entries(s: UiState, query: str) -> Vec<PaletteEntry> {
+    let needle = std.text.ascii_lower_str(query.trim())
+    let words = needle.split(" ")
+    let out: Vec<PaletteEntry> = []
+    let commands = palette_commands(s)
+    for entry in move commands {
+        if out.len() == MAX_PALETTE_ENTRIES {
+            break
+        }
+        if needle.is_empty() {
+            out.push(move entry)
+            continue
+        }
+        let found = true
+        for word in words {
+            if !word.is_empty() && !entry.search.contains(word) {
+                found = false
+                break
+            }
+        }
+        if found {
+            out.push(move entry)
+        }
+    }
+    out
+}
+
+/// Opens the palette on an empty query, or closes it when it is open.
+pub fn UiState.toggle_palette(mut s: UiState) {
+    if s.palette_open {
+        UiState.close_sheet(mut s)
+        return
+    }
+    UiState.close_sheet(mut s)
+    s.palette_open = true
+}
+
+/// The entries the palette lists as things stand.
+pub fn UiState.palette(s: UiState) -> Vec<PaletteEntry> {
+    palette_entries(s, s.palette_query)
+}
+
+/// Writes `text` into the palette and marks its first entry.
+pub fn UiState.set_palette_query(mut s: UiState, move text: str) {
+    if s.palette_open {
+        s.palette_query = move text
+        s.palette_cursor = 0
+    }
+}
+
+/// Marks the entry `delta` places from the one marked, down for a positive number, and stops
+/// at either end of the list.
+pub fn UiState.move_palette_cursor(mut s: UiState, delta: i64) {
+    if !s.palette_open {
+        return
+    }
+    let count = UiState.palette(s).len()
+    if count == 0 {
+        s.palette_cursor = 0
+        return
+    }
+    let at = s.palette_cursor.to_i64() + delta
+    s.palette_cursor = std.num.clamp(at, 0, count.to_i64() - 1).to_u64()
+}
+
+/// The command of the entry the palette marks, when it marks one.
+pub fn UiState.palette_chosen(s: UiState) -> Option<PaletteCommand> {
+    let entries = UiState.palette(s)
+    if entries.get_view(s.palette_cursor) is .Some(entry) {
+        return .Some(entry.command.clone())
+    }
+    .None
+}
+
+/// Runs `command` from the palette. The palette closes first, so that what the command opens
+/// is not shut by it; then the command is done, and `Run` and `Explain` ask for the run the
+/// way the toolbar does.
+pub fn UiState.run_palette(mut s: UiState, move command: PaletteCommand) -> Effect {
+    s.palette_open = false
+    s.palette_query = ""
+    s.palette_cursor = 0
+    match move command {
+        .Action(a) => apply(mut s, a)
+        .SwitchConnection(name) => {
+            UiState.pick_connection(mut s, move name)
+            .None
+        }
+        .EditConnection(name) => {
+            let _ = UiState.open_edit_connection(mut s, name)
+            .None
+        }
+        .ToggleReadonly => {
+            UiState.toggle_readonly(mut s)
+            .None
+        }
+        .ImportDbeaver => {
+            UiState.open_dbeaver_import(mut s)
+            .None
+        }
+        .ExportResults => {
+            let _ = UiState.open_export(mut s)
+            .None
+        }
+        .OpenObject { connection, r#namespace, container } => {
+            UiState.pick_connection(mut s, move connection)
+            let _ = UiState.open_container(mut s, r#namespace, container)
+            .None
+        }
+        .OpenDraft(ix) => {
+            let _ = UiState.open_draft(mut s, ix)
+            .None
+        }
+        .InstallMcpClient(client) => .InstallMcpClient { client: client, remove: false }
+    }
+}
+
+// The sheet of the settings.
+
+/// A page of the settings.
+@derive(Copy, Eq, Show)
+pub enum SettingsCategory {
+    General
+    Editor
+    Table
+    Security
+    Mcp
+    RemoteAccess
+    About
+}
+
+/// Every page, in the order the sheet lists them.
+pub const SETTINGS_CATEGORIES: [SettingsCategory; 7] = [SettingsCategory.General, SettingsCategory.Editor, SettingsCategory.Table, SettingsCategory.Security, SettingsCategory.Mcp, SettingsCategory.RemoteAccess, SettingsCategory.About]
+
+/// The name of `category` on the list of pages.
+pub fn SettingsCategory.label(category: SettingsCategory) -> str {
+    match category {
+        .General => "General"
+        .Editor => "Editor"
+        .Table => "Table"
+        .Security => "Security"
+        .Mcp => "MCP"
+        .RemoteAccess => "Remote Access"
+        .About => "About"
+    }
+}
+
+/// A switch of the settings, by the setting it turns.
+@derive(Copy, Eq, Show)
+pub enum SettingsToggle {
+    RestoreTabs
+    LineNumbers
+    AutoFormat
+    CompactDensity
+    StripedRows
+    NullBadges
+    ApprovalNeeded
+    RedactUris
+    ProdReadonly
+    McpEnabled
+    McpTls
+    McpToken
+    RemoteEnabled
+    RemoteTls
+    RemoteHttp
+}
+
+/// A number of the settings that is typed into a field.
+@derive(Copy, Eq, Show)
+pub enum SettingsNumber {
+    RowLimit
+    TimeoutMs
+    McpPort
+    RemotePort
+}
+
+/// The coding agents the MCP server's entry can be written for.
+@derive(Copy, Eq, Show)
+pub enum McpClient {
+    ClaudeCode
+    Codex
+    Cursor
+    Antigravity
+}
+
+/// Every client, in the order the sheet lists them.
+pub const MCP_CLIENTS: [McpClient; 4] = [McpClient.ClaudeCode, McpClient.Codex, McpClient.Cursor, McpClient.Antigravity]
+
+/// The name of `c` for a person.
+pub fn McpClient.display_name(c: McpClient) -> str {
+    match c {
+        .ClaudeCode => "Claude Code"
+        .Codex => "Codex"
+        .Cursor => "Cursor"
+        .Antigravity => "Antigravity"
+    }
+}
+
+/// The command that does by hand what `Add` asks for.
+pub fn McpClient.install_command(c: McpClient) -> str {
+    match c {
+        .ClaudeCode => "qdx mcp install claude-code"
+        .Codex => "qdx mcp install codex"
+        .Cursor => "qdx mcp install cursor"
+        .Antigravity => "qdx mcp install antigravity"
+    }
+}
+
+/// The settings as the sheet changes them: a copy of the settings as they are saved, and the
+/// numbers as they were typed, which are read back when the settings are saved.
+pub struct SettingsDraft {
+    pub settings: qdx.core.AppSettings = qdx.core.AppSettings {}
+    pub row_limit: str = "1000"
+    pub timeout_ms: str = "10000"
+    pub mcp_port: str = "28430"
+    pub remote_port: str = "28431"
+    /// Why the settings cannot be saved, when they cannot.
+    pub error: Option<str> = .None
+}
+
+/// The copy of `settings` the sheet changes.
+pub fn SettingsDraft.of(move settings: qdx.core.AppSettings) -> SettingsDraft {
+    SettingsDraft {
+        row_limit: "${settings.general.default_row_limit}",
+        timeout_ms: "${settings.general.default_timeout_ms}",
+        mcp_port: "${settings.mcp.preferred_port}",
+        remote_port: "${settings.remote_api.preferred_port}",
+        settings: move settings,
+    }
+}
+
+/// The port `text` names: a whole number from 1 to 65535, with spaces around it ignored.
+pub fn parse_port(text: str) -> Option<u16> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed: Option<u16> = try { .Some(std.num.parse_u16(trimmed)?) } catch { _ => .None }
+    if parsed is .Some(port) && port >= 1 {
+        return .Some(port)
+    }
+    .None
+}
+
+/// The count `text` names: a whole number from 1 up, with spaces around it ignored.
+pub fn parse_count(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(trimmed)?) } catch { _ => .None }
+    if parsed is .Some(n) && n >= 1 {
+        return .Some(n)
+    }
+    .None
+}
+
+/// The settings of `d` with the numbers as they were typed, or the first of those numbers
+/// that is not one.
+pub fn SettingsDraft.resolved(move d: SettingsDraft) -> Result<qdx.core.AppSettings, str> {
+    let row_limit = match parse_count(d.row_limit) {
+        .Some(n) => n,
+        .None => return .Err("'${d.row_limit}' is not a row limit: use a whole number from 1 up."),
+    }
+    let timeout_ms = match parse_count(d.timeout_ms) {
+        .Some(n) => n,
+        .None => return .Err("'${d.timeout_ms}' is not a time in milliseconds: use a whole number from 1 up."),
+    }
+    let mcp_port = match parse_port(d.mcp_port) {
+        .Some(n) => n,
+        .None => return .Err("'${d.mcp_port}' is not a port: use a whole number from 1 to 65535."),
+    }
+    let remote_port = match parse_port(d.remote_port) {
+        .Some(n) => n,
+        .None => return .Err("'${d.remote_port}' is not a port: use a whole number from 1 to 65535."),
+    }
+    let general = qdx.core.GeneralSettings { default_row_limit: row_limit, default_timeout_ms: timeout_ms, ..d.settings.general }
+    let mcp = qdx.core.McpSettings { preferred_port: mcp_port, ..d.settings.mcp }
+    let remote_api = qdx.core.RemoteApiSettings { preferred_port: remote_port, ..d.settings.remote_api }
+    .Ok(qdx.core.AppSettings {
+        general: general,
+        table: d.settings.table,
+        editor: d.settings.editor,
+        appearance: d.settings.appearance,
+        security: d.settings.security,
+        mcp: mcp,
+        remote_api: remote_api,
+    })
+}
+
+/// Whether the switch `which` is on in `d`.
+pub fn SettingsDraft.on(d: SettingsDraft, which: SettingsToggle) -> bool {
+    match which {
+        .RestoreTabs => d.settings.general.restore_tabs_on_launch
+        .LineNumbers => d.settings.editor.show_line_numbers
+        .AutoFormat => d.settings.editor.auto_format_on_explain
+        .CompactDensity => d.settings.table.compact_density
+        .StripedRows => d.settings.table.striped_rows
+        .NullBadges => d.settings.table.show_null_badges
+        .ApprovalNeeded => d.settings.security.approval_needed_for_unsafe_query
+        .RedactUris => d.settings.security.redact_uris_in_ui
+        .ProdReadonly => d.settings.security.default_prod_readonly
+        .McpEnabled => d.settings.mcp.enabled
+        .McpTls => d.settings.mcp.allow_remote_tls
+        .McpToken => d.settings.mcp.auto_generate_token
+        .RemoteEnabled => d.settings.remote_api.enabled
+        .RemoteTls => d.settings.remote_api.allow_remote_tls
+        .RemoteHttp => d.settings.remote_api.allow_insecure_http
+    }
+}
+
+/// Turns the switch `which` of `d`, and forgets why the settings could not be saved, since
+/// they may well be saveable now.
+pub fn SettingsDraft.flip(mut d: SettingsDraft, which: SettingsToggle) {
+    let on = SettingsDraft.on(d, which)
+    match which {
+        .RestoreTabs => d.settings.general.restore_tabs_on_launch = !on
+        .LineNumbers => d.settings.editor.show_line_numbers = !on
+        .AutoFormat => d.settings.editor.auto_format_on_explain = !on
+        .CompactDensity => d.settings.table.compact_density = !on
+        .StripedRows => d.settings.table.striped_rows = !on
+        .NullBadges => d.settings.table.show_null_badges = !on
+        .ApprovalNeeded => d.settings.security.approval_needed_for_unsafe_query = !on
+        .RedactUris => d.settings.security.redact_uris_in_ui = !on
+        .ProdReadonly => d.settings.security.default_prod_readonly = !on
+        .McpEnabled => d.settings.mcp.enabled = !on
+        .McpTls => d.settings.mcp.allow_remote_tls = !on
+        .McpToken => d.settings.mcp.auto_generate_token = !on
+        .RemoteEnabled => d.settings.remote_api.enabled = !on
+        .RemoteTls => d.settings.remote_api.allow_remote_tls = !on
+        .RemoteHttp => d.settings.remote_api.allow_insecure_http = !on
+    }
+    d.error = .None
+}
+
+/// The number `which` of the settings as it was typed.
+pub fn SettingsDraft.number(d: SettingsDraft, which: SettingsNumber) -> str {
+    match which {
+        .RowLimit => d.row_limit.clone()
+        .TimeoutMs => d.timeout_ms.clone()
+        .McpPort => d.mcp_port.clone()
+        .RemotePort => d.remote_port.clone()
+    }
+}
+
+/// Opens the settings on a copy of the settings as they are saved. Whatever is changed there
+/// is kept only by `Save`.
+pub fn UiState.open_settings(mut s: UiState) {
+    UiState.close_sheet(mut s)
+    s.settings_draft = SettingsDraft.of(s.settings.clone())
+    s.settings_open = true
+}
+
+/// Opens the settings, or closes them when they are open.
+pub fn UiState.toggle_settings(mut s: UiState) {
+    if s.settings_open {
+        UiState.close_sheet(mut s)
+        return
+    }
+    UiState.open_settings(mut s)
+}
+
+/// Shows the page `category` of the settings.
+pub fn UiState.show_settings(mut s: UiState, category: SettingsCategory) {
+    if s.settings_open {
+        s.settings_category = category
+    }
+}
+
+/// Pressing the switch `which` of the settings.
+pub fn UiState.press_setting(mut s: UiState, which: SettingsToggle) {
+    if s.settings_open {
+        SettingsDraft.flip(mut s.settings_draft, which)
+    }
+}
+
+/// Writes `text` into the number `which` of the settings. It is read back when the settings
+/// are saved, so that a number half typed is no refusal yet.
+pub fn UiState.set_settings_number(mut s: UiState, which: SettingsNumber, move text: str) {
+    if !s.settings_open {
+        return
+    }
+    s.settings_draft.error = .None
+    match which {
+        .RowLimit => s.settings_draft.row_limit = move text
+        .TimeoutMs => s.settings_draft.timeout_ms = move text
+        .McpPort => s.settings_draft.mcp_port = move text
+        .RemotePort => s.settings_draft.remote_port = move text
+    }
+}
+
+/// `Save` of the settings.
+///
+/// Every number has to be one: otherwise the sheet says which is not and stays. Otherwise the
+/// settings as the sheet holds them become the settings of the workbench, the dark or the
+/// light mode follows them, the sheet closes, and the settings come back to be saved where a
+/// program keeps them.
+pub fn UiState.save_settings(mut s: UiState) -> Effect {
+    if !s.settings_open {
+        return .None
+    }
+    let resolved = SettingsDraft.resolved(s.settings_draft.clone())
+    match move resolved {
+        .Err(reason) => {
+            s.settings_draft.error = .Some(reason)
+            .None
+        }
+        .Ok(settings) => {
+            s.settings = settings.clone()
+            s.theme = if settings.appearance.dark_mode { ThemeMode.Dark } else { ThemeMode.Light }
+            UiState.close_sheet(mut s)
+            .SaveSettings { settings: move settings }
+        }
+    }
+}
+
+/// The settings of the program, once a program has them: the dark or the light mode follows.
+pub fn UiState.set_settings(mut s: UiState, move settings: qdx.core.AppSettings) {
+    s.theme = if settings.appearance.dark_mode { ThemeMode.Dark } else { ThemeMode.Light }
+    s.settings = move settings
+}
+
+/// Makes `connections` the connections of the workbench. A connection that is still there
+/// keeps what the last round trip told about it; one that is gone takes its tabs with it.
+pub fn UiState.set_connections(mut s: UiState, move connections: Vec<ConnectionSummary>) {
+    let fresh: Vec<ConnectionSummary> = []
+    for c in move connections {
+        let latency_ms: Option<u64> = if UiState.connection(s, c.name) is .Some(old) { old.latency_ms } else { .None }
+        let driver_version: Option<str> = if UiState.connection(s, c.name) is .Some(old) { old.driver_version.clone() } else { .None }
+        fresh.push(ConnectionSummary {
+            name: c.name,
+            driver: c.driver,
+            env: c.env,
+            database: c.database,
+            readonly: c.readonly,
+            tls_mode: c.tls_mode,
+            latency_ms: latency_ms,
+            driver_version: driver_version,
+        })
+    }
+    let names: Vec<str> = []
+    for c in fresh {
+        names.push(c.name.clone())
+    }
+    s.connections = move fresh
+    s.tabs.retain { tab => names.contains(tab.connection.clone()) }
+    if s.active_tab is .Some(open) && UiState.tab(s, open) is .None {
+        if s.tabs.is_empty() {
+            s.active_tab = .None
+        } else {
+            s.active_tab = .Some(s.tabs[s.tabs.len() - 1].id)
+        }
+    }
+    if s.selected_connection is .Some(shown) && UiState.connection(s, shown) is .None {
+        s.selected_connection = .None
+    }
+    s.pending_confirm = .None
+}
+
 // The schema tree.
 
 /// The key a namespace of the schema tree is closed under: its connection and its name,
@@ -1445,6 +2814,11 @@ pub fn UiState.tree(s: UiState) -> Vec<TreeNamespace> {
 pub fn UiState.update(mut s: UiState, move msg: Msg) -> Effect {
     // A confirmation is a modal: nothing beneath it is applied, whatever sends the message.
     if s.pending_confirm is .Some(_) && !(msg is Msg.ConfirmTyped(_) || msg is Msg.ConfirmAccepted || msg is Msg.ConfirmCancelled) {
+        return .None
+    }
+    // A sheet is a modal as well: while one is open, only its own messages are applied, and
+    // the chords that open or close a sheet.
+    if UiState.sheet_open(s) && !sheet_message(msg) {
         return .None
     }
     match move msg {
@@ -1597,6 +2971,147 @@ pub fn UiState.update(mut s: UiState, move msg: Msg) -> Effect {
         Msg.StagedCancel => {
             s.staged_armed = false
             .None
+        }
+
+        // The sheets.
+        Msg.SheetClosed => {
+            UiState.close_sheet(mut s)
+            .None
+        }
+        Msg.EditConnection(name) => {
+            let _ = UiState.open_edit_connection(mut s, name)
+            .None
+        }
+        Msg.OpenDbeaverImport => {
+            if s.connection_sheet_open || s.palette_open {
+                UiState.open_dbeaver_import(mut s)
+            }
+            .None
+        }
+
+        // The sheet of a connection. Each of its messages does something only while the sheet is open.
+        Msg.ConnectionName(text) => {
+            UiState.set_connection_name(mut s, move text)
+            .None
+        }
+        Msg.ConnectionDriver(driver) => {
+            UiState.pick_connection_driver(mut s, driver)
+            .None
+        }
+        Msg.ConnectionEnv(env) => {
+            UiState.pick_connection_env(mut s, env)
+            .None
+        }
+        Msg.ConnectionTls(mode) => {
+            UiState.pick_connection_tls(mut s, mode)
+            .None
+        }
+        Msg.ConnectionReadonly => {
+            UiState.toggle_connection_readonly(mut s)
+            .None
+        }
+        Msg.ConnectionUri(text) => {
+            UiState.set_connection_uri(mut s, move text)
+            .None
+        }
+        Msg.ConnectionSave => UiState.save_connection(mut s),
+
+        // The sheet of a DBeaver import.
+        Msg.ImportPath(text) => {
+            UiState.set_dbeaver_path(mut s, move text)
+            .None
+        }
+        Msg.ImportScan => UiState.scan_dbeaver(mut s),
+        Msg.ImportToggle(id) => {
+            UiState.toggle_dbeaver_candidate(mut s, id)
+            .None
+        }
+        Msg.ImportPasswords => {
+            UiState.toggle_dbeaver_passwords(mut s)
+            .None
+        }
+        Msg.ImportReplace => {
+            UiState.toggle_dbeaver_replace(mut s)
+            .None
+        }
+        Msg.ImportConfirm => UiState.import_dbeaver(mut s),
+
+        // The sheet of an export.
+        Msg.ExportFormat(format) => {
+            UiState.set_export_format(mut s, format)
+            .None
+        }
+        Msg.ExportDelimiter(delimiter) => {
+            UiState.set_export_delimiter(mut s, delimiter)
+            .None
+        }
+        Msg.ExportNull(null) => {
+            UiState.set_export_null(mut s, null)
+            .None
+        }
+        Msg.ExportHeaders => {
+            UiState.toggle_export_headers(mut s)
+            .None
+        }
+        Msg.ExportPath(text) => {
+            UiState.set_export_path(mut s, move text)
+            .None
+        }
+        Msg.ExportConfirm => UiState.confirm_export(mut s),
+
+        // The command palette.
+        Msg.PaletteQuery(text) => {
+            UiState.set_palette_query(mut s, move text)
+            .None
+        }
+        Msg.PaletteMove(delta) => {
+            UiState.move_palette_cursor(mut s, delta)
+            .None
+        }
+        Msg.PaletteAccept => {
+            let chosen = UiState.palette_chosen(s)
+            if !s.palette_open {
+                return .None
+            }
+            if chosen is .Some(command) {
+                return UiState.run_palette(mut s, move command)
+            }
+            .None
+        }
+        Msg.PaletteRun(command) => {
+            if !s.palette_open {
+                return .None
+            }
+            UiState.run_palette(mut s, move command)
+        }
+
+        // The sheet of the settings.
+        Msg.SettingsShow(category) => {
+            UiState.show_settings(mut s, category)
+            .None
+        }
+        Msg.SettingPressed(which) => {
+            UiState.press_setting(mut s, which)
+            .None
+        }
+        Msg.SettingNumber { which, text } => {
+            UiState.set_settings_number(mut s, which, move text)
+            .None
+        }
+        Msg.SettingsSave => UiState.save_settings(mut s),
+        Msg.McpClientInstall(client) => {
+            if s.settings_open {
+                .InstallMcpClient { client: client, remove: false }
+            } else {
+                .None
+            }
+        }
+        Msg.McpClientRemove(client) => {
+            if s.settings_open {
+                .InstallMcpClient { client: client, remove: true }
+            } else {
+                .None
+            }
         }
     }
 }

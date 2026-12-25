@@ -1,0 +1,995 @@
+/// Tests for the five sheets over the workbench: the sheet of a connection, of a DBeaver
+/// import and of an export, the command palette and the settings.
+///
+/// Each sheet is drawn from an `Sh` into the windowless `ui.Window.headless`, which encodes a
+/// frame as a window on a display would, with `ui.OutlineText` so it comes out the same on
+/// every machine, and into `ui.FakeShell`, which only counts what it is handed. A sheet is
+/// told things the way a window loop tells it, through `workbench_update`, and what each
+/// message asked for is kept. What a frame presents is read back from the window's
+/// accessibility tree, which says anything outside ASCII as a `?` for each of its bytes.
+/// Nothing here reaches a database, a workspace or a file.
+namespace qdx.ui
+
+priv struct Sh {
+    s: UiState = UiState {}
+    effects: Vec<Effect> = []
+}
+
+priv fn sh_draw(b: Sh, mut v: ui.View<Msg>) {
+    workbench_draw(b.s, mut v)
+}
+
+priv fn sh_on(mut b: Sh, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let effect = workbench_update(mut b.s, move msg)
+    b.effects.push(move effect)
+    cmds
+}
+
+/// True when `a` and `b` are within a hundredth of a point of each other.
+priv fn sh_near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.01
+}
+
+priv fn sh_len(text: str) -> u64 {
+    text.len()
+}
+
+// The nodes of the sheets, by where they are drawn.
+priv fn sh_root() -> ui.Id {
+    ui.key("workbench")
+}
+
+/// The card of the sheet called `sheet`, over the root of the workbench.
+priv fn sh_card(sheet: str) -> ui.Id {
+    sheet_card_id(sheet)
+}
+
+/// The title of the sheet called `sheet`.
+priv fn sh_title(sheet: str) -> ui.Id {
+    sh_card(sheet).child("heading").child("title")
+}
+
+priv fn sh_sidebar() -> ui.Id {
+    sh_root().child("shell").child("main").child("sidebar")
+}
+
+/// The rect of `id` as the last frame presented it. Fails the test when nothing was.
+priv fn sh_rect<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect needs { std.test.Asserts } {
+    if w.rect_of(id) is .Some(r) {
+        return r
+    }
+    std.test.assert_msg(false, "nothing was presented for the node")
+    ui.Rect.zero()
+}
+
+/// The middle of `id` as the last frame presented it.
+priv fn sh_center<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> (f32, f32) needs { std.test.Asserts } {
+    let r = sh_rect(w, id)
+    (r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+/// The text of the node `id`, as the accessibility tree of the last frame says it without the
+/// role that follows it. `.None` when the frame has no such node.
+priv fn sh_text<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<str> {
+    if w.a11y.node(id) is .None {
+        return .None
+    }
+    let said = w.a11y.speak(id)
+    // The tree says the role after the text, and the text itself may hold a comma: the role is what follows the last comma.
+    let cut = said.len()
+    let at = try { said.find(", ")? } catch { std.NotFound { .. } => said.len() }
+    while at < said.len() {
+        cut = at
+        at = try { said.find_from(", ", at + 2)? } catch { std.NotFound { .. } => said.len() }
+    }
+    .Some(said[..cut].clone())
+}
+
+/// Steps one frame of the workbench into the windowless window `sh`, drawn from the state as
+/// it is now.
+priv fn sh_frame(mut w: ui.Scene<Msg>, b: Sh, mut sh: ui.Window) {
+    w.invalidate()
+    let _ = w.step_with(b, mut sh, ui.OutlineText {}, sh_draw)
+}
+
+/// Presses and releases the pointer at `at` over the workbench.
+priv fn sh_click(mut w: ui.Scene<Msg>, mut b: Sh, at: (f32, f32)) {
+    let (x, y) = at
+    w.input_with(mut b, .Move { x, y }, sh_draw, sh_on)
+    w.input_with(mut b, .Down { x, y }, sh_draw, sh_on)
+    w.input_with(mut b, .Up { x, y }, sh_draw, sh_on)
+}
+
+/// Presses the node `id`, then steps the frame the press changed.
+priv fn sh_tap(mut w: ui.Scene<Msg>, mut b: Sh, mut sh: ui.Window, id: ui.Id) needs { std.test.Asserts } {
+    let at = sh_center(w, id)
+    sh_click(mut w, mut b, at)
+    sh_frame(mut w, b, mut sh)
+}
+
+/// Sends `key` pressed with `mods` to the workbench.
+priv fn sh_key(mut w: ui.Scene<Msg>, mut b: Sh, key: ui.KeyIn, mods: ui.Mods) {
+    w.input_with(mut b, ui.Input.Key { key, mods }, sh_draw, sh_on)
+}
+
+/// Puts `text` in the field `id` in place of the `held` bytes it shows, as a person pasting
+/// over all of them. The field is given the focus first.
+priv fn sh_paste(mut w: ui.Scene<Msg>, mut b: Sh, id: ui.Id, held: u64, move text: str) {
+    w.input_with(mut b, .Focus { id: id }, sh_draw, sh_on)
+    let _ = w.edit_field_with(mut b, id, ui.FieldChange { operation: .Paste, text: move text, selection: ui.FieldSelection { anchor: 0u64, caret: held } }, sh_draw, sh_on)
+}
+
+/// How many of the effects so far asked for something beyond the state.
+priv fn sh_asked(b: Sh) -> u64 {
+    let n: u64 = 0
+    for e in b.effects {
+        if !(e is .None) {
+            n += 1
+        }
+    }
+    n
+}
+
+/// The effect number `n` among those that asked for something, counted from the first.
+priv fn sh_asked_at(b: Sh, n: u64) -> Option<Effect> {
+    let seen: u64 = 0
+    for e in b.effects {
+        if !(e is .None) {
+            if seen == n {
+                return .Some(e.clone())
+            }
+            seen += 1
+        }
+    }
+    .None
+}
+
+// Fixtures.
+priv fn sh_connection(move name: str, driver: qdx.core.DriverKind, env: qdx.core.EnvironmentTag) -> ConnectionSummary {
+    ConnectionSummary { name: move name, driver: driver, env: env }
+}
+
+/// `public` with two tables and a view.
+priv fn sh_tree() -> qdx.core.SchemaTree {
+    qdx.core.SchemaTree {
+        namespaces: [
+            qdx.core.NamespaceNode {
+                name: "public",
+                kind: .Schema,
+                containers: [
+                    qdx.core.ContainerNode { name: "users", kind: .Table, estimated_rows: .Some(3) },
+                    qdx.core.ContainerNode { name: "orders", kind: .Table, estimated_rows: .Some(1200) },
+                    qdx.core.ContainerNode { name: "active_users", kind: .View, estimated_rows: .None },
+                ],
+            },
+        ],
+    }
+}
+
+/// Three users: an `id`, a name and a nullable timestamp.
+priv fn sh_users() -> qdx.core.TabularResult {
+    let columns: Vec<qdx.core.ColumnMeta> = []
+    columns.push(qdx.core.ColumnMeta { name: "id", data_type: "int8", nullable: false, is_primary_key: true })
+    columns.push(qdx.core.ColumnMeta { name: "name", data_type: "text", nullable: false, is_primary_key: false })
+    columns.push(qdx.core.ColumnMeta { name: "deleted_at", data_type: "timestamptz", nullable: true, is_primary_key: false })
+    let rows: Vec<Vec<qdx.core.DataValue>> = []
+    rows.push(std.slice.to_vec([.Int(1), .String("ada"), .Null]))
+    rows.push(std.slice.to_vec([.Int(2), .String("grace"), .Timestamp("2026-01-05 10:00:00+00")]))
+    rows.push(std.slice.to_vec([.Int(3), .String("alan"), .Null]))
+    qdx.core.TabularResult { columns: move columns, rows: move rows }
+}
+
+/// A draft an agent left for review.
+priv fn sh_draft(move id: str, move connection: str, move title: str, move query: str) -> qdx.core.QueryDraft {
+    qdx.core.QueryDraft {
+        id: move id,
+        connection: move connection,
+        title: move title,
+        params: [],
+        query: move query,
+        rationale: "For the retention review.",
+        risk: qdx.core.QueryRiskLevel.SafeRead,
+        hazards: [],
+        requires_typed_confirmation: false,
+        status: .Pending,
+        created_at: "2026-01-05T10:00:00Z",
+        updated_at: "2026-01-05T10:00:00Z",
+    }
+}
+
+/// A PostgreSQL workbench with two connections, a schema tree on the first, a query tab, a
+/// browse tab on `public.users` showing three rows, and a draft waiting for review. The ids of
+/// the query tab and of the browse tab come back with it.
+priv fn sh_populated_pg() -> (Sh, u64, u64) needs { std.test.Asserts } {
+    let b = Sh {}
+    b.s.connections.push(sh_connection("local", qdx.core.DriverKind.Postgres, .Local))
+    b.s.connections.push(sh_connection("prod-primary", qdx.core.DriverKind.Postgres, .Prod))
+    UiState.set_schema_tree(mut b.s, "local", sh_tree())
+    let .Some(query_id) = UiState.new_query_tab(mut b.s) else {
+        assert false
+        return (b, NO_TAB, NO_TAB)
+    }
+    let .Some(browse_id) = UiState.open_container(mut b.s, "public", "users") else {
+        assert false
+        return (b, query_id, NO_TAB)
+    }
+    UiState.set_rows(mut b.s, browse_id, sh_users())
+    UiState.select_row(mut b.s, 1)
+    let drafts: Vec<qdx.core.QueryDraft> = [sh_draft("draft-1", "local", "Recent users", "SELECT *\nFROM users\nORDER BY id DESC\nLIMIT :n")]
+    UiState.set_drafts(mut b.s, move drafts)
+    (b, query_id, browse_id)
+}
+
+/// One connection of a DBeaver workspace, as a scan lists it.
+priv fn sh_candidate(move id: str, move profile: str, kind: Option<qdx.core.DriverKind>, move raw_driver: str, env: qdx.core.EnvironmentTag, move host: str, port: Option<u16>, password: bool) -> qdx.core.DbeaverConnectionCandidate {
+    qdx.core.DbeaverConnectionCandidate {
+        id: move id,
+        name: profile.clone(),
+        suggested_profile_name: move profile,
+        raw_driver: raw_driver.clone(),
+        catalog_id: move raw_driver,
+        driver_kind: kind,
+        env: env,
+        host: move host,
+        port: port,
+        database: .None,
+        username: .None,
+        uri_template: .None,
+        has_saved_password: password,
+        show_all_databases: false,
+        tls_mode: .Require,
+        tls_mode_explicit: true,
+        selected: kind is .Some(_),
+    }
+}
+
+/// What a scan of a workspace with two connections this build opens and one it does not found.
+priv fn sh_discovery() -> qdx.core.DbeaverDiscoveryResult {
+    qdx.core.DbeaverDiscoveryResult {
+        workspace_dir: "/Users/ada/DBeaverData/workspace6/General/.dbeaver",
+        candidates: [
+            sh_candidate("pg1", "app-postgres", .Some(qdx.core.DriverKind.Postgres), "PostgreSQL", .Prod, "db.internal", .Some(5432), true),
+            sh_candidate("mongo1", "events-mongo", .Some(qdx.core.DriverKind.Mongo), "MongoDB", .Staging, "mongo.stage", .Some(27017), false),
+            sh_candidate("mysql1", "legacy-mysql", .None, "MySQL 8", .Local, "localhost", .None, true),
+        ],
+        credentials_readable: false,
+        credentials_note: .Some("No credentials-config.json found; importing metadata only."),
+    }
+}
+
+/// The workbench of the fixtures with the sheet `which` opened, counted from the first of the
+/// palette, the settings, the sheet of a connection, of a DBeaver import and of an export.
+priv fn sh_with_sheet(which: u64) -> (Sh, u64, u64) needs { std.test.Asserts } {
+    let (b, query_id, browse_id) = sh_populated_pg()
+    if which == 0 {
+        let _ = workbench_update(mut b.s, Msg.Action(Action.CommandPalette))
+    } else if which == 1 {
+        let _ = workbench_update(mut b.s, Msg.Action(Action.OpenSettings))
+    } else if which == 2 {
+        let _ = workbench_update(mut b.s, Msg.Action(Action.NewConnection))
+    } else if which == 3 {
+        let _ = workbench_update(mut b.s, Msg.Action(Action.NewConnection))
+        let _ = workbench_update(mut b.s, Msg.OpenDbeaverImport)
+        UiState.dbeaver_scanned(mut b.s, sh_discovery())
+    } else {
+        assert UiState.open_export(mut b.s)
+    }
+    (b, query_id, browse_id)
+}
+
+test "each of the five sheets draws alone over the workbench in a windowless window and in the counting shell, in both modes" {
+    let sheets: Vec<(str, u64)> = [("palette", 0u64), ("settings", 1u64), ("connection-sheet", 2u64), ("dbeaver-import", 3u64), ("export-sheet", 4u64)]
+    let every = ["palette", "settings", "connection-sheet", "dbeaver-import", "export-sheet"]
+    for (sheet, which) in sheets {
+        let (b, _, _) = sh_with_sheet(which)
+        assert UiState.sheet_open(b.s)
+        // Encoded by the windowless window, as a window on a display would encode the frame.
+        let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let kind = w.step_with(b, mut sh, ui.OutlineText {}, sh_draw)
+        assert !(kind is ui.engine.FrameKind.Idle) && sh.core.fb.quads.len() > 0 && sh.core.fb.runs.len() > 0
+        // The same frame in the shell that only counts what it is handed.
+        let counted = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+        counted.prefer(.Instant)
+        let fake = ui.FakeShell {}
+        let counted_kind = counted.step_with(b, mut fake, ui.OutlineText {}, sh_draw)
+        assert !(counted_kind is ui.engine.FrameKind.Idle) && fake.quads > 0 && fake.runs > 0
+
+        // Exactly this sheet is over the workbench, in a card of its own width with the whole
+        // of it inside the window, and the workbench is still under it.
+        let card = if sheet == "palette" { palette_card_id() } else { sh_card(sheet) }
+        let r = sh_rect(w, card)
+        let width = if sheet == "settings" { SETTINGS_WIDTH } else if sheet == "palette" { PALETTE_WIDTH } else { SHEET_WIDTH }
+        assert sh_near(r.w, width) && r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= 1400.0 && r.y + r.h <= 800.0
+        assert w.rect_of(sh_root().child(sheet)) is .Some(_) && w.rect_of(sh_sidebar()) is .Some(_) && w.rect_of(sh_root().child("shell").child("status")) is .Some(_)
+        for other in every {
+            if other != sheet {
+                assert w.rect_of(sh_root().child(other)) is .None
+            }
+        }
+        if sheet == "palette" {
+            // The palette opens near the top of the window, with its field over its list.
+            std.test.assert_msg(sh_near(r.x + r.w * 0.5, 700.0) && sh_near(r.y, PALETTE_TOP), "the palette is at x=${r.x} y=${r.y} w=${r.w} h=${r.h}")
+            assert w.rect_of(palette_field_id()) is .Some(_) && w.rect_of(card.child("list").child("entry").index(0)) is .Some(_)
+        } else {
+            // Every other sheet is a card in the middle of the window, with a title, a `×` and `Cancel`.
+            std.test.assert_msg(sh_near(r.x + r.w * 0.5, 700.0) && sh_near(r.y + r.h * 0.5, 400.0), "the $sheet card is at x=${r.x} y=${r.y} w=${r.w} h=${r.h}")
+            assert w.rect_of(sh_title(sheet)) is .Some(_) && w.control(card.child("heading").child("close")) is .Some(_)
+            assert sh_text(w, card.child("buttons").child("cancel")) is .Some("Cancel")
+        }
+
+        // The light mode draws the same sheet.
+        b.s.theme = ThemeMode.Light
+        let pale = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+        pale.prefer(.Instant)
+        let pale_sh = ui.Window.headless(.Light)
+        let lite_kind = pale.step_with(b, mut pale_sh, ui.OutlineText {}, sh_draw)
+        assert !(lite_kind is ui.engine.FrameKind.Idle) && pale_sh.core.fb.quads.len() > 0 && pale_sh.core.fb.runs.len() > 0
+        assert sh_near(sh_rect(pale, card).w, width)
+    }
+}
+
+test "the sheets open one at a time from their chords and from the sidebar, close on Escape, on their × and on Cancel, and keep the workbench beneath them still" {
+    let b = Sh {}
+    b.s.connections.push(sh_connection("local", qdx.core.DriverKind.Postgres, .Local))
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    sh_frame(mut w, b, mut sh)
+
+    // ⌘K opens the palette, and ⌘K again closes it.
+    sh_key(mut w, mut b, .Char { ch: 'k' }, ui.Mods { cmd: true })
+    assert b.s.palette_open && !b.s.settings_open && !b.s.connection_sheet_open
+    sh_key(mut w, mut b, .Char { ch: 'k' }, ui.Mods { cmd: true })
+    assert !UiState.sheet_open(b.s)
+
+    // ⌘, opens the settings, and ⇧⌘N the sheet of a connection in its place: the sheets are
+    // modal and never stack.
+    sh_key(mut w, mut b, .Char { ch: ',' }, ui.Mods { cmd: true })
+    assert b.s.settings_open && !b.s.palette_open
+    sh_key(mut w, mut b, .Char { ch: 'n' }, ui.Mods { cmd: true, shift: true })
+    assert b.s.connection_sheet_open && !b.s.settings_open
+    sh_frame(mut w, b, mut sh)
+    let card = sh_card("connection-sheet")
+
+    // Under the sheet nothing beneath it moves: ⌘T opens no tab, a query does not run, a
+    // chord of a pane moves none, and a press on the scrim beside the card changes nothing.
+    sh_key(mut w, mut b, .Char { ch: 't' }, ui.Mods { cmd: true })
+    sh_key(mut w, mut b, .Enter, ui.Mods { cmd: true })
+    sh_key(mut w, mut b, .Char { ch: 'b' }, ui.Mods { cmd: true })
+    sh_click(mut w, mut b, (30.0, 30.0))
+    assert b.s.tabs.is_empty() && b.s.sidebar_visible && b.s.connection_sheet_open && sh_asked(b) == 0
+
+    // Escape closes the sheet.
+    sh_key(mut w, mut b, .Escape, ui.Mods {})
+    assert !UiState.sheet_open(b.s)
+
+    // The `+` of the sidebar opens the sheet of a connection, and its `×` closes it.
+    sh_frame(mut w, b, mut sh)
+    sh_tap(mut w, mut b, mut sh, sh_sidebar().child("head").child("add"))
+    assert b.s.connection_sheet_open && w.rect_of(card) is .Some(_)
+    sh_tap(mut w, mut b, mut sh, card.child("heading").child("close"))
+    assert !b.s.connection_sheet_open && w.rect_of(card) is .None
+
+    // `Cancel` closes each of the other sheets as well.
+    let _ = workbench_update(mut b.s, Msg.Action(Action.OpenSettings))
+    sh_frame(mut w, b, mut sh)
+    sh_tap(mut w, mut b, mut sh, sh_card("settings").child("buttons").child("cancel"))
+    assert !UiState.sheet_open(b.s)
+    UiState.open_dbeaver_import(mut b.s)
+    sh_frame(mut w, b, mut sh)
+    sh_tap(mut w, mut b, mut sh, sh_card("dbeaver-import").child("buttons").child("cancel"))
+    assert !UiState.sheet_open(b.s)
+    b.s.export_sheet_open = true
+    sh_frame(mut w, b, mut sh)
+    assert sh_text(w, sh_card("export-sheet").child("intro")) is .Some("Writes nothing of the open tab to a file.")
+    sh_tap(mut w, mut b, mut sh, sh_card("export-sheet").child("buttons").child("cancel"))
+    assert !UiState.sheet_open(b.s) && sh_asked(b) == 0
+
+    // The confirmation of a run is not a sheet: Escape leaves it open, since it closes only
+    // through its own buttons, and under it the chords open no sheet.
+    let .Some(tab_id) = UiState.new_query_tab(mut b.s) else {
+        assert false
+        return
+    }
+    let query = "DROP TABLE public.users"
+    let badge = RiskBadge.of(qdx.core.classify_query(qdx.core.DriverKind.Postgres, query, qdx.core.EnvironmentTag.Local))
+    assert UiState.open_confirm(mut b.s, tab_id, badge, query, false)
+    sh_frame(mut w, b, mut sh)
+    sh_key(mut w, mut b, .Escape, ui.Mods {})
+    sh_key(mut w, mut b, .Char { ch: 'k' }, ui.Mods { cmd: true })
+    sh_key(mut w, mut b, .Char { ch: 'n' }, ui.Mods { cmd: true, shift: true })
+    assert b.s.pending_confirm is .Some(_) && !UiState.sheet_open(b.s)
+}
+
+test "the desktop loop asks for the focus on the palette's field as the palette opens, and only then" {
+    let b = Sh {}
+    let cmds = ui.Cmds.new<Msg>()
+    // A message that opens the palette is answered with the focus on its field.
+    desktop_on(mut b.s, Msg.Action(Action.CommandPalette), mut cmds)
+    assert b.s.palette_open && cmds.len() == 1
+    if cmds.pop() is .Some(.Focus { key }) {
+        assert key.bits == palette_field_id().bits
+    } else {
+        assert false
+    }
+    // Typing into the palette, and closing it, ask for nothing more.
+    desktop_on(mut b.s, Msg.PaletteQuery("us".clone()), mut cmds)
+    assert b.s.palette_query == "us" && cmds.len() == 0
+    desktop_on(mut b.s, Msg.SheetClosed, mut cmds)
+    assert !b.s.palette_open && cmds.len() == 0
+    // A message that opens another sheet asks for nothing.
+    desktop_on(mut b.s, Msg.Action(Action.NewConnection), mut cmds)
+    assert b.s.connection_sheet_open && cmds.len() == 0
+}
+
+test "the sheet of a connection saves a new connection and changes one, and turns readonly on for production by itself" {
+    let b = Sh {}
+    b.s.connections.push(sh_connection("local", qdx.core.DriverKind.Postgres, .Local))
+    let .Some(tab_id) = UiState.new_query_tab(mut b.s) else {
+        assert false
+        return
+    }
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    sh_frame(mut w, b, mut sh)
+
+    // ⇧⌘N opens the sheet of a new connection: a local PostgreSQL connection that encrypts
+    // and is not locked.
+    sh_key(mut w, mut b, .Char { ch: 'n' }, ui.Mods { cmd: true, shift: true })
+    assert b.s.connection_sheet_open && b.s.connection.driver == .Postgres && b.s.connection.env is .Local
+    assert !b.s.connection.readonly && b.s.connection.tls_mode == .Require && !b.s.connection.tls_chosen
+    sh_frame(mut w, b, mut sh)
+    let card = sh_card("connection-sheet")
+    assert sh_text(w, sh_title("connection-sheet")) is .Some("New Connection")
+    // A new connection can come from DBeaver, and is to PostgreSQL or to MongoDB.
+    assert sh_text(w, card.child("buttons").child("import")) is .Some("Import from DBeaver???")
+    assert sh_text(w, card.child("driver").child("choices").child("postgres")) is .Some("PostgreSQL")
+    assert sh_text(w, card.child("driver").child("choices").child("mongo")) is .Some("MongoDB")
+    assert sh_text(w, card.child("env").child("choices").child("local").child("label")) is .Some("Local")
+
+    // Save with nothing typed says what is missing and stays.
+    sh_tap(mut w, mut b, mut sh, card.child("buttons").child("save"))
+    assert b.s.connection_sheet_open && sh_asked(b) == 0
+    assert sh_text(w, card.child("error")) is .Some("Give the connection a name.")
+
+    // A name, MongoDB, and production: readonly turns on by itself, the sheet says so, and
+    // the TLS mode nobody picked by hand goes to the one production fails closed to.
+    sh_paste(mut w, mut b, card.child("name").child("field"), 0, "prod-mongo")
+    sh_tap(mut w, mut b, mut sh, card.child("driver").child("choices").child("mongo"))
+    assert b.s.connection.name == "prod-mongo" && b.s.connection.driver == .Mongo && w.rect_of(card.child("error")) is .None
+    sh_tap(mut w, mut b, mut sh, card.child("env").child("choices").child("prod"))
+    assert b.s.connection.env is .Prod && b.s.connection.readonly && b.s.connection.tls_mode == .VerifyFull && !b.s.connection.tls_chosen
+    assert w.rect_of(card.child("env").child("choices").child("note")) is .Some(_)
+    assert sh_text(w, card.child("env").child("choices").child("prod").child("label")) is .Some("Production")
+
+    // Back to staging, the lock stays on, since a change of environment never loosens it; the
+    // TLS mode follows the environment for as long as it was not picked by hand.
+    sh_tap(mut w, mut b, mut sh, card.child("env").child("choices").child("staging"))
+    assert b.s.connection.env is .Staging && b.s.connection.readonly && b.s.connection.tls_mode == .Require
+    assert w.rect_of(card.child("env").child("choices").child("note")) is .None
+    // Only the switch turns it off, and it turns it back on.
+    sh_tap(mut w, mut b, mut sh, card.child("readonly"))
+    assert !b.s.connection.readonly
+    sh_tap(mut w, mut b, mut sh, card.child("readonly"))
+    assert b.s.connection.readonly
+    // A TLS mode picked by hand stays where it was put, whatever the environment, and the
+    // line under the switch says what it does.
+    sh_tap(mut w, mut b, mut sh, card.child("tls").child("choices").child("prefer"))
+    assert b.s.connection.tls_mode == .Prefer && b.s.connection.tls_chosen
+    assert sh_text(w, card.child("tls").child("choices").child("hint")) is .Some(hint) && hint == tls_hint(.Prefer)
+    sh_tap(mut w, mut b, mut sh, card.child("env").child("choices").child("prod"))
+    assert b.s.connection.env is .Prod && b.s.connection.tls_mode == .Prefer
+
+    // A URI of another driver is refused with the reason of qdx.core. The sheet repeats the
+    // URI only as qdx.core redacts it, so its password never reaches a label.
+    let uri = card.child("uri").child("field")
+    let typed = "postgres://ada:secret@db.internal:5432/app"
+    sh_paste(mut w, mut b, uri, 0, typed.clone())
+    sh_frame(mut w, b, mut sh)
+    let .Some(shown) = sh_text(w, card.child("preview").child("uri")) else {
+        assert false
+        return
+    }
+    assert shown == "postgres://ada:***@db.internal:5432/app" && !shown.contains("secret")
+    sh_tap(mut w, mut b, mut sh, card.child("buttons").child("save"))
+    assert b.s.connection_sheet_open && sh_asked(b) == 0
+    let .Some(refused) = sh_text(w, card.child("error")) else {
+        assert false
+        return
+    }
+    assert refused.starts_with("invalid input: invalid connection URI: expected mongodb://") && !refused.contains("secret")
+
+    // The URI of the driver, and Save: the sheet closes, the connection joins the workbench as
+    // the one the sidebar shows, and it comes back to be saved.
+    sh_paste(mut w, mut b, uri, sh_len(typed), "mongodb://ada:secret@db.internal:27017/app")
+    sh_tap(mut w, mut b, mut sh, card.child("buttons").child("save"))
+    assert !b.s.connection_sheet_open && !UiState.sheet_open(b.s) && b.s.connections.len() == 2
+    assert UiState.connection(b.s, "prod-mongo") is .Some(saved) && saved.readonly && saved.env is .Prod && saved.driver == .Mongo && saved.tls_mode == .Prefer && saved.database is .Some(db) && db == "app"
+    assert b.s.selected_connection is .Some(selected) && selected == "prod-mongo"
+    let .Some(effect) = sh_asked_at(b, 0) else {
+        assert false
+        return
+    }
+    assert effect is .SaveConnection { sheet: asked } && asked.name == "prod-mongo" && asked.uri == "mongodb://ada:secret@db.internal:27017/app" && asked.editing is .None && asked.readonly && asked.tls_mode == .Prefer
+
+    // The list of the switcher offers each connection for editing. `Edit` opens the sheet on
+    // it with its fields as they are, a blank URI and no way over to DBeaver.
+    sh_frame(mut w, b, mut sh)
+    sh_tap(mut w, mut b, mut sh, sh_sidebar().child("switcher-row").child("switcher"))
+    assert b.s.switcher_open
+    let list = sh_sidebar().child("connections").child("connection")
+    assert w.rect_of(list.index(0).child("edit")) is .Some(_) && w.rect_of(list.index(1).child("edit")) is .Some(_)
+    sh_tap(mut w, mut b, mut sh, list.index(0).child("edit"))
+    assert b.s.connection_sheet_open
+    sh_frame(mut w, b, mut sh)
+    assert sh_text(w, sh_title("connection-sheet")) is .Some("Edit Connection")
+    assert b.s.connection.name == "local" && b.s.connection.editing is .Some(own) && own == "local"
+    assert b.s.connection.driver == .Postgres && b.s.connection.tls_chosen && !b.s.connection.readonly && b.s.connection.uri.is_empty()
+    assert w.rect_of(card.child("buttons").child("import")) is .None && w.rect_of(card.child("preview")) is .None
+    assert sh_text(w, card.child("kept")) is .Some("The credential that is stored for 'local' is kept.")
+
+    // Renaming it: the tab that was opened on it follows the new name, and a blank URI asks
+    // for the stored credential to be kept.
+    sh_paste(mut w, mut b, card.child("name").child("field"), sh_len("local"), "local-pg")
+    sh_tap(mut w, mut b, mut sh, card.child("buttons").child("save"))
+    assert !b.s.connection_sheet_open && b.s.connections.len() == 2 && UiState.connection(b.s, "local") is .None
+    assert UiState.connection(b.s, "local-pg") is .Some(renamed) && renamed.name == "local-pg" && renamed.database is .None
+    assert b.s.tabs.len() == 1 && b.s.tabs[0].id == tab_id && b.s.tabs[0].connection == "local-pg"
+    let .Some(effect) = sh_asked_at(b, 1) else {
+        assert false
+        return
+    }
+    assert effect is .SaveConnection { sheet: asked } && asked.editing is .Some(before) && before == "local" && asked.name == "local-pg" && asked.uri.is_empty()
+
+    // A new connection may not take the name of one that exists, and a name that is no
+    // profile name is refused as well.
+    let _ = workbench_update(mut b.s, Msg.Action(Action.NewConnection))
+    let _ = workbench_update(mut b.s, Msg.ConnectionName("local-pg".clone()))
+    let _ = workbench_update(mut b.s, Msg.ConnectionUri("mongodb://localhost:27017/app".clone()))
+    let _ = workbench_update(mut b.s, Msg.ConnectionSave)
+    assert b.s.connection_sheet_open && b.s.connection.error is .Some(taken) && taken.contains("exists already") && sh_asked(b) == 2
+    let _ = workbench_update(mut b.s, Msg.ConnectionName("Prod App".clone()))
+    let _ = workbench_update(mut b.s, Msg.ConnectionSave)
+    assert b.s.connection.error is .Some(not_a_name) && not_a_name.contains("is not a profile name")
+    // The messages of the sheet do nothing once it is shut.
+    let _ = workbench_update(mut b.s, Msg.SheetClosed)
+    let _ = workbench_update(mut b.s, Msg.ConnectionSave)
+    assert b.s.connections.len() == 2 && sh_asked(b) == 2
+}
+
+test "the DBeaver sheet scans, lists what was found with what can be imported checked, and hands the checked ones over" {
+    let b = Sh {}
+    b.s.connections.push(sh_connection("local", qdx.core.DriverKind.Postgres, .Local))
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    sh_frame(mut w, b, mut sh)
+
+    // `Import from DBeaver…` in the sheet of a new connection opens the import sheet in its
+    // place, with nothing scanned yet.
+    let _ = workbench_update(mut b.s, Msg.Action(Action.NewConnection))
+    sh_frame(mut w, b, mut sh)
+    sh_tap(mut w, mut b, mut sh, sh_card("connection-sheet").child("buttons").child("import"))
+    assert b.s.import_sheet_open && !b.s.connection_sheet_open
+    let card = sh_card("dbeaver-import")
+    assert sh_text(w, sh_title("dbeaver-import")) is .Some("Import from DBeaver")
+    assert sh_text(w, card.child("scan-row").child("scan")) is .Some("Scan")
+    assert sh_text(w, card.child("buttons").child("import")) is .Some("Import (0)")
+    assert w.rect_of(card.child("candidates")) is .None && w.rect_of(card.child("replace")) is .None
+
+    // Import before any scan says so, and asks for nothing.
+    sh_tap(mut w, mut b, mut sh, card.child("buttons").child("import"))
+    assert b.s.import_sheet_open && sh_asked(b) == 0
+    assert sh_text(w, card.child("error")) is .Some("Scan a workspace first: nothing was found yet.")
+
+    // A folder typed, without the spaces around it, and Scan: the workspace is asked for, and
+    // the sheet says it is waiting.
+    let folder = " /Users/ada/DBeaverData/workspace6/General/.dbeaver "
+    sh_paste(mut w, mut b, card.child("path").child("field"), 0, folder)
+    sh_tap(mut w, mut b, mut sh, card.child("scan-row").child("scan"))
+    assert b.s.dbeaver.scanning && sh_asked(b) == 1 && w.rect_of(card.child("error")) is .None
+    assert sh_text(w, card.child("scan-row").child("scanning")) is .Some("Scanning???")
+    let .Some(effect) = sh_asked_at(b, 0) else {
+        assert false
+        return
+    }
+    assert effect is .ScanDbeaver { path: asked } && asked is .Some(path) && path == "/Users/ada/DBeaverData/workspace6/General/.dbeaver"
+
+    // The program could not read it: the sheet says why, stops waiting, and can scan again.
+    UiState.dbeaver_scan_failed(mut b.s, "configuration error: DBeaver data-sources.json not found")
+    sh_frame(mut w, b, mut sh)
+    assert !b.s.dbeaver.scanning && w.rect_of(card.child("scan-row").child("scanning")) is .None
+    assert sh_text(w, card.child("error")) is .Some("configuration error: DBeaver data-sources.json not found")
+    sh_tap(mut w, mut b, mut sh, card.child("scan-row").child("scan"))
+    assert b.s.dbeaver.scanning && sh_asked(b) == 2
+
+    // What the program found: every connection this build opens is checked, the other is
+    // listed for what it is, and the note about the credentials is shown.
+    UiState.dbeaver_scanned(mut b.s, sh_discovery())
+    sh_frame(mut w, b, mut sh)
+    let list = card.child("candidates").child("candidate")
+    assert !b.s.dbeaver.scanning && b.s.dbeaver.selected.len() == 2 && w.rect_of(card.child("error")) is .None
+    assert sh_text(w, card.child("scan-row").child("scan")) is .Some("Scan again")
+    assert sh_text(w, card.child("summary")) is .Some("3 connections in /Users/ada/DBeaverData/workspace6/General/.dbeaver")
+    assert sh_text(w, card.child("note")) is .Some("No credentials-config.json found; importing metadata only.")
+    assert w.rect_of(list.index(2)) is .Some(_) && w.rect_of(list.index(3)) is .None
+    assert sh_text(w, list.index(0).child("text").child("name")) is .Some("app-postgres")
+    assert sh_text(w, list.index(0).child("text").child("detail")) is .Some("PostgreSQL ?? db.internal:5432")
+    assert sh_text(w, list.index(0).child("env")) is .Some("Production")
+    assert sh_text(w, list.index(0).child("password")) is .Some("saved password") && w.rect_of(list.index(1).child("password")) is .None
+    assert sh_text(w, list.index(2).child("text").child("detail")) is .Some("driver 'MySQL 8' is not supported for import")
+    assert sh_text(w, card.child("buttons").child("import")) is .Some("Import (2)")
+    assert w.rect_of(card.child("replace")) is .Some(_)
+
+    // Pressing a checked connection unchecks it, and pressing it again checks it; one this
+    // build cannot open is never checked.
+    sh_tap(mut w, mut b, mut sh, list.index(0))
+    assert UiState.dbeaver_selection(b.s).len() == 1 && !UiState.dbeaver_checked(b.s, "pg1")
+    assert sh_text(w, card.child("buttons").child("import")) is .Some("Import (1)")
+    sh_tap(mut w, mut b, mut sh, list.index(0))
+    assert UiState.dbeaver_checked(b.s, "pg1") && UiState.dbeaver_selection(b.s).len() == 2
+    sh_tap(mut w, mut b, mut sh, list.index(2))
+    assert !UiState.dbeaver_checked(b.s, "mysql1") && sh_text(w, card.child("buttons").child("import")) is .Some("Import (2)")
+
+    // The switches: saved passwords go to the OS keychain, and a profile of the same name is
+    // replaced. Both are off until they are pressed.
+    assert sh_text(w, card.child("passwords").child("text").child("label")) is .Some("Import saved passwords to OS Keychain")
+    assert !b.s.dbeaver.import_passwords && !b.s.dbeaver.replace
+    sh_tap(mut w, mut b, mut sh, card.child("passwords"))
+    assert b.s.dbeaver.import_passwords
+    sh_tap(mut w, mut b, mut sh, card.child("replace"))
+    assert b.s.dbeaver.replace
+
+    // Unchecking everything and importing says to check one. Checking one and importing hands
+    // over what was found with exactly the checked ids, and closes the sheet.
+    sh_tap(mut w, mut b, mut sh, list.index(0))
+    sh_tap(mut w, mut b, mut sh, list.index(1))
+    assert UiState.dbeaver_selection(b.s).is_empty()
+    sh_tap(mut w, mut b, mut sh, card.child("buttons").child("import"))
+    assert b.s.import_sheet_open && sh_asked(b) == 2
+    assert sh_text(w, card.child("error")) is .Some("Check at least one connection to import.")
+    sh_tap(mut w, mut b, mut sh, list.index(1))
+    sh_tap(mut w, mut b, mut sh, card.child("buttons").child("import"))
+    assert !b.s.import_sheet_open && !UiState.sheet_open(b.s) && w.rect_of(card) is .None
+    assert sh_asked(b) == 3
+    let .Some(effect) = sh_asked_at(b, 2) else {
+        assert false
+        return
+    }
+    assert effect is .ImportDbeaver { discovery: found, selected: ids, import_passwords: passwords, replace: replaces } && found.candidates.len() == 3 && found.workspace_dir == "/Users/ada/DBeaverData/workspace6/General/.dbeaver" && ids.len() == 1 && ids[0] == "mongo1" && passwords && replaces
+    // Once the sheet is shut its messages do nothing.
+    let _ = workbench_update(mut b.s, Msg.ImportScan)
+    assert !b.s.dbeaver.scanning && sh_asked(b) == 3
+    // A blank folder is the standard locations, and the sheet opens with nothing scanned.
+    UiState.open_dbeaver_import(mut b.s)
+    assert b.s.import_sheet_open && b.s.dbeaver.discovery is .None
+    let again = workbench_update(mut b.s, Msg.ImportScan)
+    assert again is .ScanDbeaver { path: asked } && asked is .None && b.s.dbeaver.scanning
+}
+
+test "the export sheet offers the layouts, follows a layout with the file name, and hands the rows over with the options" {
+    let (b, query_id, browse_id) = sh_populated_pg()
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    sh_frame(mut w, b, mut sh)
+
+    // With a browse tab showing three rows open, the sheet opens with a file named after the
+    // tab, as a CSV.
+    assert UiState.open_export(mut b.s)
+    sh_frame(mut w, b, mut sh)
+    let card = sh_card("export-sheet")
+    assert b.s.export_sheet.tab_id == browse_id && b.s.export_sheet.path == "public.users.csv"
+    assert sh_text(w, sh_title("export-sheet")) is .Some("Export Results")
+    assert sh_text(w, card.child("intro")) is .Some("Writes 3 rows and 3 columns of the open tab to a file.")
+    // A CSV offers the delimiter, the way a NULL is written and the headers.
+    assert w.rect_of(card.child("delimiter")) is .Some(_) && w.rect_of(card.child("null")) is .Some(_) && w.rect_of(card.child("headers")) is .Some(_)
+    assert sh_text(w, card.child("format").child("choices").child("jsonl")) is .Some("JSON Lines")
+    assert sh_text(w, card.child("buttons").child("export")) is .Some("Export")
+
+    // Another layout takes the CSV's options away and gives the file its extension, in place
+    // of the one that was there.
+    sh_tap(mut w, mut b, mut sh, card.child("format").child("choices").child("json"))
+    assert b.s.export_sheet.options.format is .Json && b.s.export_sheet.path == "public.users.json"
+    assert w.rect_of(card.child("delimiter")) is .None && w.rect_of(card.child("null")) is .None && w.rect_of(card.child("headers")) is .None
+    sh_tap(mut w, mut b, mut sh, card.child("format").child("choices").child("jsonl"))
+    assert b.s.export_sheet.path == "public.users.jsonl"
+    sh_tap(mut w, mut b, mut sh, card.child("format").child("choices").child("csv"))
+    assert b.s.export_sheet.options.format is .Csv && b.s.export_sheet.path == "public.users.csv" && w.rect_of(card.child("delimiter")) is .Some(_)
+
+    // The delimiter, the NULL and the headers of the CSV.
+    sh_tap(mut w, mut b, mut sh, card.child("delimiter").child("choices").child("semicolon"))
+    sh_tap(mut w, mut b, mut sh, card.child("null").child("choices").child("upper"))
+    sh_tap(mut w, mut b, mut sh, card.child("headers"))
+    assert b.s.export_sheet.options.delimiter is .Semicolon && b.s.export_sheet.options.null_repr is .UpperNull
+    assert !b.s.export_sheet.options.include_headers
+
+    // A file typed by hand keeps its name, and gains the extension of the layout when it has
+    // none.
+    sh_paste(mut w, mut b, card.child("output").child("field"), sh_len("public.users.csv"), "~/exports/users-dump")
+    sh_tap(mut w, mut b, mut sh, card.child("format").child("choices").child("sql"))
+    assert b.s.export_sheet.path == "~/exports/users-dump.sql"
+
+    // A file that is blank is refused, and the sheet stays.
+    sh_paste(mut w, mut b, card.child("output").child("field"), sh_len("~/exports/users-dump.sql"), "   ")
+    sh_tap(mut w, mut b, mut sh, card.child("buttons").child("export"))
+    assert b.s.export_sheet_open && sh_asked(b) == 0
+    assert sh_text(w, card.child("error")) is .Some("Say where to write the file.")
+
+    // Export: the sheet closes, and the rows of the tab come back with the options and the file.
+    sh_paste(mut w, mut b, card.child("output").child("field"), 3, "/tmp/users.sql")
+    sh_tap(mut w, mut b, mut sh, card.child("buttons").child("export"))
+    assert !b.s.export_sheet_open && !UiState.sheet_open(b.s) && w.rect_of(card) is .None
+    let .Some(effect) = sh_asked_at(b, 0) else {
+        assert false
+        return
+    }
+    assert effect is .ExportRows { tab_id: on, options: options, path: path } && on == browse_id && path == "/tmp/users.sql" && options.format is .Sql && options.delimiter is .Semicolon && options.null_repr is .UpperNull && !options.include_headers && options.selected_columns is .None && options.max_rows is .None
+
+    // A tab with no rows to show opens no sheet: the query tab, which has run nothing.
+    UiState.select_tab(mut b.s, query_id)
+    assert !UiState.open_export(mut b.s) && !b.s.export_sheet_open
+    // A sheet whose tab lost its rows on the way says so, rather than asking for an empty file.
+    UiState.select_tab(mut b.s, browse_id)
+    assert UiState.open_export(mut b.s)
+    b.s.tabs[1].result.rows = .None
+    let _ = workbench_update(mut b.s, Msg.ExportConfirm)
+    assert b.s.export_sheet_open && b.s.export_sheet.error is .Some(gone) && gone.contains("no rows") && sh_asked(b) == 1
+
+    // The names a file takes.
+    assert with_export_extension("out/users.csv", .Json) == "out/users.json" && with_export_extension("out/users.json", .Jsonl) == "out/users.jsonl"
+    assert with_export_extension("users", .Markdown) == "users.md" && with_export_extension("", .Html) == "html"
+    assert default_export_path("public.users", .Sql) == "public.users.sql" && export_extension(.Jsonl) == "jsonl"
+}
+
+test "the command palette lists actions, connections, objects and drafts, narrows them to what is typed, and runs the entry it is on" {
+    let (b, _, _) = sh_populated_pg()
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    sh_frame(mut w, b, mut sh)
+
+    // ⌘K opens the palette near the top of the window: the actions first with the keys they
+    // are bound to, then what else the workbench can do, then the connections.
+    sh_key(mut w, mut b, .Char { ch: 'k' }, ui.Mods { cmd: true })
+    sh_frame(mut w, b, mut sh)
+    let card = palette_card_id()
+    let entry = card.child("list").child("entry")
+    let field = palette_field_id()
+    assert b.s.palette_open && b.s.palette_query.is_empty() && b.s.palette_cursor == 0
+    assert UiState.palette(b.s).len() == MAX_PALETTE_ENTRIES
+    assert sh_text(w, entry.index(0).child("label")) is .Some("New Query Tab") && sh_text(w, entry.index(0).child("hint")) is .Some("Action")
+    assert sh_text(w, entry.index(0).child("chord")) is .Some("???t")
+    assert sh_text(w, entry.index(7).child("label")) is .Some("New Connection???")
+    assert sh_text(w, entry.index(8).child("label")) is .Some("Import Connections from DBeaver???")
+    assert sh_text(w, entry.index(9).child("label")) is .Some("Export Results???")
+    assert sh_text(w, entry.index(11).child("label")) is .Some("Switch to local") && w.rect_of(entry.index(12)) is .None
+    assert sh_text(w, card.child("foot").child("count")) is .Some("12 results")
+    // Everything the palette offers is there to be reached by typing more: the eleven actions
+    // and commands, two entries for each of the two connections, an object for each of the
+    // three containers, a draft and a coding agent for each of the four.
+    assert palette_commands(b.s).len() == 23
+
+    // Typing narrows the list to what is named like it, whatever the letter case, and puts
+    // the mark back on the first entry.
+    sh_paste(mut w, mut b, field, 0, "PROD")
+    sh_frame(mut w, b, mut sh)
+    assert b.s.palette_query == "PROD" && b.s.palette_cursor == 0 && UiState.palette(b.s).len() == 2
+    assert sh_text(w, entry.index(0).child("label")) is .Some("Switch to prod-primary") && sh_text(w, entry.index(1).child("label")) is .Some("Edit Connection prod-primary")
+    assert w.rect_of(entry.index(2)) is .None && sh_text(w, card.child("foot").child("count")) is .Some("2 results")
+    // The arrow keys move the mark, and stop at either end of the list.
+    sh_key(mut w, mut b, .Down, ui.Mods {})
+    assert b.s.palette_cursor == 1
+    sh_key(mut w, mut b, .Down, ui.Mods {})
+    assert b.s.palette_cursor == 1
+    sh_key(mut w, mut b, .Up, ui.Mods {})
+    assert b.s.palette_cursor == 0
+
+    // Return runs the entry that is marked: the connection it names becomes the one the
+    // sidebar shows, and the palette closes.
+    sh_paste(mut w, mut b, field, sh_len("PROD"), "switch to prod")
+    sh_frame(mut w, b, mut sh)
+    assert UiState.palette(b.s).len() == 1
+    sh_key(mut w, mut b, .Enter, ui.Mods {})
+    assert !b.s.palette_open && !UiState.sheet_open(b.s) && b.s.tabs.len() == 2
+    assert b.s.selected_connection is .Some(shown) && shown == "prod-primary"
+    sh_frame(mut w, b, mut sh)
+    assert w.rect_of(card) is .None
+
+    // An object of a schema the workbench was given opens in a browse tab on its connection;
+    // pressing a row runs it as Return does.
+    sh_key(mut w, mut b, .Char { ch: 'k' }, ui.Mods { cmd: true })
+    sh_frame(mut w, b, mut sh)
+    sh_paste(mut w, mut b, field, 0, "orders")
+    sh_frame(mut w, b, mut sh)
+    assert UiState.palette(b.s).len() == 1
+    assert sh_text(w, entry.index(0).child("label")) is .Some("public.orders") && sh_text(w, entry.index(0).child("hint")) is .Some("local ?? table")
+    sh_tap(mut w, mut b, mut sh, entry.index(0))
+    assert !b.s.palette_open && b.s.tabs.len() == 3 && b.s.active_tab is .Some(open) && open == 3
+    assert b.s.tabs[2].title == "public.orders" && b.s.tabs[2].connection == "local"
+    assert b.s.selected_connection is .Some(shown) && shown == "local"
+
+    // A draft is offered by its title, and opens for review.
+    sh_key(mut w, mut b, .Char { ch: 'k' }, ui.Mods { cmd: true })
+    sh_frame(mut w, b, mut sh)
+    sh_paste(mut w, mut b, field, 0, "recent users")
+    sh_frame(mut w, b, mut sh)
+    assert UiState.palette(b.s).len() == 1 && sh_text(w, entry.index(0).child("hint")) is .Some("MCP Draft")
+    sh_key(mut w, mut b, .Enter, ui.Mods {})
+    assert b.s.tabs.len() == 4 && b.s.tabs[3].draft is .Some(draft) && draft.id == "draft-1" && !UiState.sheet_open(b.s)
+    // The palette's backdrop is still what the window shows until the next frame is drawn, and
+    // a chord bound behind a backdrop does not reach the workbench: the frame comes first.
+    sh_frame(mut w, b, mut sh)
+    assert w.rect_of(card) is .None
+
+    // A sheet opens from the palette with the palette shut, and Escape closes what it opened.
+    sh_key(mut w, mut b, .Char { ch: 'k' }, ui.Mods { cmd: true })
+    sh_frame(mut w, b, mut sh)
+    sh_paste(mut w, mut b, field, 0, "new connection")
+    sh_frame(mut w, b, mut sh)
+    sh_key(mut w, mut b, .Enter, ui.Mods {})
+    assert !b.s.palette_open && b.s.connection_sheet_open
+    sh_frame(mut w, b, mut sh)
+    assert sh_text(w, sh_title("connection-sheet")) is .Some("New Connection")
+    sh_key(mut w, mut b, .Escape, ui.Mods {})
+    assert !UiState.sheet_open(b.s)
+    sh_frame(mut w, b, mut sh)
+    assert w.rect_of(sh_card("connection-sheet")) is .None
+
+    // A run asked for from the palette is judged the way one from the toolbar is: a safe read
+    // goes ahead to the program.
+    sh_key(mut w, mut b, .Char { ch: 'k' }, ui.Mods { cmd: true })
+    sh_frame(mut w, b, mut sh)
+    sh_paste(mut w, mut b, field, 0, "run query")
+    sh_frame(mut w, b, mut sh)
+    assert UiState.palette(b.s).len() == 1 && sh_text(w, entry.index(0).child("label")) is .Some("Run Query")
+    sh_key(mut w, mut b, .Enter, ui.Mods {})
+    assert !b.s.palette_open && sh_asked(b) == 1
+    let .Some(effect) = sh_asked_at(b, 0) else {
+        assert false
+        return
+    }
+    assert effect is .Run { tab_id: on, query: q, explain: false } && on == 4 && q.starts_with("SELECT")
+    sh_frame(mut w, b, mut sh)
+
+    // A filter nothing matches says so, and Return runs nothing.
+    sh_key(mut w, mut b, .Char { ch: 'k' }, ui.Mods { cmd: true })
+    sh_frame(mut w, b, mut sh)
+    sh_paste(mut w, mut b, field, 0, "zzz")
+    sh_frame(mut w, b, mut sh)
+    assert UiState.palette(b.s).is_empty() && w.rect_of(card.child("list")) is .None
+    assert sh_text(w, card.child("empty").child("text")) is .Some("Nothing matches 'zzz'.") && sh_text(w, card.child("foot").child("count")) is .Some("0 results")
+    sh_key(mut w, mut b, .Enter, ui.Mods {})
+    assert b.s.palette_open && sh_asked(b) == 1
+    // The messages of the palette do nothing once it is shut.
+    sh_key(mut w, mut b, .Escape, ui.Mods {})
+    let _ = workbench_update(mut b.s, Msg.PaletteRun(PaletteCommand.ExportResults))
+    assert !UiState.sheet_open(b.s) && sh_asked(b) == 1
+}
+
+test "the settings change a draft of the settings, read the ports back when they are saved, and follow the dark or the light mode" {
+    let b = Sh {}
+    b.s.connections.push(sh_connection("local", qdx.core.DriverKind.Postgres, .Local))
+    b.s.version = "0.1.0"
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    sh_frame(mut w, b, mut sh)
+
+    // ⌘, opens the settings on the General page, with the list of pages beside it.
+    sh_key(mut w, mut b, .Char { ch: ',' }, ui.Mods { cmd: true })
+    sh_frame(mut w, b, mut sh)
+    let card = sh_card("settings")
+    let pages = card.child("body").child("pages").child("category")
+    let page = card.child("body").child("page")
+    assert b.s.settings_open && b.s.settings_category == .General && sh_text(w, sh_title("settings")) is .Some("Settings")
+    assert w.rect_of(pages.index(6)) is .Some(_) && w.rect_of(pages.index(7)) is .None
+    assert sh_text(w, pages.index(0).child("label")) is .Some("General") && sh_text(w, pages.index(4).child("label")) is .Some("MCP")
+    assert sh_text(w, pages.index(5).child("label")) is .Some("Remote Access") && sh_text(w, pages.index(6).child("label")) is .Some("About")
+    assert w.rect_of(page.child("restore-tabs")) is .Some(_) && w.rect_of(page.child("enabled")) is .None
+
+    // The MCP page: the server, its port as the settings have it, and who may reach it.
+    sh_tap(mut w, mut b, mut sh, pages.index(4))
+    assert b.s.settings_category == .Mcp
+    assert w.rect_of(page.child("enabled")) is .Some(_) && w.rect_of(page.child("restore-tabs")) is .None
+    assert sh_text(w, page.child("enabled").child("text").child("label")) is .Some("Enable MCP Server")
+    assert sh_text(w, page.child("port").child("label")) is .Some("Preferred port")
+    assert sh_text(w, page.child("status")) is .Some("Listens on 127.0.0.1:28430 while it is enabled.")
+    assert sh_text(w, page.child("tls").child("text").child("label")) is .Some("Allow remote access (TLS)")
+    // The client setup: a row for each coding agent, with `Add` and `Remove`.
+    assert sh_text(w, page.child("client").index(0).child("name")) is .Some("Claude Code") && sh_text(w, page.child("client").index(3).child("name")) is .Some("Antigravity")
+    assert w.rect_of(page.child("client").index(3).child("add")) is .Some(_) && w.rect_of(page.child("client").index(4)) is .None
+
+    // A switch is turned in the draft alone: the settings as they are saved do not move until
+    // Save.
+    sh_tap(mut w, mut b, mut sh, page.child("enabled"))
+    assert b.s.settings_draft.settings.mcp.enabled && !b.s.settings.mcp.enabled
+    sh_tap(mut w, mut b, mut sh, page.child("tls"))
+    assert b.s.settings_draft.settings.mcp.allow_remote_tls && !b.s.settings.mcp.allow_remote_tls
+
+    // The ports are 28430 and 28431 until the settings say otherwise. A port that is no number
+    // is no refusal while it is typed; it is one at Save, and the sheet stays.
+    assert b.s.settings_draft.mcp_port == "28430" && b.s.settings_draft.remote_port == "28431"
+    sh_paste(mut w, mut b, page.child("port").child("field"), sh_len("28430"), "2843a")
+    assert b.s.settings_draft.mcp_port == "2843a" && b.s.settings_draft.error is .None
+    sh_tap(mut w, mut b, mut sh, card.child("buttons").child("save"))
+    assert b.s.settings_open && sh_asked(b) == 0
+    assert sh_text(w, card.child("error")) is .Some("'2843a' is not a port: use a whole number from 1 to 65535.")
+    // Cancel throws every change away.
+    sh_tap(mut w, mut b, mut sh, card.child("buttons").child("cancel"))
+    assert !b.s.settings_open && !b.s.settings.mcp.enabled && !b.s.settings.mcp.allow_remote_tls
+
+    // Opened again, the draft is a fresh copy of the saved settings.
+    sh_key(mut w, mut b, .Char { ch: ',' }, ui.Mods { cmd: true })
+    sh_frame(mut w, b, mut sh)
+    assert b.s.settings_open && !b.s.settings_draft.settings.mcp.enabled && b.s.settings_draft.mcp_port == "28430"
+
+    // Remote Access: the switch, the port 28431, and the switches that say how other machines
+    // may reach it.
+    sh_tap(mut w, mut b, mut sh, pages.index(5))
+    assert b.s.settings_category == .RemoteAccess
+    assert sh_text(w, page.child("enabled").child("text").child("label")) is .Some("Enable Remote Access")
+    sh_tap(mut w, mut b, mut sh, page.child("enabled"))
+    assert b.s.settings_draft.settings.remote_api.enabled && !b.s.settings.remote_api.enabled
+    sh_paste(mut w, mut b, page.child("port").child("field"), sh_len("28431"), "29431")
+    sh_tap(mut w, mut b, mut sh, page.child("http"))
+    assert b.s.settings_draft.settings.remote_api.allow_insecure_http
+
+    // General: the tabs are not restored on launch, and the light mode is chosen.
+    sh_tap(mut w, mut b, mut sh, pages.index(0))
+    sh_tap(mut w, mut b, mut sh, page.child("restore-tabs"))
+    assert !b.s.settings_draft.settings.general.restore_tabs_on_launch
+    b.s.settings_draft.settings.appearance.dark_mode = false
+    // Save: the draft becomes the settings of the workbench, the mode follows it, the sheet
+    // closes, and the settings come back to be saved.
+    sh_tap(mut w, mut b, mut sh, card.child("buttons").child("save"))
+    assert !b.s.settings_open && !UiState.sheet_open(b.s) && b.s.theme == ThemeMode.Light
+    let settings = b.s.settings
+    assert settings.remote_api.preferred_port == 29431u16 && settings.remote_api.enabled && settings.remote_api.allow_insecure_http
+    assert settings.mcp.preferred_port == 28430u16 && !settings.mcp.enabled && !settings.general.restore_tabs_on_launch && !settings.appearance.dark_mode
+    let .Some(effect) = sh_asked_at(b, 0) else {
+        assert false
+        return
+    }
+    assert effect is .SaveSettings { settings: asked } && asked.remote_api.preferred_port == 29431u16 && asked.mcp.preferred_port == 28430u16 && !asked.mcp.enabled && !asked.appearance.dark_mode && asked.general.default_row_limit == 1000u64
+
+    // Add and Remove ask for the MCP server's entry of a coding agent, and say which.
+    sh_key(mut w, mut b, .Char { ch: ',' }, ui.Mods { cmd: true })
+    sh_frame(mut w, b, mut sh)
+    sh_tap(mut w, mut b, mut sh, pages.index(4))
+    sh_tap(mut w, mut b, mut sh, page.child("client").index(0).child("add"))
+    sh_tap(mut w, mut b, mut sh, page.child("client").index(3).child("remove"))
+    assert b.s.settings_open && sh_asked(b) == 3
+    let .Some(added) = sh_asked_at(b, 1) else {
+        assert false
+        return
+    }
+    let .Some(removed) = sh_asked_at(b, 2) else {
+        assert false
+        return
+    }
+    assert added is .InstallMcpClient { client: c, remove: no } && c == .ClaudeCode && !no
+    assert removed is .InstallMcpClient { client: c, remove: yes } && c == .Antigravity && yes
+    // Under the settings, the chords beneath them open nothing.
+    sh_key(mut w, mut b, .Char { ch: 't' }, ui.Mods { cmd: true })
+    assert b.s.tabs.is_empty() && b.s.settings_open
+
+    // About says the program and its version, and the other pages have their switches.
+    sh_tap(mut w, mut b, mut sh, pages.index(6))
+    assert b.s.settings_category == .About && w.rect_of(page.child("enabled")) is .None
+    assert sh_text(w, page.child("name")) is .Some("qdx")
+    assert sh_text(w, page.child("about")) is .Some("Version 0.1.0. Fast, safe universal database connector for PostgreSQL and MongoDB.")
+    for (at, key) in [(1u64, "line-numbers"), (2u64, "compact"), (3u64, "approval")] {
+        sh_tap(mut w, mut b, mut sh, pages.index(at))
+        assert w.rect_of(page.child(key)) is .Some(_)
+    }
+    // Escape closes the settings without saving.
+    sh_key(mut w, mut b, .Escape, ui.Mods {})
+    assert !UiState.sheet_open(b.s) && sh_asked(b) == 3
+    // A number read back, and one that is not; and the command that does by hand what `Add` asks for.
+    assert parse_port(" 65535 ") is .Some(65535u16) && parse_port("0") is .None && parse_port("65536") is .None
+    assert parse_count("500") is .Some(500u64) && parse_count("") is .None && McpClient.install_command(.Codex) == "qdx mcp install codex"
+}

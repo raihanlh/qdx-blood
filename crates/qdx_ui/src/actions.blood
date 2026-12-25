@@ -249,10 +249,16 @@ pub fn Binding.label(b: Binding) -> str {
 /// Applies `action` to the state, and says what it asks for beyond it.
 ///
 /// While a confirmation is open nothing is applied: the dialog is a modal, and a shortcut
-/// pressed beneath it must neither run a query nor move a pane. Only `Run` and `Explain` ask
-/// for more than the state, and then only through the classifier of the workbench.
+/// pressed beneath it must neither run a query nor move a pane. A sheet is a modal as well:
+/// under one, only the chords that open or close a sheet are applied, and each opens its
+/// sheet in place of the one that is open, since the sheets never stack. Only `Run` and
+/// `Explain` ask for more than the state, and then only through the classifier of the
+/// workbench.
 pub fn apply(mut s: UiState, action: Action) -> Effect {
     if s.pending_confirm is .Some(_) {
+        return .None
+    }
+    if UiState.sheet_open(s) && !(action == .CommandPalette || action == .OpenSettings || action == .NewConnection) {
         return .None
     }
     match action {
@@ -265,15 +271,15 @@ pub fn apply(mut s: UiState, action: Action) -> Effect {
             .None
         }
         .CommandPalette => {
-            s.palette_open = !s.palette_open
+            UiState.toggle_palette(mut s)
             .None
         }
         .OpenSettings => {
-            s.settings_open = true
+            UiState.toggle_settings(mut s)
             .None
         }
         .NewConnection => {
-            s.connection_sheet_open = true
+            UiState.toggle_new_connection(mut s)
             .None
         }
         .NewQuery => {

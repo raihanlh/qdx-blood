@@ -1,6 +1,7 @@
 /// The primitives the workbench is assembled from: the tab strip, the status bar, the risk
 /// badge, the grid of a result, the confirmation of a run that changes data, and the size of
-/// a pane a person drags.
+/// a pane a person drags; and what the sheets over the workbench are made of: the heading of
+/// a sheet and its Escape, a field with its label, the label of a row of choices, and a switch.
 ///
 /// Each primitive is one function that draws into the `ui.View<Msg>` it is handed, in the
 /// colors of the `Palette` it is given, and says what happened through the messages it was
@@ -30,6 +31,20 @@ pub const MAX_GRID_CELLS: u64 = 20000
 
 /// The width of the card of a confirmation, in points.
 pub const DIALOG_WIDTH: f32 = 500.0
+
+/// The width of the card of a sheet, in points, and the most it may be tall.
+pub const SHEET_WIDTH: f32 = 520.0
+pub const SHEET_MAX_HEIGHT: f32 = 760.0
+
+/// The height of a field of a sheet, in points.
+pub const FIELD_HEIGHT: f32 = 30.0
+
+/// The width of the label before a row of choices, in points.
+pub const CHOICE_LABEL_WIDTH: f32 = 92.0
+
+/// The track of a switch, in points.
+pub const SWITCH_WIDTH: f32 = 30.0
+pub const SWITCH_HEIGHT: f32 = 18.0
 
 /// The size of one pane a person drags: the width of a sidebar or of an inspector, the height
 /// of an editor. It is one place along one axis, kept between `min` and `max` however it is
@@ -357,4 +372,85 @@ pub fn alert_dialog<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, d: PendingCo
             }
         }
     }
+}
+
+/// Escape for a sheet, which closes it. It is bound inside the sheet: the backdrop of a sheet
+/// covers the whole window and bars every key bound behind it, the chords of the workbench
+/// included, but not the keys bound in the sheet's own scope. Called first in the scope of the
+/// sheet, it is the sheet's key whatever in the sheet has the focus.
+pub fn sheet_escape(mut v: ui.View<Msg>) {
+    v.key(.Escape, ui.Mods {}, Msg.SheetClosed)
+}
+
+/// The id of the card of the sheet called `sheet`. The scrim of a sheet is a stack, which
+/// places its children where it starts and aligns nothing, so the card sits in a column
+/// called `middle` that fills the scrim and centers it; everything a sheet draws is under
+/// this card.
+pub fn sheet_card_id(sheet: str) -> ui.Id {
+    ui.key("workbench").child(sheet).child("middle").child("card")
+}
+
+/// The heading of a sheet: its title, and at the end of the row a `×` that sends `close`.
+/// Draw it in the card of a sheet, where the title is `heading.child("title")` and the `×`
+/// `heading.child("close")`.
+pub fn sheet_heading(mut v: ui.View<Msg>, p: Palette, title: str, move close: Msg) {
+    let heading = v.style(Palette.text(p, TEXT_TITLE, ui.FACE_SEMIBOLD))
+    let cross = v.style(Palette.compact_button(p, p.button, p.text))
+    v.row("heading", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        v.text("title", title, heading)
+        v.spacer("gap", .Fill, .Hug)
+        v.button_styled("close", "×", cross, move close)
+    }
+}
+
+/// The label before a row of choices: a column of `CHOICE_LABEL_WIDTH` with `label` in the
+/// small text, set down as far as the first segment's text. It is `key.child("label-col")`;
+/// the segments go in a `choices` column beside it.
+pub fn choice_label(mut v: ui.View<Msg>, p: Palette, label: str) {
+    let text = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM))
+    v.col("label-col", ui.Box { w: .Fixed { pt: CHOICE_LABEL_WIDTH }, pad: ui.Insets { top: 7.0 } }) { mut v =>
+        v.text("label", label, text)
+    }
+}
+
+/// A field with its label over it: `label` in the small text, and under it the field that
+/// shows `value` and asks for `placeholder` while it is blank, in the mono face when `mono`
+/// is true. What is typed or pasted into it is handed to `send` as the whole of its text.
+/// The field is `key.child("field")`.
+pub fn labeled_field(mut v: ui.View<Msg>, key: str, p: Palette, label: str, placeholder: str, value: str, mono: bool, send: (move str) -> Msg) {
+    let text = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM))
+    let face = if mono { ui.FACE_MONO } else { ui.FACE_REGULAR }
+    let spec = ui.FieldSpec { h: .Fixed { pt: FIELD_HEIGHT }, font: .Some(ui.Font.sized(TEXT_BODY, face)), style: v.style(Palette.field(p)) }
+    v.col(key, ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+        v.text("label", label, text)
+        v.field("field", placeholder, value, spec, send)
+    }
+}
+
+/// A switch with its label: the label, and under it `detail` in the quiet text when it has
+/// one; and at the end of the row the track, lit while it is on, with the knob at the end it
+/// is on. Pressing anywhere on the row sends `msg`: it is the message of the press, and the
+/// state it turns is the state's own to flip.
+///
+/// The label is `key.child("text").child("label")`, the detail
+/// `key.child("text").child("detail")`, and the track `key.child("track")`.
+pub fn switch_row<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, label: str, detail: str, checked: bool, move msg: Msg) {
+    let ground = v.style(ui.Style.plain().with_hover_bg(p.hover).with_radius(RADIUS).with_pad_xy(8.0, 5.0))
+    let track = v.style(ui.Style.plain().with_bg(if checked { p.success.fill } else { p.muted }).with_border(1.0, if checked { p.success.fill } else { p.border }).with_corners(.Capsule))
+    let knob = v.style(ui.Style.plain().with_bg(if checked { p.on_accent } else { p.text_muted }).with_corners(.Circle))
+    let text = v.style(Palette.text(p, TEXT_BODY, ui.FACE_REGULAR))
+    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    v.row(key, ui.Box { w: .Fill, gap: 12.0, align: .Center, style: ground }) { mut v =>
+        v.describe_switch(checked)
+        v.col("text", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text("label", label, text)
+            if !detail.is_empty() {
+                v.text_box("detail", detail, .Fill, .Hug, quiet)
+            }
+        }
+        v.row("track", ui.Box { w: .Fixed { pt: SWITCH_WIDTH }, h: .Fixed { pt: SWITCH_HEIGHT }, align: .Center, justify: if checked { .End } else { .Start }, pad: ui.Insets.all(2.0), style: track }) { mut v =>
+            v.rect("knob", ui.Box.fixed(SWITCH_HEIGHT - 4.0, SWITCH_HEIGHT - 4.0).with_style(knob))
+        }
+    }
+    v.on_click(move msg)
 }

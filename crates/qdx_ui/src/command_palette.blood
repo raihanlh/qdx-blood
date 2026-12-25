@@ -1,0 +1,113 @@
+/// The command palette, `⌘K`: a field to type into, and under it the actions of the
+/// workbench, the connections, the objects of every schema the workbench was given, the drafts
+/// and the coding agents the MCP server can be installed for, narrowed to what was typed.
+/// Return runs the entry that is marked, the arrow keys move the mark, and a press runs the
+/// entry it is on.
+///
+/// The palette is a modal over the workbench. It is one function that draws into the
+/// `ui.View<Msg>` it is handed, in the colors of the `Palette` it is given, from the entries
+/// the `UiState` works out for the query it holds. Nothing here does what an entry says: the
+/// message of the entry goes through `UiState.update` like any other, so a run that comes
+/// from the palette is judged and confirmed the way one from the toolbar is.
+namespace qdx.ui
+
+/// The width of the card of the palette, in points.
+pub const PALETTE_WIDTH: f32 = 600.0
+
+/// How far below the top of the window the palette opens, in points.
+pub const PALETTE_TOP: f32 = 96.0
+
+/// The height of one entry of the palette, in points, and the most the list shows before it
+/// scrolls.
+pub const PALETTE_ROW_HEIGHT: u64 = 32
+pub const MAX_SHOWN_ENTRIES: u64 = 10
+
+priv fn palette_query(move text: str) -> Msg {
+    Msg.PaletteQuery(move text)
+}
+
+/// The height of the list of `count` entries: a row each, and no more than the most the list
+/// shows.
+pub fn palette_list_height(count: u64) -> f32 {
+    (std.num.min(count, MAX_SHOWN_ENTRIES) * PALETTE_ROW_HEIGHT).to_f32()
+}
+
+/// The card of the palette: the scrim's one child, a column over the whole window, holds it.
+pub fn palette_card_id() -> ui.Id {
+    ui.key("workbench").child("palette").child("top").child("card")
+}
+
+/// The field the palette is typed into: the id a window loop asks the focus for as the
+/// palette opens, so that `⌘K` is typed into at once.
+pub fn palette_field_id() -> ui.Id {
+    palette_card_id().child("query")
+}
+
+/// One entry of the palette on a row of its own: what it is called, where it comes from, and
+/// the keys it is bound to when it is an action. The row the palette marks is lifted out of
+/// the list. Pressing the row runs its command.
+priv fn palette_entry_row(mut v: ui.View<Msg>, p: Palette, ix: u64, entry: PaletteEntry, marked: bool) {
+    let ground = v.style(ui.Style.plain().with_bg(if marked { p.selection } else { p.popover }).with_hover_bg(p.hover).with_radius(RADIUS))
+    let label = v.style(if marked { Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM) } else { Palette.text(p, TEXT_BODY, ui.FACE_REGULAR) })
+    let hint = v.style(if marked { Palette.ink_text(p, p.text_strong, TEXT_SMALL, ui.FACE_REGULAR) } else { Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR) })
+    let chord = v.style(Palette.pill(p, if marked { .Accent } else { .Neutral }))
+    v.row_at("entry", ix, ui.Box { w: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 6.0), style: ground }) { mut v =>
+        v.text("label", entry.label, label)
+        v.spacer("gap", .Fill, .Hug)
+        v.text("hint", entry.hint, hint)
+        if !entry.chord.is_empty() {
+            v.text("chord", entry.chord, chord)
+        }
+    }
+    v.on_click(Msg.PaletteRun(entry.command.clone()))
+}
+
+/// The palette: over the scrim, near the top of the window, a card with the field the query
+/// is typed into, under it one row per entry the query leaves, the first marked, and a line
+/// that says how the keys move the mark and how many entries there are. A query nothing
+/// matches says so in place of the list.
+///
+/// The keys of the palette are bound in the palette's own scope, where its backdrop bars the
+/// keys of the workbench but not its own: `↑` and `↓` move the mark, Return runs the entry
+/// marked, and Escape closes it. A binding is matched before a field takes a key for editing,
+/// so they hold while the field has the focus, which is where the palette is typed into.
+pub fn command_palette(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
+    let entries = UiState.palette(s)
+    let query = s.palette_query.trim()
+    let count = entries.len()
+    let scrim = v.style(Palette.scrim(p))
+    let card = v.style(ui.Style { shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.35, ..Palette.panel(p, p.popover).with_radius(RADIUS_LARGE).with_pad_all(12.0) })
+    let spec = ui.FieldSpec { h: .Fixed { pt: 36.0 }, font: .Some(ui.Font.sized(TEXT_BODY, ui.FACE_REGULAR)), style: v.style(Palette.field(p)) }
+    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let empty = v.style(Palette.text(p, TEXT_BODY, ui.FACE_REGULAR))
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        sheet_escape(mut v)
+        v.key(.Up, ui.Mods {}, Msg.PaletteMove(-1))
+        v.key(.Down, ui.Mods {}, Msg.PaletteMove(1))
+        v.key(.Enter, ui.Mods {}, Msg.PaletteAccept)
+        // A stack lays its children where `justify` says on both axes, so the card is centered
+        // across the window by a column that fills it, and starts `PALETTE_TOP` down.
+        v.col("top", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { top: PALETTE_TOP } }) { mut v =>
+            v.col("card", ui.Box { w: .Fixed { pt: PALETTE_WIDTH }, gap: 8.0, style: card }) { mut v =>
+                v.describe_dialog()
+                v.field("query", "Type a command, a connection, a table or a collection", s.palette_query, spec, palette_query)
+                if entries.is_empty() {
+                    v.row("empty", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 12.0) }) { mut v =>
+                        v.text("text", "Nothing matches '$query'.", empty)
+                    }
+                } else {
+                    v.scroll("list", ui.Box { w: .Fill, h: .Fixed { pt: palette_list_height(count) }, gap: 2.0 }) { mut v =>
+                        for ix in 0..entries.len() {
+                            palette_entry_row(mut v, p, ix, entries[ix], ix == s.palette_cursor)
+                        }
+                    }
+                }
+                v.row("foot", ui.Box { w: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    v.text("keys", "↑↓ move   ↩ run   ⎋ close", quiet)
+                    v.spacer("gap", .Fill, .Hug)
+                    v.text("count", "$count results", quiet)
+                }
+            }
+        }
+    }
+}
