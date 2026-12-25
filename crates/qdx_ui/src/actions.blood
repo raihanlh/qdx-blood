@@ -1,0 +1,290 @@
+/// The actions of the workbench: what a person asks for with the keyboard or from a menu, the
+/// chord each is bound to, the label a menu shows, and what applying one does to the state.
+///
+/// An action is a plain value. `apply` is the one place that turns one into a change of
+/// `UiState`, as a plain function, so a shortcut can be tried in a test without a window. What
+/// an action needs beyond the state, a query to classify and run, comes back as an `Effect`.
+namespace qdx.ui
+
+/// The key context every binding of the workbench lives in. It is anything but
+/// `ui.KEY_CONTEXT_GLOBAL`, so that a chord bound here fires in the workbench and not in a
+/// context of its own that a field or a dialog pushes.
+pub const KEY_CONTEXT_WORKBENCH: u32 = 71445801
+
+/// Something a person asks for with the keyboard or from a menu.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    /// A new query tab on the open connection.
+    NewQuery
+    /// Run the query of the open tab, or only what is selected in it.
+    RunQuery
+    /// Reformat the query of the open tab.
+    FormatQuery
+    /// Plan the query of the open tab instead of running it.
+    ExplainQuery
+    ToggleSidebar
+    ToggleInspector
+    CommandPalette
+    OpenSettings
+    NewConnection
+}
+
+/// Every action, in the order it is declared.
+priv const ACTIONS: [Action; 9] = [
+    Action.NewQuery,
+    Action.RunQuery,
+    Action.FormatQuery,
+    Action.ExplainQuery,
+    Action.ToggleSidebar,
+    Action.ToggleInspector,
+    Action.CommandPalette,
+    Action.OpenSettings,
+    Action.NewConnection,
+]
+
+/// A key with the modifiers it is pressed with.
+pub struct Binding {
+    pub action: Action
+    /// The key, without its modifiers.
+    pub key: ui.KeyIn
+    /// The modifiers of the chord: the primary modifier of the platform, `⌘` on macOS, with
+    /// `shift` where the action needs it.
+    pub mods: ui.Mods
+    /// The same key with `ctrl` in place of the primary modifier, for a keyboard or a person
+    /// that uses it, when the action has a second chord.
+    pub alternate: Option<ui.Mods> = .None
+}
+
+/// The primary modifier on its own.
+priv fn primary() -> ui.Mods {
+    ui.Mods { cmd: true }
+}
+
+/// The primary modifier with shift.
+priv fn primary_shift() -> ui.Mods {
+    ui.Mods { cmd: true, shift: true }
+}
+
+/// `ctrl` on its own.
+priv fn ctrl() -> ui.Mods {
+    ui.Mods { ctrl: true }
+}
+
+/// `ctrl` with shift.
+priv fn ctrl_shift() -> ui.Mods {
+    ui.Mods { ctrl: true, shift: true }
+}
+
+/// The keys `a` is bound to.
+pub fn Action.binding(a: Action) -> Binding {
+    match a {
+        .NewQuery => Binding { action: .NewQuery, key: .Char { ch: 't' }, mods: primary() }
+        .RunQuery => Binding { action: .RunQuery, key: .Enter, mods: primary(), alternate: .Some(ctrl()) }
+        .FormatQuery => Binding { action: .FormatQuery, key: .Char { ch: 'f' }, mods: primary_shift(), alternate: .Some(ctrl_shift()) }
+        .ExplainQuery => Binding { action: .ExplainQuery, key: .Char { ch: 'e' }, mods: primary_shift() }
+        .ToggleSidebar => Binding { action: .ToggleSidebar, key: .Char { ch: 'b' }, mods: primary(), alternate: .Some(ctrl()) }
+        .ToggleInspector => Binding { action: .ToggleInspector, key: .Char { ch: 'i' }, mods: primary(), alternate: .Some(ctrl()) }
+        .CommandPalette => Binding { action: .CommandPalette, key: .Char { ch: 'k' }, mods: primary(), alternate: .Some(ctrl()) }
+        .OpenSettings => Binding { action: .OpenSettings, key: .Char { ch: ',' }, mods: primary(), alternate: .Some(ctrl()) }
+        .NewConnection => Binding { action: .NewConnection, key: .Char { ch: 'n' }, mods: primary_shift() }
+    }
+}
+
+/// Every action with the keys it is bound to, in the order the actions are declared.
+pub fn bindings() -> Vec<Binding> {
+    let out: Vec<Binding> = []
+    for a in ACTIONS {
+        out.push(a.binding())
+    }
+    out
+}
+
+/// The name of `a` for a person, as a menu writes it.
+pub fn Action.label(a: Action) -> str {
+    match a {
+        .NewQuery => "New Query Tab"
+        .RunQuery => "Run Query"
+        .FormatQuery => "Format Query"
+        .ExplainQuery => "Explain Query"
+        .ToggleSidebar => "Toggle Sidebar"
+        .ToggleInspector => "Toggle Inspector"
+        .CommandPalette => "Command Palette…"
+        .OpenSettings => "Settings…"
+        .NewConnection => "New Connection…"
+    }
+}
+
+/// The number a `ui.KeyBinding` carries for `a`: its place among the actions, counted from
+/// `1`, since `0` is no command.
+pub fn Action.command_id(a: Action) -> u32 {
+    let id: u32 = 1
+    for known in ACTIONS {
+        if known == a {
+            return id
+        }
+        id += 1
+    }
+    0
+}
+
+/// The action a `ui.KeyBinding` carries `command_id` for. `.None` for `0` or a number beyond
+/// the actions, which is how an unknown command is refused rather than guessed.
+pub fn Action.from_command_id(command_id: u32) -> Option<Action> {
+    let id: u32 = 1
+    for known in ACTIONS {
+        if id == command_id {
+            return .Some(known)
+        }
+        id += 1
+    }
+    .None
+}
+
+/// True when `a` and `b` are the same key with the same modifiers.
+pub fn same_chord(a: ui.KeyChord, b: ui.KeyChord) -> bool {
+    a.key_code == b.key_code && a.mods == b.mods
+}
+
+/// The chord of `b`.
+pub fn Binding.chord(b: Binding) -> ui.KeyChord {
+    ui.keys(b.key, b.mods)
+}
+
+/// The second chord of `b`, when it has one.
+pub fn Binding.alternate_chord(b: Binding) -> Option<ui.KeyChord> {
+    if b.alternate is .Some(mods) {
+        return .Some(ui.keys(b.key, mods))
+    }
+    .None
+}
+
+/// The action bound to `chord`, on either of its chords.
+pub fn Action.for_chord(chord: ui.KeyChord) -> Option<Action> {
+    for a in ACTIONS {
+        let b = a.binding()
+        if same_chord(Binding.chord(b), chord) {
+            return .Some(a)
+        }
+        if Binding.alternate_chord(b) is .Some(other) && same_chord(other, chord) {
+            return .Some(a)
+        }
+    }
+    .None
+}
+
+/// Every chord of every action as a `ui.KeyBinding` in `KEY_CONTEXT_WORKBENCH`, with
+/// `Action.command_id` as its command, for a root that routes keys through a `ui.KeyRouter`.
+pub fn key_bindings() -> Vec<ui.KeyBinding> {
+    let out: Vec<ui.KeyBinding> = []
+    for a in ACTIONS {
+        let b = a.binding()
+        out.push(ui.KeyBinding { chord: Binding.chord(b), context_id: KEY_CONTEXT_WORKBENCH, command_id: Action.command_id(a) })
+        if Binding.alternate_chord(b) is .Some(chord) {
+            out.push(ui.KeyBinding { chord: chord, context_id: KEY_CONTEXT_WORKBENCH, command_id: Action.command_id(a) })
+        }
+    }
+    out
+}
+
+/// Binds every chord of every action in the scope of `v` that is being drawn, each sending
+/// `wrap(a)`.
+pub fn bind<Msg>(mut v: ui.View<Msg>, wrap: Action -> Msg) {
+    for a in ACTIONS {
+        let b = a.binding()
+        v.key(b.key, b.mods, wrap(a))
+        if b.alternate is .Some(mods) {
+            v.key(b.key, mods, wrap(a))
+        }
+    }
+}
+
+/// The glyph of a key, or the character it is.
+pub fn key_label(key: ui.KeyIn) -> str {
+    match key {
+        .Tab => "⇥"
+        .Enter => "↩"
+        .Escape => "⎋"
+        .Backspace => "⌫"
+        .Space => "Space"
+        .Delete => "⌦"
+        .Home => "↖"
+        .End => "↘"
+        .PageUp => "⇞"
+        .PageDown => "⇟"
+        .Left => "←"
+        .Right => "→"
+        .Up => "↑"
+        .Down => "↓"
+        .F { n } => "F$n"
+        .Char { ch } => std.text.from_scalar(ch)
+        .Hotkey { id } => "Hotkey $id"
+    }
+}
+
+/// The chord `key` with `mods`, as a menu on macOS writes it: the modifiers in the order
+/// `⌃⌥⇧⌘`, then the key.
+pub fn chord_label(key: ui.KeyIn, mods: ui.Mods) -> str {
+    let out = ""
+    if mods.ctrl {
+        out.push("⌃")
+    }
+    if mods.opt {
+        out.push("⌥")
+    }
+    if mods.shift {
+        out.push("⇧")
+    }
+    if mods.cmd {
+        out.push("⌘")
+    }
+    out.push(key_label(key))
+    out
+}
+
+/// The primary chord of `b`, as a menu writes it.
+pub fn Binding.label(b: Binding) -> str {
+    chord_label(b.key, b.mods)
+}
+
+/// Applies `action` to the state, and says what it asks for beyond it.
+///
+/// While a confirmation is open nothing is applied: the dialog is a modal, and a shortcut
+/// pressed beneath it must neither run a query nor move a pane. Only `Run` and `Explain` ask
+/// for more than the state, and then only through the classifier of the workbench.
+pub fn apply(mut s: UiState, action: Action) -> Effect {
+    if s.pending_confirm is .Some(_) {
+        return .None
+    }
+    match action {
+        .ToggleSidebar => {
+            s.sidebar_visible = !s.sidebar_visible
+            .None
+        }
+        .ToggleInspector => {
+            s.inspector_visible = !s.inspector_visible
+            .None
+        }
+        .CommandPalette => {
+            s.palette_open = !s.palette_open
+            .None
+        }
+        .OpenSettings => {
+            s.settings_open = true
+            .None
+        }
+        .NewConnection => {
+            s.connection_sheet_open = true
+            .None
+        }
+        .NewQuery => {
+            UiState.new_query_tab(mut s)
+            .None
+        }
+        .FormatQuery => {
+            UiState.format_active_query(mut s)
+            .None
+        }
+        .RunQuery => UiState.run_active(s, false)
+        .ExplainQuery => UiState.run_active(s, true)
+    }
+}

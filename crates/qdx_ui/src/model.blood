@@ -1,0 +1,482 @@
+/// The state a workbench window is drawn from, and the messages its widgets send.
+///
+/// Nothing here talks to a database: a risk is the one `qdx.core` judged, and a row is the
+/// model a driver handed back. `UiState.update` is the whole of what a message does to the
+/// state, written as a plain function so it is tried in a test without a window. What a
+/// message asks for beyond the state comes back as an `Effect`, for the workbench to carry out
+/// with the services only a program has.
+namespace qdx.ui
+
+/// Rows on a page of a browse tab.
+pub const DEFAULT_PAGE_SIZE: u64 = 100
+
+/// The most characters of a query a confirmation shows.
+pub const PREVIEW_CHARS: u64 = 280
+
+/// The width the sidebar opens at, and how far a person may drag it, in points.
+pub const SIDEBAR_WIDTH: f32 = 240.0
+pub const SIDEBAR_MIN: f32 = 160.0
+pub const SIDEBAR_MAX: f32 = 480.0
+
+/// The width the inspector opens at, and how far a person may drag it, in points.
+pub const INSPECTOR_WIDTH: f32 = 320.0
+pub const INSPECTOR_MIN: f32 = 240.0
+pub const INSPECTOR_MAX: f32 = 560.0
+
+/// The height the editor opens at, and how far a person may drag it, in points.
+pub const EDITOR_HEIGHT: f32 = 210.0
+pub const EDITOR_MIN: f32 = 120.0
+pub const EDITOR_MAX: f32 = 600.0
+
+/// What a connection is to the workbench: its line in the sidebar and its place in the status
+/// bar.
+pub struct ConnectionSummary {
+    pub name: str
+    pub driver: qdx.core.DriverKind
+    pub env: qdx.core.EnvironmentTag
+    /// The database the connection is for, when it is not the profile's own.
+    pub database: Option<str> = .None
+    /// True when the profile may only read.
+    pub readonly: bool = false
+    /// How long the last round trip took, in milliseconds, once the server answered one.
+    pub latency_ms: Option<u64> = .None
+    /// What the server said it is, once it answered.
+    pub driver_version: Option<str> = .None
+}
+
+/// True when `c` answered a health check.
+pub fn ConnectionSummary.is_connected(c: ConnectionSummary) -> bool {
+    c.latency_ms is .Some(_)
+}
+
+/// What `c` is called in the status bar: `name (env)`, with the database in between when the
+/// connection is for one of its own.
+pub fn ConnectionSummary.display_name(c: ConnectionSummary) -> str {
+    let env = qdx.core.EnvironmentTag.label(c.env)
+    if c.database is .Some(db) {
+        return "${c.name} / $db ($env)"
+    }
+    "${c.name} ($env)"
+}
+
+/// What a run or a browse brought back, as the results pane of a tab shows it.
+pub struct ResultState {
+    /// The rows, once something came back.
+    pub rows: Option<qdx.core.TabularResult> = .None
+    /// The row that is selected, counted from the first row.
+    pub selected: Option<u64> = .None
+    /// True while the server is being waited for.
+    pub loading: bool = false
+    /// Why the last run or browse came back with nothing.
+    pub last_error: Option<str> = .None
+}
+
+/// An open tab on one table, view or collection.
+pub struct BrowseTabState {
+    pub r#namespace: str
+    pub container: str
+    /// The filter of the browse bar: a `WHERE` predicate or a document filter, without the
+    /// keyword.
+    pub filter: str = ""
+    /// A column or field name, with `ASC` or `DESC` where the driver allows it.
+    pub order_by: Option<str> = .None
+    pub page: u64 = 0
+    pub page_size: u64 = DEFAULT_PAGE_SIZE
+    /// How many rows or documents match, when the server counted them.
+    pub total_rows: Option<u64> = .None
+}
+
+/// An editor with a query in it, and how its last run was judged.
+pub struct QueryTabState {
+    pub query_text: str = ""
+    /// What is selected in the editor, to run in place of the whole query.
+    pub selection: Option<str> = .None
+    /// How the last run was judged, before it ran.
+    pub risk: Option<RiskBadge> = .None
+    /// How long the last run took, in milliseconds.
+    pub elapsed_ms: Option<u64> = .None
+}
+
+/// What an open tab shows.
+pub enum ActiveTab {
+    /// The first rows of one table, view or collection.
+    Browse(BrowseTabState)
+    /// An editor with a query of the person's own.
+    Query(QueryTabState)
+    /// The editor with a draft an agent wrote, before it is run or dismissed.
+    Draft(QueryTabState)
+}
+
+/// The editor of `t`, when the tab has one: a query tab and a draft share it.
+pub fn ActiveTab.editor(t: ActiveTab) -> Option<view QueryTabState> {
+    match t {
+        .Query(q) => .Some(q)
+        .Draft(q) => .Some(q)
+        .Browse(_) => .None
+    }
+}
+
+/// Replaces the query of the editor of `t` with `text`. True when `t` has an editor: a browse
+/// tab is left as it was.
+pub fn ActiveTab.set_query_text(mut t: ActiveTab, move text: str) -> bool {
+    let held = std.mem.replace(mut t, ActiveTab.Query(QueryTabState {}))
+    match move held {
+        .Browse(b) => {
+            t = .Browse(b)
+            false
+        }
+        .Query(q) => {
+            t = .Query(QueryTabState { query_text: move text, ..q })
+            true
+        }
+        .Draft(q) => {
+            t = .Draft(QueryTabState { query_text: move text, ..q })
+            true
+        }
+    }
+}
+
+/// One open tab of the workbench.
+pub struct WorkspaceTab {
+    pub id: u64
+    pub title: str
+    /// The name of the connection the tab is on.
+    pub connection: str
+    pub driver: qdx.core.DriverKind
+    pub database: Option<str>
+    pub kind: ActiveTab
+    /// What the tab shows under its editor or its browse bar.
+    pub result: ResultState = ResultState {}
+}
+
+/// How a query was judged, as the badge over the results shows it.
+pub struct RiskBadge {
+    /// The highest risk found, raised to `Destructive` by any `Destructive` hazard.
+    pub risk: qdx.core.QueryRiskLevel
+    /// What the riskiest statement does.
+    pub verb: str
+    /// Everything that was found, in order.
+    pub hazards: Vec<qdx.core.QueryHazard>
+    /// True when running the query asks for the name of the connection to be typed.
+    pub requires_typed_confirmation: bool
+}
+
+/// The badge of `c`, a classification of `qdx.core`.
+pub fn RiskBadge.of(c: qdx.core.QueryClassification) -> RiskBadge {
+    RiskBadge {
+        risk: c.risk,
+        verb: c.verb.clone(),
+        hazards: c.hazards.clone(),
+        requires_typed_confirmation: c.requires_typed_confirmation,
+    }
+}
+
+/// The confirmation a run asks for before it changes anything.
+pub struct PendingConfirmDialog {
+    /// The tab the query came from.
+    pub tab_id: u64
+    /// The connection the query would run on, which is also the name to type.
+    pub connection_name: str
+    pub risk: qdx.core.QueryRiskLevel
+    /// What the query does, as the title says it.
+    pub verb: str
+    pub hazards: Vec<qdx.core.QueryHazard>
+    /// The query exactly as it will run.
+    pub query: str
+    /// True when the query is to be planned rather than run.
+    pub explain: bool
+    /// The start of the query, for the eye.
+    pub preview: str
+    pub title: str
+    pub description: str
+    /// True when `Run` waits for `connection_name` to be typed.
+    pub requires_typed_confirmation: bool
+    /// What was typed into the dialog so far.
+    pub typed: str = ""
+}
+
+/// The dialog a run of `query` on `connection` asks for, as `badge` was judged. `.None` for a
+/// safe read, which asks for nothing.
+pub fn PendingConfirmDialog.of(tab_id: u64, connection: ConnectionSummary, badge: RiskBadge, query: str, explain: bool) -> Option<PendingConfirmDialog> {
+    if badge.risk == .SafeRead {
+        return .None
+    }
+    let verb = if explain { "EXPLAIN ${badge.verb}" } else { badge.verb.clone() }
+    let end = if query.len() > PREVIEW_CHARS { query.floor_char_boundary(PREVIEW_CHARS) } else { query.len() }
+    let env = qdx.core.EnvironmentTag.display_name(connection.env)
+    .Some(PendingConfirmDialog {
+        tab_id: tab_id,
+        connection_name: connection.name.clone(),
+        risk: badge.risk,
+        verb: verb,
+        hazards: badge.hazards.clone(),
+        query: query.clone(),
+        explain: explain,
+        preview: query[..end].clone(),
+        title: "Run $verb query on \"${connection.name}\"?",
+        description: "Classified as ${qdx.core.QueryRiskLevel.label(badge.risk)} on $env profile '${connection.name}'. Review detected hazards before running.",
+        requires_typed_confirmation: badge.requires_typed_confirmation,
+    })
+}
+
+/// True when what was typed is the name of the connection: the whole name, in the same case,
+/// with only whitespace at its ends ignored. An empty name is never matched.
+pub fn PendingConfirmDialog.name_matches(d: PendingConfirmDialog) -> bool {
+    !d.connection_name.is_empty() && d.typed.trim() == d.connection_name
+}
+
+/// True when `Run` may go ahead: never for a safe read, and for a dialog that asks for the
+/// name only once the name has been typed.
+pub fn PendingConfirmDialog.can_confirm(d: PendingConfirmDialog) -> bool {
+    d.risk != .SafeRead && (!d.requires_typed_confirmation || PendingConfirmDialog.name_matches(d))
+}
+
+/// What a message asks for beyond the state.
+pub enum Effect {
+    /// Nothing: the message was state alone, or was refused.
+    None
+    /// Classify `query`, and then run it on the tab `tab_id`, or plan it when `explain` is
+    /// true. It is the whole query of the editor, or only what was selected in it.
+    Run { tab_id: u64, query: str, explain: bool }
+}
+
+/// What a widget tells the workbench.
+pub enum Msg {
+    /// A keyboard shortcut or a menu item asked for an action.
+    Action(Action)
+    /// The tab `id` was pressed.
+    SelectTab(u64)
+    /// The close button of the tab `id` was pressed.
+    CloseTab(u64)
+    /// The `+` of the tab strip was pressed.
+    NewTab
+    /// The row `ix` of the open tab was pressed, counted from its first row.
+    SelectRow(u64)
+    /// `text` was typed into the confirmation.
+    ConfirmTyped(str)
+    /// `Run` of the confirmation was pressed.
+    ConfirmAccepted
+    /// `Cancel` of the confirmation was pressed.
+    ConfirmCancelled
+}
+
+/// The state a workbench window is drawn from.
+pub struct UiState {
+    pub connections: Vec<ConnectionSummary> = []
+    pub tabs: Vec<WorkspaceTab> = []
+    /// The tab that is open, by its `id`.
+    pub active_tab: Option<u64> = .None
+    pub theme: ThemeMode = ThemeMode.Dark
+    pub sidebar_visible: bool = true
+    pub inspector_visible: bool = true
+    pub sidebar: ResizableState = ResizableState.new(SIDEBAR_WIDTH, SIDEBAR_MIN, SIDEBAR_MAX)
+    pub inspector: ResizableState = ResizableState.new(INSPECTOR_WIDTH, INSPECTOR_MIN, INSPECTOR_MAX)
+    pub editor: ResizableState = ResizableState.new(EDITOR_HEIGHT, EDITOR_MIN, EDITOR_MAX)
+    /// True while the command palette is open.
+    pub palette_open: bool = false
+    /// True while the settings are open.
+    pub settings_open: bool = false
+    /// True while the sheet of a new connection is open.
+    pub connection_sheet_open: bool = false
+    /// The confirmation that is open, while one is.
+    pub pending_confirm: Option<PendingConfirmDialog> = .None
+    /// The id the next tab gets.
+    pub next_tab_id: u64 = 1
+}
+
+/// The connection called `name`, lent.
+pub fn UiState.connection(s: UiState, name: str) -> Option<view ConnectionSummary> {
+    for c in s.connections {
+        if c.name == name {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+/// Where the tab `id` is among the tabs.
+priv fn tab_index(s: UiState, id: u64) -> Option<u64> {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The tab `id`, lent.
+pub fn UiState.tab(s: UiState, id: u64) -> Option<view WorkspaceTab> {
+    if tab_index(s, id) is .Some(i) {
+        return .Some(s.tabs[i])
+    }
+    .None
+}
+
+/// The open tab, lent.
+pub fn UiState.active(s: UiState) -> Option<view WorkspaceTab> {
+    if s.active_tab is .Some(id) {
+        return UiState.tab(s, id)
+    }
+    .None
+}
+
+/// Adds a query tab on the connection of the open tab, or on the first connection when no tab
+/// is open, and makes it the open one. `.None` when there is no connection to query.
+pub fn UiState.new_query_tab(mut s: UiState) -> Option<u64> {
+    let connection_name: Option<str> = if UiState.active(s) is .Some(tab) { .Some(tab.connection.clone()) } else if s.connections.len() > 0 { .Some(s.connections[0].name.clone()) } else { .None }
+    if connection_name is .Some(name) {
+        if UiState.connection(s, name) is .Some(c) {
+            let driver = c.driver
+            let database = c.database.clone()
+            let id = s.next_tab_id
+            s.next_tab_id += 1
+            s.tabs.push(WorkspaceTab { id: id, title: "Query $id", connection: name.clone(), driver: driver, database: database, kind: .Query(QueryTabState {}) })
+            s.active_tab = .Some(id)
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+/// Makes the tab `id` the open one. An id no tab has leaves the open tab as it was.
+pub fn UiState.select_tab(mut s: UiState, id: u64) {
+    if UiState.tab(s, id) is .Some(_) {
+        s.active_tab = .Some(id)
+    }
+}
+
+/// Closes the tab `id`. When it was the open one, the tab after it opens, or the one before
+/// it, or none when it was the last. A confirmation that came from the tab closes with it.
+pub fn UiState.close_tab(mut s: UiState, id: u64) {
+    if tab_index(s, id) is .Some(at) {
+        let was_open = s.active_tab is .Some(open) && open == id
+        let _ = try { std.Vec.remove(mut s.tabs, at)? } catch { std.NotFound { .. } => return }
+        if was_open {
+            if s.tabs.len() == 0 {
+                s.active_tab = .None
+            } else if at < s.tabs.len() {
+                s.active_tab = .Some(s.tabs[at].id)
+            } else {
+                s.active_tab = .Some(s.tabs[s.tabs.len() - 1].id)
+            }
+        }
+        if s.pending_confirm is .Some(d) && d.tab_id == id {
+            s.pending_confirm = .None
+        }
+    }
+}
+
+/// Selects the row `ix` of what the open tab shows, when it shows such a row.
+pub fn UiState.select_row(mut s: UiState, ix: u64) {
+    if s.active_tab is .Some(id) && tab_index(s, id) is .Some(at) {
+        let found = if s.tabs[at].result.rows is .Some(t) { t.rows.len() } else { 0 }
+        if ix < found {
+            s.tabs[at].result.selected = .Some(ix)
+        }
+    }
+}
+
+/// Asks to run the query of the open tab, or to plan it when `explain` is true: the whole
+/// query, or only what is selected in it. `.None` when no tab with an editor is open, or when
+/// the query is blank.
+pub fn UiState.run_active(s: UiState, explain: bool) -> Effect {
+    if UiState.active(s) is .Some(tab) {
+        if ActiveTab.editor(tab.kind) is .Some(q) {
+            let text = if q.selection is .Some(part) { part } else { q.query_text }
+            if !text.trim().is_empty() {
+                return .Run { tab_id: tab.id, query: text.trim(), explain: explain }
+            }
+        }
+    }
+    .None
+}
+
+/// Reformats the query of the open tab with the formatter of its driver. A query the formatter
+/// refuses is left as it was written, and the refusal becomes the error of the tab. True when
+/// a query was reformatted.
+pub fn UiState.format_active_query(mut s: UiState) -> bool {
+    if s.active_tab is .Some(id) && tab_index(s, id) is .Some(at) {
+        if ActiveTab.editor(s.tabs[at].kind) is .Some(q) {
+            let driver = s.tabs[at].driver
+            let query = q.query_text.clone()
+            let formatted = try { qdx.core.format_query(driver, query)? } catch { e => {
+                s.tabs[at].result.last_error = .Some(qdx.core.QdxError.display(e))
+                return false
+            } }
+            s.tabs[at].result.last_error = .None
+            return ActiveTab.set_query_text(mut s.tabs[at].kind, move formatted)
+        }
+    }
+    false
+}
+
+/// Opens the confirmation of a run on the tab `tab_id`, replacing any that was open. False
+/// when the run needs none, or no tab has `tab_id`.
+pub fn UiState.open_confirm(mut s: UiState, tab_id: u64, badge: RiskBadge, query: str, explain: bool) -> bool {
+    if UiState.tab(s, tab_id) is .Some(tab) {
+        if UiState.connection(s, tab.connection) is .Some(c) {
+            if PendingConfirmDialog.of(tab_id, c, badge, query, explain) is .Some(d) {
+                s.pending_confirm = .Some(d)
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Writes `text` into the open confirmation as what was typed. Nothing happens when no
+/// confirmation is open.
+pub fn UiState.type_confirm(mut s: UiState, move text: str) {
+    match std.mem.take(mut s.pending_confirm) {
+        .Some(d) => {
+            s.pending_confirm = .Some(PendingConfirmDialog { typed: move text, ..d })
+        }
+        .None => ()
+    }
+}
+
+/// `Run` of the open confirmation. It goes ahead only when the dialog can be confirmed, which
+/// for one that asks for the name means the name was typed. The dialog closes when it does,
+/// and stays open when it does not.
+pub fn UiState.accept_confirm(mut s: UiState) -> Effect {
+    let dialog = std.mem.take(mut s.pending_confirm)
+    if dialog is .Some(d) {
+        if PendingConfirmDialog.can_confirm(d) {
+            return .Run { tab_id: d.tab_id, query: d.query.clone(), explain: d.explain }
+        }
+        s.pending_confirm = dialog
+    }
+    .None
+}
+
+/// Applies `msg` to the state, and says what it asks for beyond it.
+pub fn UiState.update(mut s: UiState, move msg: Msg) -> Effect {
+    match move msg {
+        Msg.Action(action) => apply(mut s, action)
+        Msg.SelectTab(id) => {
+            UiState.select_tab(mut s, id)
+            .None
+        }
+        Msg.CloseTab(id) => {
+            UiState.close_tab(mut s, id)
+            .None
+        }
+        Msg.NewTab => {
+            UiState.new_query_tab(mut s)
+            .None
+        }
+        Msg.SelectRow(ix) => {
+            UiState.select_row(mut s, ix)
+            .None
+        }
+        Msg.ConfirmTyped(text) => {
+            UiState.type_confirm(mut s, move text)
+            .None
+        }
+        Msg.ConfirmAccepted => UiState.accept_confirm(mut s)
+        Msg.ConfirmCancelled => {
+            s.pending_confirm = .None
+            .None
+        }
+    }
+}

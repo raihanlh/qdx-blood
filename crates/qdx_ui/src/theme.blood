@@ -1,0 +1,402 @@
+/// The palette of the workbench: the layered surfaces, the borders, the text, the accent and
+/// the semantic colors of the dark and the light mode, and the `ui.Style` each primitive is
+/// drawn with.
+///
+/// The dark mode keeps Postman's warm neutral charcoal hierarchy rather than a flat near
+/// black: a deeper chrome around everything, a distinct sidebar, a lifted canvas, recessed
+/// wells, crisp hairline borders, Postman orange as the accent, Postman blue for the one
+/// primary action of a surface, and one clear color each for what informs, succeeds, warns and
+/// destroys. The light mode is the same hierarchy on paper white. Every color is written here,
+/// so a primitive is drawn alike on a desktop and in a headless test.
+namespace qdx.ui
+
+/// Body text, in points.
+pub const TEXT_BODY: f32 = 13.0
+
+/// The small text of a label, a badge, a status bar and a grid cell, in points.
+pub const TEXT_SMALL: f32 = 11.0
+
+/// The title of a dialog or of a card, in points.
+pub const TEXT_TITLE: f32 = 15.0
+
+/// The radius of a button, a tab and a field, in points.
+pub const RADIUS: f32 = 6.0
+
+/// The radius of a dialog and of a popover, in points.
+pub const RADIUS_LARGE: f32 = 8.0
+
+/// How much of a semantic color tints the surface under its ink, so that a pill reads as a
+/// tint of the color rather than as a block of it.
+pub const TINT: f32 = 0.10
+
+/// The ratio at which text is comfortable to read on a surface: body text wants this.
+pub const READABLE_CONTRAST: f32 = 4.5
+
+/// The opaque color `0xRRGGBB`.
+priv fn rgb(value: u32) -> ui.Color {
+    ui.Color.from_rgb(value, 1.0)
+}
+
+/// The color `0xRRGGBB` at `alpha`.
+priv fn rgba(value: u32, alpha: f32) -> ui.Color {
+    ui.Color.from_rgb(value, alpha)
+}
+
+/// One semantic color: its vivid `fill`, for a dot or a button, and its `ink`, the shade of it
+/// that reads as text on a surface of the same mode.
+@derive(Copy, Eq)
+pub struct Semantic {
+    pub fill: ui.Color
+    pub ink: ui.Color
+}
+
+/// What a color says, besides what it is.
+@derive(Copy, Eq, Show)
+pub enum Tone {
+    /// Neither good nor bad: a label, a type name.
+    Neutral
+    /// The accent: the thing that is active.
+    Accent
+    /// Information.
+    Info
+    /// A local environment, a safe read, a connection that answers.
+    Success
+    /// Amber: a staging environment, a mutation, a locked connection.
+    Warning
+    /// Red: a production environment, a destructive statement, a failure.
+    Danger
+}
+
+/// The mode a window is drawn in.
+@derive(Copy, Eq, Show)
+pub enum ThemeMode {
+    Dark
+    Light
+}
+
+/// The palette of `mode`.
+pub fn ThemeMode.palette(mode: ThemeMode) -> Palette {
+    match mode {
+        .Dark => Palette.dark()
+        .Light => Palette.light()
+    }
+}
+
+/// The other mode.
+pub fn ThemeMode.toggle(mode: ThemeMode) -> ThemeMode {
+    match mode {
+        .Dark => .Light
+        .Light => .Dark
+    }
+}
+
+/// Every color of one mode, each on the surface it belongs to.
+///
+/// A palette is `Copy`: a primitive takes one by value and keeps nothing of it.
+@derive(Copy, Eq)
+pub struct Palette {
+    /// The window chrome around everything: the title bar and the status bar.
+    pub chrome: ui.Color
+    /// The strip the tabs are on.
+    pub tab_strip: ui.Color
+    /// The schema tree and the connection list.
+    pub sidebar: ui.Color
+    /// The main canvas a pane is drawn on.
+    pub canvas: ui.Color
+    /// A recessed editor.
+    pub well: ui.Color
+    /// A group box or a card.
+    pub card: ui.Color
+    /// What floats above the canvas: a dialog, a menu.
+    pub popover: ui.Color
+    /// The quiet fill of an inset, a skeleton or a control that cannot be used.
+    pub muted: ui.Color
+    /// The rows of a grid.
+    pub table: ui.Color
+    /// Every other row of a grid.
+    pub table_alt: ui.Color
+    /// The header row of a grid.
+    pub table_head: ui.Color
+    /// The row of a list the pointer is over.
+    pub hover: ui.Color
+    /// The row of a grid the pointer is over.
+    pub table_hover: ui.Color
+    /// The row or the item that is selected.
+    pub selection: ui.Color
+    /// The tab that is open.
+    pub tab_active: ui.Color
+    /// The hairline between two panes, and the border of a card or of a field of a grid.
+    pub border: ui.Color
+    /// The softer border of the chrome and of the sidebar.
+    pub border_soft: ui.Color
+    /// The border of a field a person types into.
+    pub input_border: ui.Color
+    /// Body text.
+    pub text: ui.Color
+    /// Text that has to carry: a title, the row that is selected.
+    pub text_strong: ui.Color
+    /// Text of a label, a type name or a placeholder.
+    pub text_muted: ui.Color
+    /// Text that is deliberately quiet: a line number, an empty cell.
+    pub text_faint: ui.Color
+    /// Text on the accent, which is saturated in both modes.
+    pub on_accent: ui.Color
+    /// The accent: what marks the active thing.
+    pub accent: ui.Color
+    /// The one primary action of a surface.
+    pub primary: ui.Color
+    /// A plain button.
+    pub button: ui.Color
+    /// What a control lightens toward when the pointer is over it.
+    pub hover_tint: ui.Color
+    /// What a control darkens toward while it is pressed.
+    pub pressed_tint: ui.Color
+    pub info: Semantic
+    pub success: Semantic
+    pub warning: Semantic
+    pub danger: Semantic
+    /// The scrim under a modal, which hides nothing of what is beneath it.
+    pub overlay: ui.Color
+}
+
+/// The dark mode: Postman's warm neutral charcoal hierarchy.
+pub fn Palette.dark() -> Palette {
+    Palette {
+        chrome: rgb(0x1c1c1c),
+        tab_strip: rgb(0x1c1c1c),
+        sidebar: rgb(0x1f1f1f),
+        canvas: rgb(0x262626),
+        well: rgb(0x1c1c1c),
+        card: rgb(0x202020),
+        popover: rgb(0x2c2c2c),
+        muted: rgb(0x303030),
+        table: rgb(0x242424),
+        table_alt: rgb(0x292929),
+        table_head: rgb(0x2b2b2b),
+        hover: rgb(0x2c2c2c),
+        table_hover: rgb(0x313131),
+        selection: rgb(0x3f6ea6),
+        tab_active: rgb(0x262626),
+        border: rgb(0x363636),
+        border_soft: rgb(0x333333),
+        input_border: rgb(0x424242),
+        text: rgb(0xebebeb),
+        text_strong: rgb(0xf5f5f5),
+        text_muted: rgb(0x9e9e9e),
+        text_faint: rgb(0x6e6e6e),
+        on_accent: rgb(0xffffff),
+        accent: rgb(0xef6c38),
+        primary: rgb(0x097bed),
+        button: rgb(0x2f2f2f),
+        hover_tint: rgb(0xffffff),
+        pressed_tint: rgb(0x000000),
+        info: Semantic { fill: rgb(0x3d9cf5), ink: rgb(0x6db8ff) },
+        success: Semantic { fill: rgb(0x49cc90), ink: rgb(0x5ad69c) },
+        warning: Semantic { fill: rgb(0xe5b04f), ink: rgb(0xebb95c) },
+        danger: Semantic { fill: rgb(0xe9635a), ink: rgb(0xf5857e) },
+        overlay: rgba(0x000000, 0.40),
+    }
+}
+
+/// The light mode: the same hierarchy on paper white.
+pub fn Palette.light() -> Palette {
+    Palette {
+        chrome: rgb(0xf0f0f0),
+        tab_strip: rgb(0xf2f2f2),
+        sidebar: rgb(0xf5f5f5),
+        canvas: rgb(0xffffff),
+        well: rgb(0xfafafa),
+        card: rgb(0xf7f7f7),
+        popover: rgb(0xffffff),
+        muted: rgb(0xefefef),
+        table: rgb(0xffffff),
+        table_alt: rgb(0xfafafa),
+        table_head: rgb(0xf5f5f5),
+        hover: rgb(0xededed),
+        table_hover: rgb(0xf0f4f8),
+        selection: rgb(0xb7d8fb),
+        tab_active: rgb(0xffffff),
+        border: rgb(0xe0e0e0),
+        border_soft: rgb(0xdfdfdf),
+        input_border: rgb(0xd4d4d4),
+        text: rgb(0x212121),
+        text_strong: rgb(0x1f1f1f),
+        text_muted: rgb(0x6b6b6b),
+        text_faint: rgb(0x999999),
+        on_accent: rgb(0xffffff),
+        accent: rgb(0xe35d28),
+        primary: rgb(0x097bed),
+        button: rgb(0xf3f3f3),
+        hover_tint: rgb(0x000000),
+        pressed_tint: rgb(0x000000),
+        info: Semantic { fill: rgb(0x097bed), ink: rgb(0x0763bf) },
+        success: Semantic { fill: rgb(0x1f9d63), ink: rgb(0x167a4c) },
+        warning: Semantic { fill: rgb(0xc98512), ink: rgb(0x9a6408) },
+        danger: Semantic { fill: rgb(0xd93d3d), ink: rgb(0xb82d2d) },
+        overlay: rgba(0x000000, 0.10),
+    }
+}
+
+/// The colors of `tone`.
+pub fn Palette.semantic(p: Palette, tone: Tone) -> Semantic {
+    match tone {
+        .Neutral => Semantic { fill: p.muted, ink: p.text_muted }
+        .Accent => Semantic { fill: p.accent, ink: p.on_accent }
+        .Info => p.info
+        .Success => p.success
+        .Warning => p.warning
+        .Danger => p.danger
+    }
+}
+
+/// The color of an environment, as the status bar dots it: green for what is local, amber for
+/// a staging server, red for production.
+pub fn Palette.environment(p: Palette, env: qdx.core.EnvironmentTag) -> Semantic {
+    Palette.semantic(p, environment_tone(env))
+}
+
+/// The color of a risk, as the badge shows it: green for a read, amber for a mutation, red
+/// for what destroys.
+pub fn Palette.risk(p: Palette, risk: qdx.core.QueryRiskLevel) -> Semantic {
+    Palette.semantic(p, risk_tone(risk))
+}
+
+/// The tone of an environment.
+pub fn environment_tone(env: qdx.core.EnvironmentTag) -> Tone {
+    match env {
+        .Local => .Success
+        .Staging => .Warning
+        .Prod => .Danger
+    }
+}
+
+/// The tone of a risk.
+pub fn risk_tone(risk: qdx.core.QueryRiskLevel) -> Tone {
+    match risk {
+        .SafeRead => .Success
+        .Mutating => .Warning
+        .Destructive => .Danger
+    }
+}
+
+/// How well `ink` reads on `surface`: the ratio of their luminance, `1.0` for two equal
+/// colors and `21.0` for black on white. Text a person reads wants `READABLE_CONTRAST`.
+pub fn contrast(ink: ui.Color, surface: ui.Color) -> f32 {
+    let a = ui.engine.lin_y(ink)
+    let b = ui.engine.lin_y(surface)
+    let (high, low) = if a >= b { (a, b) } else { (b, a) }
+    (high + 0.05) / (low + 0.05)
+}
+
+/// Body text of `size_pt` in `face`.
+pub fn Palette.text(p: Palette, size_pt: f32, face: u8) -> ui.Style {
+    ui.Style.plain().with_color(p.text).with_font(ui.Font.sized(size_pt, face))
+}
+
+/// The quiet text of a label, a type name or a placeholder.
+pub fn Palette.quiet_text(p: Palette, size_pt: f32, face: u8) -> ui.Style {
+    ui.Style.plain().with_color(p.text_muted).with_font(ui.Font.sized(size_pt, face))
+}
+
+/// Text in `ink`, for the one place that says something in a color of its own.
+pub fn Palette.ink_text(p: Palette, ink: ui.Color, size_pt: f32, face: u8) -> ui.Style {
+    ui.Style.plain().with_color(ink).with_font(ui.Font.sized(size_pt, face))
+}
+
+/// A surface: a fill and nothing else.
+pub fn Palette.surface(p: Palette, fill: ui.Color) -> ui.Style {
+    ui.Style.plain().with_bg(fill)
+}
+
+/// A pane of the workbench: a fill with the soft border that separates it from its neighbor.
+pub fn Palette.panel(p: Palette, fill: ui.Color) -> ui.Style {
+    ui.Style.plain().with_bg(fill).with_border(1.0, p.border_soft)
+}
+
+/// A recessed well around an editor or a preview.
+pub fn Palette.well(p: Palette) -> ui.Style {
+    ui.Style.plain().with_bg(p.well).with_border(1.0, p.border).with_radius(RADIUS)
+}
+
+/// A field a person types into.
+pub fn Palette.field(p: Palette) -> ui.Style {
+    ui.Style.plain().with_bg(p.well).with_border(1.0, p.input_border).with_radius(RADIUS).with_pad_xy(10.0, 6.0)
+}
+
+/// A button of `fill` with `ink` text. It lightens under the pointer and darkens while it is
+/// pressed.
+pub fn Palette.button(p: Palette, fill: ui.Color, ink: ui.Color) -> ui.Style {
+    ui.Style.plain()
+        .with_bg(fill)
+        .with_hover_bg(ui.Color.mix_srgb(fill, p.hover_tint, 0.10))
+        .with_pressed_bg(ui.Color.mix_srgb(fill, p.pressed_tint, 0.16))
+        .with_color(ink)
+        .with_hover_color(ink)
+        .with_pressed_color(ink)
+        .with_font(ui.Font.sized(TEXT_BODY, ui.FACE_MEDIUM))
+        .with_radius(RADIUS)
+        .with_pad_xy(12.0, 6.0)
+}
+
+/// The one primary action of a surface.
+pub fn Palette.primary_button(p: Palette) -> ui.Style {
+    Palette.button(p, p.primary, p.on_accent)
+}
+
+/// A button that cannot be taken back: it is red, and it asks for a confirmation.
+pub fn Palette.danger_button(p: Palette) -> ui.Style {
+    Palette.button(p, p.danger.fill, p.on_accent)
+}
+
+/// A plain button beside a primary one.
+pub fn Palette.plain_button(p: Palette) -> ui.Style {
+    Palette.button(p, p.button, p.text)
+}
+
+/// A button that does nothing until something else is done. It takes no message.
+pub fn Palette.disabled_button(p: Palette) -> ui.Style {
+    ui.Style.plain()
+        .with_bg(p.muted)
+        .with_color(p.text_faint)
+        .with_font(ui.Font.sized(TEXT_BODY, ui.FACE_MEDIUM))
+        .with_radius(RADIUS)
+        .with_pad_xy(12.0, 6.0)
+}
+
+/// The ground of a pill in `tone`: the canvas with `TINT` of the tone's color, the muted fill
+/// for a neutral one, and the accent itself for the accent.
+pub fn Palette.pill_ground(p: Palette, tone: Tone) -> ui.Color {
+    match tone {
+        .Neutral => p.muted
+        .Accent => p.accent
+        _ => ui.Color.over_srgb(p.canvas, Palette.semantic(p, tone).fill, TINT)
+    }
+}
+
+/// A pill: a capsule in the tint of `tone`, saying something in its ink.
+pub fn Palette.pill(p: Palette, tone: Tone) -> ui.Style {
+    ui.Style.plain()
+        .with_bg(Palette.pill_ground(p, tone))
+        .with_color(Palette.semantic(p, tone).ink)
+        .with_font(ui.Font.sized(TEXT_SMALL, ui.FACE_MEDIUM))
+        .with_corners(.Capsule)
+        .with_pad_xy(8.0, 2.0)
+}
+
+/// A round dot in the `fill` of `tone`, for the environment of a connection.
+pub fn Palette.dot(p: Palette, tone: Tone) -> ui.Style {
+    ui.Style.plain().with_bg(Palette.semantic(p, tone).fill).with_corners(.Circle)
+}
+
+/// The scrim under a modal. It is an overlay that blocks input, so nothing beneath the modal
+/// can be reached while the modal is open.
+pub fn Palette.scrim(p: Palette) -> ui.Style {
+    let scrim = Palette.surface(p, p.overlay)
+    ui.Style { overlay: true, blocks_input: true, ..scrim }
+}
+
+/// The card of a modal.
+pub fn Palette.dialog(p: Palette) -> ui.Style {
+    let card = ui.Style.plain().with_bg(p.popover).with_border(1.0, p.border).with_radius(RADIUS_LARGE).with_pad_all(20.0)
+    ui.Style { shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.35, ..card }
+}

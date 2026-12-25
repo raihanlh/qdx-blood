@@ -1,0 +1,346 @@
+/// The primitives the workbench is assembled from: the tab strip, the status bar, the risk
+/// badge, the grid of a result, the confirmation of a run that changes data, and the size of
+/// a pane a person drags.
+///
+/// Each primitive is one function that draws into the `ui.View<Msg>` it is handed, in the
+/// colors of the `Palette` it is given, and says what happened through the messages it was
+/// given: nothing here owns state, opens a window or talks to a database. A risk is the one
+/// `qdx.core` judged and a row is the model a driver handed back, so a primitive never decides
+/// for itself whether a query is safe.
+namespace qdx.ui
+
+/// The height of the tab strip, in points.
+pub const TAB_STRIP_HEIGHT: f32 = 36.0
+
+/// The height of the status bar, in points.
+pub const STATUS_BAR_HEIGHT: f32 = 26.0
+
+/// The width of a column of a grid, in points.
+pub const COLUMN_WIDTH: f32 = 160.0
+
+/// The height of a row of a grid, the header included, in points.
+pub const ROW_HEIGHT: f32 = 28.0
+
+/// The most cells a grid lays out.
+///
+/// A driver cuts a result off at the policy's `max_rows`, but a grid that laid out every cell
+/// of a result with many columns would hold the window still, so what is over this is left
+/// out, and the grid says so under its last row.
+pub const MAX_GRID_CELLS: u64 = 20000
+
+/// The width of the card of a confirmation, in points.
+pub const DIALOG_WIDTH: f32 = 500.0
+
+/// The size of one pane a person drags: the width of a sidebar or of an inspector, the height
+/// of an editor. It is one place along one axis, kept between `min` and `max` however it is
+/// moved.
+@derive(Copy)
+pub struct ResizableState {
+    /// Where the pane is now, in points.
+    pub size: f32
+    /// Where the pane opens, and where its grip puts it back on a double-click.
+    pub default_size: f32
+    pub min: f32
+    pub max: f32
+    /// The size when the drag began, while there is one.
+    priv drag_origin: Option<f32> = .None
+}
+
+/// `size` brought inside the bounds, and `fallback` when it is not a number.
+priv fn bounded(size: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if size.is_nan() {
+        return fallback
+    }
+    if size < min {
+        return min
+    }
+    if size > max {
+        return max
+    }
+    size
+}
+
+/// A pane that opens at `default_size` and stays between `min` and `max`, in points.
+///
+/// The bounds are made valid rather than refused, since a pane always needs a range: a `min`
+/// that is not a number or is negative is `0`, a `max` below it is raised to it, and a default
+/// outside the bounds is brought inside.
+pub fn ResizableState.new(default_size: f32, min: f32, max: f32) -> ResizableState {
+    let min = if min.is_nan() || min < 0.0 { 0.0 } else { min }
+    let max = if max.is_nan() || max < min { min } else { max }
+    let opens_at = bounded(default_size, min, max, min)
+    ResizableState { size: opens_at, default_size: opens_at, min: min, max: max }
+}
+
+/// True while a drag that began on the grip of this pane is in progress.
+pub fn ResizableState.is_dragging(s: ResizableState) -> bool {
+    s.drag_origin is .Some(_)
+}
+
+/// Moves the pane to `size`, or to the bound it is past. A size that is not a number leaves
+/// it where it is.
+pub fn ResizableState.set(mut s: ResizableState, size: f32) {
+    if size.is_nan() {
+        return
+    }
+    s.size = bounded(size, s.min, s.max, s.size)
+}
+
+/// Begins a drag from the size the pane has now.
+pub fn ResizableState.begin_drag(mut s: ResizableState) {
+    s.drag_origin = .Some(s.size)
+}
+
+/// Moves the pane to the size the drag began at plus `delta`, in points. Nothing moves when no
+/// drag is in progress.
+pub fn ResizableState.drag_by(mut s: ResizableState, delta: f32) {
+    if s.drag_origin is .Some(origin) {
+        ResizableState.set(mut s, origin + delta)
+    }
+}
+
+/// Ends the drag and leaves the pane where it was last moved.
+pub fn ResizableState.end_drag(mut s: ResizableState) -> f32 {
+    s.drag_origin = .None
+    s.size
+}
+
+/// Puts the pane back where it opens, and ends a drag if there is one.
+pub fn ResizableState.reset(mut s: ResizableState) {
+    s.size = s.default_size
+    s.drag_origin = .None
+}
+
+/// True when the pointer is on the grip of the pane: `at` is the pointer's place written as a
+/// size on the axis of the pane (for a pane on the left, its `x`; for one on the right, the
+/// width of the window minus its `x`), and the grip is within `tolerance` of the pane's edge.
+pub fn ResizableState.on_grip(s: ResizableState, at: f32, tolerance: f32) -> bool {
+    let distance = at - s.size
+    distance >= -tolerance && distance <= tolerance
+}
+
+/// The tab strip: one tab per title, the tab `active` lifted out of the strip, a close button
+/// on each, and a `+` at the end.
+///
+/// Pressing a tab sends `pick(ix)`, its close button `close(ix)` and the `+` the message `add`,
+/// each `ix` counted from the first tab.
+pub fn tab_bar<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, titles: [str], active: u64, pick: u64 -> Msg, close: u64 -> Msg, move add: Msg) {
+    let strip = v.style(Palette.panel(p, p.tab_strip))
+    let cross = v.style(Palette.quiet_text(p, TEXT_BODY, ui.FACE_REGULAR))
+    let plus = v.style(Palette.plain_button(p))
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: TAB_STRIP_HEIGHT }, gap: 2.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: strip }) { mut v =>
+        for ix in 0..titles.len() {
+            let is_active = ix == active
+            let fill = if is_active { p.tab_active } else { p.tab_strip }
+            let tab = v.style(ui.Style.plain().with_bg(fill).with_hover_bg(if is_active { p.tab_active } else { p.hover }).with_radius(RADIUS))
+            let title = v.style(if is_active { Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM) } else { Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR) })
+            v.row_ix(ix, ui.Box { h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: tab }) { mut v =>
+                v.text("title", titles[ix], title)
+                v.text("close", "×", cross)
+                v.on_click(close(ix))
+            }
+            v.on_click(pick(ix))
+        }
+        v.button_styled("add", "+", plus, add)
+    }
+}
+
+/// What the status bar says.
+pub struct StatusModel {
+    /// The open connection, when one is open.
+    pub connection: Option<ConnectionSummary> = .None
+    /// How long the last round trip to the server took, in milliseconds.
+    pub latency_ms: Option<u64> = .None
+    /// How many rows the open tab shows, when it shows rows.
+    pub row_count: Option<u64> = .None
+    /// True when the open tab shows fewer rows than the query found.
+    pub truncated: bool = false
+}
+
+/// One line under the workbench. On the left, the open connection with the dot of its
+/// environment and whether it is locked to readonly; on the right, the rows the open tab shows
+/// and the latency of the last round trip.
+pub fn status_bar<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, m: StatusModel) {
+    let bar = v.style(Palette.panel(p, p.chrome))
+    let body = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let locked = v.style(Palette.ink_text(p, p.warning.ink, TEXT_SMALL, ui.FACE_MEDIUM))
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: STATUS_BAR_HEIGHT }, pad: ui.Insets.xy(10.0, 0.0), align: .Center, justify: .SpaceBetween, style: bar }) { mut v =>
+        v.row("connection", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            if m.connection is .Some(c) {
+                let env = Palette.environment(p, c.env)
+                v.rect("env", ui.Box.fixed(8.0, 8.0).with_style(v.style(ui.Style.plain().with_bg(env.fill).with_corners(.Circle))))
+                v.text("name", ConnectionSummary.display_name(c), body)
+                if c.readonly {
+                    v.text("mode", "· readonly", locked)
+                } else {
+                    v.text("mode", "· read/write", quiet)
+                }
+            } else {
+                v.text("none", "No active connection", quiet)
+            }
+        }
+        v.row("facts", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            if m.row_count is .Some(count) {
+                let noun = if count == 1 { "row" } else { "rows" }
+                let text = if m.truncated { "$count $noun shown · truncated" } else { "$count $noun" }
+                v.text("rows", text, quiet)
+            }
+            if m.latency_ms is .Some(ms) {
+                v.text("latency", "$ms ms", quiet)
+            }
+        }
+    }
+}
+
+/// The pill that says how a query was judged: `Safe Read`, `Mutating` or `⚠ Destructive`.
+pub fn risk_badge<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, risk: qdx.core.QueryRiskLevel) {
+    v.text(key, qdx.core.QueryRiskLevel.label(risk), v.style(Palette.pill(p, risk_tone(risk))))
+}
+
+/// How many rows of `t` a grid lays out: all of them, or as many as keep it within
+/// `MAX_GRID_CELLS`.
+pub fn rows_shown(t: qdx.core.TabularResult) -> u64 {
+    let columns = t.columns.len()
+    if columns == 0 {
+        return 0
+    }
+    let most = MAX_GRID_CELLS / columns
+    if t.rows.len() < most { t.rows.len() } else { most }
+}
+
+/// What a grid says under its last row when it does not show the whole result: nothing for a
+/// complete one.
+pub fn grid_note(t: qdx.core.TabularResult, shown: u64) -> Option<str> {
+    if shown < t.rows.len() {
+        return .Some("Showing $shown of ${t.rows.len()} rows: a grid lays out at most $MAX_GRID_CELLS cells")
+    }
+    if t.truncated {
+        if t.total_rows is .Some(total) {
+            return .Some("Truncated by the row limit: the query found $total rows and the first $shown are shown")
+        }
+        return .Some("Truncated by the row limit: the first $shown rows are shown")
+    }
+    .None
+}
+
+/// The grid of a result: a header that stays put, with the name, the type and the key mark of
+/// every column, and rows that scroll beneath it.
+///
+/// The row `selected` is highlighted; pressing a row sends `pick(ix)`, counted from the first
+/// row. A `NULL`, and a cell a row does not have, is written `NULL` in the quiet color. What
+/// does not fit `MAX_GRID_CELLS` is left out and said so, and so is a result the policy cut off.
+pub fn data_table<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, t: qdx.core.TabularResult, selected: Option<u64>, pick: u64 -> Msg) {
+    let frame = v.style(ui.Style.plain().with_bg(p.table).with_border(1.0, p.border))
+    let head = v.style(ui.Style.plain().with_bg(p.table_head).with_border(1.0, p.border))
+    let name = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM))
+    let kind = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let key_mark = v.style(Palette.pill(p, .Accent))
+    let empty = v.style(Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM))
+    let note = v.style(Palette.ink_text(p, p.warning.ink, TEXT_SMALL, ui.FACE_REGULAR))
+    let note_ground = v.style(Palette.surface(p, p.well))
+    let shown = rows_shown(t)
+    v.col(key, ui.Box { w: .Fill, h: .Fill, style: frame }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: ROW_HEIGHT }, align: .Center, style: head }) { mut v =>
+            for j in 0..t.columns.len() {
+                let col = t.columns[j]
+                v.row_ix(j, ui.Box { w: .Fixed { pt: COLUMN_WIDTH }, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                    v.text("name", col.name, name)
+                    v.text("kind", col.data_type, kind)
+                    if col.is_primary_key {
+                        v.text("pk", "PK", key_mark)
+                    }
+                }
+            }
+        }
+        v.scroll("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for ix in 0..shown {
+                let row = t.rows[ix]
+                let is_selected = selected is .Some(at) && at == ix
+                let fill = if is_selected { p.selection } else if ix % 2 == 1 { p.table_alt } else { p.table }
+                let ink = if is_selected { p.text_strong } else { p.text }
+                let cell = v.style(ui.Style { text_trim: .Cap, ..Palette.ink_text(p, ink, TEXT_SMALL, ui.FACE_MONO) })
+                let null = v.style(ui.Style { text_trim: .Cap, ..Palette.quiet_text(p, TEXT_SMALL, ui.FACE_MONO) })
+                let clip = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
+                let ground = v.style(ui.Style.plain().with_bg(fill).with_hover_bg(p.table_hover))
+                v.row_ix(ix, ui.Box { w: .Fill, h: .Fixed { pt: ROW_HEIGHT }, align: .Center, style: ground }) { mut v =>
+                    for j in 0..t.columns.len() {
+                        v.col_ix(j, ui.Box { w: .Fixed { pt: COLUMN_WIDTH }, pad: ui.Insets.xy(8.0, 0.0), align: .Center, style: clip }) { mut v =>
+                            let value: Option<view qdx.core.DataValue> = row.get_view(j)
+                            if value is .None || value is .Some(.Null) {
+                                v.text("value", "NULL", null)
+                            } else if value is .Some(cell_value) {
+                                v.text("value", cell_value.to_display_string(), cell)
+                            }
+                        }
+                    }
+                }
+                v.on_click(pick(ix))
+            }
+            if t.rows.is_empty() {
+                v.row("empty", ui.Box { w: .Fill, pad: ui.Insets.all(24.0), justify: .Center }) { mut v =>
+                    v.text("title", "No rows returned", empty)
+                }
+            }
+        }
+        if grid_note(t, shown) is .Some(text) {
+            v.row("note-row", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 4.0), style: note_ground }) { mut v =>
+                v.text("note", text, note)
+            }
+        }
+    }
+}
+
+/// The confirmation of a run that changes data or destroys something: what was found in the
+/// query, the start of the query as it will run, the name of the connection to type when the
+/// run asks for it, and the buttons to run it or to leave it.
+///
+/// The dialog is a modal: its scrim covers the window and blocks everything beneath it. It
+/// closes only through `cancel`, or through a `confirm` it has earned: `Run` carries no
+/// message until `PendingConfirmDialog.can_confirm` is true, and neither the scrim nor any key
+/// is bound, so a stray click or a key never dismisses a destructive run nor makes it. The
+/// workbench looks at `can_confirm` again when `confirm` arrives, so a message sent by
+/// something else is refused there too.
+pub fn alert_dialog<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, d: PendingConfirmDialog, typed: (move str) -> Msg, move confirm: Msg, move cancel: Msg) {
+    let scrim = v.style(Palette.scrim(p))
+    let card = v.style(Palette.dialog(p))
+    let title = v.style(Palette.text(p, TEXT_TITLE, ui.FACE_SEMIBOLD))
+    let description = v.style(Palette.quiet_text(p, TEXT_BODY, ui.FACE_REGULAR))
+    let hazard = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let preview = v.style(ui.Style { text_trim: .Cap, ..Palette.text(p, TEXT_SMALL, ui.FACE_MONO) })
+    let prompt = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM))
+    let field = ui.FieldSpec { h: ui.Sizing.Fixed { pt: 32.0 }, style: v.style(Palette.field(p)) }
+    let leave = v.style(Palette.plain_button(p))
+    let run_label = if d.explain { "Explain Query" } else { "Run Query" }
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim }) { mut v =>
+        v.col("card", ui.Box { w: ui.Sizing.Fixed { pt: DIALOG_WIDTH }, gap: 12.0, style: card }) { mut v =>
+            v.describe_dialog()
+            v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.rect("mark", ui.Box.fixed(10.0, 10.0).with_style(v.style(Palette.dot(p, .Danger))))
+                v.text("title", d.title, title)
+            }
+            v.text("description", d.description, description)
+            for n in 0..d.hazards.len() {
+                v.row_ix(n, ui.Box { gap: 6.0, align: .Start }) { mut v =>
+                    v.rect("mark", ui.Box.fixed(6.0, 6.0).with_style(v.style(Palette.dot(p, .Danger))))
+                    v.text("message", d.hazards[n].message, hazard)
+                }
+            }
+            v.row("preview", ui.Box { w: .Fill, style: v.style(Palette.well(p)) }) { mut v =>
+                v.text("query", d.preview, preview)
+            }
+            if d.requires_typed_confirmation {
+                v.text("prompt", "Type '${d.connection_name}' below to confirm execution:", prompt)
+                v.field("name", "Connection name", d.typed, field, typed)
+            }
+            v.row("buttons", ui.Box { w: .Fill, gap: 8.0, justify: .End }) { mut v =>
+                v.button_styled("cancel", "Cancel", leave, move cancel)
+                if PendingConfirmDialog.can_confirm(d) {
+                    v.button_styled("run", run_label, v.style(Palette.danger_button(p)), move confirm)
+                } else {
+                    v.text("run", run_label, v.style(Palette.disabled_button(p)))
+                }
+            }
+        }
+    }
+}

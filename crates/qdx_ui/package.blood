@@ -1,0 +1,20 @@
+/// `qdx.ui`: the workbench of `qdx`, built on Blood's own `ui` packages.
+///
+/// It holds the layered dark and light palette, the state a workbench window is drawn from and
+/// the messages it sends, the keyboard actions a person binds to, and the primitives the
+/// workbench is assembled from: a tab strip, a status bar, a risk badge, a results grid, the
+/// confirmation dialog of a destructive or production mutation, and the drag state of a
+/// resizable pane. Nothing here talks to a database: a risk is the one `qdx.core` judged, and
+/// a row is the model a driver handed back.
+///
+/// `qdx.core` reaches `qdx.crypto`, `qdx.keychain` and `qdx.mongo_wire` through their C shims,
+/// so the edge to it is opted in with `allow_ffi: true`, as it is for every package that
+/// depends on the core.
+Package {
+    name: "qdx.ui"
+    deps: [
+        Dep { name: "qdx.core", source: .Path { path: "../qdx_core" }, allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}
