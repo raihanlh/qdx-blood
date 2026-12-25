@@ -1,0 +1,535 @@
+/// The calls that run caller-supplied SQL: ad-hoc statement batches, the browse and count
+/// queries, query plans, and the staged cell edits.
+///
+/// Nothing a caller types reaches the engine before the policy has parsed it: the statements
+/// `qdx.core.validate_sql_statements_for_driver` hands back for the DuckDB dialect are the only
+/// ones that run, each exactly as rendered. Under a readonly policy that refuses every write,
+/// and under every policy it refuses what reaches outside the profile's database or loads code:
+/// `ATTACH`, `DETACH`, `COPY`, `INSTALL`, `LOAD`, `CREATE SECRET`, the functions that read files
+/// or the network, and the settings that would unlock any of it. The engine is locked down
+/// behind that all the same (`conn.blood`).
+namespace qdx.duckdb
+
+/// Most staged edits a single transaction applies.
+pub const MAX_STAGED_EDITS: u64 = 500
+
+/// `ident` between double quotes with every quote in it doubled, ready to name an object: a
+/// doubled quote can never end the identifier and let the rest of the text be read as SQL.
+pub fn quote_ident(ident: str) -> str {
+    "\"${ident.replace("\"", "\"\"")}\""
+}
+
+/// `"namespace"."name"`, with every embedded quote doubled.
+pub fn qualified(r#namespace: str, name: str) -> str {
+    "${quote_ident(r#namespace)}.${quote_ident(name)}"
+}
+
+/// `"namespace"."table"."column"`, each part one quoted identifier.
+pub fn qualified_column(r#namespace: str, table: str, column: str) -> str {
+    "${qualified(r#namespace, table)}.${quote_ident(column)}"
+}
+
+/// Whether a call may change the database: only when both the policy and the profile say so.
+fn allows_writes(policy: qdx.core.ExecutionPolicy, profile_readonly: bool) -> bool fails { qdx.core.QdxError } {
+    if policy.readonly {
+        return false
+    }
+    if profile_readonly {
+        fail .ReadOnlyViolation("cannot run a write on a readonly connection profile")
+    }
+    true
+}
+
+/// Runs a caller's statement batch. Nothing but the statements the policy hands back run, and
+/// each runs exactly as rendered.
+pub fn execute_query(conn: DuckdbConn, profile_readonly: bool, sql: str, policy: qdx.core.ExecutionPolicy) -> Vec<qdx.core.QueryResult> needs { Engine, std.sys.Clock } fails { qdx.core.QdxError } {
+    let may_write = allows_writes(policy, profile_readonly)?
+    // Validated before the connection is touched, so a rejected batch never waits for one.
+    let statements = qdx.core.validate_sql_statements_for_driver(.Duckdb, sql, policy)?
+    let mode = if may_write { Mode.ReadWrite } else { Mode.ReadOnly }
+    begin_call(conn, mode, policy.timeout_ms)?
+    defer end_call(conn)
+    run_batch(conn, statements, may_write, policy.max_rows, policy.timeout_ms)?
+}
+
+/// Counts the rows of `namespace.name`, narrowed by `filter`. The filter is spliced into the
+/// statement and the whole statement is validated under a readonly policy, whatever policy
+/// the caller carries: a count never needs to change anything.
+pub fn count_rows(conn: DuckdbConn, r#namespace: str, name: str, filter: Option<str>, policy: qdx.core.ExecutionPolicy) -> u64 needs { Engine } fails { qdx.core.QdxError } {
+    let sql = "SELECT COUNT(*) FROM ${qualified(r#namespace, name)}"
+    if filter is .Some(clause) {
+        let predicate = qdx.core.normalize_sql_where_clause_for_driver(.Duckdb, clause)?
+        if !predicate.is_empty() {
+            sql.push(" WHERE ")
+            sql.push(predicate)
+        }
+    }
+    let statements = qdx.core.validate_sql_statements_for_driver(.Duckdb, sql, qdx.core.ExecutionPolicy { readonly: true, ..policy })?
+    if statements.len() != 1 {
+        fail .Query("row count must stay a single statement, got ${statements.len()}")
+    }
+    let statement = statements[0].clone()
+    begin_call(conn, .ReadOnly, policy.timeout_ms)?
+    defer end_call(conn)
+    // The object is asked for in a schema of this database.
+    ensure_schema(conn, r#namespace.clone())?
+    std.num.max(scalar_int(conn, statement, policy.timeout_ms)?, 0).to_u64()
+}
+
+/// Browses one object with the query the policy builds and verifies.
+pub fn browse_object(conn: DuckdbConn, request: qdx.core.BrowseRequest, policy: qdx.core.ExecutionPolicy) -> qdx.core.QueryResult needs { Engine, std.sys.Clock } fails { qdx.core.QdxError } {
+    let built = qdx.core.build_sql_browse_query_for_driver(.Duckdb, request, policy)?
+    let max_rows = std.num.min(request.limit, policy.max_rows)
+    let started = std.sys.Clock.now()
+    begin_call(conn, .ReadOnly, policy.timeout_ms)?
+    defer end_call(conn)
+    // The object is browsed in a schema of this database.
+    ensure_schema(conn, request.r#namespace.clone())?
+    // One statement, so the whole result-size budget is its own.
+    let stmt = prepare(conn, built.sql, policy.timeout_ms)?
+    defer finalize_quiet(conn, stmt)
+    execute(conn, stmt, policy.timeout_ms)?
+    let budget = ByteBudget.new(MAX_RESULT_BYTES)
+    let fetched = fetch(conn, stmt, columns(stmt)?, max_rows, mut budget, false, policy.timeout_ms)?
+    let (tabular, warnings) = Fetched.into_result(fetched, max_rows)
+    qdx.core.QueryResult {
+        statement_index: 0,
+        elapsed_ms: (std.sys.Clock.now() - started) / 1_000_000,
+        result: .Tabular(tabular),
+        warnings,
+    }
+}
+
+/// Plans a statement with `EXPLAIN (FORMAT JSON)`, which compiles it without running it, or
+/// measures it with `EXPLAIN ANALYZE (FORMAT JSON)`, which runs it and reports what it did.
+///
+/// The statement is validated like one to run, since measuring one runs it: under a readonly
+/// policy only a verified read is ever analyzed.
+pub fn explain_query(conn: DuckdbConn, sql: str, analyze: bool, policy: qdx.core.ExecutionPolicy) -> qdx.core.ExplainPlan needs { Engine, std.sys.Clock } fails { qdx.core.QdxError } {
+    let statements = qdx.core.validate_sql_statements_for_driver(.Duckdb, sql, policy)?
+    let first = try statements.get(0)
+    let target = match move first {
+        .Ok(stmt) => stmt,
+        .Err(_) => fail .Query("nothing to explain"),
+    }
+    let mode = if analyze && !policy.readonly { Mode.ReadWrite } else { Mode.ReadOnly }
+    let prefix = if analyze { "EXPLAIN ANALYZE (FORMAT JSON) " } else { "EXPLAIN (FORMAT JSON) " }
+    let started = std.sys.Clock.now()
+    begin_call(conn, mode, policy.timeout_ms)?
+    defer end_call(conn)
+    // The plan is the text of the one `explain_value` column; nothing of it is kept past a cell.
+    let rows = query_rows(conn, "$prefix$target", [], 1, policy.timeout_ms)?
+    explain_plan(plan_text(rows)?, analyze, std.sys.Clock.now() - started)?
+}
+
+/// The JSON of the plan, from the row an `EXPLAIN` answers: of its columns (DuckDB 2.0 names
+/// the pretty text `physical_plan` and the JSON `explain_value`), the one that parses as JSON.
+fn plan_text(rows: Vec<Vec<qdx.core.DataValue>>) -> std.json.Value fails { qdx.core.QdxError } {
+    let first = try rows.get(0)
+    let row = match move first {
+        .Ok(row) => row,
+        .Err(_) => fail .Query("DuckDB returned no plan"),
+    }
+    for cell in move row {
+        match cell {
+            .String(text) => {
+                let parsed = try std.json.decode<std.json.Value>(text)
+                if parsed is .Ok(value) {
+                    return value
+                }
+            },
+            .Json(value) => return value,
+            _ => (),
+        }
+    }
+    fail .Query("DuckDB returned a plan in a shape qdx does not know")
+}
+
+/// Applies staged cell edits in one transaction, or none of them.
+pub fn apply_staged_edits(conn: DuckdbConn, profile_readonly: bool, edits: [qdx.core.StagedEdit], policy: qdx.core.ExecutionPolicy) -> qdx.core.MutationResult needs { Engine } fails { qdx.core.QdxError } {
+    if policy.readonly {
+        fail .ReadOnlyViolation("cannot apply staged edits while connection is readonly")
+    }
+    if profile_readonly {
+        fail .ReadOnlyViolation("cannot apply staged edits: the connection profile is readonly")
+    }
+    if edits.is_empty() {
+        return qdx.core.MutationResult { affected_rows: 0, summary: "No staged edits to apply" }
+    }
+    if edits.len() > MAX_STAGED_EDITS {
+        fail .Query("too many staged edits: ${edits.len()} exceeds the limit of $MAX_STAGED_EDITS per transaction")
+    }
+    // Every statement is built, and every edit refused, before the transaction opens.
+    let statements: Vec<str> = []
+    let values: Vec<Vec<Param>> = []
+    for edit in edits {
+        statements.push(edit_statement(edit)?)
+        values.push(edit_values(edit))
+    }
+    let count = statements.len()
+    begin_call(conn, .ReadWrite, policy.timeout_ms)?
+    defer end_call(conn)
+    // Every schema the edits name is one of the database's, before anything runs.
+    for edit in edits {
+        ensure_schema(conn, edit.r#namespace.clone())?
+    }
+    exec(conn, "BEGIN TRANSACTION", policy.timeout_ms)?
+    let applied = try apply_edits(conn, statements, values, policy.timeout_ms)
+    match move applied {
+        // The failed edit, and the ones staged with it, are rolled back.
+        .Err(e) => {
+            let _ = try exec(conn, "ROLLBACK", policy.timeout_ms)
+            fail e
+        },
+        .Ok(updated) => {
+            exec(conn, "COMMIT", policy.timeout_ms)?
+            qdx.core.MutationResult { affected_rows: updated, summary: "Applied $count staged edit(s); $updated row(s) updated" }
+        },
+    }
+}
+
+/// Runs a statement batch. Several statements that may write are one transaction, so a
+/// statement that fails, or a batch that runs out of time, leaves none of the earlier ones
+/// applied; a batch that begins and ends transactions of its own is left to do so, since
+/// DuckDB allows no transaction inside another.
+fn run_batch(conn: DuckdbConn, statements: Vec<str>, may_write: bool, max_rows: u64, timeout_ms: u64) -> Vec<qdx.core.QueryResult> needs { Engine, std.sys.Clock } fails { qdx.core.QdxError } {
+    let budget = ByteBudget.new(MAX_RESULT_BYTES)
+    if may_write && statements.len() > 1 && !any_controls_its_own(statements) {
+        exec(conn, "BEGIN TRANSACTION", timeout_ms)?
+        let outcome = try run_statements(conn, statements, may_write, max_rows, mut budget, timeout_ms)
+        match move outcome {
+            // An error returns through here and rolls the batch back.
+            .Err(e) => {
+                let _ = try exec(conn, "ROLLBACK", timeout_ms)
+                fail e
+            },
+            .Ok(results) => {
+                exec(conn, "COMMIT", timeout_ms)?
+                results
+            },
+        }
+    } else {
+        let results = run_statements(conn, statements, may_write, max_rows, mut budget, timeout_ms)?
+        // Whatever became of the batch, a transaction it left open is rolled back here and now:
+        // it must not hold the database for the next call, which starts afresh.
+        if may_write && rollback_if_open(conn, timeout_ms)? {
+            if results.get_view(results.len() - 1) is .Some(_) {
+                results[results.len() - 1].warnings.push("The batch left a transaction open; it was rolled back")
+            }
+        }
+        results
+    }
+}
+
+/// Whether any statement of `statements` begins or ends a transaction: things a batch does on
+/// its own, outside any transaction qdx would open for it.
+fn any_controls_its_own(statements: Vec<str>) -> bool {
+    for stmt in statements {
+        if controls_its_own(stmt) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a rendered statement begins or ends a transaction.
+pub fn controls_its_own(stmt: str) -> bool {
+    let keyword = leading_keyword(stmt)
+    keyword == "BEGIN"
+        || keyword == "START"
+        || keyword == "COMMIT"
+        || keyword == "END"
+        || keyword == "ROLLBACK"
+        || keyword == "SAVEPOINT"
+        || keyword == "RELEASE"
+}
+
+/// The first word of `stmt` in upper case: the keyword that heads it.
+fn leading_keyword(stmt: str) -> str {
+    let text = stmt.trim_start()
+    let end: u64 = 0
+    while end < text.len() && is_ascii_alpha(text.byte(end)) {
+        end += 1
+    }
+    std.text.ascii_upper_str(text[..end].clone())
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// Runs the statements one after the other and reports each one, all charged to the batch's
+/// shared byte `budget`. A statement that fails ends the batch through its error.
+fn run_statements(conn: DuckdbConn, statements: Vec<str>, may_write: bool, max_rows: u64, mut budget: ByteBudget, timeout_ms: u64) -> Vec<qdx.core.QueryResult> needs { Engine, std.sys.Clock } fails { qdx.core.QdxError } {
+    let results: Vec<qdx.core.QueryResult> = []
+    let index: u64 = 0
+    for sql in statements {
+        let started = std.sys.Clock.now()
+        let (result, warnings) = run_statement(conn, sql, may_write, max_rows, mut budget, timeout_ms)?
+        results.push(qdx.core.QueryResult {
+            statement_index: index,
+            elapsed_ms: (std.sys.Clock.now() - started) / 1_000_000,
+            result,
+            warnings,
+        })
+        index += 1
+    }
+    results
+}
+
+/// Runs one rendered statement: one that returns no rows is a mutation, counted by what it
+/// changed, and one that returns rows is a result set, streamed and left unfinished once the
+/// caller has enough, unless it does its work as its rows are read.
+fn run_statement(conn: DuckdbConn, sql: str, may_write: bool, max_rows: u64, mut budget: ByteBudget, timeout_ms: u64) -> (qdx.core.QueryResultKind, Vec<str>) needs { Engine } fails { qdx.core.QdxError } {
+    let stmt = prepare(conn, sql, timeout_ms)?
+    defer finalize_quiet(conn, stmt)
+    execute(conn, stmt, timeout_ms)?
+    if Engine.returns_rows(stmt) == 0 {
+        // The statement ran to its end before anything is read: its count is final.
+        let affected = std.num.max(Engine.rows_changed(stmt), 0).to_u64()
+        return (.Mutation(qdx.core.MutationResult { affected_rows: affected, summary: "$affected row(s) affected" }), [])
+    }
+    let layout = columns(stmt)?
+    // A write that returns rows does its work as they are read: read to the end, past the rows
+    // kept. A read is left unfinished at the caps, since there is nothing to finish.
+    let drain = may_write && Engine.statement_type(stmt) != STATEMENT_SELECT
+    let fetched = fetch(conn, stmt, layout, max_rows, mut budget, drain, timeout_ms)?
+    let (tabular, warnings) = Fetched.into_result(fetched, max_rows)
+    (.Tabular(tabular), warnings)
+}
+
+/// The field `key` of the JSON object `v`, or `.Null` when `v` is no object or has no such field.
+fn json_field(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(field) {
+        return field.to_owned()
+    }
+    .Null
+}
+
+/// The text of a JSON string, or `.None`.
+fn json_str(v: std.json.Value) -> Option<str> {
+    if v is .Str { value: text } {
+        return .Some(text.clone())
+    }
+    .None
+}
+
+/// The number of a JSON number, or `.None`.
+fn json_f64(v: std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(f) {
+        return .Some(f)
+    }
+    .None
+}
+
+/// The whole number of a JSON number, or `.None`.
+fn json_u64(v: std.json.Value) -> Option<u64> {
+    if v.as_u64() is .Some(u) {
+        return .Some(u)
+    }
+    .None
+}
+
+/// The JSON values of a JSON array, in order; none for anything else.
+fn json_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } {
+        for i in 0..std.buf.len(items) {
+            out.push(std.buf.get(items, i).clone())
+        }
+    }
+    out
+}
+
+/// The fields of a JSON object as `key: value` lines, in the order the engine wrote them; a
+/// string as its text, anything else as its JSON.
+fn json_detail(v: std.json.Value) -> Option<str> {
+    if v is .Object { keys, values } {
+        if std.buf.len(keys) == 0 {
+            return .None
+        }
+        let lines: Vec<str> = []
+        for i in 0..std.buf.len(keys) {
+            let value = std.buf.get(values, i)
+            let text = if value is .Str { value: field } { field.clone() } else { std.json.Value.encode(value) }
+            lines.push("${std.buf.get(keys, i)}: $text")
+        }
+        return .Some(std.text.join(lines, "\n"))
+    }
+    .None
+}
+
+/// The plan as a tree of nodes. A measured plan names what it measured (rows and time per
+/// operator); an estimated one only what it estimated (a cardinality per operator). DuckDB
+/// has no cost model, so no node carries a cost.
+pub fn explain_plan(move raw: std.json.Value, analyze: bool, elapsed_ns: u64) -> qdx.core.ExplainPlan fails { qdx.core.QdxError } {
+    let nodes = if analyze {
+        // The engine could not profile the statement when it says so, and nothing else.
+        let result = json_str(json_field(raw.clone(), "result"))
+        if result is .Some(word) {
+            if word == "error" {
+                fail .Query("DuckDB could not measure a plan for the statement (EXPLAIN ANALYZE returned no operators); use EXPLAIN without ANALYZE for the estimated plan")
+            }
+        }
+        let operators = json_field(raw.clone(), "operator")
+        if operators is .Null {
+            fail .Query("the measured plan has no operators")
+        }
+        json_items(operators)
+    } else {
+        if raw is .Null {
+            fail .Query("the plan is not a list of operators")
+        }
+        json_items(raw.clone())
+    }
+    if nodes.is_empty() {
+        fail .Query("the ${if analyze { "measured" } else { "estimated" }} plan has no operators")
+    }
+    let children: Vec<qdx.core.ExplainNode> = []
+    for node in move nodes {
+        children.push(explain_node(node, analyze))
+    }
+    let single = children.len() == 1
+    let root: qdx.core.ExplainNode = qdx.core.ExplainNode {
+        operation: "QUERY PLAN",
+        relation: .None,
+        startup_cost: .None,
+        total_cost: .None,
+        estimated_rows: .None,
+        actual_time_ms: .None,
+        actual_rows: .None,
+        detail: .None,
+        children,
+    }
+    if single {
+        let only = try root.children.pop()
+        match move only {
+            .Ok(node) => root = node,
+            .Err(_) => (),
+        }
+    }
+    // A measured plan says how long the statement took; an estimated one costs nothing out.
+    let execution_time_ms: Option<f64> = if analyze {
+        let measured = json_f64(json_field(json_field(raw.clone(), "query"), "total_time"))
+        if measured is .Some(seconds) {
+            .Some(seconds * 1_000.0)
+        } else {
+            .Some((elapsed_ns / 1_000_000).to_f64())
+        }
+    } else {
+        .None
+    }
+    qdx.core.ExplainPlan { root, total_cost: .None, execution_time_ms, raw_json: raw }
+}
+
+/// One operator of a plan: its name, the table it reads when it reads one, and everything
+/// else DuckDB says about it.
+fn explain_node(node: std.json.Value, analyze: bool) -> qdx.core.ExplainNode {
+    let info = json_field(node.clone(), "extra_info")
+    let relation: Option<str> = match json_str(json_field(info.clone(), "Table")) {
+        .Some(table) => {
+            // The catalog spells a table `database.schema.table`: the name is what a person reads.
+            let cut = try { table.rfind(".")? } catch { std.NotFound { .. } => table.len() }
+            let name = if cut < table.len() { table[cut + 1..].clone() } else { table.clone() }
+            .Some(name)
+        },
+        .None => .None,
+    }
+    let detail = json_detail(info.clone())
+    let estimated_rows: Option<u64> = if analyze {
+        .None
+    } else {
+        match json_str(json_field(info.clone(), "Estimated Cardinality")) {
+            .Some(text) => {
+                let parsed: Option<u64> = try std.num.parse_u64(text.replace("~", "").trim())
+                if parsed is .Some(n) {
+                    .Some(n)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+    }
+    let actual_time_ms: Option<f64> = if analyze {
+        match json_f64(json_field(node.clone(), "timing")) {
+            .Some(seconds) => .Some(seconds * 1_000.0),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let actual_rows: Option<u64> = if analyze { json_u64(json_field(node.clone(), "intermediate_rows")) } else { .None }
+    let children: Vec<qdx.core.ExplainNode> = []
+    for child in json_items(json_field(node.clone(), "children")) {
+        children.push(explain_node(child, analyze))
+    }
+    qdx.core.ExplainNode {
+        operation: json_str(json_field(node.clone(), "name")) ?? "OPERATOR",
+        relation,
+        startup_cost: .None,
+        total_cost: .None,
+        estimated_rows,
+        actual_time_ms,
+        actual_rows,
+        detail,
+        children,
+    }
+}
+
+/// The `UPDATE` of one staged edit, with every identifier quoted and every value bound to a
+/// positional parameter, in the order the values are bound.
+fn edit_statement(edit: qdx.core.StagedEdit) -> str fails { qdx.core.QdxError } {
+    if edit.primary_key.is_empty() {
+        fail .Query("table '${edit.r#namespace}.${edit.container}' has no primary key for safe row update")
+    }
+    let key: Vec<str> = []
+    for pair in edit.primary_key {
+        key.push("${quote_ident(pair.0.clone())} = ?")
+    }
+    "UPDATE ${qualified(edit.r#namespace, edit.container.clone())} SET ${quote_ident(edit.column.clone())} = ? WHERE ${std.text.join(key, " AND ")}"
+}
+
+/// The bound values of one staged edit: the new cell first, then the key, in the order the
+/// statement's parameters are numbered.
+fn edit_values(edit: qdx.core.StagedEdit) -> Vec<Param> {
+    let values: Vec<Param> = [bind_value(edit.new_value.clone())]
+    for pair in edit.primary_key {
+        values.push(bind_value(pair.1))
+    }
+    values
+}
+
+/// A cell as DuckDB reads it back: bytes as a BLOB, JSON as its text, and a boolean as the
+/// boolean it keeps.
+fn bind_value(value: qdx.core.DataValue) -> Param {
+    match value {
+        .Null => .Null
+        .Bool(on) => .Bool(on),
+        .Int(v) => .Int(v),
+        .Float(v) => .Real(v),
+        .Bytes(bytes) => .Blob(bytes.clone()),
+        .Json(doc) => .Text(std.json.Value.encode(doc)),
+        .Decimal(v) | .String(v) | .Timestamp(v) | .Uuid(v) | .ObjectId(v) => .Text(v.clone()),
+    }
+}
+
+/// Runs every edit's statement inside the open transaction and returns how many rows they
+/// updated. The first edit that reaches other than one row fails the batch.
+fn apply_edits(conn: DuckdbConn, statements: Vec<str>, values: Vec<Vec<Param>>, timeout_ms: u64) -> u64 needs { Engine } fails { qdx.core.QdxError } {
+    let updated: u64 = 0
+    let index: u64 = 0
+    for sql in statements {
+        let affected = match values.get_view(index) {
+            .Some(params) => run_change(conn, sql, params.view_of(), timeout_ms)?,
+            .None => 0,
+        }
+        // The key identifies one row; an edit that reached more is not the one that was staged.
+        if affected > 1 {
+            fail .Query("staged edit changed $affected rows: its key does not identify one row")
+        }
+        updated += affected
+        index += 1
+    }
+    updated
+}

@@ -1,0 +1,256 @@
+/// The DuckDB driver: how a stored URI names the database file, the driver that holds the one
+/// connection to it, and the layer that makes a live driver a `qdx.core.DatabaseDriver`.
+///
+/// DuckDB keeps one database in a single local file, or in memory (`:memory:`). A DuckDB
+/// database holds schemas, which are the driver's namespaces (`main` in every database, more
+/// where a user made them); their containers are the tables and views the `duckdb_tables()` and
+/// `duckdb_views()` catalog functions list. Only the database the connection opened is read:
+/// nothing of the engine's own catalogs, and nothing attached.
+///
+/// Every operation the layer answers follows the same rules. Nothing a caller types reaches
+/// DuckDB before the policy has parsed it: only the statement `qdx.core` hands back runs,
+/// exactly as rendered, and that is refused under every policy when it reaches outside the
+/// profile's database or loads code. Every call opens a transaction the engine itself holds
+/// read-only when it is a readonly one, and a call is interrupted when it outlives the policy's
+/// timeout. And every value a caller names, an object, a schema, a cell being edited, reaches
+/// the engine as a bound parameter.
+namespace qdx.duckdb
+
+/// The in-memory database a `duckdb://` URI may name.
+pub const MEMORY_PATH: str = ":memory:"
+
+/// The file, or `:memory:`, a stored `duckdb://` URI names, read by the same rules that accept
+/// it for a profile: `duckdb:///abs/path/db.duckdb`, `duckdb://rel/path` (relative to the
+/// working directory), `duckdb://:memory:` and `duckdb::memory:`. Nothing else about a URI is
+/// honoured on purpose: credentials, a port, a query string and a fragment are refused rather
+/// than silently dropped, and so is the engine's own `file:` URI syntax, whose parameters
+/// (`access_mode`, ...) decide how a file is opened: none of them may reach the engine through
+/// a profile.
+pub fn database_path(uri: str) -> str fails { qdx.core.QdxError } {
+    let parsed = qdx.core.parse_connection_uri(.Duckdb, uri)?
+    if parsed.database is .Some(path) {
+        if !path.is_empty() {
+            return path
+        }
+    }
+    fail .InvalidInput("invalid connection URI: the DuckDB URI names no database file")
+}
+
+/// How DuckDB itself is holding the connection, as the engine reports it back.
+@derive(Eq, Show)
+pub struct ReadonlyGuards {
+    /// The access mode of the database: `read_only` for a file opened readonly, `automatic`
+    /// otherwise. An in-memory database cannot be opened read-only; it is empty, and the other
+    /// guards and the read-only transaction of every call hold it instead.
+    pub access_mode: str
+    /// External access is refused (`enable_external_access` is off): no file is read or
+    /// written, nothing is attached, and no extension is loaded or installed.
+    pub external_access_refused: bool
+    /// The local file system is disabled for the engine: it can read the database it already
+    /// holds open, and nothing else on disk.
+    pub local_filesystem_disabled: bool
+    /// The configuration is locked: no `SET` or `RESET` changes any of this.
+    pub configuration_locked: bool
+}
+
+/// The resource bounds the engine holds the connection to, as it reports them back: what the
+/// tests read to prove the limits are on, and still on, for a call in either mode.
+@derive(Eq, Show)
+pub struct EngineLimits {
+    /// `threads`: at most two worker threads run a query.
+    pub threads: u64
+    /// `memory_limit` as the engine spells it (`256.0MiB`).
+    pub memory_limit: str
+    /// `max_temp_directory_size` as the engine spells it (`64.0MiB`).
+    pub max_temp_directory_size: str
+}
+
+/// A live DuckDB driver holding the one connection to the database.
+///
+/// `linear`: every driver must reach `DuckdbDriver.close`, which releases its connection;
+/// Blood refuses a path that drops one (`linear_not_consumed`). It is the connection type a
+/// `qdx.core.ConnectionManager` pools: a root opens one with `DuckdbDriver.open`, hands it to
+/// `DatabaseDriver.Duckdb`, and calls `DuckdbDriver.close` on it once, when the profile is
+/// disconnected.
+pub linear struct DuckdbDriver {
+    priv conn: DuckdbConn
+    /// The profile may never change the database, whatever policy a call carries.
+    priv profile_readonly: bool
+}
+
+/// Opens the database the stored URI `secret_uri` names, read by `database_path`: read-only and
+/// locked down when the profile is readonly, and read-write (creating the file if it does not
+/// exist) otherwise.
+///
+/// The file is opened here rather than on first use, so a path that cannot be opened is
+/// reported where an unreachable server would be. `secret_uri` is the exposed text of the
+/// stored URI: a root hands over `qdx.crypto.SecretString.expose(..)`, since a `duckdb://` URI
+/// names a file and carries no credential.
+pub fn DuckdbDriver.open(profile: qdx.core.ConnectionProfile, secret_uri: str) -> DuckdbDriver needs { Engine } fails { qdx.core.QdxError } {
+    let path = database_path(secret_uri)?
+    let read_only = profile.readonly
+    DuckdbDriver { conn: DuckdbConn.open(path, read_only)?, profile_readonly: read_only }
+}
+
+/// Opens a driver on the database file `path` (or `:memory:`) directly: read-only when
+/// `read_only` is set, and read-write (creating the file if it does not exist) otherwise. What
+/// a caller that has already read its URI, and a test around a live engine, builds.
+pub fn DuckdbDriver.connect(path: str, read_only: bool) -> DuckdbDriver needs { Engine } fails { qdx.core.QdxError } {
+    DuckdbDriver { conn: DuckdbConn.open(path, read_only)?, profile_readonly: read_only }
+}
+
+/// Closes the driver: its connection is released with every statement still open on it. A
+/// root calls this once, when the profile is disconnected.
+pub fn DuckdbDriver.close(move d: DuckdbDriver) needs { Engine } {
+    // Taking the driver apart is what consumes the `linear` value, and hands its connection
+    // on to the one release a connection has.
+    let DuckdbDriver { conn, .. } = move d
+    DuckdbConn.close(move conn)
+}
+
+/// True when the profile the driver was opened for may never change the database.
+pub fn DuckdbDriver.profile_readonly(d: DuckdbDriver) -> bool {
+    d.profile_readonly
+}
+
+/// The guards as DuckDB holds them for a call in `mode`, read back from the engine.
+pub fn DuckdbDriver.readonly_guards(d: DuckdbDriver, mode: Mode) -> ReadonlyGuards needs { Engine } fails { qdx.core.QdxError } {
+    begin_call(d.conn, mode, METADATA_TIMEOUT_MS)?
+    defer end_call(d.conn)
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Engine.guards(d.conn.handle, mut err)
+    if rc != C_OK {
+        fail shim_error(rc, err, METADATA_TIMEOUT_MS)
+    }
+    let small: [u8; 64] = [0; 64]
+    let len = Engine.access_mode(d.conn.handle, mut small)
+    let access_mode = if len < 0 || len > 64 { "" } else { std.text.from_utf8_lossy(small[..len.to_u64()]) }
+    ReadonlyGuards {
+        access_mode,
+        external_access_refused: Engine.guard(d.conn.handle, GUARD_EXTERNAL_ACCESS_REFUSED) == 1,
+        local_filesystem_disabled: Engine.guard(d.conn.handle, GUARD_LOCAL_FILESYSTEM_DISABLED) == 1,
+        configuration_locked: Engine.guard(d.conn.handle, GUARD_CONFIGURATION_LOCKED) == 1,
+    }
+}
+
+/// The value of the setting `name` as the engine holds it, read inside a call.
+fn setting_text(conn: DuckdbConn, name: str) -> str needs { Engine } fails { qdx.core.QdxError } {
+    let small: [u8; 256] = [0; 256]
+    let len = Engine.setting(conn.handle, name, mut small)
+    if len < 0 {
+        fail .Serialization("DuckDB reports no setting '$name'")
+    }
+    if len <= 256 {
+        return std.text.from_utf8_lossy(small[..len.to_u64()])
+    }
+    let big = std.Vec.zeroed_u8(len.to_u64())
+    let again = Engine.setting(conn.handle, name, mut big.view_of_mut())
+    if again < 0 {
+        fail .Serialization("DuckDB reports no setting '$name'")
+    }
+    std.text.from_utf8_lossy(big.view_of()[..std.num.min(again.to_u64(), big.len())])
+}
+
+/// Every bound the engine holds the connection to, read inside a call in `mode`: what proves
+/// that the limits put on at open are still on for a call, whichever mode it is in.
+pub fn DuckdbDriver.limits(d: DuckdbDriver, mode: Mode) -> EngineLimits needs { Engine } fails { qdx.core.QdxError } {
+    begin_call(d.conn, mode, METADATA_TIMEOUT_MS)?
+    defer end_call(d.conn)
+    let threads = setting_text(d.conn, "threads")?
+    let parsed: Option<u64> = try std.num.parse_u64(threads.trim())
+    let count = if parsed is .Some(n) { n } else { 0 }
+    EngineLimits {
+        threads: count,
+        memory_limit: setting_text(d.conn, "memory_limit")?,
+        max_temp_directory_size: setting_text(d.conn, "max_temp_directory_size")?,
+    }
+}
+
+/// Runs `sql` on the connection exactly as the engine sees it, with NO policy in front of it,
+/// answering no rows: the engine's own refusals are what the tests of this package prove with
+/// it. The bounds of the connection are on and the deadline armed all the same, and a readonly
+/// profile is held to read-only whatever mode is asked for. It is not public: a caller's SQL
+/// never goes through here.
+fn DuckdbDriver.run_unchecked(d: DuckdbDriver, mode: Mode, sql: str, timeout_ms: u64) needs { Engine } fails { qdx.core.QdxError } {
+    begin_call(d.conn, mode, timeout_ms)?
+    defer end_call(d.conn)
+    exec(d.conn, sql, timeout_ms)?
+}
+
+/// What the DuckDB driver can do: it speaks SQL, returns execution plans, runs transactions,
+/// has a fixed schema, and knows the foreign keys between its tables.
+pub fn duckdb_capabilities() -> qdx.core.DriverCapabilities {
+    qdx.core.DriverCapabilities.of(.SQL).with(.EXPLAIN).with(.TRANSACTIONS).with(.SCHEMA_STRICT).with(.FOREIGN_KEYS)
+}
+
+/// What the DuckDB driver package offers before any connection is open.
+@derive(Copy, Eq, Show)
+pub struct DuckdbDriverFactory {}
+
+impl qdx.core.DriverFactory for DuckdbDriverFactory {
+    fn kind(f: DuckdbDriverFactory) -> qdx.core.DriverKind {
+        .Duckdb
+    }
+
+    fn capabilities(f: DuckdbDriverFactory) -> qdx.core.DriverCapabilities {
+        duckdb_capabilities()
+    }
+}
+
+/// `qdx.core.DatabaseDriver` over a live `DuckdbDriver`.
+///
+/// A root provides it with the engine service beside the layer, as in
+/// `provide { std.sys.Host, std.sys.Clock, qdx.duckdb.Engine, DatabaseDriver.Duckdb(driver) }`.
+pub layer qdx.core.DatabaseDriver.Duckdb(driver: DuckdbDriver): qdx.core.DatabaseDriver needs { Engine, std.sys.Clock } {
+    fn kind() -> qdx.core.DriverKind {
+        .Duckdb
+    }
+
+    fn capabilities() -> qdx.core.DriverCapabilities {
+        duckdb_capabilities()
+    }
+
+    fn health_check() -> qdx.core.ConnectionHealth fails { qdx.core.QdxError } {
+        health_check(driver.conn)?
+    }
+
+    fn list_databases() -> Vec<str> fails { qdx.core.QdxError } {
+        list_databases(driver.conn)?
+    }
+
+    fn introspect_schema() -> qdx.core.SchemaTree fails { qdx.core.QdxError } {
+        introspect_schema(driver.conn)?
+    }
+
+    fn describe_object(r#namespace: str, name: str) -> qdx.core.ObjectSchema fails { qdx.core.QdxError } {
+        describe_object(driver.conn, r#namespace, name)?
+    }
+
+    fn object_stats(r#namespace: str, name: str) -> qdx.core.ObjectStats fails { qdx.core.QdxError } {
+        object_stats(driver.conn, r#namespace, name)?
+    }
+
+    fn count_rows(r#namespace: str, name: str, filter: Option<str>, policy: qdx.core.ExecutionPolicy) -> u64 fails { qdx.core.QdxError } {
+        count_rows(driver.conn, r#namespace, name, filter, policy)?
+    }
+
+    fn suggest_joins(r#namespace: Option<str>, object: Option<str>) -> Vec<qdx.core.JoinSuggestion> fails { qdx.core.QdxError } {
+        suggest_joins(driver.conn, r#namespace, object)?
+    }
+
+    fn execute_query(query: str, policy: qdx.core.ExecutionPolicy) -> Vec<qdx.core.QueryResult> fails { qdx.core.QdxError } {
+        execute_query(driver.conn, driver.profile_readonly, query, policy)?
+    }
+
+    fn browse_object(request: qdx.core.BrowseRequest, policy: qdx.core.ExecutionPolicy) -> qdx.core.QueryResult fails { qdx.core.QdxError } {
+        browse_object(driver.conn, request, policy)?
+    }
+
+    fn explain_query(query: str, analyze: bool, policy: qdx.core.ExecutionPolicy) -> qdx.core.ExplainPlan fails { qdx.core.QdxError } {
+        explain_query(driver.conn, query, analyze, policy)?
+    }
+
+    fn apply_staged_edits(edits: [qdx.core.StagedEdit], policy: qdx.core.ExecutionPolicy) -> qdx.core.MutationResult fails { qdx.core.QdxError } {
+        apply_staged_edits(driver.conn, driver.profile_readonly, edits, policy)?
+    }
+}

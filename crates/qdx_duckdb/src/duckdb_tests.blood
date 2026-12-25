@@ -1,0 +1,1366 @@
+/// Live tests of the driver against the real engine: every operation of the
+/// `DatabaseDriver` service over an in-memory database and a database file, the readonly
+/// policy in front of the engine and the engine behind it, the host-escape refusals under
+/// both policies, writes, staged edits, timeouts, byte caps and the configuration lockdown
+/// put on for every connection.
+///
+/// Every test wires the providers the way a program root does: `provide { std.sys.Host,
+/// Engine }`, and the layer of the driver where a test goes through it.
+namespace qdx.duckdb
+
+/// Tables with a foreign key between them, an index and a view over both.
+const SEED: str = "
+CREATE TABLE users (
+    id INTEGER PRIMARY KEY,
+    name VARCHAR NOT NULL,
+    plan VARCHAR DEFAULT 'free'
+);
+CREATE TABLE orders (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    total DECIMAL(18,2),
+    made_at TIMESTAMP
+);
+CREATE INDEX idx_orders_user ON orders(user_id);
+CREATE VIEW big_orders AS
+    SELECT o.id, o.total, u.name AS user_name
+    FROM orders o JOIN users u ON u.id = o.user_id
+    WHERE o.total > 100;
+INSERT INTO users (id, name, plan) VALUES (1, 'Ada', 'pro'), (2, 'Grace', 'free');
+INSERT INTO orders (id, user_id, total, made_at) VALUES
+    (10, 1, 250.5, TIMESTAMP '2024-01-05 10:00:00'),
+    (11, 1, 20.0, TIMESTAMP '2024-01-06 11:30:00'),
+    (12, 2, 300.0, TIMESTAMP '2024-01-07 09:00:00');
+"
+
+/// A recursive query that would run for a long time: what a timeout is proven with.
+const RUNAWAY: str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000000) SELECT max(x) FROM c"
+
+priv fn policy(readonly: bool, max_rows: u64) -> qdx.core.ExecutionPolicy {
+    qdx.core.ExecutionPolicy { readonly, max_rows, timeout_ms: 5_000 }
+}
+
+priv fn slow(readonly: bool, max_rows: u64, timeout_ms: u64) -> qdx.core.ExecutionPolicy {
+    qdx.core.ExecutionPolicy { readonly, max_rows, timeout_ms }
+}
+
+priv fn profile(readonly: bool) -> qdx.core.ConnectionProfile {
+    qdx.core.ConnectionProfile {
+        name: "app",
+        driver: .Duckdb,
+        env: .Local,
+        readonly,
+        show_all_databases: false,
+        host: "local",
+        port: .None,
+        database: .None,
+        username: .None,
+        tls_mode: .Disable,
+        secret_key: "",
+        remote: .None,
+        created_at: "2025-01-01T00:00:00Z",
+        updated_at: "2025-01-01T00:00:00Z",
+    }
+}
+
+/// A database seeded with `SEED`, opened writable. For `:memory:` this is the only connection
+/// the data ever lives in. A database that cannot be seeded is closed before it is let go.
+priv fn seeded(path: str) -> DuckdbDriver needs { Engine, std.sys.Clock } fails { qdx.core.QdxError } {
+    let d = DuckdbDriver.connect(path, false)?
+    let seeded = try execute_query(d.conn, false, SEED, policy(false, 100))
+    match move seeded {
+        .Ok(_) => d,
+        .Err(e) => {
+            DuckdbDriver.close(move d)
+            fail e
+        },
+    }
+}
+
+/// The cells of a result as their display text; a mutation as its count.
+priv fn cells(result: qdx.core.QueryResult) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    match result.result {
+        .Tabular(tabular) => {
+            for row in tabular.rows {
+                let line: Vec<str> = []
+                for cell in row {
+                    line.push(qdx.core.DataValue.to_display_string(cell))
+                }
+                out.push(line)
+            }
+        },
+        .Mutation(m) => {
+            let line: Vec<str> = ["${m.affected_rows} row(s) affected"]
+            out.push(line)
+        },
+        .Documents(_) => (),
+    }
+    out
+}
+
+/// The rows of a tabular result.
+priv fn tabular_rows(result: qdx.core.QueryResult) -> Vec<Vec<qdx.core.DataValue>> {
+    let out: Vec<Vec<qdx.core.DataValue>> = []
+    match result.result {
+        .Tabular(tabular) => {
+            for row in tabular.rows {
+                out.push(row.clone())
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// The type labels of a tabular result's columns.
+priv fn types(result: qdx.core.QueryResult) -> Vec<str> {
+    let out: Vec<str> = []
+    match result.result {
+        .Tabular(tabular) => {
+            for column in tabular.columns {
+                out.push(column.data_type.clone())
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// Whether the tabular result was truncated, with its total unknown.
+priv fn truncated(result: qdx.core.QueryResult) -> bool {
+    match result.result {
+        .Tabular(t) => t.truncated && t.total_rows is .None,
+        _ => false,
+    }
+}
+
+/// Whether the tabular result is whole, with exactly `total` rows in all.
+priv fn whole(result: qdx.core.QueryResult, total: u64) -> bool {
+    match result.result {
+        .Tabular(t) => !t.truncated && t.total_rows == .Some(total),
+        _ => false,
+    }
+}
+
+/// Whether `table` holds exactly the cells of `want`, compared as values.
+priv fn same_cells(table: Vec<Vec<qdx.core.DataValue>>, want: Vec<Vec<qdx.core.DataValue>>) -> bool {
+    if table.len() != want.len() {
+        return false
+    }
+    for i in 0..table.len() {
+        if table[i].len() != want[i].len() {
+            return false
+        }
+        for j in 0..table[i].len() {
+            if !qdx.core.DataValue.eq(table[i][j].clone(), want[i][j].clone()) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Runs one readonly statement and hands back its rows as display text.
+priv fn rows(d: DuckdbDriver, sql: str) -> Vec<Vec<str>> needs { Engine, std.sys.Clock } fails { qdx.core.QdxError } {
+    let results = execute_query(d.conn, d.profile_readonly, sql, policy(true, 1_000))?
+    assert results.len() == 1
+    cells(results[0])
+}
+
+/// The single display text of a one-row, one-column readonly statement.
+priv fn single(d: DuckdbDriver, sql: str) -> str needs { Engine, std.sys.Clock } fails { qdx.core.QdxError } {
+    let table = rows(d, sql)?
+    assert table.len() == 1 && table[0].len() == 1
+    table[0][0].clone()
+}
+
+/// The text of how `run` was refused, or `none` when it went through.
+priv fn refusal(run: Result<(), qdx.core.QdxError>) -> str {
+    match run {
+        .Ok(_) => "none",
+        .Err(e) => qdx.core.QdxError.display(e),
+    }
+}
+
+/// The refusal text of `run`, whatever it answers: what a test of refusals collects.
+priv fn refusal_of<T>(run: Result<T, qdx.core.QdxError>) -> str {
+    match run {
+        .Ok(_) => "none",
+        .Err(e) => qdx.core.QdxError.display(e),
+    }
+}
+
+/// `sql` exactly as the engine sees it, with no policy in front of it, on a call of `mode`.
+priv fn attempt(d: DuckdbDriver, mode: Mode, sql: str) -> str needs { Engine } {
+    refusal(try DuckdbDriver.run_unchecked(d, mode, sql, 5_000))
+}
+
+/// `sql` under a readonly policy, as the caller is told it was refused.
+priv fn readonly_refusal(d: DuckdbDriver, sql: str) -> str needs { Engine, std.sys.Clock } {
+    refusal_of(try execute_query(d.conn, d.profile_readonly, sql, policy(true, 100)))
+}
+
+/// Whether `e` is the timeout of exactly `ms` milliseconds.
+priv fn is_timeout(e: qdx.core.QdxError, ms: u64) -> bool {
+    match e {
+        .Timeout(got) => got == ms,
+        _ => false,
+    }
+}
+
+/// Every detail line of a plan, top of the tree first.
+priv fn details(node: qdx.core.ExplainNode) -> Vec<str> {
+    let out: Vec<str> = []
+    if node.detail is .Some(text) {
+        out.push(text.clone())
+    }
+    for child in node.children {
+        out.append_move(details(child))
+    }
+    out
+}
+
+/// Every node of a plan, top of the tree first.
+priv fn nodes(node: qdx.core.ExplainNode) -> Vec<qdx.core.ExplainNode> {
+    let out: Vec<qdx.core.ExplainNode> = [node.clone()]
+    for child in node.children {
+        out.append_move(nodes(child))
+    }
+    out
+}
+
+/// Whether any node of `list` reads the relation `name`.
+priv fn any_reads(list: Vec<qdx.core.ExplainNode>, name: str) -> bool {
+    for node in list {
+        if node.relation == .Some(name.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn edit(r#namespace: str, container: str, column: str, key: Vec<(str, qdx.core.DataValue)>, new_value: qdx.core.DataValue) -> qdx.core.StagedEdit {
+    qdx.core.StagedEdit { id: std.Uuid.nil(), r#namespace: r#namespace.clone(), container: container.clone(), primary_key: key.clone(), column: column.clone(), old_value: .Null, new_value: new_value.clone() }
+}
+
+priv fn browse_in(r#namespace: str, container: str, filter: Option<str>, order_by: Option<str>, limit: u64, offset: u64) -> qdx.core.BrowseRequest {
+    qdx.core.BrowseRequest { r#namespace: r#namespace.clone(), container: container.clone(), filter: filter.clone(), order_by: order_by.clone(), limit, offset }
+}
+
+priv fn browse(filter: Option<str>, order_by: Option<str>, limit: u64, offset: u64) -> qdx.core.BrowseRequest {
+    browse_in("main", "orders", filter, order_by, limit, offset)
+}
+
+/// `text` repeated `count` times, joined with `sep`.
+priv fn repeated(text: str, count: u64, sep: str) -> str {
+    let out: Vec<str> = []
+    for _ in 0..count {
+        out.push(text.clone())
+    }
+    std.text.join(out, sep)
+}
+
+/// `SELECT` with `count` columns of `text`.
+priv fn select_of(text: str, count: u64) -> str {
+    "SELECT ${repeated(text, count, ",")}"
+}
+
+/// Fetches `sql` on the connection inside its running call, under `budget`.
+priv fn collect(conn: DuckdbConn, sql: str, max_rows: u64, mut budget: ByteBudget) -> Fetched needs { Engine } fails { qdx.core.QdxError } {
+    let stmt = prepare(conn, sql, METADATA_TIMEOUT_MS)?
+    defer finalize_quiet(conn, stmt)
+    execute(conn, stmt, METADATA_TIMEOUT_MS)?
+    let layout = columns(stmt)?
+    fetch(conn, stmt, layout, max_rows, mut budget, false, METADATA_TIMEOUT_MS)?
+}
+
+/// A size as the engine spells it (`244.1 MiB`, `64.0MiB`), in MiB.
+priv fn mib_of(text: str) -> f64 fails { qdx.core.QdxError } {
+    let trimmed = text.trim()
+    let end: u64 = 0
+    while end < trimmed.len() {
+        let b = trimmed.byte(end)
+        if (b >= '0' && b <= '9') || b == '.' || b == '-' {
+            end += 1
+        } else {
+            break
+        }
+    }
+    let number = try { std.num.parse_f64(trimmed[..end].clone())? } catch { std.Malformed { .. } => fail .Serialization("not a size: $text") }
+    let unit = std.text.ascii_lower_str(trimmed[end..].trim())
+    if unit == "mib" || unit == "mb" {
+        return number
+    }
+    if unit == "gib" || unit == "gb" {
+        return number * 1024.0
+    }
+    if unit == "kib" || unit == "kb" {
+        return number / 1024.0
+    }
+    if unit == "b" || unit.is_empty() {
+        return number / 1048576.0
+    }
+    fail .Serialization("not a size: $text")
+}
+
+/// A JSON value from its text, for the values a composite cell is expected to come back as.
+priv fn json(text: str) -> qdx.core.DataValue fails { std.json.Bad } {
+    .Json(std.json.decode<std.json.Value>(text)?)
+}
+
+test "a URI names a plain file or memory, and nothing that smuggles engine parameters" {
+    for (uri, path) in [
+        ("duckdb:///abs/app.duckdb", "/abs/app.duckdb"),
+        (" duckdb:///abs/app.duckdb ", "/abs/app.duckdb"),
+        ("duckdb://rel/app.duckdb", "rel/app.duckdb"),
+        ("duckdb://./app.duckdb", "./app.duckdb"),
+        ("duckdb://:memory:", ":memory:"),
+        ("duckdb::memory:", ":memory:"),
+        ("duckdb:///tmp/with%20space.duckdb", "/tmp/with space.duckdb"),
+        ("DUCKDB:///App.db", "/App.db"),
+    ] {
+        assert database_path(uri)? == path
+    }
+    for uri in [
+        "postgres://localhost/app",
+        "sqlite:///tmp/app.db",
+        "duckdb://",
+        "duckdb:///",
+        "duckdb:",
+        "duckdb:///tmp/app.duckdb?access_mode=read_write",
+        "duckdb:///tmp/app.duckdb#frag",
+        "duckdb://user:pw@/tmp/app.duckdb",
+        "file:/tmp/app.duckdb",
+    ] {
+        let outcome = try database_path(uri)
+        match move outcome {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+    }
+}
+
+test "health check reports the engine version, and the driver knows its kind" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer DuckdbDriver.close(move d)
+        provide { qdx.core.DatabaseDriver.Duckdb(d) } {
+            let health = qdx.core.DatabaseDriver.health_check()?
+            assert health.driver_version.starts_with("DuckDB v")
+            assert health.latency_ms < 5_000
+            assert qdx.core.DatabaseDriver.kind() == .Duckdb
+            assert qdx.core.DriverCapabilities.label(qdx.core.DatabaseDriver.capabilities()) == "SQL | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT | FOREIGN_KEYS"
+            // One database is open, and it is not the engine's own.
+            assert qdx.core.DatabaseDriver.list_databases()? == ["memory"]
+            assert qdx.core.DriverFactory.kind(DuckdbDriverFactory {}) == .Duckdb
+            assert qdx.core.DriverFactory.capabilities(DuckdbDriverFactory {}) == duckdb_capabilities()
+        }
+    }
+}
+
+test "the factory opens a profile on its database file, and refuses a URI of another driver" {
+    provide { std.sys.Host, Engine } {
+        let dir = std.test.TempDir.with_prefix("qdx-duckdb-factory")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = std.path.join(std.test.TempDir.path(dir), "factory.duckdb")
+        let d = DuckdbDriver.open(profile(false), "duckdb://$file")?
+        defer DuckdbDriver.close(move d)
+        assert rows(d, "SELECT 1")? == [["1"]]
+        assert std.sys.Fs.exists(file)?
+        match try DuckdbDriver.open(profile(true), "postgres://localhost/app") {
+            .Ok(other) => {
+                DuckdbDriver.close(move other)
+                assert false
+            },
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("expected duckdb:// URI"),
+        }
+    }
+}
+
+test "schema introspection lists tables and views under their schemas with columns, keys, foreign keys and indexes" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer DuckdbDriver.close(move d)
+        let _ = execute_query(d.conn, false, "CREATE SCHEMA analytics; CREATE TABLE analytics.events (id BIGINT PRIMARY KEY, kind VARCHAR)", policy(false, 10))?
+        provide { qdx.core.DatabaseDriver.Duckdb(d) } {
+            let tree = qdx.core.DatabaseDriver.introspect_schema()?
+            assert tree.namespaces.len() == 2
+            let schemas: Vec<str> = []
+            for ns in tree.namespaces {
+                schemas.push(ns.name.clone())
+                assert ns.kind == qdx.core.NamespaceKind.Schema
+            }
+            assert schemas == ["analytics", "main"]
+            let analytics = tree.namespaces[0]
+            assert analytics.containers.len() == 1 && analytics.containers[0].name == "events" && analytics.containers[0].estimated_rows == .Some(0)
+            let main = tree.namespaces[1]
+            let listed: Vec<str> = []
+            for container in main.containers {
+                listed.push("${container.name}:${qdx.core.ContainerKind.label(container.kind)}")
+            }
+            assert listed == ["big_orders:view", "orders:table", "users:table"]
+            // DuckDB keeps the row count of every table; a view has none of its own.
+            assert main.containers[1].estimated_rows == .Some(3) && main.containers[0].estimated_rows is .None
+
+            let users = qdx.core.DatabaseDriver.describe_object("main", "users")?
+            assert users.kind == qdx.core.ContainerKind.Table && users.namespace == "main" && users.name == "users"
+            assert users.estimated_rows == .Some(2)
+            let columns: Vec<str> = []
+            for f in users.fields {
+                columns.push("${f.name}|${f.data_type}|nullable=${f.nullable}|pk=${f.is_primary_key}")
+            }
+            assert columns == ["id|INTEGER|nullable=false|pk=true", "name|VARCHAR|nullable=false|pk=false", "plan|VARCHAR|nullable=false|pk=false"]
+            assert users.fields[2].default_value == .Some("'free'")
+            assert users.primary_key == ["id"]
+            assert users.foreign_keys.is_empty()
+            // The key constraint is the index DuckDB keeps for it.
+            let keyed: Vec<str> = []
+            for index in users.indexes {
+                keyed.push("${index.name}|${std.text.join(index.columns.clone(), ",")}|unique=${index.is_unique}|pk=${index.is_primary}")
+            }
+            assert keyed == ["users_id_pkey|id|unique=true|pk=true"]
+
+            // The schema is matched whatever its letter case.
+            let orders = qdx.core.DatabaseDriver.describe_object("MAIN", "Orders")?
+            assert orders.namespace == "main" && orders.name == "orders" && orders.primary_key == ["id"]
+            assert orders.foreign_keys.len() == 1
+            let key = orders.foreign_keys[0]
+            assert key.column == "user_id"
+            assert key.referenced_schema == "main" && key.referenced_table == "users" && key.referenced_column == "id"
+            assert key.name.ends_with("_fkey")
+            assert orders.indexes.len() == 2
+            let index = orders.indexes[0]
+            assert index.name == "idx_orders_user" && index.columns == ["user_id"] && !index.is_unique && !index.is_primary
+            assert index.index_type == .Some("ART")
+
+            let view = qdx.core.DatabaseDriver.describe_object("main", "big_orders")?
+            assert view.kind == qdx.core.ContainerKind.View && view.estimated_rows is .None
+            let names: Vec<str> = []
+            for f in view.fields {
+                names.push(f.name.clone())
+            }
+            assert names == ["id", "total", "user_name"]
+            assert view.indexes.is_empty() && view.primary_key.is_empty() && view.foreign_keys.is_empty()
+
+            // Unknown names are reported as such, and no schema but the database's own exists.
+            match try qdx.core.DatabaseDriver.describe_object("main", "nope") {
+                .Err(e) => assert qdx.core.QdxError.display(e).contains("object 'main.nope' not found"),
+                .Ok(_) => assert false,
+            }
+            for refused in [
+                refusal_of(try qdx.core.DatabaseDriver.describe_object("public", "users")),
+                refusal_of(try qdx.core.DatabaseDriver.object_stats("public", "users")),
+                refusal_of(try qdx.core.DatabaseDriver.count_rows("public", "orders", .None, policy(true, 10))),
+                refusal_of(try qdx.core.DatabaseDriver.browse_object(browse_in("public", "orders", .None, .None, 10, 0), policy(true, 10))),
+            ] {
+                assert refused.contains("unknown schema 'public'")
+            }
+
+            // A second schema is a namespace of its own, described under its own name.
+            let events = qdx.core.DatabaseDriver.describe_object("analytics", "events")?
+            assert events.namespace == "analytics" && events.fields[0].data_type == "BIGINT" && events.primary_key == ["id"]
+
+            let stats = qdx.core.DatabaseDriver.object_stats("main", "orders")?
+            assert stats.estimated_rows == .Some(3) && stats.table_size_bytes is .None && stats.total_size_bytes is .None
+        }
+    }
+}
+
+test "foreign keys suggest joins, and either side of the key answers to its name" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer DuckdbDriver.close(move d)
+        let joins = suggest_joins(d.conn, .None, .None)?
+        assert joins.len() == 1
+        let join = joins[0]
+        assert join.from_namespace == "main" && join.from_object == "orders" && join.from_field == "user_id"
+        assert join.to_namespace == "main" && join.to_object == "users" && join.to_field == "id"
+        assert join.constraint_name.ends_with("_fkey")
+        assert join.snippet == r#"JOIN "main"."users" ON "main"."orders"."user_id" = "main"."users"."id""#
+        assert suggest_joins(d.conn, .Some("main"), .Some("Users"))?.len() == 1
+        assert suggest_joins(d.conn, .Some("main"), .Some("big_orders"))?.is_empty()
+        assert suggest_joins(d.conn, .Some("public"), .None)?.is_empty()
+    }
+}
+
+test "create, read, update and delete run through the policy unchanged, and every value kind comes back as itself" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer DuckdbDriver.close(move d)
+        // Each statement of a write batch is reported on its own.
+        let results = execute_query(d.conn, false, "INSERT INTO users (id, name) VALUES (3, 'Linus'); UPDATE users SET plan = 'pro' WHERE id = 2; DELETE FROM orders WHERE id = 11;", policy(false, 100))?
+        assert results.len() == 3
+        let reported: Vec<str> = []
+        for r in results {
+            match r.result {
+                .Mutation(m) => {
+                    assert r.warnings.is_empty()
+                    reported.push("${r.statement_index}:${m.summary}")
+                },
+                _ => assert false,
+            }
+        }
+        assert reported == ["0:1 row(s) affected", "1:1 row(s) affected", "2:1 row(s) affected"]
+        assert rows(d, "SELECT name, plan FROM users ORDER BY id")? == [["Ada", "pro"], ["Grace", "pro"], ["Linus", "free"]]
+
+        // A schema change changes nothing it can count, and says so.
+        let results = execute_query(d.conn, false, "CREATE TABLE notes (id INTEGER PRIMARY KEY, body VARCHAR)", policy(false, 100))?
+        assert cells(results[0]) == [["0 row(s) affected"]]
+
+        // A view over both tables, and a join along the foreign key, read back as written.
+        let view = execute_query(d.conn, false, "SELECT * FROM big_orders ORDER BY id", policy(true, 100))?
+        let want: Vec<Vec<qdx.core.DataValue>> = [[.Int(10), .Decimal("250.50"), .String("Ada")], [.Int(12), .Decimal("300.00"), .String("Grace")]]
+        assert same_cells(tabular_rows(view[0]), want)
+        let joined = execute_query(d.conn, false, "SELECT u.name, o.total FROM orders o JOIN users u ON u.id = o.user_id ORDER BY o.id", policy(true, 100))?
+        let want: Vec<Vec<qdx.core.DataValue>> = [[.String("Ada"), .Decimal("250.50")], [.String("Grace"), .Decimal("300.00")]]
+        assert same_cells(tabular_rows(joined[0]), want)
+
+        // Every kind of value DuckDB holds comes back as what it is: NULL, a boolean, integers
+        // of every width, a float, a decimal, text, a blob, a date, times, an interval, a UUID,
+        // an enum, a bit string, and a list, a struct, a map and an array as JSON.
+        let results = execute_query(d.conn, false, "CREATE TABLE kinds (b BOOLEAN, i INTEGER, big BIGINT, huge HUGEINT, ubig UBIGINT, r DOUBLE, dc DECIMAL(18,3), s VARCHAR, d DATE, ts TIMESTAMP, tz TIMESTAMPTZ, tm TIME, iv INTERVAL, blob BLOB, u UUID, tags VARCHAR[], st STRUCT(a INTEGER, b VARCHAR), m MAP(VARCHAR, INTEGER), e ENUM('a', 'b'), bit BIT, arr INTEGER[2], nothing INTEGER); INSERT INTO kinds VALUES (true, 1, 9007199254740993, 123456789012345678901234567890, 18446744073709551615, 1.5, 12.345, 'text', DATE '2024-01-02', TIMESTAMP '2024-01-02 03:04:05.678', TIMESTAMPTZ '2024-01-02 03:04:05+00', TIME '01:02:03', INTERVAL 14 MONTHS + INTERVAL 3 DAYS, unhex('00ff'), '6ba7b810-9dad-11d1-80b4-00c04fd430c8', ['a', 'b'], {'a': 1, 'b': 'q'}, MAP {'k': 1}, 'b', bit '1011', [7, 8], NULL); SELECT * FROM kinds", policy(false, 10))?
+        assert results.len() == 3
+        assert types(results[2]) == ["BOOLEAN", "INTEGER", "BIGINT", "HUGEINT", "UBIGINT", "DOUBLE", "DECIMAL", "VARCHAR", "DATE", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE", "TIME", "INTERVAL", "BLOB", "UUID", "LIST", "STRUCT", "MAP", "ENUM", "BIT", "ARRAY", "INTEGER"]
+        let table = tabular_rows(results[2])
+        assert table.len() == 1
+        let row = table[0]
+        let expected: Vec<qdx.core.DataValue> = [
+            .Bool(true),
+            .Int(1),
+            .Int(9_007_199_254_740_993),
+            // Wider than a cell's integer: kept as its digits.
+            .Decimal("123456789012345678901234567890"),
+            .Decimal("18446744073709551615"),
+            .Float(1.5),
+            .Decimal("12.345"),
+            .String("text"),
+            .String("2024-01-02"),
+            .Timestamp("2024-01-02 03:04:05.678"),
+            // A `TIMESTAMP WITH TIME ZONE` shows the instant with its zone.
+            .Timestamp("2024-01-02 03:04:05+00"),
+            .String("01:02:03"),
+            .String("1 year 2 months 3 days"),
+            .Bytes([0x00, 0xff]),
+            .Uuid("6ba7b810-9dad-11d1-80b4-00c04fd430c8"),
+            json("[\"a\",\"b\"]")?,
+            json("{\"a\":1,\"b\":\"q\"}")?,
+            json("{\"k\":1}")?,
+            .String("b"),
+            .String("1011"),
+            json("[7,8]")?,
+            .Null,
+        ]
+        assert row.len() == expected.len()
+        for i in 0..expected.len() {
+            assert qdx.core.DataValue.eq(row[i].clone(), expected[i].clone())
+        }
+        let display: Vec<str> = []
+        for cell in row {
+            display.push(qdx.core.DataValue.to_display_string(cell))
+        }
+        assert display[15] == "[\"a\",\"b\"]" && display[16] == "{\"a\":1,\"b\":\"q\"}" && display[13] == "<2 bytes>"
+        assert whole(results[2], 1)
+        assert results[2].warnings.is_empty() && results[2].elapsed_ms < 5_000
+    }
+}
+
+test "a JSON column is kept as JSON when its tree fits a cell, and as text when it does not" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer DuckdbDriver.close(move d)
+        let results = execute_query(d.conn, false, "SELECT '{\"k\": [1, 2]}'::JSON AS small, '[true, \"a\", null]'::JSON AS list, '\"\"'::JSON AS empty_text", policy(true, 10))?
+        assert types(results[0]) == ["JSON", "JSON", "JSON"]
+        let row = tabular_rows(results[0])[0]
+        assert qdx.core.DataValue.eq(row[0].clone(), json("{\"k\":[1,2]}")?)
+        assert qdx.core.DataValue.eq(row[1].clone(), json("[true,\"a\",null]")?)
+        assert qdx.core.DataValue.eq(row[2].clone(), json("\"\"")?)
+        // A tree that would take more than a cell in memory is kept as its text, not parsed:
+        // a hundred thousand numbers spell less than a cell but take many cells as a tree.
+        let lower = json_text_tree_bytes("[${repeated("0,", 100_000, "")}0]")
+        assert lower > MAX_CELL_BYTES
+        let results = execute_query(d.conn, false, "SELECT CAST(range(100000) AS JSON) AS wide", policy(true, 10))?
+        assert types(results[0]) == ["JSON"]
+        let row = tabular_rows(results[0])[0]
+        match row[0] {
+            .String(text) => {
+                assert text.starts_with("[0,") && text.len() < MAX_CELL_BYTES
+            },
+            _ => assert false,
+        }
+        assert results[0].warnings.is_empty()
+        // What a JSON tree costs is its memory, not its text.
+        let tiny = std.json.decode<std.json.Value>("[1]")?
+        assert json_tree_bytes(tiny.clone()) == 2 * JSON_NODE_BYTES + JSON_ALLOC_BYTES
+        assert json_text_tree_bytes("[1]") == json_tree_bytes(tiny.clone())
+    }
+}
+
+test "browse and count honour the filter and the caps" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer DuckdbDriver.close(move d)
+        provide { qdx.core.DatabaseDriver.Duckdb(d) } {
+            let page = qdx.core.DatabaseDriver.browse_object(browse(.None, .Some("id DESC"), 2, 0), policy(true, 100))?
+            match page.result {
+                .Tabular(t) => {
+                    let names: Vec<str> = []
+                    for c in t.columns {
+                        names.push(c.name.clone())
+                    }
+                    assert names == ["id", "user_id", "total", "made_at"]
+                },
+                _ => assert false,
+            }
+            let first_page: Vec<Vec<qdx.core.DataValue>> = [[.Int(12), .Int(2), .Decimal("300.00"), .Timestamp("2024-01-07 09:00:00")], [.Int(11), .Int(1), .Decimal("20.00"), .Timestamp("2024-01-06 11:30:00")]]
+            assert same_cells(tabular_rows(page), first_page)
+            assert truncated(page)
+            assert page.warnings == ["Result truncated at 2 row limit"]
+
+            // The rest of the table is the next page, and it knows it is the last.
+            let next = qdx.core.DatabaseDriver.browse_object(browse(.None, .Some("id DESC"), 2, 2), policy(true, 100))?
+            let last_page: Vec<Vec<qdx.core.DataValue>> = [[.Int(10), .Int(1), .Decimal("250.50"), .Timestamp("2024-01-05 10:00:00")]]
+            assert same_cells(tabular_rows(next), last_page)
+            assert whole(next, 1) && next.warnings.is_empty()
+
+            // A predicate narrows the browse, and a query of the caller's own is run as written.
+            let filtered = qdx.core.DatabaseDriver.browse_object(browse(.Some("WHERE total > 100"), .None, 10, 0), policy(true, 100))?
+            assert types(filtered) == ["INTEGER", "INTEGER", "DECIMAL", "TIMESTAMP"] && whole(filtered, 2)
+            let limited = qdx.core.DatabaseDriver.browse_object(browse(.Some("SELECT id FROM orders ORDER BY id LIMIT 1"), .None, 10, 0), policy(true, 100))?
+            assert cells(limited) == [["10"]]
+
+            // The policy's row cap bounds the browse whatever it asks for.
+            let capped = qdx.core.DatabaseDriver.browse_object(browse(.None, .None, 1_000, 0), policy(true, 2))?
+            assert tabular_rows(capped).len() == 2 && truncated(capped)
+
+            // What a filter may not do: hide a second statement in itself, or reach a file.
+            let cases: Vec<(Option<str>, Option<str>)> = []
+            cases.push((.Some("1 = 1; DROP TABLE orders"), .None))
+            cases.push((.Some("id IN (SELECT id FROM orders); DELETE FROM orders"), .None))
+            cases.push((.Some("id IN (1) --"), .None))
+            cases.push((.Some("id IN (SELECT id FROM read_csv('evil.csv'))"), .None))
+            cases.push((.None, .Some("id; DELETE FROM orders")))
+            for (filter, order_by) in cases {
+                match try qdx.core.DatabaseDriver.browse_object(browse(filter, order_by, 10, 0), policy(true, 100)) {
+                    .Err(e) => assert e is .ReadOnlyViolation(_) | .PolicyBlocked(_) | .Query(_),
+                    .Ok(_) => assert false,
+                }
+            }
+            assert qdx.core.DatabaseDriver.count_rows("main", "orders", .None, policy(true, 10))? == 3
+            assert qdx.core.DatabaseDriver.count_rows("main", "orders", .Some("WHERE user_id = 1"), policy(true, 10))? == 2
+            assert qdx.core.DatabaseDriver.count_rows("main", "orders", .Some("user_id = (SELECT id FROM users WHERE name = 'Grace')"), policy(true, 10))? == 1
+            // A count is a read whatever policy the caller carries, and a stacked statement is refused.
+            assert qdx.core.DatabaseDriver.count_rows("main", "orders", .Some("1 = 1"), policy(false, 10))? == 3
+            match try qdx.core.DatabaseDriver.count_rows("main", "orders", .Some("1 = 1; DROP TABLE orders"), policy(true, 10)) {
+                .Err(_) => (),
+                .Ok(_) => assert false,
+            }
+            // A filter that names nothing is the engine's to refuse, through the driver.
+            match try qdx.core.DatabaseDriver.count_rows("main", "orders", .Some("nope = 1"), policy(true, 10)) {
+                .Err(e) => assert qdx.core.QdxError.display(e).contains("nope"),
+                .Ok(_) => assert false,
+            }
+        }
+    }
+}
+
+test "EXPLAIN returns a JSON plan, estimated or measured" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer DuckdbDriver.close(move d)
+        provide { qdx.core.DatabaseDriver.Duckdb(d) } {
+            let sql = "SELECT u.name, sum(o.total) FROM users u JOIN orders o ON o.user_id = u.id WHERE o.total > 100 GROUP BY u.name"
+            let plan = qdx.core.DatabaseDriver.explain_query(sql, false, policy(true, 10))?
+            // An outline: DuckDB costs nothing out and measures nothing.
+            assert plan.total_cost is .None && plan.execution_time_ms is .None
+            assert plan.root.operation != "QUERY PLAN" || plan.root.children.len() > 1
+            let all = nodes(plan.root)
+            assert all.len() >= 3
+            assert any_reads(all.clone(), "users") && any_reads(all.clone(), "orders")
+            for node in all {
+                assert node.actual_rows is .None && node.actual_time_ms is .None
+                assert node.startup_cost is .None && node.total_cost is .None
+                if node.relation is .Some(_) {
+                    assert node.estimated_rows is .Some(_)
+                    assert node.detail is .Some(_)
+                }
+            }
+            assert plan.raw_json is .List { .. }
+
+            // Measured: the statement runs, and the operators report what they did.
+            let measured = qdx.core.DatabaseDriver.explain_query(sql, true, policy(true, 10))?
+            assert measured.execution_time_ms is .Some(_)
+            assert measured.raw_json is .Object { .. }
+            let any_measured = nodes(measured.root).filter { node => node.actual_rows is .Some(_) }
+            assert any_measured.len() > 0
+            for node in nodes(measured.root) {
+                assert node.estimated_rows is .None
+            }
+
+            // Nothing to explain, or a statement the policy refuses, is an error and not a plan.
+            match try qdx.core.DatabaseDriver.explain_query("   ", false, policy(true, 10)) {
+                .Err(_) => (),
+                .Ok(_) => assert false,
+            }
+            match try qdx.core.DatabaseDriver.explain_query("DELETE FROM orders", false, policy(true, 10)) {
+                .Err(e) => assert e is .ReadOnlyViolation(_),
+                .Ok(_) => assert false,
+            }
+            // What reaches outside the database is refused before the engine sees it.
+            match try qdx.core.DatabaseDriver.explain_query("SELECT * FROM read_csv('/etc/passwd')", false, policy(true, 10)) {
+                .Err(e) => assert qdx.core.QdxError.display(e).contains("read_csv"),
+                .Ok(_) => assert false,
+            }
+            assert qdx.core.DatabaseDriver.count_rows("main", "orders", .None, policy(true, 10))? == 3
+
+            // A write policy may measure a write: it runs, exactly as if it had been run.
+            let plan = qdx.core.DatabaseDriver.explain_query("INSERT INTO orders (id, user_id, total) VALUES (13, 2, 5.0)", true, policy(false, 10))?
+            assert plan.execution_time_ms is .Some(_)
+            assert qdx.core.DatabaseDriver.count_rows("main", "orders", .None, policy(true, 10))? == 4
+        }
+    }
+}
+
+test "plan JSON becomes a tree of nodes, whatever shape the engine answers" {
+    let estimated = std.json.decode<std.json.Value>("[{\"name\": \"SEQ_SCAN\", \"children\": [{\"name\": \"FILTER\", \"extra_info\": {\"Expression\": \"x > 1\"}}], \"extra_info\": {\"Table\": \"memory.main.t\", \"Estimated Cardinality\": \"~5\"}}]")?
+    let plan = explain_plan(estimated, false, 0)?
+    assert plan.root.operation == "SEQ_SCAN" && plan.root.relation == .Some("t") && plan.root.estimated_rows == .Some(5)
+    assert plan.root.detail == .Some("Table: memory.main.t\nEstimated Cardinality: ~5")
+    assert plan.root.children.len() == 1 && plan.root.children[0].operation == "FILTER" && plan.root.children[0].relation is .None
+    assert plan.total_cost is .None && plan.execution_time_ms is .None
+    let measured = std.json.decode<std.json.Value>("{\"result\": \"success\", \"query\": {\"total_time\": 0.25}, \"operator\": [{\"name\": \"RESULT_COLLECTOR\", \"timing\": 0.5, \"intermediate_rows\": 3, \"extra_info\": {}, \"children\": []}]}")?
+    let plan = explain_plan(measured.clone(), true, 0)?
+    assert plan.root.operation == "RESULT_COLLECTOR" && plan.root.actual_rows == .Some(3) && plan.root.actual_time_ms == .Some(500.0)
+    assert plan.execution_time_ms == .Some(250.0) && plan.root.detail is .None
+    match try explain_plan(measured.clone(), false, 0) {
+        .Err(e) => assert qdx.core.QdxError.display(e).contains("has no operators"),
+        .Ok(_) => assert false,
+    }
+    let failed = std.json.decode<std.json.Value>("{\"result\": \"error\"}")?
+    match try explain_plan(failed, true, 0) {
+        .Err(e) => assert qdx.core.QdxError.display(e).contains("could not measure a plan"),
+        .Ok(_) => assert false,
+    }
+    // A plan with several top operators hangs under a root standing for the whole plan.
+    let several = std.json.decode<std.json.Value>("[{\"name\": \"A\", \"children\": []}, {\"name\": \"B\", \"children\": []}]")?
+    let plan = explain_plan(several, false, 0)?
+    assert plan.root.operation == "QUERY PLAN" && plan.root.children.len() == 2
+}
+
+test "index columns are read from the catalog list" {
+    assert index_columns("['\"name\"']") == ["name"]
+    assert index_columns("[id]") == ["id"]
+    assert index_columns("[(a + b), \"c\", lower(d)]") == ["(a + b)", "c", "lower(d)"]
+    assert index_columns("[]").is_empty()
+    assert index_columns("['it''s']") == ["it's"]
+    // Text that is no list is kept as the one thing it says.
+    assert index_columns("x") == ["x"]
+}
+
+test "a readonly policy refuses every change before the engine sees it" {
+    provide { std.sys.Host, Engine } {
+        // Even on a profile that may write, a readonly policy lets nothing but reads through.
+        let d = seeded(":memory:")?
+        defer DuckdbDriver.close(move d)
+        let before = rows(d, "SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM orders)")?
+        for sql in [
+            "INSERT INTO users (id, name) VALUES (9, 'X')",
+            "DELETE FROM users",
+            "UPDATE users SET plan = 'pro'",
+            "CREATE TABLE x (y INTEGER)",
+            "DROP TABLE users",
+            "ALTER TABLE users ADD COLUMN extra VARCHAR",
+            "TRUNCATE users",
+            "CREATE SCHEMA s",
+            "CREATE INDEX ix ON users(name)",
+            "CHECKPOINT",
+            "FORCE CHECKPOINT",
+            "VACUUM",
+            "ANALYZE",
+            "SET threads = 1",
+            "SET schema = 'main'",
+            "RESET threads",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "SAVEPOINT sp",
+            "USE other",
+            "COMMENT ON TABLE users IS 'x'",
+            "SELECT 1; DELETE FROM users",
+            "COPY users TO '/tmp/qdx-never-written.csv'",
+            "SELECT * FROM users INTO new_table",
+            "WITH c AS (INSERT INTO users (id, name) VALUES (3, 'x') RETURNING *) SELECT * FROM c",
+        ] {
+            assert readonly_refusal(d, sql).starts_with("operation blocked by")
+        }
+        assert rows(d, "SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM orders)")? == before
+        assert !std.sys.Fs.exists("/tmp/qdx-never-written.csv")?
+    }
+}
+
+/// What no policy may run, at the policy and again at the engine: the statements that load
+/// code or move the boundary of the database, the functions that read files or the network,
+/// and the calls that would show the configuration. Each names the word the refusal repeats.
+const HOST_ESCAPES: [(str, str); 24] = [
+    ("INSTALL httpfs", "install"),
+    ("FORCE INSTALL httpfs", "force install"),
+    ("LOAD parquet", "load"),
+    ("ATTACH '/tmp/qdx-never-attached.duckdb' AS other", "attach"),
+    ("ATTACH ':memory:' AS other", "attach"),
+    ("attach /* x */ '/tmp/x.duckdb' as x", "attach"),
+    ("DETACH other", "detach"),
+    ("detach database other", "detach"),
+    ("COPY users TO '/tmp/qdx-never-written.csv' (HEADER)", "copy"),
+    ("COPY users FROM '/tmp/qdx-never-written.csv'", "copy"),
+    ("CREATE SECRET s (TYPE S3, KEY_ID 'k', SECRET 'v')", "create secret"),
+    ("CREATE OR REPLACE SECRET s (TYPE S3, KEY_ID 'k', SECRET 'v')", "create secret"),
+    ("SELECT * FROM read_csv('/etc/passwd')", "read_csv"),
+    ("SELECT * FROM read_parquet('x.parquet')", "read_parquet"),
+    ("SELECT * FROM read_json('x.json')", "read_json"),
+    ("SELECT * FROM glob('/etc/*')", "glob"),
+    ("SELECT * FROM parquet_metadata('x.parquet')", "parquet_metadata"),
+    ("SELECT * FROM sqlite_scan('x.db', 't')", "sqlite_scan"),
+    ("SELECT * FROM iceberg_scan('x')", "iceberg_scan"),
+    ("SELECT read_text('/etc/passwd') AS t", "read_text"),
+    ("SELECT current_setting('access_mode')", "current_setting"),
+    ("SELECT main.current_setting('threads')", "current_setting"),
+    ("SELECT * FROM duckdb_secrets()", "duckdb_secrets"),
+    ("SET enable_external_access = true", "set external access"),
+]
+
+test "host escapes are refused under both the readonly and the write policy, before the engine sees them" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer DuckdbDriver.close(move d)
+        for (sql, word) in HOST_ESCAPES {
+            // The policy refuses them first, whatever mode the caller asked for, naming the
+            // statement or the function that reached out.
+            for readonly in [true, false] {
+                let run = try execute_query(d.conn, d.profile_readonly, sql, policy(readonly, 100))
+                match move run {
+                    .Ok(_) => assert false,
+                    .Err(e) => {
+                        assert e is .ReadOnlyViolation(_) | .PolicyBlocked(_)
+                        let text = std.text.ascii_lower_str(qdx.core.QdxError.display(e))
+                        if !readonly {
+                            assert text.contains(word)
+                        }
+                    },
+                }
+            }
+        }
+        // Nothing changed, nothing was attached, nothing was written.
+        assert rows(d, "SELECT count(*) FROM duckdb_databases() WHERE NOT internal")? == [["1"]]
+        assert single(d, "SELECT count(*) FROM users")? == "2"
+        assert !std.sys.Fs.exists("/tmp/qdx-never-written.csv")? && !std.sys.Fs.exists("/tmp/qdx-never-attached.duckdb")?
+        // Stacked behind an innocent read, the same statement is still refused.
+        for (sql, _) in HOST_ESCAPES {
+            let stacked = "SELECT 1; $sql"
+            assert readonly_refusal(d, stacked.clone()).starts_with("operation blocked by readonly policy")
+            let run = try execute_query(d.conn, false, stacked, policy(false, 100))
+            match move run {
+                .Ok(_) => assert false,
+                .Err(e) => assert e is .ReadOnlyViolation(_) | .PolicyBlocked(_),
+            }
+        }
+    }
+}
+
+test "every connection is locked down, and the configuration cannot be unlocked" {
+    provide { std.sys.Host, Engine } {
+        // An in-memory database, writable: no external access, the local file system disabled
+        // (it needs none), and the configuration locked.
+        let d = seeded(":memory:")?
+        defer DuckdbDriver.close(move d)
+        let guards = ReadonlyGuards { access_mode: "automatic", external_access_refused: true, local_filesystem_disabled: true, configuration_locked: true }
+        assert DuckdbDriver.readonly_guards(d, .ReadOnly)? == guards
+        assert DuckdbDriver.readonly_guards(d, .ReadWrite)? == guards
+        // The resource bounds, as the engine spells them back, for a call in either mode. The
+        // engine keeps a share of the memory limit for itself, so it reports a little less
+        // than the 256 MiB put on, never more.
+        let limits = DuckdbDriver.limits(d, .ReadOnly)?
+        assert limits.threads <= THREADS && limits.threads >= 1
+        let mib = mib_of(limits.memory_limit.clone())?
+        assert mib > 200.0 && mib <= 256.0
+        assert mib_of(limits.max_temp_directory_size.clone())? <= 64.0 && mib_of(limits.max_temp_directory_size.clone())? > 0.0
+        assert DuckdbDriver.limits(d, .ReadWrite)? == limits
+
+        // The engine itself: a `SET` or `RESET` of anything is refused once the configuration is
+        // locked, and nothing reaches a file or loads code, in either mode and with no policy.
+        for mode in [Mode.ReadOnly, Mode.ReadWrite] {
+            for (sql, refused_by) in [
+                ("SET enable_external_access = true", "locked"),
+                ("SET enable_external_access = false", "locked"),
+                ("SET threads = 8", "locked"),
+                ("SET memory_limit = '1TB'", "locked"),
+                ("SET max_temp_directory_size = '1TB'", "locked"),
+                ("SET disabled_filesystems = ''", "locked"),
+                ("SET lock_configuration = false", "locked"),
+                ("RESET threads", "locked"),
+                ("PRAGMA threads = 8", "locked"),
+                ("INSTALL httpfs", "disabled"),
+                ("LOAD httpfs", "disabled"),
+                ("ATTACH '/tmp/qdx-never-attached.duckdb' AS other", "disabled"),
+                ("COPY users TO '/tmp/qdx-never-written.csv'", "disabled"),
+                ("SELECT * FROM read_csv('/etc/passwd')", "disabled"),
+                ("SELECT * FROM read_parquet('x.parquet')", "disabled"),
+                ("SELECT * FROM glob('/etc/*')", "disabled"),
+            ] {
+                assert attempt(d, mode, sql).contains(refused_by)
+            }
+            assert attempt(d, mode, "SELECT count(*) FROM users") == "none"
+        }
+        // What only reads still goes through, and the limits are still on.
+        assert rows(d, "SELECT 1")? == [["1"]]
+        assert DuckdbDriver.limits(d, .ReadOnly)? == limits
+        assert DuckdbDriver.readonly_guards(d, .ReadOnly)? == guards
+        assert !std.sys.Fs.exists("/tmp/qdx-never-written.csv")?
+
+        // Opened for a readonly profile, an in-memory database is empty, locked down the same
+        // way, and stays that way.
+        let locked = DuckdbDriver.connect(":memory:", true)?
+        defer DuckdbDriver.close(move locked)
+        assert DuckdbDriver.readonly_guards(locked, .ReadWrite)? == guards
+        for (sql, refused_by) in [
+            ("CREATE TABLE t (x INTEGER)", "read-only mode"),
+            ("CREATE VIEW v AS SELECT 1", "read-only mode"),
+            ("SET enable_external_access = true", "locked"),
+            ("SELECT * FROM read_csv('x.csv')", "disabled"),
+        ] {
+            assert attempt(locked, .ReadWrite, sql).contains(refused_by)
+        }
+        assert attempt(locked, .ReadWrite, "SELECT version()") == "none"
+    }
+}
+
+test "a call that outlives its deadline is interrupted, and the connection is handed on intact" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer DuckdbDriver.close(move d)
+        let started = std.sys.Clock.now()
+        match try execute_query(d.conn, false, RUNAWAY, slow(true, 100, 200)) {
+            .Err(e) => assert is_timeout(e, 200),
+            .Ok(_) => assert false,
+        }
+        assert std.sys.Clock.now() - started < 5_000_000_000
+        // The connection is handed on intact: nothing is left running or open, and the next
+        // call is never touched by the interrupt of the one before it.
+        assert rows(d, "SELECT 1")? == [["1"]]
+        assert rows(d, "SELECT count(*) FROM range(1000)")? == [["1000"]]
+        assert DuckdbDriver.readonly_guards(d, .ReadOnly)?.configuration_locked
+
+        // A write batch that runs out of time is rolled back whole.
+        match try execute_query(d.conn, false, "INSERT INTO users (id, name) VALUES (3, 'Linus'); $RUNAWAY; INSERT INTO users (id, name) VALUES (4, 'Four')", slow(false, 100, 200)) {
+            .Err(e) => assert is_timeout(e, 200),
+            .Ok(_) => assert false,
+        }
+        assert single(d, "SELECT count(*) FROM users")? == "2"
+        // A count is bounded the same way, and a plan of a runaway is only a plan.
+        match try count_rows(d.conn, "main", "orders", .Some("id IN ($RUNAWAY)"), slow(true, 100, 200)) {
+            .Err(e) => assert is_timeout(e, 200),
+            .Ok(_) => assert false,
+        }
+        let plan = explain_query(d.conn, RUNAWAY, false, slow(true, 100, 200))?
+        assert nodes(plan.root).len() >= 2
+        assert single(d, "SELECT count(*) FROM users")? == "2"
+    }
+}
+
+test "a cell over the per-cell limit is cut, and a batch stops at the result-size limit" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer DuckdbDriver.close(move d)
+        // A cell of 2 MiB is cut to 1 MiB, and the result says so.
+        let results = execute_query(d.conn, false, "SELECT length(x), x FROM (SELECT lpad('x', 2097152, 'x') AS x)", policy(true, 100))?
+        assert results.len() == 1
+        assert types(results[0]) == ["BIGINT", "VARCHAR"]
+        let table = tabular_rows(results[0])
+        assert qdx.core.DataValue.eq(table[0][0], .Int(2 * 1024 * 1024))
+        match table[0][1] {
+            .String(cell) => {
+                assert cell.len() <= MAX_CELL_BYTES
+                assert cell.starts_with("xxxx") && cell.ends_with("…[truncated from 2097152 bytes]")
+            },
+            _ => assert false,
+        }
+        assert results[0].warnings == ["1 cell(s) exceeded the 1 MiB per-cell limit and were truncated"]
+
+        // A BLOB of 2 MiB is cut to 1 MiB of bytes, and counted the same way.
+        let results = execute_query(d.conn, false, "SELECT octet_length(x), x FROM (SELECT unhex(lpad('0', 4194304, '0')) AS x)", policy(true, 100))?
+        let table = tabular_rows(results[0])
+        assert qdx.core.DataValue.eq(table[0][0], .Int(2 * 1024 * 1024))
+        assert qdx.core.DataValue.eq(table[0][1], .Bytes(std.Vec.zeroed_u8(MAX_CELL_BYTES)))
+        assert results[0].warnings == ["1 cell(s) exceeded the 1 MiB per-cell limit and were truncated"]
+
+        // A cell of exactly the cap is kept whole and says nothing.
+        let results = execute_query(d.conn, false, "SELECT length(x) FROM (SELECT lpad('x', 1048576, 'x') AS x)", policy(true, 100))?
+        assert results[0].warnings.is_empty()
+        assert qdx.core.DataValue.eq(tabular_rows(results[0])[0][0], .Int(1048576))
+
+        // A JSON column over the cap is never parsed: it is kept as its cut text.
+        let results = execute_query(d.conn, false, "SELECT CAST('\"' || lpad('a', 2097152, 'a') || '\"' AS JSON) AS x", policy(true, 100))?
+        assert types(results[0]) == ["JSON"]
+        let table = tabular_rows(results[0])
+        match table[0][0] {
+            .String(cell) => {
+                assert cell.len() <= MAX_CELL_BYTES && cell.ends_with("…[truncated from 2097154 bytes]")
+            },
+            _ => assert false,
+        }
+        assert results[0].warnings == ["1 cell(s) exceeded the 1 MiB per-cell limit and were truncated"]
+
+        // A composite over the cap is measured first, then kept as its cut text, never built.
+        let results = execute_query(d.conn, false, "SELECT [lpad('a', 2097152, 'a')] AS l, {'k': lpad('b', 2097152, 'b')} AS s", policy(true, 100))?
+        assert types(results[0]) == ["LIST", "STRUCT"]
+        let table = tabular_rows(results[0])
+        match table[0][0] {
+            .String(cell) => assert cell.starts_with("[\"aaaa") && cell.len() <= MAX_CELL_BYTES,
+            _ => assert false,
+        }
+        match table[0][1] {
+            .String(cell) => assert cell.starts_with("{\"k\":\"bbbb") && cell.len() <= MAX_CELL_BYTES,
+            _ => assert false,
+        }
+        assert results[0].warnings == ["2 cell(s) exceeded the 1 MiB per-cell limit and were truncated"]
+
+        // A composite that fits is kept as JSON, nested as deep as it goes, with a key that is
+        // not a string spelled as one.
+        let results = execute_query(d.conn, false, "SELECT ['1', 'a', NULL] AS l, {'a': {'b': [true, NULL], 'c': 'x'}} AS s, MAP {1: 'x', 2: 'y'} AS m, MAP {'a': [1, 2], 'b': [3]} AS n, [[1], [2, 3]] AS o", policy(true, 10))?
+        let table = tabular_rows(results[0])
+        assert qdx.core.DataValue.eq(table[0][0].clone(), json("[\"1\",\"a\",null]")?)
+        assert qdx.core.DataValue.eq(table[0][1].clone(), json("{\"a\":{\"b\":[true,null],\"c\":\"x\"}}")?)
+        assert qdx.core.DataValue.eq(table[0][2].clone(), json("{\"1\":\"x\",\"2\":\"y\"}")?)
+        assert qdx.core.DataValue.eq(table[0][3].clone(), json("{\"a\":[1,2],\"b\":[3]}")?)
+        assert qdx.core.DataValue.eq(table[0][4].clone(), json("[[1],[2,3]]")?)
+        assert results[0].warnings.is_empty()
+        // A composite of many small values is kept as its text, whole, when its tree would take
+        // more than a cell, however short its text: a hundred thousand strings spell less than
+        // a cell but are a hundred thousand nodes.
+        let results = execute_query(d.conn, false, "SELECT CAST(range(100000) AS JSON)::VARCHAR[] AS wide", policy(true, 10))?
+        assert types(results[0]) == ["LIST"]
+        match tabular_rows(results[0])[0][0] {
+            .String(text) => assert text.starts_with("[\"0\",\"1\",") && text.len() < MAX_CELL_BYTES && !text.contains("…[truncated from"),
+            _ => assert false,
+        }
+
+        // Forty cells just over the cap overrun the 16 MiB a batch may keep: the result stops
+        // there, and says why.
+        let results = execute_query(d.conn, false, "SELECT lpad('x', 1048577, 'x') AS x FROM range(40)", policy(true, 1_000))?
+        let table = tabular_rows(results[0])
+        assert table.len() >= 14 && table.len() < 40
+        assert truncated(results[0])
+        assert results[0].warnings.len() == 2
+        assert results[0].warnings[0].ends_with("exceeded the 1 MiB per-cell limit and were truncated")
+        assert results[0].warnings[1] == "Result truncated at the 16 MiB result-size limit for the batch; narrow the queries"
+
+        // The caps are the documented sizes.
+        assert MAX_RESULT_BYTES == 16 * 1024 * 1024 && MAX_CELL_BYTES == 1024 * 1024
+        assert MEMORY_LIMIT == "256MB" && THREADS == 2 && MAX_TEMP_DIRECTORY_SIZE == "64MB"
+    }
+}
+
+test "a row is charged cell by cell before any of it is kept" {
+    provide { std.sys.Host, Engine } {
+        let d = DuckdbDriver.connect(":memory:", false)?
+        defer DuckdbDriver.close(move d)
+        begin_call(d.conn, .ReadOnly, METADATA_TIMEOUT_MS)?
+        defer end_call(d.conn)
+        // Each cell holds sixty bytes of text, charged with its `DataValue` slot.
+        let cell = 60 + DATA_VALUE_SLOT_BYTES
+        let three_cells = "SELECT '${repeated("a", 60, "")}', '${repeated("b", 60, "")}', '${repeated("c", 60, "")}'"
+        // Room for two cells and ten spare bytes: the third would not fit. Nothing of it is
+        // copied, the row is dropped whole, and the budget is exhausted.
+        let budget = ByteBudget.new(2 * cell + 10)
+        let outcome = collect(d.conn, three_cells.clone(), 10, mut budget)?
+        assert outcome.exhausted && outcome.rows.is_empty()
+        assert ByteBudget.exhausted(budget) && budget.remaining == 10
+        let (table, warnings) = Fetched.into_result(outcome, 10)
+        assert table.rows.is_empty() && table.truncated && table.total_rows is .None
+        assert warnings.len() == 1 && warnings[0].contains("result-size limit")
+        // A budget that was spent keeps nothing for a later statement, which says so rather
+        // than coming back as an empty result.
+        let outcome = collect(d.conn, three_cells, 10, mut budget)?
+        assert outcome.rows.is_empty() && outcome.exhausted
+
+        // An exact fit keeps the row, down to the budget's last byte.
+        let budget = ByteBudget.new(3 * cell)
+        let outcome = collect(d.conn, "SELECT '${repeated("a", 60, "")}', '${repeated("b", 60, "")}', '${repeated("c", 60, "")}'", 10, mut budget)?
+        assert outcome.rows.len() == 1 && !outcome.exhausted && !ByteBudget.exhausted(budget) && budget.remaining == 0
+
+        // Row by row, the budget runs out between the rows it fits.
+        let rows_of = "SELECT '${repeated("a", 60, "")}' FROM range(3)"
+        let budget = ByteBudget.new(3 * cell - 1)
+        let outcome = collect(d.conn, rows_of, 10, mut budget)?
+        assert outcome.rows.len() == 2 && outcome.exhausted
+        let (table, _) = Fetched.into_result(outcome, 10)
+        assert table.rows.len() == 2 && table.truncated && table.total_rows is .None
+
+        // The row cap is a stop of its own: one row past it proves the cap, and is not kept.
+        let budget = ByteBudget.new(MAX_RESULT_BYTES)
+        let outcome = collect(d.conn, "SELECT x FROM range(3) t(x)", 1, mut budget)?
+        assert outcome.rows.len() == 2 && !outcome.exhausted
+        let (table, warnings) = Fetched.into_result(outcome, 1)
+        assert table.rows.len() == 1 && table.truncated && warnings == ["Result truncated at 1 row limit"]
+
+        // A budget gives what it has room for, down to its last byte, and then refuses
+        // everything, a free cell included.
+        let budget = ByteBudget.new(10)
+        assert ByteBudget.charge(mut budget, 4) && ByteBudget.charge(mut budget, 6) && budget.remaining == 0
+        assert !ByteBudget.charge(mut budget, 1) && ByteBudget.exhausted(budget)
+        assert !ByteBudget.charge(mut budget, 0)
+    }
+}
+
+test "staged edits apply together or not at all" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer DuckdbDriver.close(move d)
+        provide { qdx.core.DatabaseDriver.Duckdb(d) } {
+            let one = edit("main", "users", "plan", [("id", .Int(2))], .String("enterprise"))
+            // A readonly policy refuses them before the transaction opens; an empty batch is done.
+            match try qdx.core.DatabaseDriver.apply_staged_edits([one.clone()], policy(true, 100)) {
+                .Err(e) => assert e is .ReadOnlyViolation(_),
+                .Ok(_) => assert false,
+            }
+            let nothing = qdx.core.DatabaseDriver.apply_staged_edits([], policy(false, 100))?
+            assert nothing.affected_rows == 0 && nothing.summary == "No staged edits to apply"
+            // Two edits on two tables, of two value kinds.
+            let edits = [one.clone(), edit("main", "orders", "total", [("id", .Int(11))], .Float(99.5))]
+            let applied = qdx.core.DatabaseDriver.apply_staged_edits(edits, policy(false, 100))?
+            assert applied.affected_rows == 2 && applied.summary == "Applied 2 staged edit(s); 2 row(s) updated"
+            assert single(d, "SELECT plan FROM users WHERE id = 2")? == "enterprise"
+            assert single(d, "SELECT total FROM orders WHERE id = 11")? == "99.50"
+
+            // A composite key, and a NULL: the cell is set, not skipped.
+            let _ = execute_query(d.conn, false, "CREATE TABLE parts (a INTEGER, b VARCHAR, v VARCHAR, PRIMARY KEY (a, b)); INSERT INTO parts VALUES (1, 'x', 'old'), (1, 'y', 'old')", policy(false, 10))?
+            let null = edit("main", "parts", "v", [("a", .Int(1)), ("b", .String("x"))], .Null)
+            assert qdx.core.DatabaseDriver.apply_staged_edits([null], policy(false, 100))?.affected_rows == 1
+            assert rows(d, "SELECT v IS NULL FROM parts ORDER BY b")? == [["true"], ["false"]]
+
+            // A row that is gone updates nothing and is counted as such.
+            let gone = edit("main", "users", "plan", [("id", .Int(999))], .String("x"))
+            assert qdx.core.DatabaseDriver.apply_staged_edits([gone], policy(false, 100))?.affected_rows == 0
+
+            // A "key" that matches two rows is not one: the edit, and the one staged with it,
+            // are rolled back.
+            let _ = execute_query(d.conn, false, "CREATE TABLE dup (n INTEGER); INSERT INTO dup VALUES (1), (1)", policy(false, 10))?
+            let valid = edit("main", "users", "plan", [("id", .Int(1))], .String("changed"))
+            let ambiguous = edit("main", "dup", "n", [("n", .Int(1))], .Int(0))
+            match try qdx.core.DatabaseDriver.apply_staged_edits([valid, ambiguous], policy(false, 100)) {
+                .Err(e) => assert qdx.core.QdxError.display(e).contains("changed 2 rows"),
+                .Ok(_) => assert false,
+            }
+            assert single(d, "SELECT plan FROM users WHERE id = 1")? == "pro"
+            assert single(d, "SELECT count(*) FROM dup WHERE n = 0")? == "0"
+
+            // Names are quoted, values bound: nothing in an edit can become SQL.
+            let _ = execute_query(d.conn, false, "CREATE TABLE \"od\"\"d\" (id INTEGER PRIMARY KEY, \"v;--\" VARCHAR)", policy(false, 10))?
+            let _ = execute_query(d.conn, false, "INSERT INTO \"od\"\"d\" VALUES (1, 'old')", policy(false, 10))?
+            let hostile = edit("main", "od\"d", "v;--", [("id", .Int(1))], .String("'); DROP TABLE users; --"))
+            assert qdx.core.DatabaseDriver.apply_staged_edits([hostile], policy(false, 100))?.affected_rows == 1
+            assert single(d, "SELECT \"v;--\" FROM \"od\"\"d\"")? == "'); DROP TABLE users; --"
+            assert single(d, "SELECT count(*) FROM users")? == "2"
+
+            // Edits qdx cannot make safely are refused before anything runs.
+            for (bad, words) in [
+                (edit("public", "users", "plan", [("id", .Int(1))], .Null), "unknown schema 'public'"),
+                (edit("main", "users", "plan", [], .Null), "no primary key"),
+            ] {
+                match try qdx.core.DatabaseDriver.apply_staged_edits([bad.clone()], policy(false, 100)) {
+                    .Err(e) => assert qdx.core.QdxError.display(e).contains(words),
+                    .Ok(_) => assert false,
+                }
+            }
+            // Too many edits for one transaction are refused before it opens.
+            let many: Vec<qdx.core.StagedEdit> = []
+            for _ in 0..(MAX_STAGED_EDITS + 1) {
+                many.push(one.clone())
+            }
+            match try qdx.core.DatabaseDriver.apply_staged_edits(many, policy(false, 100)) {
+                .Err(e) => assert qdx.core.QdxError.display(e).contains("too many staged edits"),
+                .Ok(_) => assert false,
+            }
+            // A readonly profile never applies an edit, whatever policy it is handed.
+            let locked = DuckdbDriver.connect(":memory:", true)?
+            defer DuckdbDriver.close(move locked)
+            match try apply_staged_edits(locked.conn, locked.profile_readonly, [one], policy(false, 100)) {
+                .Err(e) => assert e is .ReadOnlyViolation(_),
+                .Ok(_) => assert false,
+            }
+        }
+    }
+}
+
+test "write batches are atomic unless they manage their own transactions" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer DuckdbDriver.close(move d)
+        // A statement that fails takes the rest of its batch with it.
+        match try execute_query(d.conn, false, "INSERT INTO users (id, name) VALUES (3, 'Linus'); INSERT INTO users (id) VALUES (4)", policy(false, 100)) {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("NOT NULL"),
+            .Ok(_) => assert false,
+        }
+        assert single(d, "SELECT count(*) FROM users")? == "2"
+        // A script that opens and closes a transaction of its own is left to do so.
+        let results = execute_query(d.conn, false, "BEGIN TRANSACTION; INSERT INTO users (id, name) VALUES (3, 'Linus'); COMMIT;", policy(false, 100))?
+        assert results.len() == 3
+        assert single(d, "SELECT count(*) FROM users")? == "3"
+        // One that leaves its transaction open has it rolled back rather than held, and is told.
+        let results = execute_query(d.conn, false, "BEGIN TRANSACTION; INSERT INTO users (id, name) VALUES (4, 'Four');", policy(false, 100))?
+        assert results.len() == 2
+        assert results[1].warnings == ["The batch left a transaction open; it was rolled back"]
+        assert single(d, "SELECT count(*) FROM users")? == "3"
+        // The next call starts afresh: nothing is held, and a write goes through.
+        let _ = execute_query(d.conn, false, "INSERT INTO users (id, name) VALUES (4, 'Four')", policy(false, 100))?
+        assert single(d, "SELECT count(*) FROM users")? == "4"
+        // A single statement is not wrapped in a transaction of qdx's own, and says nothing.
+        let results = execute_query(d.conn, false, "INSERT INTO users (id, name) VALUES (5, 'Five')", policy(false, 100))?
+        assert results.len() == 1 && results[0].warnings.is_empty()
+        assert single(d, "SELECT count(*) FROM users")? == "5"
+    }
+}
+
+test "a write that returns rows still runs to its end" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer DuckdbDriver.close(move d)
+        let results = execute_query(d.conn, false, "INSERT INTO orders (id, user_id, total) SELECT 100 + x, 1, 1.0 FROM range(50) t(x) RETURNING id", policy(false, 5))?
+        assert cells(results[0]).len() == 5
+        assert results[0].warnings == ["Result truncated at 5 row limit"]
+        // Only five rows were kept, but all fifty orders were inserted: the statement was read
+        // to its end, since it does its work as its rows come back.
+        assert count_rows(d.conn, "main", "orders", .None, policy(true, 10))? == 53
+    }
+}
+
+test "an in-memory database lives as long as its connection, and a file keeps what was written" {
+    provide { std.sys.Host, Engine } {
+        let d = DuckdbDriver.open(profile(false), "duckdb::memory:")?
+        defer DuckdbDriver.close(move d)
+        let _ = execute_query(d.conn, false, SEED, policy(false, 100))?
+        // A readonly call on the same connection reads what a writable one wrote.
+        assert single(d, "SELECT count(*) FROM users")? == "2"
+        assert d.profile_readonly == false
+        // Another connection is another, empty database.
+        let other = DuckdbDriver.open(profile(false), "duckdb://:memory:")?
+        defer DuckdbDriver.close(move other)
+        let tree = introspect_schema(other.conn)?
+        assert tree.namespaces.len() == 1 && tree.namespaces[0].containers.is_empty()
+
+        let dir = std.test.TempDir.with_prefix("qdx-duckdb-file")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let missing = std.path.join(root, "missing.duckdb")
+        // A readonly profile on a file that is not there is refused, and the file stays absent.
+        match try DuckdbDriver.open(profile(true), "duckdb://$missing") {
+            .Ok(d) => {
+                DuckdbDriver.close(move d)
+                assert false
+            },
+            .Err(e) => assert qdx.core.QdxError.display(e).starts_with("connection error:"),
+        }
+        assert !std.sys.Fs.exists(missing)?
+        // A profile that may write creates it.
+        let created = DuckdbDriver.open(profile(false), "duckdb://$missing")?
+        // Nothing below may fail between the open and the close: the connection is closed
+        // here, on this path and no other, before the file is read back.
+        let seeded = try execute_query(created.conn, false, SEED, policy(false, 100))
+        let wrote = match move seeded {
+            .Ok(results) => results.len() == 6,
+            .Err(_) => false,
+        }
+        let fresh = try rows(created, "SELECT 1")
+        let answered = match move fresh {
+            .Ok(table) => table == [["1"]],
+            .Err(_) => false,
+        }
+        DuckdbDriver.close(move created)
+        assert wrote && answered
+        assert std.sys.Fs.exists(missing)?
+        // What was written is still there once the connection is gone, for a readonly profile,
+        // which the engine itself holds read-only.
+        let locked = DuckdbDriver.open(profile(true), "duckdb://$missing")?
+        defer DuckdbDriver.close(move locked)
+        assert locked.profile_readonly
+        let guards = DuckdbDriver.readonly_guards(locked, .ReadWrite)?
+        assert guards.access_mode == "read_only" && guards.external_access_refused && guards.local_filesystem_disabled && guards.configuration_locked
+        assert rows(locked, "SELECT count(*) FROM orders")? == [["3"]]
+        for (sql, refused_by) in [
+            ("INSERT INTO users (id, name) VALUES (7, 'Seven')", "read-only mode"),
+            ("UPDATE users SET name = 'x'", "read-only mode"),
+            ("DELETE FROM users", "read-only mode"),
+            ("DROP TABLE users", "read-only mode"),
+            ("CREATE TABLE t (x INTEGER)", "read-only mode"),
+            ("ATTACH '/tmp/qdx-never-attached.duckdb' AS other", "disabled"),
+            ("LOAD httpfs", "disabled"),
+            ("COPY users TO '/tmp/qdx-never-written.csv'", "disabled"),
+            ("SELECT * FROM read_csv('x.csv')", "disabled"),
+            ("SELECT * FROM glob('/etc/*')", "disabled"),
+            ("SET enable_external_access = true", "locked"),
+        ] {
+            assert attempt(locked, .ReadWrite, sql).contains(refused_by)
+        }
+        // A readonly profile refuses a write even when the caller hands it a writable policy.
+        match try execute_query(locked.conn, locked.profile_readonly, "INSERT INTO users (id, name) VALUES (9, 'X')", policy(false, 100)) {
+            .Err(e) => assert e is .ReadOnlyViolation(_),
+            .Ok(_) => assert false,
+        }
+        assert single(locked, "SELECT count(*) FROM users")? == "2"
+        // It reads, browses, counts and explains as any connection does.
+        assert count_rows(locked.conn, "main", "orders", .None, policy(true, 10))? == 3
+        let plan = explain_query(locked.conn, "SELECT * FROM orders", false, policy(true, 10))?
+        assert any_reads(nodes(plan.root), "orders")
+        assert browse_object(locked.conn, browse(.None, .None, 10, 0), policy(true, 10))?.warnings.is_empty()
+    }
+}
+
+test "failed statements report the engine's words and leave the connection usable" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer DuckdbDriver.close(move d)
+        match try execute_query(d.conn, false, "SELECT * FROM missing", policy(true, 10)) {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("does not exist"),
+            .Ok(_) => assert false,
+        }
+        match try execute_query(d.conn, false, "SELECT FROM WHERE (", policy(true, 10)) {
+            .Err(e) => assert e is .Query(_),
+            .Ok(_) => assert false,
+        }
+        match try execute_query(d.conn, false, "   ", policy(true, 10)) {
+            .Err(_) => (),
+            .Ok(_) => assert false,
+        }
+        // A constraint the engine holds: the key identifies one row.
+        match try execute_query(d.conn, false, "INSERT INTO users (id, name) VALUES (1, 'Again')", policy(false, 10)) {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("Duplicate key"),
+            .Ok(_) => assert false,
+        }
+        // The connection still answers, and its guards are still on.
+        assert rows(d, "SELECT 1")? == [["1"]]
+        assert DuckdbDriver.readonly_guards(d, .ReadOnly)?.configuration_locked
+        assert single(d, "SELECT count(*) FROM users")? == "2"
+        // Identifiers stay one identifier however they are written.
+        assert qualified("main", "users") == r#""main"."users""#
+        assert quote_ident("users\" SET \"x\" = 1") == r#""users"" SET ""x"" = 1""#
+        assert controls_its_own("BEGIN TRANSACTION") && controls_its_own("  commit") && controls_its_own("ROLLBACK")
+        assert !controls_its_own("INSERT INTO t VALUES (1)") && !controls_its_own("CREATE TABLE t (x)")
+    }
+}
+
+test "error text is cut on a character boundary" {
+    let short = "attempt to write a readonly database"
+    assert truncate_utf8(short, MAX_ERROR_BYTES) == short
+    // Each `é` is two bytes, so a limit that falls inside one must back up to its start.
+    let long = repeated("é", 600, "")
+    let cut = truncate_utf8(long.clone(), MAX_ERROR_BYTES)
+    assert cut.ends_with("… [truncated]") && cut.len() <= MAX_ERROR_BYTES
+    assert char_boundary(long.clone(), MAX_ERROR_BYTES - 1) == MAX_ERROR_BYTES - 2
+    assert char_boundary(long, MAX_ERROR_BYTES) == MAX_ERROR_BYTES
+}
+
+
+
+
+
+
+

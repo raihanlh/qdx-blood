@@ -1,0 +1,90 @@
+/// Raw DuckDB entry points, each a thin wrapper over `libduckdb` in `c/qdx_duckdb.c`.
+///
+/// Trust boundary: `ffi` compiles that shim and links the engine, which runs as trusted native
+/// code. The operations are `priv`, so other packages reach the engine only through the checked
+/// wrappers in `conn.blood`, which each name this service in `needs`. Program roots and tests
+/// wire it with `provide { qdx.duckdb.Engine }`.
+///
+/// Every operation returns `C_OK` (`0`) or one of the `C_E_*` causes, which the wrappers sort
+/// into `QdxError`; `fetch_chunk` returns the rows of the next chunk and `0` once the result is
+/// exhausted. A connection and a statement (with the one result it is running) are each a `u64`
+/// handle to what the shim keeps; `close` and `finalize` are what release them. Slices arrive
+/// as a pointer and a length, and are never NUL-terminated. An operation that fails writes a
+/// NUL-terminated description into its `err` buffer, and the flags are `1` for true and `0` for
+/// false.
+///
+/// The bounds of the package live in the shim, on the engine side: `open` is what locks a
+/// connection down and refuses one the engine did not confirm, `begin_call` is what opens the
+/// read-only transaction and arms the deadline before every call, and the `cell_*` accessors
+/// read a cell's size (`cell_len`, `cell_tree_bytes`, `cell_fits`) before any of it is copied
+/// (`cell_copy`).
+namespace qdx.duckdb
+
+pub shareable extern service Engine {
+    /// Opens the database file `path` (or `:memory:`), read-only or read-write, locked down. Writes the handle to `handle`; `0` with the reason in `err` when it could not be.
+    priv fn open(path: [u8], read_only: i32, mut handle: std.ffi.CSize, mut err: [u8]) -> i32 = "qdx_duckdb_open"
+    /// Releases the connection, with every statement still open on it.
+    priv fn close(handle: u64) -> i32 = "qdx_duckdb_close"
+    /// Gets the connection ready for a call: a read-only transaction for a readonly call, and the deadline of `timeout_ms` armed.
+    priv fn begin_call(handle: u64, read_only: i32, timeout_ms: u64, mut err: [u8]) -> i32 = "qdx_duckdb_begin_call"
+    /// Ends the call: the deadline is disarmed and a transaction the call left open is rolled back.
+    priv fn end_call(handle: u64, mut err: [u8]) -> i32 = "qdx_duckdb_end_call"
+    /// Rolls back a transaction the batch left open: `1` when there was one, `0` when there was none.
+    priv fn rollback_if_open(handle: u64, mut err: [u8]) -> i32 = "qdx_duckdb_rollback_if_open"
+    /// Reads the guards back from the engine, for a connection inside a call.
+    priv fn guards(handle: u64, mut err: [u8]) -> i32 = "qdx_duckdb_guards"
+    /// A guard as the last `guards` read it: `1` external access refused, `2` local file system disabled, `3` configuration locked.
+    priv fn guard(handle: u64, which: i32) -> i32 = "qdx_duckdb_guard"
+    /// Copies the access mode as the last `guards` read it and returns its length; negative when there is none.
+    priv fn access_mode(handle: u64, mut out: [u8]) -> i64 = "qdx_duckdb_access_mode"
+    /// The value of the setting `name` (a plain identifier) as the engine holds it: copies at most `out.len()` bytes and returns its whole length, or negative when there is no such setting.
+    priv fn setting(handle: u64, name: [u8], mut out: [u8]) -> i64 = "qdx_duckdb_setting"
+    /// Runs `sql` to the end, every statement in it, answering no rows: the driver's own control statements.
+    priv fn exec(handle: u64, sql: [u8], mut err: [u8]) -> i32 = "qdx_duckdb_exec"
+    /// Prepares the one statement in `sql` and writes its handle to `stmt`; the engine itself refuses more than one statement as one.
+    priv fn prepare(handle: u64, sql: [u8], mut stmt: std.ffi.CSize, mut err: [u8]) -> i32 = "qdx_duckdb_prepare"
+    /// Releases a prepared statement, with the result it is running.
+    priv fn finalize(handle: u64, stmt: u64) -> i32 = "qdx_duckdb_finalize"
+    /// How many parameters the statement takes.
+    priv fn nparams(stmt: u64) -> i32 = "qdx_duckdb_nparams"
+    priv fn bind_null(stmt: u64, index: i64) -> i32 = "qdx_duckdb_bind_null"
+    priv fn bind_boolean(stmt: u64, index: i64, value: i32) -> i32 = "qdx_duckdb_bind_boolean"
+    priv fn bind_int64(stmt: u64, index: i64, value: i64) -> i32 = "qdx_duckdb_bind_int64"
+    priv fn bind_double(stmt: u64, index: i64, value: f64) -> i32 = "qdx_duckdb_bind_double"
+    /// Binds `text` as a VARCHAR value; an empty one is a value, not a NULL.
+    priv fn bind_varchar(stmt: u64, index: i64, text: [u8]) -> i32 = "qdx_duckdb_bind_varchar"
+    /// Binds `blob` as a BLOB; an empty one is a value, not a NULL.
+    priv fn bind_blob(stmt: u64, index: i64, blob: [u8]) -> i32 = "qdx_duckdb_bind_blob"
+    /// Runs the prepared statement with its result streaming; the columns of the result are read here, once.
+    priv fn execute(handle: u64, stmt: u64, mut err: [u8]) -> i32 = "qdx_duckdb_execute"
+    /// How many rows the statement changed, as the engine counts them.
+    priv fn rows_changed(stmt: u64) -> i64 = "qdx_duckdb_rows_changed"
+    /// `1` when the statement returns rows, `0` when it only reports a count.
+    priv fn returns_rows(stmt: u64) -> i32 = "qdx_duckdb_returns_rows"
+    /// The statement type of the prepared statement (SELECT is 1, INSERT 2, UPDATE 3, DELETE 5, ...).
+    priv fn statement_type(stmt: u64) -> i32 = "qdx_duckdb_statement_type"
+    /// How many columns each row of the statement has; `0` for a statement that answers no rows.
+    priv fn column_count(stmt: u64) -> i32 = "qdx_duckdb_column_count"
+    /// Copies the name of column `index` to `out` and returns its length, which may be more than `out` holds; negative when there is no such column.
+    priv fn column_name(stmt: u64, index: i32, mut out: [u8]) -> i64 = "qdx_duckdb_column_name"
+    /// Copies the SQL name of the type of column `index` to `out` and returns its length; negative when there is no such column.
+    priv fn column_type(stmt: u64, index: i32, mut out: [u8]) -> i64 = "qdx_duckdb_column_type"
+    /// How the cells of column `index` are handed over (a `CELL_*` kind); negative when there is no such column.
+    priv fn column_kind(stmt: u64, index: i32) -> i32 = "qdx_duckdb_column_kind"
+    /// Advances to the next chunk of the result: its rows, `0` once the result is exhausted, negative when it failed or ran past the deadline.
+    priv fn fetch_chunk(handle: u64, stmt: u64, mut err: [u8]) -> i64 = "qdx_duckdb_fetch_chunk"
+    /// How the cell in column `col`, row `row` of the current chunk is handed over (a `CELL_*` kind); `CELL_NULL` for a NULL or a cell that is not there.
+    priv fn cell_kind(stmt: u64, col: i32, row: i64) -> i32 = "qdx_duckdb_cell_kind"
+    /// The integer in a BOOL or INT cell (a boolean as 0 or 1).
+    priv fn cell_int(stmt: u64, col: i32, row: i64) -> i64 = "qdx_duckdb_cell_int"
+    /// The number in a FLOAT cell.
+    priv fn cell_double(stmt: u64, col: i32, row: i64) -> f64 = "qdx_duckdb_cell_double"
+    /// The bytes of the cell's content, known before any of it is copied: a composite is measured first, by a walk that builds nothing. Negative when it could not be measured.
+    priv fn cell_len(stmt: u64, col: i32, row: i64) -> i64 = "qdx_duckdb_cell_len"
+    /// Whether a composite cell is kept as a JSON tree (`1`) or as its cut text (`0`); `1` for any other cell.
+    priv fn cell_fits(stmt: u64, col: i32, row: i64) -> i32 = "qdx_duckdb_cell_fits"
+    /// The memory the JSON tree of a composite cell takes, by estimate, as its last measure found it; `0` for any other cell.
+    priv fn cell_tree_bytes(stmt: u64, col: i32, row: i64) -> i64 = "qdx_duckdb_cell_tree_bytes"
+    /// Copies at most `out.len()` bytes of the cell's content to `out` and returns the value's whole length, which may be more than `out` holds. A composite is spelled as its JSON text, into the room there is and no more.
+    priv fn cell_copy(stmt: u64, col: i32, row: i64, mut out: [u8]) -> i64 = "qdx_duckdb_cell_copy"
+}

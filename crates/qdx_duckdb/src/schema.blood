@@ -1,0 +1,477 @@
+/// Reading the structure of the database: its objects, and their columns, keys and indexes.
+///
+/// Everything here is driver-authored SQL with every name passed as a bound parameter, run
+/// under the read-only rules of the connection (`Mode.ReadOnly`, inside a transaction the engine
+/// holds read-only). The caller's text never reaches these statements: a name is a `$1`, never
+/// spliced in. The objects are those of the database the connection opened
+/// (`current_database()`): its schemas are the namespaces, and nothing of the engine's own
+/// `system` and `temp` catalogs is listed.
+namespace qdx.duckdb
+
+/// Most rows one catalog statement keeps; the catalog of any database there is fits well under
+/// this, and a database that has more is cut off like any other result.
+pub const CATALOG_MAX_ROWS: u64 = 100_000
+
+/// Most join suggestions reported.
+const MAX_JOIN_SUGGESTIONS: u64 = 100
+
+/// The index type DuckDB builds: every explicit index is an ART.
+const ART_INDEX: str = "ART"
+
+/// The text of cell `index` of `row` as a catalog statement answers it: a `NULL` or a missing
+/// cell is the empty text.
+fn cell_text(row: Vec<qdx.core.DataValue>, index: u64) -> str {
+    if row.get_view(index) is .Some(value) {
+        match value {
+            .String(text) => return text.clone(),
+            .Bytes(bytes) => return std.text.from_utf8_lossy(bytes.view_of()),
+            .Int(n) => return "$n",
+            .Float(f) => return "$f",
+            _ => (),
+        }
+    }
+    ""
+}
+
+/// The text of cell `index` of `row`, or `.None` when it is `NULL` or missing.
+fn cell_opt_text(row: Vec<qdx.core.DataValue>, index: u64) -> Option<str> {
+    if row.get_view(index) is .Some(value) {
+        if value is .Null {
+            return .None
+        }
+        return .Some(cell_text(row, index))
+    }
+    .None
+}
+
+/// The whole number in cell `index` of `row`, or `0` when it is `NULL`, missing or not a number.
+fn cell_int(row: Vec<qdx.core.DataValue>, index: u64) -> i64 {
+    if row.get_view(index) is .Some(value) {
+        match value {
+            .Int(n) => return n,
+            .Float(f) => return f.to_i64(),
+            _ => (),
+        }
+    }
+    0
+}
+
+/// The elements of a list column of `row` at `index` as text, each as its JSON spells it; a
+/// `NULL` is the empty list.
+fn cell_list(row: Vec<qdx.core.DataValue>, index: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if row.get_view(index) is .Some(value) {
+        if value is .Json(doc) {
+            if doc is .List { items } {
+                for i in 0..std.buf.len(items) {
+                    let item = std.buf.get(items, i)
+                    if item is .Str { value: text } {
+                        out.push(text.clone())
+                    } else {
+                        out.push(std.json.Value.encode(item))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Answers with the version of DuckDB that runs the database and how long that took.
+pub fn health_check(conn: DuckdbConn) -> qdx.core.ConnectionHealth needs { Engine, std.sys.Clock } fails { qdx.core.QdxError } {
+    let started = std.sys.Clock.now()
+    begin_call(conn, .ReadOnly, METADATA_TIMEOUT_MS)?
+    defer end_call(conn)
+    let version = scalar_text(conn, "SELECT version()", METADATA_TIMEOUT_MS)?
+    let text = version ?? ""
+    qdx.core.ConnectionHealth { driver_version: "DuckDB $text", latency_ms: (std.sys.Clock.now() - started) / 1_000_000 }
+}
+
+/// Lists the databases the connection holds, other than the engine's own.
+pub fn list_databases(conn: DuckdbConn) -> Vec<str> needs { Engine } fails { qdx.core.QdxError } {
+    begin_call(conn, .ReadOnly, METADATA_TIMEOUT_MS)?
+    defer end_call(conn)
+    let rows = query_rows(conn, "SELECT database_name FROM duckdb_databases() WHERE NOT internal ORDER BY database_name", [], CATALOG_MAX_ROWS, METADATA_TIMEOUT_MS)?
+    let out: Vec<str> = []
+    for row in move rows {
+        out.push(cell_text(row, 0))
+    }
+    out
+}
+
+/// A container of a schema, as the catalog lists it with the schema it is in.
+priv struct Placed {
+    schema: str
+    node: qdx.core.ContainerNode
+}
+
+/// The tables and then the views of every user schema of the database, each run ordered by
+/// schema and name. DuckDB keeps the row count of every table; a view has none of its own.
+fn containers(conn: DuckdbConn) -> Vec<Placed> needs { Engine } fails { qdx.core.QdxError } {
+    let out: Vec<Placed> = []
+    let tables = query_rows(conn, "SELECT schema_name, table_name, estimated_size FROM duckdb_tables() WHERE database_name = current_database() AND NOT temporary AND (NOT internal OR schema_name = 'main') ORDER BY schema_name, table_name", [], CATALOG_MAX_ROWS, METADATA_TIMEOUT_MS)?
+    for row in move tables {
+        let count = cell_int(row, 2)
+        out.push(Placed { schema: cell_text(row, 0), node: qdx.core.ContainerNode { name: cell_text(row, 1), kind: qdx.core.ContainerKind.Table, estimated_rows: .Some(std.num.max(count, 0).to_u64()) } })
+    }
+    let views = query_rows(conn, "SELECT schema_name, view_name, CAST(NULL AS BIGINT) AS estimated_size FROM duckdb_views() WHERE database_name = current_database() AND NOT temporary AND (NOT internal OR schema_name = 'main') ORDER BY schema_name, view_name", [], CATALOG_MAX_ROWS, METADATA_TIMEOUT_MS)?
+    for row in move views {
+        out.push(Placed { schema: cell_text(row, 0), node: qdx.core.ContainerNode { name: cell_text(row, 1), kind: qdx.core.ContainerKind.View, estimated_rows: .None } })
+    }
+    out
+}
+
+/// Lists the schemas of the database, each with its tables and views: every user schema, in
+/// order (a schema with nothing in it is still listed). What the engine keeps for itself
+/// (`system`, `temp`, and the internal schemas) is left out.
+pub fn introspect_schema(conn: DuckdbConn) -> qdx.core.SchemaTree needs { Engine } fails { qdx.core.QdxError } {
+    begin_call(conn, .ReadOnly, METADATA_TIMEOUT_MS)?
+    defer end_call(conn)
+    let schemas = query_rows(conn, "SELECT schema_name FROM duckdb_schemas() WHERE database_name = current_database() AND (NOT internal OR schema_name = 'main') ORDER BY schema_name", [], CATALOG_MAX_ROWS, METADATA_TIMEOUT_MS)?
+    let containers = containers(conn)?
+    let namespaces: Vec<qdx.core.NamespaceNode> = []
+    for row in move schemas {
+        let schema = cell_text(row, 0)
+        let held: Vec<qdx.core.ContainerNode> = []
+        for placed in containers {
+            if placed.schema == schema {
+                held.push(placed.node.clone())
+            }
+        }
+        // Tables and views together, by name.
+        held.sort_by { a, b => std.text.cmp(a.name, b.name) }
+        namespaces.push(qdx.core.NamespaceNode { name: schema.clone(), kind: qdx.core.NamespaceKind.Schema, containers: held })
+    }
+    qdx.core.SchemaTree { namespaces }
+}
+
+/// True when `namespace` names a schema of the database, whatever its letter case.
+fn schema_exists(conn: DuckdbConn, r#namespace: str) -> bool needs { Engine } fails { qdx.core.QdxError } {
+    let rows = query_rows(conn, "SELECT count(*) FROM duckdb_schemas() WHERE database_name = current_database() AND lower(schema_name) = lower(?1)", [Param.Text(r#namespace.clone())], 1, METADATA_TIMEOUT_MS)?
+    let first = try rows.get(0)
+    match move first {
+        .Ok(row) => cell_int(row, 0) > 0,
+        .Err(_) => false,
+    }
+}
+
+/// Refuses a namespace that is not a schema of the database.
+fn ensure_schema(conn: DuckdbConn, r#namespace: str) -> bool needs { Engine } fails { qdx.core.QdxError } {
+    if schema_exists(conn, r#namespace.clone())? {
+        return true
+    }
+    fail .Query("unknown schema '${r#namespace}': it is not a schema of this DuckDB database")
+}
+
+/// The kind of the object called `name` in `namespace`, with the schema and the name as the
+/// database spells them; `.None` when there is no such table or view.
+fn object_kind(conn: DuckdbConn, r#namespace: str, name: str) -> Option<(qdx.core.ContainerKind, str, str)> needs { Engine } fails { qdx.core.QdxError } {
+    let tables = query_rows(conn, "SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = current_database() AND NOT temporary AND lower(schema_name) = lower(?1) AND lower(table_name) = lower(?2)", [Param.Text(r#namespace.clone()), Param.Text(name.clone())], 1, METADATA_TIMEOUT_MS)?
+    let first = try tables.get(0)
+    match move first {
+        .Ok(row) => return .Some((qdx.core.ContainerKind.Table, cell_text(row, 0), cell_text(row, 1))),
+        .Err(_) => (),
+    }
+    let views = query_rows(conn, "SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = current_database() AND NOT temporary AND lower(schema_name) = lower(?1) AND lower(view_name) = lower(?2)", [Param.Text(r#namespace.clone()), Param.Text(name.clone())], 1, METADATA_TIMEOUT_MS)?
+    let first = try views.get(0)
+    match move first {
+        .Ok(row) => return .Some((qdx.core.ContainerKind.View, cell_text(row, 0), cell_text(row, 1))),
+        .Err(_) => (),
+    }
+    .None
+}
+
+/// One constraint of a table: what it covers, and for a foreign key what it references.
+priv struct Constraint {
+    kind: str
+    name: str
+    columns: Vec<str>
+    /// The table a foreign key references, as the catalog spells it (a name, or `schema.table`
+    /// when it is in another schema).
+    referenced_table: Option<str>
+    referenced_columns: Vec<str>
+}
+
+fn table_constraints(conn: DuckdbConn, schema: str, table: str) -> Vec<Constraint> needs { Engine } fails { qdx.core.QdxError } {
+    let rows = query_rows(conn, "SELECT constraint_type, constraint_name, constraint_column_names, referenced_table, referenced_column_names FROM duckdb_constraints() WHERE database_name = current_database() AND schema_name = ?1 AND table_name = ?2 ORDER BY constraint_index", [Param.Text(schema.clone()), Param.Text(table.clone())], CATALOG_MAX_ROWS, METADATA_TIMEOUT_MS)?
+    let out: Vec<Constraint> = []
+    for row in move rows {
+        out.push(Constraint { kind: cell_text(row, 0), name: cell_text(row, 1), columns: cell_list(row, 2), referenced_table: cell_opt_text(row, 3), referenced_columns: cell_list(row, 4) })
+    }
+    out
+}
+
+/// The rows of one table as DuckDB counts them.
+fn table_size(conn: DuckdbConn, schema: str, table: str) -> Option<u64> needs { Engine } fails { qdx.core.QdxError } {
+    let rows = query_rows(conn, "SELECT estimated_size FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = ?1 AND table_name = ?2", [Param.Text(schema.clone()), Param.Text(table.clone())], 1, METADATA_TIMEOUT_MS)?
+    let first = try rows.get(0)
+    match move first {
+        .Ok(row) => {
+            let size = cell_int(row, 0)
+            if size >= 0 { .Some(size.to_u64()) } else { .Some(0) }
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// The schema and name of the table a foreign key references: a `schema.table` names both, a
+/// bare name is looked up where it is, next to the referencing table first.
+fn parent_of(conn: DuckdbConn, referenced: Option<str>) -> (str, str) needs { Engine } fails { qdx.core.QdxError } {
+    let text = referenced ?? ""
+    let named: Option<(str, str)> = .None
+    let cut = try { std.text.rfind(text, ".")? } catch { std.NotFound { .. } => text.len() }
+    let table = if cut < text.len() { text[cut + 1..].clone() } else { text.clone() }
+    if cut < text.len() {
+        let schema = text[..cut].clone()
+        if schema_exists(conn, schema.clone())? {
+            return (schema, table)
+        }
+    }
+    let rows = query_rows(conn, "SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = current_database() AND NOT temporary AND (NOT internal OR schema_name = 'main') AND lower(table_name) = lower(?1) ORDER BY schema_name", [Param.Text(table.clone())], 1, METADATA_TIMEOUT_MS)?
+    let first = try rows.get(0)
+    match move first {
+        .Ok(row) => (cell_text(row, 0), cell_text(row, 1)),
+        .Err(_) => ("", table),
+    }
+}
+
+/// Describes one table or view: its columns, primary key, foreign keys and indexes.
+pub fn describe_object(conn: DuckdbConn, r#namespace: str, name: str) -> qdx.core.ObjectSchema needs { Engine } fails { qdx.core.QdxError } {
+    begin_call(conn, .ReadOnly, METADATA_TIMEOUT_MS)?
+    defer end_call(conn)
+    ensure_schema(conn, r#namespace.clone())?
+    let found = object_kind(conn, r#namespace.clone(), name.clone())?
+    let (kind, schema, name) = match move found {
+        .Some(found) => found,
+        .None => fail .Query("object '${r#namespace}.$name' not found"),
+    }
+
+    let fields: Vec<qdx.core.FieldInfo> = []
+    let rows = query_rows(conn, "SELECT column_name, data_type, is_nullable, column_default, comment FROM duckdb_columns() WHERE database_name = current_database() AND schema_name = ?1 AND table_name = ?2 AND NOT internal ORDER BY column_index", [Param.Text(schema.clone()), Param.Text(name.clone())], CATALOG_MAX_ROWS, METADATA_TIMEOUT_MS)?
+    for row in move rows {
+        fields.push(qdx.core.FieldInfo {
+            name: cell_text(row, 0),
+            data_type: cell_text(row, 1).trim(),
+            nullable: cell_int(row, 2) != 0,
+            default_value: cell_opt_text(row, 3),
+            is_primary_key: false,
+            comment: cell_opt_text(row, 4),
+        })
+    }
+
+    let constraints = table_constraints(conn, schema.clone(), name.clone())?
+    let primary_key: Vec<str> = []
+    for key in constraints {
+        if key.kind == "PRIMARY KEY" {
+            for column in key.columns {
+                primary_key.push(column.clone())
+            }
+        }
+    }
+    for field in mut fields {
+        for column in primary_key {
+            if std.text.eq_ignore_ascii_case(column.clone(), field.name.clone()) {
+                field.is_primary_key = true
+            }
+        }
+    }
+
+    let foreign_keys: Vec<qdx.core.ForeignKeyInfo> = []
+    for key in constraints {
+        if key.kind != "FOREIGN KEY" {
+            continue
+        }
+        let (parent_schema, parent_table) = parent_of(conn, key.referenced_table.clone())?
+        // A key spanning several columns is one reference per pair of columns.
+        let count = std.num.min(key.columns.len(), key.referenced_columns.len())
+        for i in 0..count {
+            foreign_keys.push(qdx.core.ForeignKeyInfo {
+                name: key.name.clone(),
+                column: key.columns[i].clone(),
+                referenced_schema: parent_schema.clone(),
+                referenced_table: parent_table.clone(),
+                referenced_column: key.referenced_columns[i].clone(),
+            })
+        }
+    }
+
+    let indexes: Vec<qdx.core.IndexInfo> = []
+    let rows = query_rows(conn, "SELECT index_name, expressions, is_unique, is_primary FROM duckdb_indexes() WHERE database_name = current_database() AND schema_name = ?1 AND table_name = ?2 ORDER BY index_name", [Param.Text(schema.clone()), Param.Text(name.clone())], CATALOG_MAX_ROWS, METADATA_TIMEOUT_MS)?
+    for row in move rows {
+        indexes.push(qdx.core.IndexInfo {
+            name: cell_text(row, 0),
+            columns: index_columns(cell_text(row, 1)),
+            is_unique: cell_int(row, 2) != 0,
+            is_primary: cell_int(row, 3) != 0,
+            index_type: .Some(ART_INDEX.clone()),
+        })
+    }
+    // The indexes DuckDB keeps for the key constraints are not listed as indexes; the
+    // constraints themselves say what they cover.
+    for key in constraints {
+        if key.kind == "PRIMARY KEY" || key.kind == "UNIQUE" {
+            indexes.push(qdx.core.IndexInfo {
+                name: key.name.clone(),
+                columns: key.columns.clone(),
+                is_unique: true,
+                is_primary: key.kind == "PRIMARY KEY",
+                index_type: .None,
+            })
+        }
+    }
+
+    let estimated_rows: Option<u64> = if kind == qdx.core.ContainerKind.Table { table_size(conn, schema.clone(), name.clone())? } else { .None }
+    qdx.core.ObjectSchema { r#namespace: schema.clone(), name: name.clone(), kind, fields, primary_key, foreign_keys, indexes, estimated_rows, sampled_docs: .None }
+}
+
+/// Counts nothing, reads what DuckDB keeps: the row count of a table. DuckDB records no sizes
+/// per object, so none is reported.
+pub fn object_stats(conn: DuckdbConn, r#namespace: str, name: str) -> qdx.core.ObjectStats needs { Engine } fails { qdx.core.QdxError } {
+    begin_call(conn, .ReadOnly, METADATA_TIMEOUT_MS)?
+    defer end_call(conn)
+    ensure_schema(conn, r#namespace.clone())?
+    let found = object_kind(conn, r#namespace.clone(), name.clone())?
+    let (kind, schema, table) = match move found {
+        .Some(found) => found,
+        .None => fail .Query("object '${r#namespace}.$name' not found"),
+    }
+    let estimated_rows: Option<u64> = if kind == qdx.core.ContainerKind.Table { table_size(conn, schema.clone(), table.clone())? } else { .None }
+    qdx.core.ObjectStats {
+        r#namespace: schema,
+        name: table,
+        estimated_rows,
+        table_size_bytes: .None,
+        index_size_bytes: .None,
+        total_size_bytes: .None,
+    }
+}
+
+/// The columns an index covers, read from the list the catalog prints: `['"name"']` and `[id]`
+/// for a column, and an expression as the text of it. A quote around a name is dropped, and a
+/// doubled quote inside one is a single quote.
+pub fn index_columns(expressions: str) -> Vec<str> {
+    let trimmed = expressions.trim()
+    let inner = if trimmed.starts_with("[") && trimmed.ends_with("]") { trimmed[1..trimmed.len() - 1].clone() } else { trimmed.clone() }
+    let columns: Vec<str> = []
+    let current = std.bytes.Bytes.with_capacity(inner.len())
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < inner.len() {
+        let b = inner.byte(i)
+        if b == '\'' || b == '"' {
+            // A quoted stretch: kept as the text inside it, with doubled quotes made single.
+            let quote = b
+            let text = std.bytes.Bytes.with_capacity(inner.len())
+            i += 1
+            let closed = false
+            while i < inner.len() {
+                if inner.byte(i) == quote {
+                    if i + 1 < inner.len() && inner.byte(i + 1) == quote {
+                        text.push_byte(quote)
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    closed = true
+                    break
+                }
+                text.push_byte(inner.byte(i))
+                i += 1
+            }
+            // The catalog writes a name it had to quote as a string holding the quoted name
+            // (`'"name"'`): the quotes go, a doubled one inside is made single.
+            let spelled = std.text.from_utf8_lossy(text.view_of())
+            if quote == '\'' && spelled.starts_with("\"") && spelled.ends_with("\"") && spelled.len() >= 2 {
+                let body = spelled[1..spelled.len() - 1].clone()
+                current.push_str(body.replace("\"\"", "\""))
+            } else {
+                current.push_str(spelled)
+            }
+            if !closed {
+                break
+            }
+            continue
+        }
+        if b == '(' || b == '[' || b == '{' {
+            depth += 1
+            current.push_byte(b)
+        } else if b == ')' || b == ']' || b == '}' {
+            if depth > 0 {
+                depth -= 1
+            }
+            current.push_byte(b)
+        } else if b == ',' && depth == 0 {
+            columns.push(std.text.from_utf8_lossy(current.view_of()).trim())
+            current = std.bytes.Bytes.new()
+        } else {
+            current.push_byte(b)
+        }
+        i += 1
+    }
+    let last = std.text.from_utf8_lossy(current.view_of()).trim()
+    if !last.is_empty() {
+        columns.push(last)
+    }
+    columns
+}
+
+/// Suggests joins along the foreign keys of `object` in `namespace`, or of every table when no
+/// object is named; only the first column of a key spanning several takes part.
+pub fn suggest_joins(conn: DuckdbConn, r#namespace: Option<str>, object: Option<str>) -> Vec<qdx.core.JoinSuggestion> needs { Engine } fails { qdx.core.QdxError } {
+    begin_call(conn, .ReadOnly, METADATA_TIMEOUT_MS)?
+    defer end_call(conn)
+    // Asked for a schema the database does not have, there is nothing to suggest.
+    if r#namespace is .Some(asked) {
+        if !schema_exists(conn, asked.clone())? {
+            return []
+        }
+    }
+    let rows = query_rows(conn, "SELECT schema_name, table_name, constraint_name, constraint_column_names, referenced_table, referenced_column_names FROM duckdb_constraints() WHERE database_name = current_database() AND constraint_type = 'FOREIGN KEY' ORDER BY schema_name, table_name, constraint_index", [], CATALOG_MAX_ROWS, METADATA_TIMEOUT_MS)?
+    let out: Vec<qdx.core.JoinSuggestion> = []
+    for row in move rows {
+        let table = cell_text(row, 1)
+        let key = Constraint { kind: "FOREIGN KEY", name: cell_text(row, 2), columns: cell_list(row, 3), referenced_table: cell_opt_text(row, 4), referenced_columns: cell_list(row, 5) }
+        let (parent_schema, parent) = parent_of(conn, key.referenced_table.clone())?
+        let column = if key.columns.len() > 0 { key.columns[0].clone() } else { "" }
+        let referenced = if key.referenced_columns.len() > 0 { key.referenced_columns[0].clone() } else { "" }
+        if column.is_empty() || referenced.is_empty() {
+            continue
+        }
+        // Either side of the key may be the one asked for.
+        let from_schema = cell_text(row, 0)
+        if !(asked_for(r#namespace.clone(), object.clone(), from_schema.clone(), table.clone()) || asked_for(r#namespace.clone(), object.clone(), parent_schema.clone(), parent.clone())) {
+            continue
+        }
+        // A key whose parent table is missing joins nothing.
+        if parent.is_empty() {
+            continue
+        }
+        if out.len() >= MAX_JOIN_SUGGESTIONS {
+            break
+        }
+        out.push(qdx.core.JoinSuggestion {
+            from_namespace: from_schema.clone(),
+            from_object: table.clone(),
+            from_field: column.clone(),
+            to_namespace: parent_schema.clone(),
+            to_object: parent.clone(),
+            to_field: referenced.clone(),
+            constraint_name: key.name.clone(),
+            snippet: "JOIN ${qualified(parent_schema, parent.clone())} ON ${qualified_column(from_schema, table, column)} = ${qualified_column(parent_schema, parent, referenced)}",
+        })
+    }
+    out
+}
+
+/// Whether `namespace`/`object` name the object `schema`.`name`, or name nothing (any schema, any object).
+fn asked_for(r#namespace: Option<str>, object: Option<str>, schema: str, name: str) -> bool {
+    if r#namespace is .Some(asked) {
+        if !std.text.eq_ignore_ascii_case(asked, schema) {
+            return false
+        }
+    }
+    if object is .Some(wanted) {
+        return std.text.eq_ignore_ascii_case(wanted, name)
+    }
+    true
+}

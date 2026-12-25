@@ -1,0 +1,78 @@
+/// `qdx.duckdb`: the DuckDB driver `qdx` speaks with, over the C shim in `c/`.
+///
+/// The engine itself is Homebrew's `libduckdb`, linked with `-lduckdb` from
+/// `/opt/homebrew/lib` and compiled against `/opt/homebrew/include/duckdb.h`
+/// (the one linked prefix Blood admits); the shim is the only C in this package
+/// and adds no behaviour of its own beyond the bounds the policy depends on,
+/// which it enforces on the engine side so no caller can skip them.
+///
+/// Every connection is closed down before it is handed out: `memory_limit` is
+/// 256 MiB, `threads` is 2 and `max_temp_directory_size` is 64 MiB, no external
+/// access is possible, a readonly or in-memory connection has the local file
+/// system disabled as well, and the configuration is then locked, each read
+/// back from the engine or it refuses the connection. A readonly call runs
+/// inside a transaction the engine holds read-only, a call that outlives its
+/// deadline is interrupted by a watchdog thread, and every cell is measured
+/// before any of it is copied and charged to the batch's byte budget.
+/// `ATTACH`, `DETACH`, `COPY`, `INSTALL`, `LOAD`, `CREATE SECRET` and the
+/// functions that read files or the network are refused under every policy by
+/// `qdx.core.validate_sql_statements_for_driver` before the engine hears of
+/// them, and the locked configuration makes the engine refuse them too.
+///
+/// `qdx.core` reaches `qdx.crypto` and `qdx.keychain` through their C shims, so
+/// the edge to it is opted in with `allow_ffi: true`. The `DatabaseDriver.Duckdb`
+/// layer names this package's own extern service, `qdx.duckdb.Engine`, in its
+/// `needs`; a root provides it beside the layer, as in
+/// `provide { std.sys.Host, std.sys.Clock, qdx.duckdb.Engine, DatabaseDriver.Duckdb(driver) }`.
+Package {
+    name: "qdx.duckdb"
+    ffi: Ffi {
+        symbols: [
+            "qdx_duckdb_open",
+            "qdx_duckdb_close",
+            "qdx_duckdb_begin_call",
+            "qdx_duckdb_end_call",
+            "qdx_duckdb_rollback_if_open",
+            "qdx_duckdb_guards",
+            "qdx_duckdb_guard",
+            "qdx_duckdb_access_mode",
+            "qdx_duckdb_setting",
+            "qdx_duckdb_exec",
+            "qdx_duckdb_prepare",
+            "qdx_duckdb_finalize",
+            "qdx_duckdb_nparams",
+            "qdx_duckdb_bind_null",
+            "qdx_duckdb_bind_boolean",
+            "qdx_duckdb_bind_int64",
+            "qdx_duckdb_bind_double",
+            "qdx_duckdb_bind_varchar",
+            "qdx_duckdb_bind_blob",
+            "qdx_duckdb_execute",
+            "qdx_duckdb_rows_changed",
+            "qdx_duckdb_returns_rows",
+            "qdx_duckdb_statement_type",
+            "qdx_duckdb_column_count",
+            "qdx_duckdb_column_name",
+            "qdx_duckdb_column_type",
+            "qdx_duckdb_column_kind",
+            "qdx_duckdb_fetch_chunk",
+            "qdx_duckdb_cell_kind",
+            "qdx_duckdb_cell_int",
+            "qdx_duckdb_cell_double",
+            "qdx_duckdb_cell_len",
+            "qdx_duckdb_cell_fits",
+            "qdx_duckdb_cell_tree_bytes",
+            "qdx_duckdb_cell_copy",
+        ]
+        common: Link {
+            c_sources: ["c/qdx_duckdb.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+        macos: Link {
+            c_flags: ["-I/opt/homebrew/include"]
+            libs: ["duckdb"]
+            ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+        }
+    }
+    deps: [ Dep { name: "qdx.core", source: .Path { path: "../qdx_core" }, allow_ffi: true } ]
+}

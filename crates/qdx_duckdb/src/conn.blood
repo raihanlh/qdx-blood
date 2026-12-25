@@ -1,0 +1,896 @@
+/// The connection to a DuckDB database through `c/qdx_duckdb.c`, and the deadline, error and
+/// byte rules every call runs under.
+///
+/// A connection is `linear`: every one must reach `DuckdbConn.close`, which is what releases
+/// the engine's connection with every statement still open on it; Blood refuses a path that
+/// drops one (`linear_not_consumed`), so a driver never leaks its connection.
+///
+/// Every operation on a connection runs inside a call: `begin_call` rolls back a transaction an
+/// earlier call left open, opens a transaction the engine itself holds read-only for a readonly
+/// call, and arms the deadline a watchdog thread interrupts the connection at; `end_call`
+/// disarms the deadline and rolls back a transaction the call left open. The bounds live in the
+/// shim, on the engine side, so no caller can skip them: every connection is locked down before
+/// it is handed out (256 MiB of memory, 2 threads, 64 MiB of temporary directory, no external
+/// access, and the configuration locked last of all), and every cell is measured before any of
+/// it is copied, so the byte budget is charged before the bytes are held.
+namespace qdx.duckdb
+
+// Status codes the C shim returns.
+priv const C_OK: i32 = 0
+priv const C_E_TIMEOUT: i32 = -2
+priv const C_E_REFUSED: i32 = -4
+priv const C_E_CLOSED: i32 = -5
+
+/// How the shim hands a cell over, as `Engine.cell_kind` and `Engine.column_kind` report it.
+pub const CELL_NULL: i32 = 0
+pub const CELL_BOOL: i32 = 1
+pub const CELL_INT: i32 = 2
+pub const CELL_FLOAT: i32 = 3
+/// An exact decimal as its digits; an integer wider than a cell keeps as its digits.
+pub const CELL_DECIMAL: i32 = 4
+/// Text, a date, a time, an interval, an enum label or a bit string's digits.
+pub const CELL_TEXT: i32 = 5
+pub const CELL_TIMESTAMP: i32 = 6
+pub const CELL_UUID: i32 = 7
+/// A blob, or text that is not UTF-8, as the column holds it.
+pub const CELL_BYTES: i32 = 8
+/// A `JSON` column: its text is kept as JSON when it parses and its tree fits a cell.
+pub const CELL_JSON: i32 = 9
+/// A list, struct, map, array or union: measured by a walk that builds nothing, then spelled
+/// as JSON text.
+pub const CELL_COMPOSITE: i32 = 10
+
+/// What `Engine.guard` may be asked for, as `DuckdbDriver.readonly_guards` reports it.
+pub const GUARD_EXTERNAL_ACCESS_REFUSED: i32 = 1
+pub const GUARD_LOCAL_FILESYSTEM_DISABLED: i32 = 2
+pub const GUARD_CONFIGURATION_LOCKED: i32 = 3
+
+/// The statement type of a `SELECT`: the one kind of statement whose rows are never drained
+/// past the caps, since a read left unfinished only stops.
+pub const STATEMENT_SELECT: i32 = 1
+
+/// Aggregate bytes of decoded rows one query batch keeps. Every cell is charged as its row is
+/// decoded and a batch that reaches this is cut short with a warning.
+///
+/// It bounds what qdx keeps; what the engine builds is bounded by the `memory_limit` every
+/// connection is locked down with.
+pub const MAX_RESULT_BYTES: u64 = 16 * 1024 * 1024
+/// Longest `String` or `Bytes` cell kept; anything larger is cut down to this size.
+///
+/// DuckDB builds a value whole inside the engine before qdx sees it, so unlike SQLite there is
+/// no engine limit that stops a larger one from existing: what bounds the engine is its
+/// `memory_limit`, and the cap applies the moment the value is measured.
+pub const MAX_CELL_BYTES: u64 = 1024 * 1024
+/// Deadline, in milliseconds, of the calls that take no policy (`health_check`, schema
+/// introspection, ...).
+pub const METADATA_TIMEOUT_MS: u64 = 5_000
+/// Longest error text handed back, so a small statement cannot make qdx allocate a huge
+/// message.
+pub const MAX_ERROR_BYTES: u64 = 1024
+/// The engine bounds every connection is locked down with, as the shim sets them before it
+/// locks the configuration: what the tests read back to prove they are on.
+pub const MEMORY_LIMIT: str = "256MB"
+/// Most worker threads the engine runs a connection's queries with.
+pub const THREADS: u64 = 2
+pub const MAX_TEMP_DIRECTORY_SIZE: str = "64MB"
+/// The heap slot one decoded cell takes next to its content, so the byte budget tracks real
+/// memory rather than only the large payloads.
+pub const DATA_VALUE_SLOT_BYTES: u64 = 32
+/// Room a text cell over the cap leaves for the marker that names its original size: the
+/// marker is at most `…[truncated from ` (17 bytes), twenty digits and ` bytes]` (7).
+const CAP_MARKER_ROOM: u64 = 64
+const TRUNCATED_SUFFIX: str = "… [truncated]"
+
+/// The schema every DuckDB database has, and the namespace of an object when none is named.
+pub const NAMESPACE: str = "main"
+
+/// Type label of a column that has shown no value but `NULL` (or no row at all).
+const NULL_TYPE: str = "null"
+
+/// What one node of a JSON tree takes in memory, by estimate, for the trees this package
+/// builds itself (the JSON columns). A composite's tree is estimated by the shim's measure,
+/// with the same constants, before anything is built of it.
+pub const JSON_NODE_BYTES: u64 = 64
+/// Bytes charged for every heap block a JSON tree allocates on top of what it holds.
+pub const JSON_ALLOC_BYTES: u64 = 32
+/// Bytes one object entry takes beyond its key's text and its value.
+pub const JSON_ENTRY_BYTES: u64 = 64
+/// Deepest a JSON value may nest and still be kept as a tree.
+pub const MAX_JSON_DEPTH: u64 = 128
+
+/// What one call may do to the database while it holds the connection.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// Changes nothing: the call runs inside a read-only transaction.
+    ReadOnly
+    /// May change the profile's own database.
+    ReadWrite
+}
+
+/// The connection to the database, held by the one driver that opened it.
+///
+/// `linear`: every connection must reach `close`, which releases it. A connection is used by
+/// one call at a time, and its state always belongs to the call in progress.
+pub linear struct DuckdbConn {
+    /// The shim's handle to the engine connection.
+    priv handle: u64
+    /// The profile is readonly: every call is held to read-only, whatever mode it asks for. A
+    /// file is opened with the engine's read-only access mode, so DuckDB itself refuses every
+    /// change to it; an in-memory database cannot be opened that way, so there the read-only
+    /// transaction of each call is what refuses one.
+    priv opened_read_only: bool
+}
+
+/// One column of a statement's result: its name, the SQL name of its type, and how its cells
+/// are handed over.
+pub struct Column {
+    pub name: str
+    /// The type as SQL spells it (`VARCHAR`, `DECIMAL`, `LIST`, `JSON`); empty for a column
+    /// that can only be `NULL`.
+    pub data_type: str
+    /// A `CELL_*` kind, as the shim hands the column's cells over.
+    pub kind: i32
+}
+
+priv fn flag(value: bool) -> i32 {
+    if value {
+        1
+    } else {
+        0
+    }
+}
+
+/// The NUL-terminated text in `buf`, cut at its first NUL. The shim may have truncated the text
+/// by bytes, so the end can fall inside a character: the cut is backed up to the character
+/// boundary before it, and anything that is still not UTF-8 is read lossily rather than refused,
+/// since it is an error text on its way to a person.
+priv fn buffer_text(buf: [u8]) -> str {
+    let end: u64 = 0
+    while end < buf.len() {
+        if buf[end] == 0 {
+            break
+        }
+        end += 1
+    }
+    let cut = end
+    while cut > 0 && end - cut < 4 {
+        let decoded = try std.text.from_utf8_slice(buf[..cut])
+        if decoded is .Ok(text) {
+            return text.clone()
+        }
+        cut -= 1
+    }
+    std.text.from_utf8_lossy(buf[..end])
+}
+
+/// The start byte of the character that contains byte `index`, i.e. the latest position at
+/// or before it where a UTF-8 string may be cut.
+pub fn char_boundary(text: str, index: u64) -> u64 {
+    let cut = std.num.min(index, text.len())
+    while !std.text.is_char_boundary(text, cut) {
+        cut -= 1
+    }
+    cut
+}
+
+/// `text` cut to at most `max_bytes`, on a UTF-8 character boundary, and marked when something
+/// was cut.
+pub fn truncate_utf8(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let kept = std.num.max(max_bytes, TRUNCATED_SUFFIX.len()) - TRUNCATED_SUFFIX.len()
+    let at = char_boundary(text, kept)
+    "${text[..at]}$TRUNCATED_SUFFIX"
+}
+
+/// The qdx error for a failed shim call that ended with status `rc`. A call the shim gave up
+/// on because its deadline passed is the timeout it was; a read-only transaction DuckDB would
+/// not open is a readonly violation; a closed connection is a connection error; anything else
+/// keeps DuckDB's own words, cut to a bounded length.
+fn shim_error(rc: i32, err: [u8], timeout_ms: u64) -> qdx.core.QdxError {
+    if rc == C_E_TIMEOUT {
+        return .Timeout(timeout_ms)
+    }
+    let text = truncate_utf8(buffer_text(err), MAX_ERROR_BYTES)
+    if rc == C_E_REFUSED {
+        return .ReadOnlyViolation(text)
+    }
+    if rc == C_E_CLOSED {
+        return .Connection(text)
+    }
+    .Query(text)
+}
+
+/// Opens the connection to the file `path`, or to a private in-memory database when `path` is
+/// `:memory:`: read-only when `read_only` is set, and read-write (creating the file if it does
+/// not exist) otherwise.
+///
+/// The shim hands the connection out only once it is locked down and the engine has confirmed
+/// every guard: 256 MiB of memory, 2 threads, 64 MiB of temporary directory, no external
+/// access, the local file system disabled on a readonly or in-memory connection, and the
+/// configuration locked last of all. A connection the engine did not lock down as asked is
+/// refused here, where an unreachable server would be.
+pub fn DuckdbConn.open(path: str, read_only: bool) -> DuckdbConn needs { Engine } fails { qdx.core.QdxError } {
+    let handle = std.ffi.CSize.from_u64(0)
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Engine.open(path, flag(read_only), mut handle, mut err)
+    if rc != C_OK {
+        fail .Connection(truncate_utf8(buffer_text(err), MAX_ERROR_BYTES))
+    }
+    DuckdbConn { handle: handle.to_u64(), opened_read_only: read_only }
+}
+
+/// Releases the connection, with every statement still open on it. The one release a
+/// connection has.
+pub fn DuckdbConn.close(move c: DuckdbConn) needs { Engine } {
+    // Taking the handle apart is what consumes the `linear` value; the shim refuses only a
+    // handle it never handed out, and letting that pass would leak the connection.
+    let DuckdbConn { handle, .. } = move c
+    assert Engine.close(handle) == C_OK
+}
+
+/// Gets the connection ready for a call in `mode`: a readonly call runs inside a transaction
+/// the engine itself holds read-only, and nothing running for longer than `timeout_ms`. Fails
+/// closed when DuckDB does not open the transaction, so a call never runs on a connection in
+/// another state.
+///
+/// The mode is asserted by every call rather than left on the connection, so it is always the
+/// one of the call in progress. A connection opened read-only is never put back: it stays
+/// read-only whatever mode is asked for.
+///
+/// Only the operations of this package begin and end calls, each one around the statements the
+/// policy handed back: nothing of this is public, so no caller runs a statement of its own
+/// outside the policy.
+fn begin_call(conn: DuckdbConn, mode: Mode, timeout_ms: u64) needs { Engine } fails { qdx.core.QdxError } {
+    let err: [u8; 1024] = [0; 1024]
+    let read_only = conn.opened_read_only || mode == .ReadOnly
+    let rc = Engine.begin_call(conn.handle, flag(read_only), timeout_ms, mut err)
+    if rc != C_OK {
+        fail shim_error(rc, err, timeout_ms)
+    }
+}
+
+/// Ends the call running on `conn`: its deadline is disarmed, so its interrupt can only ever
+/// have reached the call it was armed for, and a transaction the call left open is rolled back
+/// here and now: it must not hold the database for the next call, which starts afresh.
+fn end_call(conn: DuckdbConn) needs { Engine } {
+    let err: [u8; 1024] = [0; 1024]
+    let _ = Engine.end_call(conn.handle, mut err)
+}
+
+/// Prepares the one statement `sql` on `conn`, which must be inside a call; the engine itself
+/// refuses more than one statement handed over as one. The caller releases the statement with
+/// `finalize_quiet` before the call ends.
+fn prepare(conn: DuckdbConn, sql: str, timeout_ms: u64) -> u64 needs { Engine } fails { qdx.core.QdxError } {
+    let stmt = std.ffi.CSize.from_u64(0)
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Engine.prepare(conn.handle, sql, mut stmt, mut err)
+    if rc != C_OK {
+        fail shim_error(rc, err, timeout_ms)
+    }
+    stmt.to_u64()
+}
+
+/// Releases a prepared statement with the result it is running: an unfinished statement is
+/// abandoned, which for a read only stops it.
+fn finalize_quiet(conn: DuckdbConn, stmt: u64) needs { Engine } {
+    let _ = Engine.finalize(conn.handle, stmt)
+}
+
+/// Runs `sql` to the end, every statement in it, answering no rows: what the driver's own
+/// control statements go through (`BEGIN TRANSACTION`, `COMMIT`, `ROLLBACK`).
+fn exec(conn: DuckdbConn, sql: str, timeout_ms: u64) needs { Engine } fails { qdx.core.QdxError } {
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Engine.exec(conn.handle, sql, mut err)
+    if rc != C_OK {
+        fail shim_error(rc, err, timeout_ms)
+    }
+}
+
+/// Runs the prepared `stmt` with its result streaming: the rows are produced in chunks as they
+/// are read, and the statement is abandoned the moment it is released.
+fn execute(conn: DuckdbConn, stmt: u64, timeout_ms: u64) needs { Engine } fails { qdx.core.QdxError } {
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Engine.execute(conn.handle, stmt, mut err)
+    if rc != C_OK {
+        fail shim_error(rc, err, timeout_ms)
+    }
+}
+
+/// Advances `stmt` to its next chunk and returns how many rows it holds, or `0` once the result
+/// is exhausted.
+fn fetch_chunk(conn: DuckdbConn, stmt: u64, timeout_ms: u64) -> u64 needs { Engine } fails { qdx.core.QdxError } {
+    let err: [u8; 1024] = [0; 1024]
+    let rows = Engine.fetch_chunk(conn.handle, stmt, mut err)
+    if rows < 0 {
+        fail shim_error(rows.to_i32(), err, timeout_ms)
+    }
+    rows.to_u64()
+}
+
+/// Rolls back a transaction the batch left open, and says whether there was one.
+fn rollback_if_open(conn: DuckdbConn, timeout_ms: u64) -> bool needs { Engine } fails { qdx.core.QdxError } {
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Engine.rollback_if_open(conn.handle, mut err)
+    if rc < 0 {
+        fail shim_error(rc, err, timeout_ms)
+    }
+    rc == 1
+}
+
+/// The name of column `index` of `stmt`, as the engine reports it (UTF-8).
+fn column_name(stmt: u64, index: u64) -> str needs { Engine } fails { qdx.core.QdxError } {
+    let small: [u8; 256] = [0; 256]
+    let len = Engine.column_name(stmt, index.to_i32(), mut small)
+    if len < 0 {
+        fail .Serialization("the statement has no name for column $index")
+    }
+    if len <= 256 {
+        return std.text.from_utf8_lossy(small[..len.to_u64()])
+    }
+    // A name longer than the small buffer: read it again into one that fits it.
+    let big = std.Vec.zeroed_u8(len.to_u64())
+    let again = Engine.column_name(stmt, index.to_i32(), mut big.view_of_mut())
+    if again < 0 {
+        fail .Serialization("the statement has no name for column $index")
+    }
+    std.text.from_utf8_lossy(big.view_of()[..std.num.min(again.to_u64(), big.len())])
+}
+
+/// The SQL name of the type of column `index` of `stmt`, as the engine reports it.
+fn column_type(stmt: u64, index: u64) -> str needs { Engine } fails { qdx.core.QdxError } {
+    let small: [u8; 256] = [0; 256]
+    let len = Engine.column_type(stmt, index.to_i32(), mut small)
+    if len < 0 {
+        fail .Serialization("the statement has no type for column $index")
+    }
+    if len <= 256 {
+        return std.text.from_utf8_lossy(small[..len.to_u64()])
+    }
+    let big = std.Vec.zeroed_u8(len.to_u64())
+    let again = Engine.column_type(stmt, index.to_i32(), mut big.view_of_mut())
+    if again < 0 {
+        fail .Serialization("the statement has no type for column $index")
+    }
+    std.text.from_utf8_lossy(big.view_of()[..std.num.min(again.to_u64(), big.len())])
+}
+
+/// The columns of the statement `stmt` is running: their names, their types, and how their
+/// cells are handed over.
+fn columns(stmt: u64) -> Vec<Column> needs { Engine } fails { qdx.core.QdxError } {
+    let out: Vec<Column> = []
+    for ix in 0..Engine.column_count(stmt).to_u64() {
+        let kind = Engine.column_kind(stmt, ix.to_i32())
+        if kind < 0 {
+            fail .Serialization("the statement has no column $ix")
+        }
+        let data_type = column_type(stmt, ix)?
+        out.push(Column { name: column_name(stmt, ix)?, data_type: if data_type.is_empty() { NULL_TYPE.clone() } else { data_type }, kind })
+    }
+    out
+}
+
+/// The first `n` bytes of the cell in column `index`, row `row` of the current chunk, copied
+/// out after its size was known and charged.
+fn read_prefix(stmt: u64, index: u64, row: u64, n: u64) -> Vec<u8> needs { Engine } fails { qdx.core.QdxError } {
+    let out = std.Vec.zeroed_u8(n)
+    if n == 0 {
+        return out
+    }
+    let got = Engine.cell_copy(stmt, index.to_i32(), row.to_i64(), mut out.view_of_mut())
+    if got < 0 {
+        fail .Serialization("column $index of the row could not be read")
+    }
+    out
+}
+
+/// The whole number of bytes of the cell's content, known before any of it is copied. A
+/// composite is measured first, by a walk that builds nothing from it.
+fn cell_len(stmt: u64, index: u64, row: u64) -> u64 needs { Engine } fails { qdx.core.QdxError } {
+    let len = Engine.cell_len(stmt, index.to_i32(), row.to_i64())
+    if len < 0 {
+        fail .Serialization("column $index of the row could not be measured")
+    }
+    len.to_u64()
+}
+
+/// Heap bytes a cell of `kind` will occupy once decoded, known before anything of it is
+/// copied: its content, cut to [`MAX_CELL_BYTES`]; a composite kept as JSON by the memory its
+/// tree takes, as the measure found it, so a single wide row never holds more than the budget,
+/// however many columns it has.
+fn cell_bytes(stmt: u64, index: u64, row: u64, kind: i32) -> u64 needs { Engine } fails { qdx.core.QdxError } {
+    if kind == CELL_NULL || kind == CELL_BOOL || kind == CELL_INT || kind == CELL_FLOAT {
+        return 0
+    }
+    let len = cell_len(stmt, index, row)?
+    if kind == CELL_COMPOSITE && Engine.cell_fits(stmt, index.to_i32(), row.to_i64()) == 1 {
+        let tree = Engine.cell_tree_bytes(stmt, index.to_i32(), row.to_i64())
+        if tree > 0 {
+            return tree.to_u64()
+        }
+    }
+    std.num.min(len, MAX_CELL_BYTES)
+}
+
+/// Heap bytes a JSON tree takes in memory, by estimate: a node for every value, the text of
+/// every string and key, and the overhead of every container, entry and allocation. Every node
+/// is [`JSON_NODE_BYTES`] where its text is a byte or two, so a tree is several times the size
+/// of the text it serializes to, and this, not the text, is what a JSON cell costs. No tree is
+/// deeper than [`MAX_JSON_DEPTH`], which is as deep as the JSON parser reads.
+pub fn json_tree_bytes(value: std.json.Value) -> u64 {
+    match value {
+        .Null | .Bool { value: _ } | .Number { value: _ } => JSON_NODE_BYTES,
+        .Str { value: text } => JSON_NODE_BYTES + JSON_ALLOC_BYTES + text.len(),
+        .List { items } => {
+            let total = JSON_NODE_BYTES + JSON_ALLOC_BYTES
+            for i in 0..std.buf.len(items) {
+                total += json_tree_bytes(std.buf.get(items, i))
+            }
+            total
+        },
+        .Object { keys, values } => {
+            let total = JSON_NODE_BYTES + JSON_ALLOC_BYTES
+            for i in 0..std.buf.len(keys) {
+                total += JSON_ENTRY_BYTES + std.buf.get(keys, i).len() + json_tree_bytes(std.buf.get(values, i))
+            }
+            total
+        },
+    }
+}
+
+/// A lower bound on the memory the tree of the JSON `text` would take, read off its raw bytes
+/// without parsing it: a node for the root, a byte for every byte inside a string, and a node
+/// and an allocation for every container, a node for every value after a comma. Nothing is
+/// built, so a text that could only parse into a tree too big for a cell is known before the
+/// parser sees it.
+pub fn json_text_tree_bytes(text: str) -> u64 {
+    let total: u64 = JSON_NODE_BYTES
+    let in_string = false
+    let escaped = false
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_string = false
+            }
+            total += 1
+        } else if b == '"' {
+            in_string = true
+        } else if b == '[' || b == '{' {
+            total += JSON_NODE_BYTES + JSON_ALLOC_BYTES
+        } else if b == ',' {
+            total += JSON_NODE_BYTES
+        }
+        i += 1
+    }
+    total
+}
+
+/// The longest prefix of the `bytes` of a text cell over the cap, closed by a marker naming
+/// the original size `len`, that still fits in [`MAX_CELL_BYTES`]. The cut is moved back to a
+/// character boundary; a prefix that is not UTF-8 where it was cut is kept as bytes, as the
+/// column holds it, rather than rewritten with replacement characters.
+fn capped_text(move bytes: Vec<u8>, len: u64) -> qdx.core.DataValue {
+    let keep = bytes.len()
+    let cut = keep
+    while cut > 0 && keep - cut < 4 {
+        let decoded = try std.text.from_utf8_slice(bytes.view_of()[..cut])
+        if decoded is .Ok(text) {
+            return .String("$text…[truncated from $len bytes]")
+        }
+        cut -= 1
+    }
+    .Bytes(bytes)
+}
+
+/// The text of a cell of `len` bytes as a `DataValue::String`, cut to [`MAX_CELL_BYTES`] with a
+/// marker when it is longer and counted in `fetched.capped_cells` when it had to be cut. Text
+/// that is not UTF-8 is kept as bytes, as the column holds it.
+fn decode_text(stmt: u64, index: u64, row: u64, len: u64, mut fetched: Fetched) -> qdx.core.DataValue needs { Engine } fails { qdx.core.QdxError } {
+    if len > MAX_CELL_BYTES {
+        fetched.capped_cells += 1
+        return capped_text(read_prefix(stmt, index, row, MAX_CELL_BYTES - CAP_MARKER_ROOM)?, len)
+    }
+    let bytes = read_prefix(stmt, index, row, len)?
+    let decoded = try std.text.from_utf8_slice(bytes.view_of())
+    match move decoded {
+        .Ok(text) => .String(text),
+        .Err(_) => .Bytes(bytes),
+    }
+}
+
+/// The bytes of a cell as a `DataValue::Bytes`, cut to [`MAX_CELL_BYTES`] when it is longer and
+/// counted in `fetched.capped_cells` when it had to be cut.
+fn decode_bytes(stmt: u64, index: u64, row: u64, len: u64, mut fetched: Fetched) -> qdx.core.DataValue needs { Engine } fails { qdx.core.QdxError } {
+    if len > MAX_CELL_BYTES {
+        fetched.capped_cells += 1
+        return .Bytes(read_prefix(stmt, index, row, MAX_CELL_BYTES)?)
+    }
+    .Bytes(read_prefix(stmt, index, row, len)?)
+}
+
+/// The text of a `JSON` column as a `DataValue`: kept as JSON when its text parses and its tree
+/// fits a cell, and as text otherwise. The text is never parsed when it is longer than a cell,
+/// nor when the tree it would build is too big by a lower bound read off its bytes, and the tree
+/// is measured again once built: a JSON tree costs its memory, not its text. What the tree
+/// costs beyond the text already charged is charged here; `.None` when it would not fit.
+fn decode_json_text(stmt: u64, index: u64, row: u64, len: u64, mut fetched: Fetched, mut budget: ByteBudget) -> Option<qdx.core.DataValue> needs { Engine } fails { qdx.core.QdxError } {
+    // Too long to parse: kept as its cut text, so no multi-megabyte tree is ever built.
+    if len > MAX_CELL_BYTES {
+        fetched.capped_cells += 1
+        return .Some(capped_text(read_prefix(stmt, index, row, MAX_CELL_BYTES - CAP_MARKER_ROOM)?, len))
+    }
+    let bytes = read_prefix(stmt, index, row, len)?
+    let decoded = try std.text.from_utf8_slice(bytes.view_of())
+    let text = match move decoded {
+        .Ok(text) => text,
+        .Err(_) => return .Some(.Bytes(bytes)),
+    }
+    let room = MAX_CELL_BYTES + JSON_NODE_BYTES + JSON_ALLOC_BYTES
+    // Its tree would be too big by a lower bound: kept as text before the parser sees it.
+    if json_text_tree_bytes(text) > room {
+        return .Some(.String(text))
+    }
+    let parsed = try std.json.decode<std.json.Value>(text)
+    let tree = match move parsed {
+        .Ok(value) => value,
+        // JSON that is not valid is still the text the column holds.
+        .Err(_) => return .Some(.String(text)),
+    }
+    let tree_bytes = json_tree_bytes(tree.clone())
+    if tree_bytes > room {
+        return .Some(.String(text))
+    }
+    // Charged by the memory its tree takes, beyond the text that was charged before.
+    if tree_bytes > len && !ByteBudget.charge(mut budget, tree_bytes - len) {
+        return .None
+    }
+    .Some(.Json(tree))
+}
+
+/// A list, struct, map, array or union as a `DataValue`: kept as JSON when the measure says it
+/// fits a cell, and as its cut text when it does not. Nothing is built of the value before the
+/// measure that says which of the two it is.
+fn decode_composite(stmt: u64, index: u64, row: u64, len: u64, mut fetched: Fetched) -> qdx.core.DataValue needs { Engine } fails { qdx.core.QdxError } {
+    if Engine.cell_fits(stmt, index.to_i32(), row.to_i64()) != 1 {
+        // Its JSON text whole when that fits a cell, and cut with a marker when it does not.
+        if len <= MAX_CELL_BYTES {
+            let bytes = read_prefix(stmt, index, row, len)?
+            let decoded = try std.text.from_utf8_slice(bytes.view_of())
+            return match move decoded {
+                .Ok(text) => .String(text),
+                .Err(_) => .Bytes(bytes),
+            }
+        }
+        fetched.capped_cells += 1
+        return capped_text(read_prefix(stmt, index, row, MAX_CELL_BYTES - CAP_MARKER_ROOM)?, len)
+    }
+    let bytes = read_prefix(stmt, index, row, std.num.min(len, MAX_CELL_BYTES))?
+    let decoded = try std.text.from_utf8_slice(bytes.view_of())
+    let text = match move decoded {
+        .Ok(text) => text,
+        .Err(_) => return .Bytes(bytes),
+    }
+    let parsed = try std.json.decode<std.json.Value>(text.clone())
+    match move parsed {
+        .Ok(value) => .Json(value),
+        .Err(_) => .String(text),
+    }
+}
+
+/// Decodes one cell, cut down to [`MAX_CELL_BYTES`] when it is larger and counted in
+/// `fetched.capped_cells` when it had to be cut. The cell was charged against the budget
+/// before this was called; a JSON tree is charged once more by what it costs beyond its text,
+/// and `.None` says that did not fit.
+fn decode_cell(stmt: u64, index: u64, row: u64, kind: i32, len: u64, mut fetched: Fetched, mut budget: ByteBudget) -> Option<qdx.core.DataValue> needs { Engine } fails { qdx.core.QdxError } {
+    if kind == CELL_NULL {
+        return .Some(.Null)
+    }
+    if kind == CELL_BOOL {
+        return .Some(.Bool(Engine.cell_int(stmt, index.to_i32(), row.to_i64()) != 0))
+    }
+    if kind == CELL_INT {
+        return .Some(.Int(Engine.cell_int(stmt, index.to_i32(), row.to_i64())))
+    }
+    if kind == CELL_FLOAT {
+        return .Some(.Float(Engine.cell_double(stmt, index.to_i32(), row.to_i64())))
+    }
+    if kind == CELL_DECIMAL {
+        return .Some(.Decimal(text_of(decode_text(stmt, index, row, len, mut fetched)?)))
+    }
+    if kind == CELL_TIMESTAMP {
+        return .Some(.Timestamp(text_of(decode_text(stmt, index, row, len, mut fetched)?)))
+    }
+    if kind == CELL_UUID {
+        return .Some(.Uuid(text_of(decode_text(stmt, index, row, len, mut fetched)?)))
+    }
+    if kind == CELL_BYTES {
+        return .Some(decode_bytes(stmt, index, row, len, mut fetched)?)
+    }
+    if kind == CELL_JSON {
+        return decode_json_text(stmt, index, row, len, mut fetched, mut budget)?
+    }
+    if kind == CELL_COMPOSITE {
+        return .Some(decode_composite(stmt, index, row, len, mut fetched)?)
+    }
+    .Some(decode_text(stmt, index, row, len, mut fetched)?)
+}
+
+/// The text of a cell that is handed over as text, whatever `DataValue` it was kept as.
+fn text_of(move v: qdx.core.DataValue) -> str {
+    match move v {
+        .String(text) => text,
+        .Bytes(bytes) => std.text.from_utf8_lossy(bytes.view_of()),
+        .Decimal(text) | .Timestamp(text) | .Uuid(text) => text,
+        _ => "",
+    }
+}
+
+/// Decodes one row of the current chunk into cells already capped at [`MAX_CELL_BYTES`], each
+/// charged against `budget` before it is copied.
+///
+/// Returns `.None` when the next cell would not fit in what the budget has left: nothing of
+/// that cell is copied, the budget is exhausted, and the row is dropped whole.
+fn decode_row(stmt: u64, mut fetched: Fetched, row: u64, mut budget: ByteBudget) -> Option<Vec<qdx.core.DataValue>> needs { Engine } fails { qdx.core.QdxError } {
+    let count = fetched.columns.len()
+    let cells: Vec<qdx.core.DataValue> = Vec.with_capacity(count)
+    for ix in 0..count {
+        let kind = Engine.cell_kind(stmt, ix.to_i32(), row.to_i64())
+        // The size of the cell as it will be kept, charged before anything of it is copied.
+        let bytes = cell_bytes(stmt, ix, row, kind)?
+        if !ByteBudget.charge(mut budget, bytes + DATA_VALUE_SLOT_BYTES) {
+            return .None
+        }
+        let len = if kind == CELL_NULL || kind == CELL_BOOL || kind == CELL_INT || kind == CELL_FLOAT { 0 } else { cell_len(stmt, ix, row)? }
+        match decode_cell(stmt, ix, row, kind, len, mut fetched, mut budget)? {
+            .Some(cell) => cells.push(cell),
+            .None => return .None,
+        }
+    }
+    .Some(cells)
+}
+
+/// The rows one statement returned, measured as they arrived and before the row cap is
+/// applied. They were charged against the [`ByteBudget`] the whole batch shares.
+pub struct Fetched {
+    pub columns: Vec<Column> = []
+    /// One row of cells, in the order of `columns`.
+    pub rows: Vec<Vec<qdx.core.DataValue>> = []
+    /// Rows kept before the row cap is proven to be hit: `max_rows + 1`.
+    pub cap: u64 = 1
+    /// A row was dropped because the batch's byte budget could not fit it.
+    pub exhausted: bool = false
+    /// Cells cut down to [`MAX_CELL_BYTES`].
+    pub capped_cells: u64 = 0
+}
+
+/// The empty result of a statement with the `layout`, allowed to keep `max_rows` rows.
+pub fn Fetched.new(move layout: Vec<Column>, max_rows: u64) -> Fetched {
+    let cap = if max_rows == std.u64.MAX { max_rows } else { max_rows + 1 }
+    Fetched { columns: layout, cap }
+}
+
+/// The columns of the result as the model shows them.
+pub fn Fetched.column_meta(f: Fetched) -> Vec<qdx.core.ColumnMeta> {
+    let out: Vec<qdx.core.ColumnMeta> = []
+    for column in f.columns {
+        out.push(qdx.core.ColumnMeta { name: column.name.clone(), data_type: column.data_type.clone(), nullable: true, is_primary_key: false })
+    }
+    out
+}
+
+/// Applies the row cap and spells out every reason the result is incomplete.
+pub fn Fetched.into_result(move f: Fetched, max_rows: u64) -> (qdx.core.TabularResult, Vec<str>) {
+    let warnings: Vec<str> = []
+    if f.capped_cells > 0 {
+        warnings.push("${f.capped_cells} cell(s) exceeded the ${MAX_CELL_BYTES / (1024 * 1024)} MiB per-cell limit and were truncated")
+    }
+    if f.exhausted {
+        warnings.push("Result truncated at the ${MAX_RESULT_BYTES / (1024 * 1024)} MiB result-size limit for the batch; narrow the queries")
+    }
+    // The statement was bounded by one row more than the cap, so a full hand means rows were
+    // left behind.
+    let row_truncated = f.rows.len() > max_rows
+    if row_truncated {
+        warnings.push("Result truncated at $max_rows row limit")
+    }
+    let take_count = std.num.min(f.rows.len(), max_rows)
+    f.rows.truncate(take_count)
+    let truncated = f.exhausted || row_truncated
+    let total_rows: Option<u64> = if truncated { .None } else { .Some(take_count) }
+    let column_meta = Fetched.column_meta(f)
+    (
+        qdx.core.TabularResult {
+            columns: column_meta,
+            rows: f.rows,
+            total_rows,
+            truncated,
+        },
+        warnings,
+    )
+}
+
+/// Memory budget shared by every statement of one batch: a batch of N statements keeps at most
+/// [`MAX_RESULT_BYTES`] of rows in total rather than N times that.
+///
+/// It is charged cell by cell, before each cell is copied out of the engine, so a row wider than
+/// what is left is dropped before any more of it is held.
+pub struct ByteBudget {
+    pub remaining: u64
+    /// A charge did not fit. Every charge after it is refused, so the batch keeps nothing more.
+    pub exhausted: bool = false
+}
+
+/// A budget of `limit` bytes.
+pub fn ByteBudget.new(limit: u64) -> ByteBudget {
+    ByteBudget { remaining: limit }
+}
+
+/// Charges `bytes`, or returns `false` when they would not fit in what is left. Nothing is
+/// charged then, and the budget is exhausted: nothing more is kept in the batch.
+pub fn ByteBudget.charge(mut b: ByteBudget, bytes: u64) -> bool {
+    if b.exhausted || bytes > b.remaining {
+        b.exhausted = true
+        return false
+    }
+    b.remaining -= bytes
+    true
+}
+
+/// Whether a charge did not fit, and nothing more will.
+pub fn ByteBudget.exhausted(b: ByteBudget) -> bool {
+    b.exhausted
+}
+
+/// Decodes the rows of a running statement as its chunks arrive, capping oversized cells and
+/// charging each cell against the batch's `budget` before it is kept. It stops keeping rows at
+/// `max_rows + 1` (the extra one proves the row cap was hit) or at the first cell that does
+/// not fit the budget, which drops its row whole.
+///
+/// A statement that changes rows as it returns them (`RETURNING`) does its work as its rows are
+/// read, so when it may write it is read to the end, past the rows kept (`drain`). A statement
+/// that only reads is left unfinished instead: there is nothing to finish, and reading a large
+/// table for no kept row would only burn the time budget.
+fn fetch(conn: DuckdbConn, stmt: u64, move layout: Vec<Column>, max_rows: u64, mut budget: ByteBudget, drain: bool, timeout_ms: u64) -> Fetched needs { Engine } fails { qdx.core.QdxError } {
+    let fetched = Fetched.new(layout, max_rows)
+    loop {
+        let rows = fetch_chunk(conn, stmt, timeout_ms)?
+        if rows == 0 {
+            break
+        }
+        for row in 0..rows {
+            let beyond_cap = fetched.rows.len() >= fetched.cap
+            // The budget may have been spent by this statement or by an earlier one of the batch.
+            let beyond_budget = !beyond_cap && ByteBudget.exhausted(budget)
+            if beyond_cap || beyond_budget {
+                if beyond_budget {
+                    fetched.exhausted = true
+                }
+                // Nothing more is kept: the rest is only read, when `drain` is set.
+                if !drain {
+                    return fetched
+                }
+                continue
+            }
+            match decode_row(stmt, mut fetched, row, mut budget)? {
+                .Some(cells) => fetched.rows.push(cells),
+                // A cell of the row would not fit: nothing of it was copied, the row is dropped
+                // whole, and nothing more is kept.
+                .None => fetched.exhausted = true,
+            }
+        }
+    }
+    fetched
+}
+
+/// One bound parameter of a statement the driver builds itself.
+pub enum Param {
+    Null
+    Bool(bool)
+    Int(i64)
+    Real(f64)
+    Text(str)
+    Blob(Vec<u8>)
+}
+
+/// Binds `params` to `stmt`, in order, as the numbered parameters the statement names.
+fn bind_params(stmt: u64, params: [Param]) needs { Engine } fails { qdx.core.QdxError } {
+    if Engine.nparams(stmt).to_u64() != params.len() {
+        fail .Serialization("the statement takes another number of parameters than were bound")
+    }
+    let index: u64 = 1
+    for p in params {
+        let rc = match p {
+            .Null => Engine.bind_null(stmt, index.to_i64()),
+            .Bool(on) => Engine.bind_boolean(stmt, index.to_i64(), flag(on)),
+            .Int(v) => Engine.bind_int64(stmt, index.to_i64(), v),
+            .Real(v) => Engine.bind_double(stmt, index.to_i64(), v),
+            .Text(text) => Engine.bind_varchar(stmt, index.to_i64(), text),
+            .Blob(bytes) => Engine.bind_blob(stmt, index.to_i64(), bytes.view_of()),
+        }
+        if rc != C_OK {
+            fail .Serialization("the engine refused a bound value")
+        }
+        index += 1
+    }
+}
+
+/// The rows `sql` answers with `params` bound, each decoded and charged against a budget of
+/// its own, at most `max_rows` of them kept. Inside a call, for a statement of the driver's
+/// own; a caller's batch shares one budget through `fetch` instead.
+fn query_rows(conn: DuckdbConn, sql: str, params: [Param], max_rows: u64, timeout_ms: u64) -> Vec<Vec<qdx.core.DataValue>> needs { Engine } fails { qdx.core.QdxError } {
+    let stmt = prepare(conn, sql, timeout_ms)?
+    defer finalize_quiet(conn, stmt)
+    bind_params(stmt, params)?
+    execute(conn, stmt, timeout_ms)?
+    let budget = ByteBudget.new(MAX_RESULT_BYTES)
+    let fetched = fetch(conn, stmt, columns(stmt)?, max_rows, mut budget, false, timeout_ms)?
+    let Fetched { rows, .. } = move fetched
+    rows
+}
+
+/// The whole number in the first cell of the one row `sql` answers. Inside a call.
+fn scalar_int(conn: DuckdbConn, sql: str, timeout_ms: u64) -> i64 needs { Engine } fails { qdx.core.QdxError } {
+    let rows = query_rows(conn, sql, [], 1, timeout_ms)?
+    let first = try rows.get(0)
+    let row = match move first {
+        .Ok(row) => row,
+        .Err(_) => fail .Serialization("the engine sent no row where a value belongs"),
+    }
+    let cell = try row.get(0)
+    match move cell {
+        .Ok(value) => match value {
+            .Int(n) => n,
+            .Float(f) => f.to_i64(),
+            .String(text) => {
+                let parsed: Option<i64> = try std.num.parse_i64(text.trim())
+                if parsed is .Some(n) {
+                    return n
+                }
+                fail .Serialization("the engine sent no number where one belongs")
+            },
+            _ => fail .Serialization("the engine sent no number where one belongs"),
+        },
+        .Err(_) => fail .Serialization("the engine sent no cell where a value belongs"),
+    }
+}
+
+/// The text in the first cell of the one row `sql` answers, or `.None` when it answered no row
+/// or `NULL`. Inside a call.
+fn scalar_text(conn: DuckdbConn, sql: str, timeout_ms: u64) -> Option<str> needs { Engine } fails { qdx.core.QdxError } {
+    let rows = query_rows(conn, sql, [], 1, timeout_ms)?
+    if rows.get_view(0) is .Some(row) {
+        if row.get_view(0) is .Some(cell) {
+            match cell {
+                .String(text) => return .Some(text.clone()),
+                .Bytes(bytes) => return .Some(std.text.from_utf8_lossy(bytes.view_of())),
+                .Int(n) => return .Some("$n"),
+                .Float(f) => return .Some("$f"),
+                _ => (),
+            }
+        }
+    }
+    .None
+}
+
+/// Runs the statement `sql` with `params` bound to its end and returns how many rows it
+/// changed, by the engine's own count. Inside a call.
+fn run_change(conn: DuckdbConn, sql: str, params: [Param], timeout_ms: u64) -> u64 needs { Engine } fails { qdx.core.QdxError } {
+    let stmt = prepare(conn, sql, timeout_ms)?
+    defer finalize_quiet(conn, stmt)
+    bind_params(stmt, params)?
+    execute(conn, stmt, timeout_ms)?
+    // A statement asked for its rows (a `RETURNING` it was not expected to have) is read to
+    // its end, so its work is whole before its count is read.
+    if Engine.returns_rows(stmt) == 1 {
+        let budget = ByteBudget.new(MAX_RESULT_BYTES)
+        let _ = fetch(conn, stmt, columns(stmt)?, 0, mut budget, true, timeout_ms)?
+    }
+    std.num.max(Engine.rows_changed(stmt), 0).to_u64()
+}
