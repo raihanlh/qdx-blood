@@ -178,6 +178,58 @@ test "sanitize_uri keeps what a Redis or SQLite URI says that is not secret, and
     assert sanitize_uri("file:///app.db?password=leaked&cache=shared") == "file:///app.db?password=***&cache=shared"
 }
 
+test "sanitize_uri redacts what a ClickHouse, a MySQL and a MariaDB URI keeps secret, and shows a DuckDB path" {
+    // ClickHouse over HTTPS: the password in its URL, and the key its HTTP interface takes in
+    // the query. The rest of the query is not secret and stays readable.
+    let clickhouse = sanitize_uri("https://default:s3cr3t@ch.internal:8443/analytics?x-clickhouse-key=leak1&password=leak2&compression=1&user=default")
+    for leaked in ["s3cr3t", "leak1", "leak2"] {
+        assert !clickhouse.contains(leaked)
+    }
+    assert clickhouse == "https://default:***@ch.internal:8443/analytics?x-clickhouse-key=***&password=***&compression=1&user=default"
+    // The key is redacted in any letter case, and after the key is percent-decoded.
+    let cased = sanitize_uri("clickhouses://ch.internal:8443/?X-ClickHouse-Key=leak1&x-%63lickhouse-key=leak2&X-CLICKHOUSE-USER=default")
+    assert !cased.contains("leak1") && !cased.contains("leak2")
+    assert cased.contains("X-ClickHouse-Key=***") && cased.contains("x-clickhouse-key=***") && cased.contains("X-CLICKHOUSE-USER=default")
+
+    // MySQL and MariaDB spell their TLS key and certificate parameters with a dash, an
+    // underscore, or neither; each spelling is redacted, and so is every bearer credential.
+    let uris: Vec<str> = [
+        "mysql://root:s3cr3t@db.internal:3306/shop?ssl-mode=verify-full&ssl-key=/tmp/k.pem&ssl_key=/tmp/k2.pem&ssl-password=leak1&sslpassword=leak2&ssl-cert=/tmp/c.pem&token=leak3&secret=leak4&api_key=leak5&charset=utf8mb4",
+        "mariadb://root:s3cr3t@db.internal:3306/shop?ssl-key=/tmp/k.pem&ssl-cert=/tmp/c.pem&ssl-password=leak1&sslpassword=leak2&token=leak3&secret=leak4&api_key=leak5&charset=utf8mb4",
+    ]
+    let leaks: Vec<str> = ["s3cr3t", "/tmp/k", "/tmp/c", "leak1", "leak2", "leak3", "leak4", "leak5"]
+    for uri in uris {
+        let sanitized = sanitize_uri(uri.clone())
+        for leaked in leaks {
+            assert !sanitized.contains(leaked.clone())
+        }
+        assert sanitized.contains("root:***@db.internal:3306/shop")
+        assert sanitized.contains("charset=utf8mb4")
+        // The TLS mode is not a secret and stays readable; keys, passwords and the
+        // certificates beside them do not.
+        assert sanitized.contains("ssl-key=***") && sanitized.contains("ssl-cert=***")
+        assert sanitized.contains("ssl-password=***") && sanitized.contains("sslpassword=***") && sanitized.contains("token=***") && sanitized.contains("secret=***") && sanitized.contains("api_key=***")
+    }
+    assert sanitize_uri("mysql://db.internal/shop?ssl-mode=verify-full") == "mysql://db.internal/shop?ssl-mode=verify-full"
+
+    // A DuckDB path is no credential either: a valid URI is shown as written, and what it may
+    // never hold is withheld whole, never redacted in pieces a reading could miss.
+    let shown: Vec<str> = ["duckdb:///Users/me/app/db.duckdb", " DUCKDB:///tmp/app.db ", "duckdb://relative/app.db", "duckdb://:memory:", "duckdb::memory:"]
+    for raw in shown {
+        assert sanitize_uri(raw.clone()) == raw.trim()
+    }
+    let withheld: Vec<str> = ["duckdb:///app.duckdb?access_mode=read_write&password=leaked", "duckdb:///app.duckdb#leaked", "duckdb://user:leaked@/app.duckdb", "duckdb:pass:leaked@/app.duckdb", "duckdb://"]
+    for raw in withheld {
+        assert sanitize_uri(raw.clone()) == REDACTED_URI
+    }
+    // A scheme that merely starts like one of theirs is a URL of something else: its password
+    // is redacted in place, as any URL's is.
+    assert sanitize_uri("duckdbs://u:leaked@h/db") == "duckdbs://u:***@h/db"
+    assert sanitize_uri("xsqlite://u:leaked@h/db") == "xsqlite://u:***@h/db"
+    // A text whose first bytes are not ASCII never passes for either scheme, and is withheld.
+    assert sanitize_uri("é.sqlite:///app.db") == REDACTED_URI
+}
+
 test "RedactedUri shows its redacted text and never the credential" {
     let uri = RedactedUri.from_raw("postgres://alice:s3cr3t@db.internal:5432/app?token=abc")
     let shown = "$uri"
@@ -481,13 +533,20 @@ test "ProfileStore takes the TLS mode from the request, then the URI, then the f
             let file = store.add_profile(profile_request("local-db", .Sqlite, "sqlite:///tmp/app.db", .Prod, .Some(.VerifyFull)))?
             assert file.tls_mode == .Disable && file.host == "local" && file.database == .Some("/tmp/app.db")
             assert stored_secret(file.secret_key)? == .Some("sqlite:///tmp/app.db")
-            assert store.list_profiles()?.len() == 12
+            // A development server is not production: it requires encryption, is not readonly by
+            // default, and keeps its own environment.
+            let dev = store.add_profile(profile_request("dev-pg", .Postgres, "postgres://dev:pw@dev.db.internal:5432/app", .Development, .None))?
+            assert dev.env == .Development && dev.tls_mode == .Require && !dev.readonly
+            assert stored_secret(dev.secret_key)? == .Some("postgres://dev:pw@dev.db.internal:5432/app?sslmode=require")
+            assert store.get_profile("dev-pg")?.env == .Development
+            assert store.list_profiles()?.len() == 13
             // The rule on its own.
             assert resolve_tls_mode(.Postgres, .None, .None, .Local) == .Require
             assert resolve_tls_mode(.Postgres, .None, .None, .Prod) == .VerifyFull
             assert resolve_tls_mode(.Postgres, .Some(.Disable), .Some(.Require), .Prod) == .Disable
             assert resolve_tls_mode(.Postgres, .None, .Some(.Prefer), .Prod) == .Prefer
             assert resolve_tls_mode(.Sqlite, .Some(.Require), .None, .Prod) == .Disable
+            assert resolve_tls_mode(.Duckdb, .None, .None, .Prod) == .Disable
             assert TlsMode.default_for_env(.Staging) == .Require && TlsMode.default_for_env(.Prod) == .VerifyFull
         }
     }
@@ -776,8 +835,12 @@ test "validate_profile_name and split_federated_name accept only slugs" {
 
 test "EnvironmentTag and TlsMode name themselves and read their names back" {
     assert EnvironmentTag.label(.Local) == "local" && EnvironmentTag.label(.Staging) == "staging" && EnvironmentTag.label(.Prod) == "prod"
+    assert EnvironmentTag.label(.Development) == "dev" && EnvironmentTag.display_name(.Development) == "Development"
     assert EnvironmentTag.display_name(.Prod) == "Production" && EnvironmentTag.display_name(.Local) == "Local" && EnvironmentTag.display_name(.Staging) == "Staging"
     assert EnvironmentTag.parse(" Local ")? == .Local && EnvironmentTag.parse("STAGING")? == .Staging
+    // A development environment is spelled `dev` or `development`, and nothing else.
+    assert EnvironmentTag.parse(" Dev ")? == .Development && EnvironmentTag.parse("DEVELOPMENT")? == .Development
+    assert (try { EnvironmentTag.parse("developer")?; 0u64 }) is .Err(.Config(_))
     assert EnvironmentTag.parse("stage")? == .Staging && EnvironmentTag.parse("stg")? == .Staging
     assert EnvironmentTag.parse("production")? == .Prod && EnvironmentTag.parse("PROD")? == .Prod
     let unknown_env = try { EnvironmentTag.parse("qa")?; "" } catch { e => QdxError.display(e) }
@@ -789,19 +852,352 @@ test "EnvironmentTag and TlsMode name themselves and read their names back" {
     assert unknown_tls == "configuration error: unknown TLS mode 'verify-ca'"
 }
 
-test "driver_catalog lists the active drivers and the reserved slots as inactive" {
+test "driver_catalog lists every driver as active, each under its own kind and default port" {
     let catalog = driver_catalog()
     assert catalog.len() == 8
     assert catalog[0].id == "postgres" && catalog[0].label == "PostgreSQL" && catalog[0].default_port == .Some(5432) && catalog[0].uri_scheme == "postgres://"
     assert DriverCatalogEntry.is_active(catalog[0]) && catalog[0].driver_kind == .Some(.Postgres)
     assert catalog[1].driver_kind == .Some(.Mongo) && catalog[1].default_port == .Some(27017)
+    assert catalog[1].uri_scheme == "mongodb://" && catalog[1].svg_asset_path == "drivers/mongodb.svg"
     assert catalog[2].driver_kind == .Some(.Sqlite) && catalog[2].default_port is .None && catalog[2].category == "Embedded"
     assert catalog[5].driver_kind == .Some(.Redis) && catalog[5].default_port == .Some(6379)
-    // MySQL, MariaDB, ClickHouse and DuckDB are shown but cannot be connected to.
-    assert !DriverCatalogEntry.is_active(catalog[3]) && !DriverCatalogEntry.is_active(catalog[4])
-    assert !DriverCatalogEntry.is_active(catalog[6]) && !DriverCatalogEntry.is_active(catalog[7])
-    assert catalog[3].driver_kind is .None && catalog[6].id == "clickhouse" && catalog[7].id == "duckdb"
+    // The slots that were reserved are drivers now: MySQL and MariaDB on 3306, ClickHouse on
+    // its HTTP port, and DuckDB with no port at all.
+    assert catalog[3].driver_kind == .Some(.Mysql) && catalog[3].default_port == .Some(3306) && catalog[3].uri_scheme == "mysql://"
+    assert catalog[4].driver_kind == .Some(.Mariadb) && catalog[4].default_port == .Some(3306) && catalog[4].uri_scheme == "mariadb://"
+    assert catalog[6].driver_kind == .Some(.Clickhouse) && catalog[6].default_port == .Some(8123) && catalog[6].uri_scheme == "clickhouse://"
+    assert catalog[7].driver_kind == .Some(.Duckdb) && catalog[7].default_port is .None && catalog[7].uri_scheme == "duckdb://"
+    let schemes: Vec<(DriverKind, str, str)> = [
+        (.Postgres, "postgres", "postgres://"),
+        (.Mongo, "mongo", "mongodb://"),
+        (.Sqlite, "sqlite", "sqlite://"),
+        (.Mysql, "mysql", "mysql://"),
+        (.Mariadb, "mariadb", "mariadb://"),
+        (.Redis, "redis", "redis://"),
+        (.Clickhouse, "clickhouse", "clickhouse://"),
+        (.Duckdb, "duckdb", "duckdb://"),
+    ]
+    for triple in schemes {
+        let found = find_catalog_entry(catalog, triple.0)
+        if found is .Some(entry) {
+            assert DriverCatalogEntry.is_active(entry.clone()) && entry.driver_kind == .Some(triple.0)
+            assert entry.id == triple.1 && entry.uri_scheme == triple.2
+            // Every entry has an icon of its own under `drivers/`.
+            assert entry.svg_asset_path.starts_with("drivers/") && entry.svg_asset_path.ends_with(".svg")
+        } else {
+            assert false
+        }
+    }
+    // Nothing is listed twice, and nothing is listed without its kind.
+    assert catalog.len() == schemes.len()
+    // A server driver's entry names the port the driver listens on by default.
+    let servers: Vec<DriverKind> = [.Postgres, .Mongo, .Redis, .Clickhouse, .Mysql, .Mariadb]
+    for kind in servers {
+        let entry_port: Option<u16> = .None
+        for entry in catalog {
+            if entry.driver_kind is .Some(listed) && listed == kind {
+                entry_port = entry.default_port
+            }
+        }
+        assert entry_port == .Some(DriverKind.default_port(kind))
+    }
 }
+
+test "parse_connection_uri reads ClickHouse, MySQL and MariaDB URIs the way their tools write them" {
+    // ClickHouse: its own scheme, or plain HTTP(S), which is the protocol the driver speaks.
+    let ch = parse_connection_uri(.Clickhouse, "clickhouse://ch.internal:8123/analytics")?
+    assert ch.host == "ch.internal" && ch.port == .Some(8123) && ch.database == .Some("analytics")
+    assert ch.username is .None && ch.tls_mode is .None
+    // The `s` turns TLS on when nothing says otherwise.
+    assert parse_connection_uri(.Clickhouse, "clickhouses://ch.internal/analytics")?.tls_mode == .Some(.Require)
+    let https = parse_connection_uri(.Clickhouse, "https://alice:pw@ch.internal:8443/analytics?secure=true")?
+    assert https.host == "ch.internal" && https.port == .Some(8443) && https.database == .Some("analytics")
+    assert https.username == .Some("alice") && https.tls_mode == .Some(.Require)
+    let http = parse_connection_uri(.Clickhouse, "http://ch.internal")?
+    assert http.database is .None && http.tls_mode is .None && http.port is .None
+    // The scheme is read in any letter case, and only the first path segment is the database.
+    let upper = parse_connection_uri(.Clickhouse, "CLICKHOUSE://ch.internal/a/b")?
+    assert upper.database == .Some("a") && upper.port is .None
+    // A hint that names a usable mode wins over the scheme ...
+    assert parse_connection_uri(.Clickhouse, "clickhouses://ch.internal/db?sslmode=disable")?.tls_mode == .Some(.Disable)
+    // ... but one that says nothing usable never turns an encrypted scheme back to plaintext.
+    assert parse_connection_uri(.Clickhouse, "clickhouses://ch.internal/db?sslmode=bogus")?.tls_mode == .Some(.Require)
+    let others: Vec<str> = ["postgres://localhost/app", "mongodb://localhost/db", "redis://localhost/0", "sqlite:///app.db", "clickhouse://", "ftp://ch.internal/db"]
+    for other in others {
+        assert (try { parse_connection_uri(.Clickhouse, other.clone())?; 0u64 }) is .Err(_)
+    }
+    let wrong = try { parse_connection_uri(.Clickhouse, "ftp://ch.internal/db")?; "" } catch { e => QdxError.display(e) }
+    assert wrong == "invalid input: invalid connection URI: expected clickhouse://, clickhouses://, http:// or https:// URI, got ftp://"
+
+    // MySQL and MariaDB share a protocol, so both read the `mysql://` URI every tool writes.
+    let drivers: Vec<DriverKind> = [.Mysql, .Mariadb]
+    for driver in drivers {
+        let parsed = parse_connection_uri(driver, "mysql://db.internal:3307/shop")?
+        assert parsed.host == "db.internal" && parsed.port == .Some(3307) && parsed.database == .Some("shop")
+        assert parsed.username is .None && parsed.tls_mode is .None
+        // Percent-decoded credentials, and the TLS mode from any of the three spellings.
+        let creds = parse_connection_uri(driver, "mysql://root:p%40ss@db.internal/shop?ssl-mode=verify-full")?
+        assert creds.username == .Some("root") && creds.tls_mode == .Some(.VerifyFull)
+        assert parse_connection_uri(driver, "mysql://db.internal/shop?tls=unknown")?.tls_mode is .None
+        let hints: Vec<(str, TlsMode)> = [
+            ("sslmode=require", .Require),
+            ("ssl-mode=prefer", .Prefer),
+            ("ssl_mode=disable", .Disable),
+            ("ssl-mode=verify-ca", .VerifyFull),
+            ("ssl-mode=verify_full", .VerifyFull),
+            ("tls=true", .Require),
+            ("ssl=false", .Disable),
+        ]
+        for hint in hints {
+            assert parse_connection_uri(driver, "mysql://db.internal/shop?${hint.0}")?.tls_mode == .Some(hint.1)
+        }
+        // What says nothing usable leaves the mode unset, as it does for the other drivers.
+        assert parse_connection_uri(driver, "mysql://db.internal?ssl-mode=bogus")?.tls_mode is .None
+        // Both name an optional database, and nothing but a host will do.
+        assert parse_connection_uri(driver, "mysql://db.internal")?.database is .None
+        assert (try { parse_connection_uri(driver, "mysql:///shop")?; 0u64 }) is .Err(_)
+        assert (try { parse_connection_uri(driver, "postgresql://db.internal/shop")?; 0u64 }) is .Err(_)
+    }
+    // MariaDB also takes its own scheme; a MySQL profile keeps to `mysql://`, so a URI saved
+    // for MariaDB is not run against a MySQL server by mistake.
+    assert (try { parse_connection_uri(.Mariadb, "mariadb://db.internal/shop")?; 0u64 }) is .Ok(_)
+    assert (try { parse_connection_uri(.Mariadb, "MARIADB://db.internal/shop")?; 0u64 }) is .Ok(_)
+    let not_mysql = try { parse_connection_uri(.Mysql, "mariadb://db.internal/shop")?; "" } catch { e => QdxError.display(e) }
+    assert not_mysql == "invalid input: invalid connection URI: expected mysql:// URI, got mariadb://"
+    let not_mariadb = try { parse_connection_uri(.Mariadb, "mariadbs://db.internal/shop")?; "" } catch { e => QdxError.display(e) }
+    assert not_mariadb == "invalid input: invalid connection URI: expected mariadb:// or mysql:// URI, got mariadbs://"
+}
+
+test "a duckdb:// URI is read like a sqlite:// URI, with the strictness of its own" {
+    let read: Vec<(str, str)> = [
+        ("duckdb:///abs/app.duckdb", "/abs/app.duckdb"),
+        ("duckdb://rel/app.duckdb", "rel/app.duckdb"),
+        ("duckdb://./app.duckdb", "./app.duckdb"),
+        ("duckdb://:memory:", ":memory:"),
+        ("duckdb::memory:", ":memory:"),
+        (" duckdb:///My%20Folder/caf%C3%A9.db ", "/My Folder/café.db"),
+        ("DUCKDB:///App.duckdb", "/App.duckdb"),
+    ]
+    for pair in read {
+        let parsed = parse_connection_uri(.Duckdb, pair.0.clone())?
+        assert parsed.database == .Some(pair.1.clone())
+        assert parsed.host == "local" && parsed.port is .None && parsed.username is .None && parsed.tls_mode == .Some(.Disable)
+    }
+    // The same strictness as a SQLite URI: no credentials, port, query or fragment, no `file:`
+    // form, and no NUL; and it is read with its own scheme, never SQLite's.
+    let refused: Vec<(str, str)> = [
+        ("sqlite:///app.db", "expected duckdb:// URI, got sqlite://"),
+        ("duckdb://", "names no database file"),
+        ("duckdb:", "expected duckdb:///path/to/database.duckdb"),
+        ("duckdb://user:pw@host/p", "DuckDB URIs carry no credentials"),
+        ("duckdb://host:123/x", "DuckDB URIs carry no port"),
+        ("duckdb:///tmp/x.db?access_mode=read_write", "DuckDB URIs carry no query parameters"),
+        ("duckdb:///tmp/x.db#frag", "DuckDB URIs carry no fragment"),
+        ("duckdb:///tmp/%ff.db", "valid UTF-8"),
+        ("duckdb:///tmp/x\x00.db", "NUL"),
+        ("duckdb://file:/tmp/x.db", "DuckDB URIs carry no port"),
+    ]
+    for pair in refused {
+        let err = try { parse_connection_uri(.Duckdb, pair.0.clone())?; "" } catch { e => QdxError.display(e) }
+        assert err.contains(pair.1.clone())
+    }
+}
+
+/// The catalog entry of `kind`, or `.None` when the catalog lists none.
+priv fn find_catalog_entry(catalog: Vec<DriverCatalogEntry>, kind: DriverKind) -> Option<DriverCatalogEntry> {
+    for entry in catalog {
+        if entry.driver_kind is .Some(listed) && listed == kind {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+/// The text of the secret URI a URI helper hands back, for comparing it with what was asked.
+priv fn exposed(uri: qdx.crypto.SecretString) -> str {
+    qdx.crypto.SecretString.expose(uri).to_owned()
+}
+
+test "URI helpers carry the TLS mode of ClickHouse, MySQL, MariaDB and DuckDB the way their drivers read it" {
+    // ClickHouse carries it in its scheme, within the family the URI is written in.
+    let applied: Vec<(str, TlsMode, str)> = [
+        ("clickhouse://host/db", .Disable, "clickhouse://host/db"),
+        ("clickhouse://host/db", .Require, "clickhouses://host/db"),
+        ("clickhouse://host/db", .VerifyFull, "clickhouses://host/db"),
+        // `Prefer` keeps the scheme, and so does a URI already saying the right thing.
+        ("clickhouse://host/db", .Prefer, "clickhouse://host/db"),
+        ("clickhouses://host/db", .Prefer, "clickhouses://host/db"),
+        // A URI written as HTTP(S) stays in that family.
+        ("http://host:8123/db", .Require, "https://host:8123/db"),
+        ("https://host/db", .Disable, "http://host/db"),
+        // Hints are dropped rather than left to disagree with the scheme.
+        ("clickhouse://u:p@host/db?sslmode=require&compression=1", .Prefer, "clickhouse://u:p@host/db?compression=1"),
+    ]
+    for case in applied {
+        assert exposed(apply_tls_mode_to_uri(.Clickhouse, case.0.clone(), case.1)) == case.2.clone()
+        // Applying the mode again leaves the normalized URI as it is.
+        assert exposed(apply_tls_mode_to_uri(.Clickhouse, case.2.clone(), case.1)) == case.2.clone()
+    }
+    assert exposed(build_uri_from_fields(.Clickhouse, "host", .Some(8123), .Some("analytics"), .Some("default"), .Some("pw"), .VerifyFull)?) == "clickhouses://default:pw@host:8123/analytics"
+    assert exposed(build_uri_from_fields(.Clickhouse, "host", .None, .None, .None, .None, .Disable)?) == "clickhouse://host"
+    // Host, port, credentials and every other parameter survive a change of database.
+    assert exposed(with_uri_database(.Clickhouse, "clickhouses://default:pw@host:8443/a?compression=1", "b")?) == "clickhouses://default:pw@host:8443/b?compression=1"
+    assert exposed(update_uri_preserving_password(.Clickhouse, "clickhouses://default:pw@host:8443/a?compression=1", "other", .Some(9443), .Some("b"), .Some("default"), .None, .VerifyFull)?) == "clickhouses://default:pw@other:9443/b?compression=1"
+    // A URI of another driver is rebuilt from the fields instead.
+    assert exposed(update_uri_preserving_password(.Clickhouse, "postgres://host/a", "host", .Some(8123), .Some("a"), .Some("u"), .Some("pw"), .Disable)?) == "clickhouse://u:pw@host:8123/a"
+
+    // MySQL and MariaDB carry it in a query pair, in a URI of their own scheme.
+    let drivers: Vec<DriverKind> = [.Mysql, .Mariadb]
+    for driver in drivers {
+        let scheme = DriverKind.label(driver)
+        let cases: Vec<(str, TlsMode, str)> = [
+            ("", .Disable, "?ssl-mode=disable"),
+            ("", .Prefer, "?ssl-mode=prefer"),
+            ("", .Require, "?ssl-mode=require"),
+            ("", .VerifyFull, "?ssl-mode=verify-full"),
+            // The other spellings of the mode belong to `TlsMode` too, and are replaced.
+            ("?sslmode=require", .Disable, "?ssl-mode=disable"),
+            ("?ssl-mode=disable", .VerifyFull, "?ssl-mode=verify-full"),
+            ("?tls=true", .Disable, "?ssl-mode=disable"),
+        ]
+        for case in cases {
+            let full = "$scheme://host/db${case.0}"
+            let want = "$scheme://host/db${case.2}"
+            assert exposed(apply_tls_mode_to_uri(driver, full.clone(), case.1)) == want
+            assert exposed(apply_tls_mode_to_uri(driver, want.clone(), case.1)) == want
+        }
+        // Every other parameter is preserved, in order, before the canonical pair.
+        assert exposed(apply_tls_mode_to_uri(driver, "$scheme://root:pw@host:3307/a?charset=utf8mb4&tls=true&connect_timeout=5", .VerifyFull)) == "$scheme://root:pw@host:3307/a?charset=utf8mb4&connect_timeout=5&ssl-mode=verify-full"
+        assert exposed(build_uri_from_fields(driver, " h ", .None, .Some("app"), .None, .None, .Require)?) == "$scheme://h/app?ssl-mode=require"
+        assert exposed(build_uri_from_fields(driver, "db.internal", .Some(3307), .Some("shop"), .Some("root"), .Some("p@ss"), .VerifyFull)?) == "$scheme://root:p%40ss@db.internal:3307/shop?ssl-mode=verify-full"
+        assert (try { build_uri_from_fields(driver, "  ", .None, .None, .None, .None, .Prefer)?; "" }) is .Err(_)
+        let stored = "$scheme://root:pw@old.internal:3306/a?charset=utf8mb4&sslmode=require"
+        // The database is swapped and everything else, the TLS pair included, survives.
+        assert exposed(with_uri_database(driver, stored.clone(), " shop ")?) == "$scheme://root:pw@old.internal:3306/shop?charset=utf8mb4&sslmode=require"
+        assert (try { with_uri_database(driver, stored.clone(), "  ")?; "" }) is .Err(_)
+        // Edited fields are applied to the saved URI, the saved password is kept when no new one
+        // is given, and the profile's TLS mode replaces whatever pair was there.
+        assert exposed(update_uri_preserving_password(driver, stored.clone(), "new.internal", .Some(3307), .Some("b"), .Some("root"), .None, .Disable)?) == "$scheme://root:pw@new.internal:3307/b?charset=utf8mb4&ssl-mode=disable"
+        assert exposed(update_uri_preserving_password(driver, stored.clone(), "new.internal", .None, .Some("b"), .Some("root"), .Some("n3w"), .Require)?) == "$scheme://root:n3w@new.internal/b?charset=utf8mb4&ssl-mode=require"
+        // A saved URI of the other kind is not edited: the URI is rebuilt from the fields.
+        let other = if driver == .Mysql { "mariadb" } else { "postgresql" }
+        assert exposed(update_uri_preserving_password(driver, "$other://root:pw@old.internal:3306/a", "new.internal", .None, .Some("b"), .Some("root"), .None, .Prefer)?) == "$scheme://root@new.internal/b?ssl-mode=prefer"
+    }
+
+    // A DuckDB file needs only a path: host, port, credentials and TLS play no part.
+    let files: Vec<(str, str)> = [("/abs/path/db.duckdb", "duckdb:///abs/path/db.duckdb"), ("./rel.duckdb", "duckdb://./rel.duckdb"), (":memory:", "duckdb://:memory:")]
+    let modes: Vec<TlsMode> = [.Disable, .Prefer, .Require, .VerifyFull]
+    for pair in files {
+        assert exposed(build_uri_from_fields(.Duckdb, "local", .None, .Some(pair.0.clone()), .None, .None, .Require)?) == pair.1.clone()
+        assert exposed(build_uri_from_fields(.Duckdb, "db.internal", .Some(9999), .Some(pair.0.clone()), .Some("u"), .Some("pw"), .VerifyFull)?) == pair.1.clone()
+        for mode in modes {
+            assert exposed(apply_tls_mode_to_uri(.Duckdb, pair.1.clone(), mode)) == pair.1.clone()
+        }
+    }
+    assert (try { build_uri_from_fields(.Duckdb, "local", .None, .None, .None, .None, .Require)?; "" }) is .Err(_)
+    // A database override names the file already connected to, or another file.
+    let original = "duckdb:///abs/path/probe.duckdb"
+    let same: Vec<str> = ["main", "MAIN", "probe", "Probe"]
+    for name in same {
+        assert exposed(with_uri_database(.Duckdb, original, name.clone())?) == original
+    }
+    assert exposed(with_uri_database(.Duckdb, original, "/other/x.duckdb")?) == "duckdb:///other/x.duckdb"
+    assert exposed(with_uri_database(.Duckdb, "duckdb://:memory:", "memory")?) == "duckdb://:memory:"
+    assert (try { with_uri_database(.Duckdb, original, "/other/x.db?vfs=1")?; "" }) is .Err(_)
+    assert exposed(update_uri_preserving_password(.Duckdb, original, "", .None, .None, .None, .None, .Disable)?) == original
+    assert exposed(update_uri_preserving_password(.Duckdb, original, "", .None, .Some(":memory:"), .None, .None, .Disable)?) == "duckdb://:memory:"
+    assert (try { update_uri_preserving_password(.Duckdb, "postgres://u@h:5432/app", "", .None, .None, .None, .None, .Disable)?; "" }) is .Err(_)
+}
+
+test "ProfileStore stores a ClickHouse, MySQL, MariaDB and DuckDB profile with the TLS mode their URI carries" {
+    provide { std.sys.Host } {
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        provide { SecretStore.Memory(mem) } {
+            let store = ProfileStore.in_memory()
+            // A production ClickHouse profile verifies the server, which its URI says by scheme.
+            let ch = store.add_profile(profile_request("ch", .Clickhouse, "clickhouse://ch.internal:8123/analytics", .Prod, .None))?
+            assert ch.tls_mode == .VerifyFull && ch.readonly && ch.host == "ch.internal" && ch.port == .Some(8123) && ch.database == .Some("analytics")
+            assert stored_secret(ch.secret_key)? == .Some("clickhouses://ch.internal:8123/analytics")
+            // MySQL and MariaDB carry the mode in `ssl-mode`; a URI of the other's scheme is refused.
+            let shop = store.add_profile(profile_request("shop", .Mysql, "mysql://root:pw@db.internal:3306/shop", .Local, .None))?
+            assert shop.tls_mode == .Require && !shop.readonly && shop.username == .Some("root")
+            assert stored_secret(shop.secret_key)? == .Some("mysql://root:pw@db.internal:3306/shop?ssl-mode=require")
+            let maria = store.add_profile(profile_request("maria", .Mariadb, "MARIADB://root:pw@db.internal/shop", .Local, .None))?
+            assert maria.driver == .Mariadb && maria.tls_mode == .Require
+            assert stored_secret(maria.secret_key)? == .Some("mariadb://root:pw@db.internal/shop?ssl-mode=require")
+            let mixed = try { store.add_profile(profile_request("mixed", .Mysql, "mariadb://root:pw@db.internal/shop", .Local, .None))?; "" } catch { e => QdxError.display(e) }
+            assert mixed == "invalid input: invalid connection URI: expected mysql:// URI, got mariadb://"
+            // A DuckDB file has no transport to encrypt, whatever is asked of it, and a
+            // production one still starts out readonly.
+            let duck = store.add_profile(profile_request("warehouse", .Duckdb, "duckdb:///data/probe.duckdb", .Prod, .Some(.VerifyFull)))?
+            assert duck.tls_mode == .Disable && duck.readonly && duck.host == "local" && duck.database == .Some("/data/probe.duckdb")
+            assert stored_secret(duck.secret_key)? == .Some("duckdb:///data/probe.duckdb")
+            // Each profile is written with the driver its file spells, and read back the same.
+            let names: Vec<str> = []
+            for p in store.list_profiles()? {
+                names.push(DriverKind.label(p.driver))
+            }
+            // The in-memory store keeps the order the profiles came in.
+            assert std.text.join(names, " ") == "clickhouse mysql mariadb duckdb"
+            assert store.get_profile("warehouse")? == duck
+        }
+        // A file may spell a driver its long or its short way, and an environment `dev` or
+        // `development`; a driver qdx does not know refuses the whole file.
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.test.TempDir.join(dir, "connections.toml")?
+        let stamp = "secret_key = \"k\"\ncreated_at = \"2026-01-01T00:00:00Z\"\nupdated_at = \"2026-01-01T00:00:00Z\"\n"
+        write_plain(path, std.text.join([
+            "version = 1",
+            "manifest_version = 1",
+            "[profiles.a]",
+            "name = \"a\"",
+            "driver = \"ch\"",
+            "env = \"development\"",
+            "host = \"ch.internal\"",
+            "port = 8123",
+            "tls_mode = \"require\"",
+            stamp.clone(),
+            "[profiles.b]",
+            "name = \"b\"",
+            "driver = \"maria\"",
+            "env = \"dev\"",
+            "host = \"db.internal\"",
+            "tls_mode = \"disable\"",
+            stamp.clone(),
+            "[profiles.c]",
+            "name = \"c\"",
+            "driver = \"duck\"",
+            "env = \"local\"",
+            "host = \"local\"",
+            "database = \"/tmp/x.duckdb\"",
+            "tls_mode = \"disable\"",
+            stamp,
+        ], "\n"))?
+        let store = ProfileStore.with_path(path.clone())
+        provide { SecretStore.Memory(mem) } {
+            let loaded = store.list_profiles()?
+            assert loaded.len() == 3
+            assert loaded[0].driver == .Clickhouse && loaded[0].env == .Development && loaded[0].tls_mode == .Require
+            assert loaded[1].driver == .Mariadb && loaded[1].env == .Development && loaded[1].host == "db.internal"
+            assert loaded[2].driver == .Duckdb && loaded[2].env == .Local && loaded[2].tls_mode == .Disable && loaded[2].database == .Some("/tmp/x.duckdb")
+            // Written back, the environment is spelled the short way, which reads the same.
+            assert store.set_show_all_databases("a", true)?.show_all_databases
+            let on_disk = std.sys.Fs.read_text(path.clone())?
+            assert on_disk.contains("driver = \"clickhouse\"\nenv = \"dev\"\n") && on_disk.contains("driver = \"mariadb\"\nenv = \"dev\"\n") && on_disk.contains("driver = \"duckdb\"\nenv = \"local\"\n")
+            assert store.get_profile("a")?.env == .Development
+        }
+        write_plain(path, "version = 1\nmanifest_version = 1\n[profiles.a]\nname = \"a\"\ndriver = \"oracle\"\nenv = \"local\"\nhost = \"h\"\ntls_mode = \"require\"\nsecret_key = \"k\"\ncreated_at = \"t\"\nupdated_at = \"t\"\n")?
+        let other = ProfileStore.with_path(path.clone())
+        provide { SecretStore.Memory(mem) } {
+            let unknown = try { other.list_profiles()?; "" } catch { e => QdxError.display(e) }
+            assert unknown == "configuration error: unknown driver 'oracle'"
+        }
+    }
+}
+
+
 
 test "SettingsStore fills in defaults for a hand-written settings.toml and refuses a value of the wrong shape" {
     provide { std.sys.Host } {

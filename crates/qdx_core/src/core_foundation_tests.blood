@@ -417,9 +417,19 @@ test "DriverCapabilities.of, with and contains hold exactly the capabilities ask
     let merged = DriverCapabilities.union(caps, DriverCapabilities.of(.TRANSACTIONS))
     assert DriverCapabilities.label(merged) == "SQL | EXPLAIN | TRANSACTIONS"
     assert DriverCapabilities.label(DriverCapabilities.without(merged, .EXPLAIN)) == "SQL | TRANSACTIONS"
-    assert DriverCapabilities.all().count() == 5
-    assert DriverCapabilities.label(DriverCapabilities.all()) == "SQL | DOCUMENT | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT"
+    assert DriverCapabilities.all().count() == 7
+    assert DriverCapabilities.label(DriverCapabilities.all()) == "SQL | DOCUMENT | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT | FOREIGN_KEYS | KEY_VALUE"
     assert caps == DriverCapabilities.of(.SQL).with(.EXPLAIN)
+    // The two a multi-database build adds: a relational driver that knows its foreign keys,
+    // and a key-value store that has neither tables nor collections.
+    let redis = DriverCapabilities.of(.KEY_VALUE)
+    assert redis.contains(.KEY_VALUE) && !redis.contains(.SQL) && !redis.contains(.FOREIGN_KEYS)
+    assert DriverCapabilities.label(redis) == "KEY_VALUE"
+    assert DriverCapabilities.without(DriverCapabilities.all(), .FOREIGN_KEYS).count() == 6
+    let relational = DriverCapabilities.of(.SQL).with(.EXPLAIN).with(.TRANSACTIONS).with(.SCHEMA_STRICT).with(.FOREIGN_KEYS)
+    assert DriverCapabilities.label(relational) == "SQL | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT | FOREIGN_KEYS"
+    assert relational.intersects(DriverCapabilities.of(.FOREIGN_KEYS))
+    assert !relational.intersects(redis)
 }
 
 test "DriverCapabilities.bits gives each capability its own bit, and from_bits refuses a bit that names none" {
@@ -428,7 +438,9 @@ test "DriverCapabilities.bits gives each capability its own bit, and from_bits r
     assert DriverCapabilities.bits(DriverCapabilities.of(.EXPLAIN)) == 4
     assert DriverCapabilities.bits(DriverCapabilities.of(.TRANSACTIONS)) == 8
     assert DriverCapabilities.bits(DriverCapabilities.of(.SCHEMA_STRICT)) == 16
-    assert DriverCapabilities.bits(DriverCapabilities.all()) == 31
+    assert DriverCapabilities.bits(DriverCapabilities.of(.FOREIGN_KEYS)) == 32
+    assert DriverCapabilities.bits(DriverCapabilities.of(.KEY_VALUE)) == 64
+    assert DriverCapabilities.bits(DriverCapabilities.all()) == 127
     if DriverCapabilities.from_bits(5) is .Some(caps) {
         assert DriverCapabilities.label(caps) == "SQL | EXPLAIN"
     } else {
@@ -439,7 +451,24 @@ test "DriverCapabilities.bits gives each capability its own bit, and from_bits r
     } else {
         assert false
     }
-    assert DriverCapabilities.from_bits(32) is .None
+    // The two new flags cross a remote wire as their own bits, alone and together.
+    if DriverCapabilities.from_bits(32) is .Some(foreign) {
+        assert foreign == DriverCapabilities.of(.FOREIGN_KEYS)
+    } else {
+        assert false
+    }
+    if DriverCapabilities.from_bits(64) is .Some(keys) {
+        assert keys == DriverCapabilities.of(.KEY_VALUE) && keys.count() == 1
+    } else {
+        assert false
+    }
+    if DriverCapabilities.from_bits(96) is .Some(both) {
+        assert DriverCapabilities.label(both) == "FOREIGN_KEYS | KEY_VALUE"
+    } else {
+        assert false
+    }
+    // The first bit past the last capability, and every bit beyond it, name nothing.
+    assert DriverCapabilities.from_bits(128) is .None
     assert DriverCapabilities.from_bits(std.u64.MAX) is .None
 }
 
@@ -491,6 +520,26 @@ test "ContainerKind.label and DriverKind name themselves" {
     assert DriverKind.label(.Mongo) == "mongo" && DriverKind.display_name(.Mongo) == "MongoDB"
     assert DriverKind.label(.Redis) == "redis" && DriverKind.display_name(.Redis) == "Redis"
     assert DriverKind.label(.Sqlite) == "sqlite" && DriverKind.display_name(.Sqlite) == "SQLite"
+    // The five a multi-database build adds. MariaDB is its own kind, spelled `mariadb`, since
+    // a profile keeps to its own scheme.
+    assert DriverKind.label(.Clickhouse) == "clickhouse" && DriverKind.display_name(.Clickhouse) == "ClickHouse"
+    assert DriverKind.label(.Mysql) == "mysql" && DriverKind.display_name(.Mysql) == "MySQL"
+    assert DriverKind.label(.Mariadb) == "mariadb" && DriverKind.display_name(.Mariadb) == "MariaDB"
+    assert DriverKind.label(.Duckdb) == "duckdb" && DriverKind.display_name(.Duckdb) == "DuckDB"
+}
+
+test "DriverKind.default_port names the port each server listens on, and only SQLite and DuckDB are file-based" {
+    assert DriverKind.default_port(.Postgres) == 5432 && DriverKind.default_port(.Mongo) == 27017
+    assert DriverKind.default_port(.Redis) == 6379 && DriverKind.default_port(.Mysql) == 3306 && DriverKind.default_port(.Mariadb) == 3306
+    // ClickHouse answers on its HTTP port, which is the protocol the driver speaks.
+    assert DriverKind.default_port(.Clickhouse) == 8123
+    // No port: a SQLite or DuckDB database is a file, or `:memory:`.
+    assert DriverKind.default_port(.Sqlite) == 0 && DriverKind.default_port(.Duckdb) == 0
+    assert DriverKind.is_file_based(.Sqlite) && DriverKind.is_file_based(.Duckdb)
+    let servers: Vec<DriverKind> = [.Postgres, .Mongo, .Redis, .Clickhouse, .Mysql, .Mariadb]
+    for server in servers {
+        assert !DriverKind.is_file_based(server)
+    }
 }
 
 test "StagedEditBatch.stage coalesces the same cell and preview_sql writes one UPDATE per edit" {
@@ -513,6 +562,8 @@ test "StagedEditBatch.stage coalesces the same cell and preview_sql writes one U
     batch.stage(other)
     assert batch.len() == 2
     assert batch.preview_sql() == "UPDATE \"public\".\"users\" SET \"plan\" = 'enterprise' WHERE \"id\" = 7;\nUPDATE \"reporting\".\"users\" SET \"quota\" = 10 WHERE \"tenant\" = 'acme' AND \"id\" = 8;"
+    // The MySQL and MariaDB preview says the same with backticks, one statement per line too.
+    assert batch.preview_mysql_sql() == "UPDATE `public`.`users` SET `plan` = 'enterprise' WHERE `id` = 7;\nUPDATE `reporting`.`users` SET `quota` = 10 WHERE `tenant` = 'acme' AND `id` = 8;"
 }
 
 test "preview_sql quotes identifiers and literals, so nothing in them is read as SQL" {
@@ -591,6 +642,55 @@ test "preview_sql writes text with a backslash as a PostgreSQL escape string and
         "UPDATE \"public\".\"t\" SET \"c\" = 'no backslash' WHERE \"id\" = 6;",
     ]
     assert std.text.join(expected, "\n") == batch.preview_sql()
+}
+
+test "preview_mysql_sql quotes every name in backticks, doubling an embedded one, and writes plain string literals" {
+    let batch = StagedEditBatch.new()
+    // A name that holds the other dialect's quote, a backtick, and an apostrophe in a value.
+    batch.stage(StagedEdit {
+        id: std.Uuid.v7_from(1, 0, 0),
+        r#namespace: "sch`ema",
+        container: "us\"ers",
+        primary_key: [("k`ey", .String("it's"))],
+        column: "pl`an",
+        old_value: .Null,
+        new_value: .Null,
+    })
+    assert batch.preview_mysql_sql() == "UPDATE `sch``ema`.`us\"ers` SET `pl``an` = NULL WHERE `k``ey` = 'it''s';"
+    // The PostgreSQL preview of the same edit quotes with double quotes and leaves a backtick
+    // alone: each dialect quotes the way its server reads an identifier.
+    assert batch.preview_sql() == "UPDATE \"sch`ema\".\"us\"\"ers\" SET \"pl`an\" = NULL WHERE \"k`ey\" = 'it''s';"
+    // Text is a plain literal with its quotes doubled, never a PostgreSQL escape string, which
+    // MySQL has no syntax for; the PostgreSQL preview writes the backslash form.
+    let texts = StagedEditBatch.new()
+    texts.stage(StagedEdit {
+        id: std.Uuid.v7_from(2, 0, 0),
+        r#namespace: "public",
+        container: "t",
+        primary_key: [("id", .Int(1))],
+        column: "c",
+        old_value: .Null,
+        new_value: .String("C:\\dir\\"),
+    })
+    assert texts.preview_mysql_sql() == "UPDATE `public`.`t` SET `c` = 'C:\\dir\\' WHERE `id` = 1;"
+    assert texts.preview_sql() == "UPDATE \"public\".\"t\" SET \"c\" = E'C:\\\\dir\\\\' WHERE \"id\" = 1;"
+    // Every other kind of value is written the way the PostgreSQL preview writes it.
+    let values: Vec<DataValue> = [.Null, .Bool(true), .Int(-7), .Float(1.5), .Decimal("1.50"), .Bytes([1, 2, 3]), .Json(json("{\"a\": 1}")?)]
+    let kinds = StagedEditBatch.new()
+    for i in 0..values.len() {
+        kinds.stage(StagedEdit {
+            id: std.Uuid.v7_from(i + 10, 0, 0),
+            r#namespace: "public",
+            container: "t",
+            primary_key: [("id", .Int(i.to_i64()))],
+            column: "c",
+            old_value: .Null,
+            new_value: values[i].clone(),
+        })
+    }
+    assert kinds.preview_mysql_sql() == "UPDATE `public`.`t` SET `c` = NULL WHERE `id` = 0;\nUPDATE `public`.`t` SET `c` = true WHERE `id` = 1;\nUPDATE `public`.`t` SET `c` = -7 WHERE `id` = 2;\nUPDATE `public`.`t` SET `c` = 1.5 WHERE `id` = 3;\nUPDATE `public`.`t` SET `c` = 1.50 WHERE `id` = 4;\nUPDATE `public`.`t` SET `c` = '<3 bytes>' WHERE `id` = 5;\nUPDATE `public`.`t` SET `c` = '{\"a\":1}' WHERE `id` = 6;"
+    // An empty batch previews nothing, in either dialect.
+    assert StagedEditBatch.new().preview_mysql_sql() == ""
 }
 
 test "StagedEditBatch records and trims its target, and discard_all forgets it" {
@@ -717,7 +817,7 @@ test "DriverRegistry.register and get hand back the factory of a kind and refuse
     assert r.len() == 2 && r.has(.Postgres) && r.has(.Mongo) && !r.has(.Sqlite)
     let pg = DriverRegistry.get(r, .Postgres)?
     assert pg.kind() == .Postgres
-    assert pg.capabilities().label() == "SQL | DOCUMENT | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT"
+    assert pg.capabilities().label() == "SQL | DOCUMENT | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT | FOREIGN_KEYS | KEY_VALUE"
     let mongo = DriverRegistry.get(r, .Mongo)?
     assert mongo.capabilities().label() == "DOCUMENT"
     let sqlite = try { DriverRegistry.get(r, .Sqlite)?; "" } catch { e => QdxError.display(e) }

@@ -75,6 +75,13 @@ pub const REDIS_DEFAULT_DATABASE: str = "0"
 /// The one schema a SQLite file has.
 pub const SQLITE_SCHEMA: str = "main"
 
+/// Database a ClickHouse profile connects to when neither the profile nor its URI names one.
+pub const CLICKHOUSE_DEFAULT_DATABASE: str = "default"
+
+/// Database a MySQL or MariaDB profile connects to when neither the profile nor its URI
+/// names one: there is none, so only the connection's own database is allowed.
+pub const MYSQL_DEFAULT_DATABASE: str = ""
+
 /// The bucket a client address is counted under for the connection caps: its exact IPv4
 /// address, or the `/64` prefix for IPv6, so one host cannot take several shares by using
 /// several `/128` addresses of its own range. An IPv4-mapped IPv6 address is its IPv4 address.
@@ -1042,11 +1049,14 @@ fn list_exposed_connections(mut server: RemoteApiServer, key: qdx.core.ApiKeyRec
 /// connection is opened.
 pub fn default_capabilities_for_driver(driver: qdx.core.DriverKind) -> qdx.core.DriverCapabilities {
     match driver {
-        // Relational either way: a server, or a single file.
-        .Postgres | .Sqlite => qdx.core.DriverCapabilities.all().without(.DOCUMENT),
+        // Relational either way: a server, or a single file (SQLite, DuckDB).
+        .Postgres | .Sqlite | .Duckdb | .Mysql | .Mariadb => qdx.core.DriverCapabilities.of(.SQL).with(.EXPLAIN).with(.TRANSACTIONS).with(.SCHEMA_STRICT).with(.FOREIGN_KEYS),
         .Mongo => qdx.core.DriverCapabilities.of(.DOCUMENT).with(.EXPLAIN),
-        // A keyspace: no plans to explain, no transactions, no schema.
-        .Redis => qdx.core.DriverCapabilities.all().without(.SQL).without(.DOCUMENT).without(.EXPLAIN).without(.TRANSACTIONS).without(.SCHEMA_STRICT),
+        // Tables of an OLAP store: plans to explain and a strict schema, but no
+        // transactions over HTTP and no foreign keys.
+        .Clickhouse => qdx.core.DriverCapabilities.of(.SQL).with(.EXPLAIN).with(.SCHEMA_STRICT),
+        // A keyspace: no plans to explain, no transactions, no schema or foreign keys.
+        .Redis => qdx.core.DriverCapabilities.of(.KEY_VALUE),
     }
 }
 
@@ -1192,8 +1202,9 @@ pub fn ensure_database_allowed(profile: qdx.core.ConnectionProfile, database: Op
 /// whole string as the database (it never splits at a dot), so a dotted namespace
 /// (`<db>.<collection>`, `0.users`) names a different database and is refused unless
 /// `show_all_databases` is set; a profile whose URI names no database is confined to the
-/// driver default (`test` for MongoDB, `0` for Redis). A SQLite file has the one schema `main`.
-/// SQL schemas are inside the profile database and are never restricted.
+/// driver default (`test` for MongoDB, `0` for Redis, `default` for ClickHouse, none for
+/// MySQL and MariaDB). A SQLite or DuckDB file has the one schema `main`. SQL schemas are
+/// inside the profile database and are never restricted.
 ///
 /// The driver is handed the namespace without its surrounding whitespace, which is exactly the
 /// name checked here: a padded one (`" shop "`) must not pass as the profile database and then
@@ -1202,7 +1213,7 @@ pub fn ensure_namespace_allowed(profile: qdx.core.ConnectionProfile, r#namespace
     let ns = r#namespace.trim()
     match profile.driver {
         .Postgres => ns,
-        .Sqlite => {
+        .Sqlite | .Duckdb => {
             if profile.show_all_databases || ns == SQLITE_SCHEMA {
                 ns
             } else {
@@ -1211,6 +1222,10 @@ pub fn ensure_namespace_allowed(profile: qdx.core.ConnectionProfile, r#namespace
         },
         .Mongo => confined_namespace(profile.clone(), ns, MONGO_DEFAULT_DATABASE)?,
         .Redis => confined_namespace(profile.clone(), ns, REDIS_DEFAULT_DATABASE)?,
+        // A ClickHouse, MySQL or MariaDB namespace is a database, confined to the profile's
+        // exactly like a MongoDB or Redis one.
+        .Clickhouse => confined_namespace(profile.clone(), ns, CLICKHOUSE_DEFAULT_DATABASE)?,
+        .Mysql | .Mariadb => confined_namespace(profile.clone(), ns, MYSQL_DEFAULT_DATABASE)?,
     }
 }
 
@@ -1275,7 +1290,7 @@ pub fn ensure_query_readable(driver: qdx.core.DriverKind, text: str, policy: qdx
         .Mongo => {
             let _ = qdx.core.parse_and_validate_mongo_command(text, policy)?
         },
-        .Redis | .Sqlite => fail .PolicyBlocked("queries are not available for ${qdx.core.DriverKind.display_name(driver)} connections: the policy has no rules for its commands, so no text can be verified"),
+        .Redis | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => fail .PolicyBlocked("queries are not available for ${qdx.core.DriverKind.display_name(driver)} connections: the policy has no rules for its commands, so no text can be verified"),
     }
 }
 

@@ -18,7 +18,7 @@ pub const MAX_PREVIEW_BYTES: u64 = 2400
 pub fn preview_label(driver: qdx.core.DriverKind) -> str {
     match driver {
         .Mongo => "Preview MQL"
-        .Postgres | .Redis | .Sqlite => "Preview SQL"
+        .Postgres | .Redis | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => "Preview SQL"
     }
 }
 
@@ -56,7 +56,15 @@ pub fn staged_target(s: UiState) -> str {
 /// The statements the staged edits of `s` would run, for a person to read before confirming
 /// them: one per edit, as `qdx.core` renders them for the driver of their connection.
 pub fn staged_preview(s: UiState) -> str {
-    let text = if staged_driver(s) == .Mongo { qdx.core.StagedEditBatch.preview_mql(s.staged) } else { qdx.core.StagedEditBatch.preview_sql(s.staged) }
+    let driver = staged_driver(s)
+    let text = if driver == .Mongo {
+        qdx.core.StagedEditBatch.preview_mql(s.staged)
+    } else if driver == .Mysql || driver == .Mariadb {
+        // MySQL and MariaDB quote their names in backticks.
+        qdx.core.StagedEditBatch.preview_mysql_sql(s.staged)
+    } else {
+        qdx.core.StagedEditBatch.preview_sql(s.staged)
+    }
     capped(text, MAX_PREVIEW_BYTES)
 }
 

@@ -1668,6 +1668,10 @@ pub fn uri_placeholder(driver: qdx.core.DriverKind) -> str {
         .Mongo => "mongodb://user@host:27017/database"
         .Redis => "redis://host:6379"
         .Sqlite => "sqlite:///path/to/database.db"
+        .Clickhouse => "clickhouse://user@host:8123/database"
+        .Mysql => "mysql://user@host:3306/database"
+        .Mariadb => "mariadb://user@host:3306/database"
+        .Duckdb => "duckdb:///path/to/database.duckdb"
     }
 }
 
@@ -1711,7 +1715,7 @@ pub fn ConnectionSheet.refusal(sheet: ConnectionSheet, connections: [ConnectionS
             }
         }
     }
-    if sheet.driver is .Redis | .Sqlite {
+    if sheet.driver is .Redis | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb {
         return .Some("This build connects to PostgreSQL and MongoDB only.")
     }
     let uri = sheet.uri.trim()

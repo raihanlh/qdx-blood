@@ -5,8 +5,9 @@
 /// in `credentials-config.json`, which DBeaver Community seals with a key every installation
 /// shares. That file is decrypted in memory and never written anywhere: a password goes from
 /// it straight into the `SecretStore`, inside the URI of its profile, and every temporary
-/// copy of one is wiped as soon as it has been used. Only PostgreSQL and MongoDB connections
-/// are imported; a connection of any other driver is listed for what it is and skipped.
+/// copy of one is wiped as soon as it has been used. A connection of a driver `qdx` speaks
+/// (PostgreSQL, MongoDB, SQLite, MySQL, MariaDB, Redis, ClickHouse, DuckDB) is imported; one
+/// of any other driver is listed for what it is and skipped.
 namespace qdx.core
 
 /// The file DBeaver keeps its connections in.
@@ -563,10 +564,28 @@ priv fn dbeaver_candidate(conn_id: str, entry: std.json.Value, creds: Vec<(str, 
     } else {
         false
     }
-    let suggested_profile_name = slugify_profile_name(name, conn_id)
-    let tls = detect_dbeaver_tls_mode(cfg, env)
+    // A SQLite or DuckDB file is named by the path in its JDBC URL
+    // (`jdbc:sqlite:/app/db.sqlite3`, `jdbc:duckdb:/app/db.duckdb`), which no reading of
+    // host, port or database would find.
     let catalog_id = mapped.0
     let driver_kind = mapped.1
+    let jdbc_file = jdbc_file_path(driver_kind, url)
+    if jdbc_file is .Some(file) {
+        if driver_kind is .Some(.Duckdb) && (file.is_empty() || std.text.eq_ignore_ascii_case(file, "memory")) {
+            // A DuckDB URL with nothing after the colon, or `jdbc:duckdb:memory`, names the
+            // in-memory database: never a host, and never a file called `memory`.
+            database = .Some(":memory:")
+        } else if !file.is_empty() {
+            database = .Some(file)
+        }
+    }
+    let suggested_profile_name = slugify_profile_name(name, conn_id)
+    // A file on disk has no transport to encrypt, so there is no TLS setting to look for.
+    let tls = if driver_kind is .Some(kind) && DriverKind.is_file_based(kind) {
+        (TlsMode.Disable, true)
+    } else {
+        detect_dbeaver_tls_mode(cfg, env)
+    }
     let selected = driver_kind is .Some(_)
     let has_saved_password = cred is .Some(meta) && meta.has_password
     // A connection that names no port is reached on the one its driver listens on by default.
@@ -603,8 +622,8 @@ priv fn dbeaver_candidate(conn_id: str, entry: std.json.Value, creds: Vec<(str, 
 }
 
 /// The catalog entry a DBeaver connection belongs to, and the `qdx` driver that opens it.
-/// PostgreSQL and MongoDB are the only DBeaver drivers `qdx` can import; every other one is
-/// recognised for what it is and imports as nothing.
+/// Every driver `qdx` speaks is recognised by its provider or its driver class and imports as
+/// itself; any other one is recognised for what it is and imports as nothing.
 priv fn map_dbeaver_driver(provider: str, driver: str) -> (str, Option<DriverKind>) {
     let p = std.text.ascii_lower_str(provider)
     let d = std.text.ascii_lower_str(driver)
@@ -615,24 +634,41 @@ priv fn map_dbeaver_driver(provider: str, driver: str) -> (str, Option<DriverKin
         return ("mongo", .Some(.Mongo))
     }
     if p.contains("sqlite") || d.contains("sqlite") {
-        return ("sqlite", .None)
+        return ("sqlite", .Some(.Sqlite))
     }
+    // MariaDB is matched before MySQL: its driver class names both.
     if p.contains("mariadb") || d.contains("mariadb") {
-        return ("mariadb", .None)
+        return ("mariadb", .Some(.Mariadb))
     }
     if p.contains("mysql") || d.contains("mysql") {
-        return ("mysql", .None)
+        return ("mysql", .Some(.Mysql))
     }
     if p.contains("redis") || d.contains("redis") {
-        return ("redis", .None)
+        return ("redis", .Some(.Redis))
     }
     if p.contains("clickhouse") || d.contains("clickhouse") {
-        return ("clickhouse", .None)
+        return ("clickhouse", .Some(.Clickhouse))
     }
     if p.contains("duckdb") || d.contains("duckdb") {
-        return ("duckdb", .None)
+        return ("duckdb", .Some(.Duckdb))
     }
     ("unknown", .None)
+}
+
+/// The file a SQLite or DuckDB JDBC URL names after its prefix (`jdbc:sqlite:/app/db.sqlite3`
+/// names `/app/db.sqlite3`), trimmed: empty for a bare `jdbc:duckdb:`. `.None` for any other
+/// driver, a connection without a URL, or a URL that does not start with that driver's prefix.
+priv fn jdbc_file_path(driver_kind: Option<DriverKind>, url: Option<view str>) -> Option<str> {
+    let prefix = match driver_kind {
+        .Some(.Sqlite) => "jdbc:sqlite:",
+        .Some(.Duckdb) => "jdbc:duckdb:",
+        _ => return .None,
+    }
+    if url is .Some(text) {
+        let rest = try { std.text.strip_prefix(text, prefix)? } catch { std.NotFound { .. } => return .None }
+        return .Some(rest.trim())
+    }
+    .None
 }
 
 /// The port the driver catalog gives a connection of `kind` that names none.
@@ -705,22 +741,33 @@ priv fn detect_dbeaver_tls_mode(cfg: std.json.Value, env: EnvironmentTag) -> (Tl
 
 /// The TLS mode explicitly configured on a DBeaver connection, or `.None` when
 /// `data-sources.json` carries no SSL setting for it.
+///
+/// An enabled SSL handler that names a TLS mode qdx cannot read is reported as `VerifyFull`.
+/// Dropping such a mode to the unauthenticated `Require` would silently take the verification
+/// the handler asked for away from the connection; the strict mode instead makes a server that
+/// cannot satisfy it fail loudly.
+///
+/// TLS that is only switched on names no level of verification either, so it fails closed the
+/// same way: an enabled handler without a mode key and a bare `ssl` property that is on are
+/// both reported as `VerifyFull`. `Require` is reported only when a mode string names it.
 priv fn explicit_dbeaver_tls_mode(cfg: std.json.Value) -> Option<TlsMode> {
     if cfg.get_view("handlers") is .Some(handlers) {
         for key in SSL_HANDLERS {
             if handlers.get_view(key) is .Some(handler) && json_bool(handler, "enabled") == .Some(true) {
-                // An enabled handler says at least this much: the connection is encrypted.
+                // The first mode property the handler carries decides, and it decides once: a
+                // mode string qdx can read is taken at its word, and anything else (an unknown
+                // or empty string, a number, a null) is a mode qdx cannot reproduce, so the
+                // strict one stands in for it.
                 if handler.get_view("properties") is .Some(props) {
                     for prop in SSL_MODE_PROPERTIES {
-                        if json_string(props, prop) is .Some(raw) {
-                            let mode = parse_dbeaver_ssl_mode(raw)
-                            if mode is .Some(found) {
-                                return .Some(found)
-                            }
+                        if props.get_view(prop) is .Some(value) {
+                            return .Some(dbeaver_handler_mode(value))
                         }
                     }
                 }
-                return .Some(.Require)
+                // Switched on without naming a mode: the strict mode, never the unauthenticated
+                // `Require`, which would encrypt the connection while verifying nobody.
+                return .Some(.VerifyFull)
             }
         }
     }
@@ -735,28 +782,45 @@ priv fn explicit_dbeaver_tls_mode(cfg: std.json.Value) -> Option<TlsMode> {
         }
         if props.get_view("ssl") is .Some(ssl) {
             if dbeaver_switch(ssl) is .Some(on) {
-                return .Some(if on { .Require } else { .Disable })
+                // Only switched on, with no mode key naming a level: fail closed like an
+                // enabled handler that names none.
+                return .Some(if on { .VerifyFull } else { .Disable })
             }
         }
     }
     .None
 }
 
-/// The TLS mode an SSL mode string names, or `.None` when it names none `qdx` has. qdx has no
-/// CA-only level: never downgrade a verifying mode to the unauthenticated `Require`, always
-/// take the stricter `VerifyFull`.
+/// The TLS mode an enabled SSL handler's mode property `value` names: its text, read as
+/// PostgreSQL or MySQL Connector/J spells a mode; and `VerifyFull` when the value is no text
+/// qdx can read, so that nothing a person configured as "more than nothing" is imported as
+/// the unverified `Require`.
+priv fn dbeaver_handler_mode(value: std.json.Value) -> TlsMode {
+    let named: Option<TlsMode> = if value is .Str { value: text } { parse_dbeaver_ssl_mode(text) } else { .None }
+    named ?? .VerifyFull
+}
+
+/// The TLS mode an SSL mode string names, or `.None` when it names none `qdx` has.
+///
+/// Both spellings DBeaver writes are read, in any letter case: PostgreSQL's `sslmode`
+/// (`disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`) and MySQL
+/// Connector/J's `sslMode` (`DISABLED`, `PREFERRED`, `REQUIRED`, `VERIFY_CA`,
+/// `VERIFY_IDENTITY`). qdx has no CA-only level: never downgrade a verifying mode to the
+/// unauthenticated `Require`, always take the stricter `VerifyFull`. A partial or otherwise
+/// unknown spelling is not a mode: it stays unrecognized, so that the caller fails closed
+/// instead of guessing one.
 priv fn parse_dbeaver_ssl_mode(raw: str) -> Option<TlsMode> {
     let lower = std.text.ascii_lower_str(raw.trim())
-    if lower == "disable" {
+    if lower == "disable" || lower == "disabled" {
         return .Some(.Disable)
     }
-    if lower == "prefer" || lower == "allow" {
+    if lower == "prefer" || lower == "preferred" || lower == "allow" {
         return .Some(.Prefer)
     }
-    if lower == "require" {
+    if lower == "require" || lower == "required" {
         return .Some(.Require)
     }
-    if lower == "verify-ca" || lower == "verify_ca" || lower == "verify-full" || lower == "verify_full" {
+    if lower == "verify-ca" || lower == "verify_ca" || lower == "verify-full" || lower == "verify_full" || lower == "verify-identity" || lower == "verify_identity" {
         return .Some(.VerifyFull)
     }
     .None
@@ -765,8 +829,9 @@ priv fn parse_dbeaver_ssl_mode(raw: str) -> Option<TlsMode> {
 /// The environment a DBeaver connection runs in, from its type, its name and its host.
 ///
 /// A production server is named so. Then comes everything that is shared but not production:
-/// a type or a name that says test, staging or UAT, or a development server that is not on
-/// this machine, which counts as staging here. What is left is local.
+/// a type or a name that says test, staging or UAT. A development server that is not on this
+/// machine is a development environment of its own; one that is, a `docker` or `local` name,
+/// stays local. What is left is local.
 priv fn detect_dbeaver_environment(conn_type: str, name: str, host: str) -> EnvironmentTag {
     let t = std.text.ascii_lower_str(conn_type)
     let n = std.text.ascii_lower_str(name)
@@ -779,7 +844,7 @@ priv fn detect_dbeaver_environment(conn_type: str, name: str, host: str) -> Envi
     }
     let remote_dev_server = (t == "dev" || t == "development") && h != "" && h != "localhost" && h != "127.0.0.1" && h != "::1" && !n.contains("local") && !n.contains("docker")
     if n == "dev" || n.contains("-dev") || n.contains("_dev") || n.starts_with("dev-") || n.starts_with("dev_") || n.contains("develop") || remote_dev_server {
-        return .Staging
+        return .Development
     }
     .Local
 }

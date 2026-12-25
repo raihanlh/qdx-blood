@@ -18,8 +18,16 @@ pub enum DriverKind {
     Mongo
     /// Redis, and the Valkey and Dragonfly servers that speak its protocol.
     Redis
-    /// SQLite: one database in a single local file.
+    /// SQLite: one database in a single local file (or `:memory:`).
     Sqlite
+    /// ClickHouse over its HTTP interface.
+    Clickhouse
+    /// MySQL over its native protocol.
+    Mysql
+    /// MariaDB, which speaks the same protocol as MySQL.
+    Mariadb
+    /// DuckDB: an analytical database in a single local file (or `:memory:`).
+    Duckdb
 }
 
 /// The lower-case name of `k`, as a profile file and a URI scheme spell it.
@@ -29,6 +37,10 @@ pub fn DriverKind.label(k: DriverKind) -> str {
         .Mongo => "mongo"
         .Redis => "redis"
         .Sqlite => "sqlite"
+        .Clickhouse => "clickhouse"
+        .Mysql => "mysql"
+        .Mariadb => "mariadb"
+        .Duckdb => "duckdb"
     }
 }
 
@@ -39,7 +51,32 @@ pub fn DriverKind.display_name(k: DriverKind) -> str {
         .Mongo => "MongoDB"
         .Redis => "Redis"
         .Sqlite => "SQLite"
+        .Clickhouse => "ClickHouse"
+        .Mysql => "MySQL"
+        .Mariadb => "MariaDB"
+        .Duckdb => "DuckDB"
     }
+}
+
+/// The port a server of kind `k` listens on by default: what a profile that names none is
+/// reached on. The file-based drivers have no port (0), and ClickHouse answers on its HTTP
+/// port (8123), since that is the protocol the driver speaks.
+pub fn DriverKind.default_port(k: DriverKind) -> u16 {
+    match k {
+        .Postgres => 5432
+        .Mongo => 27017
+        .Redis => 6379
+        .Sqlite => 0
+        .Clickhouse => 8123
+        .Mysql | .Mariadb => 3306
+        .Duckdb => 0
+    }
+}
+
+/// True for a driver whose "database" is a local file rather than a server: the profile holds
+/// a path instead of host, port, credentials and TLS settings.
+pub fn DriverKind.is_file_based(k: DriverKind) -> bool {
+    k is .Sqlite | .Duckdb
 }
 
 /// The guardrails around every statement a driver runs.

@@ -396,8 +396,9 @@ pub fn RemoteHostStore.get_remote(s: RemoteHostStore, name: str) -> RemoteHostCo
 /// The name has to be a slug, the URL an `http://` or `https://` one, and an `api_key_env` a
 /// permitted `QDX_REMOTE_` name. One of the two has to be given. A key is written to the
 /// vault under the canonical key of the host, never under any other, before the manifest is;
-/// and a key stored for a new host is removed again when the manifest cannot be written, so
-/// nothing ever points at a credential without a host.
+/// and when the manifest cannot be written, the vault entry is put back as it was (the key a
+/// replaced host had, or no entry for a new one), so the host on disk is never left holding,
+/// and presenting, a key that was meant for another URL.
 pub fn RemoteHostStore.add_remote(s: RemoteHostStore, req: AddRemoteHostRequest) -> RemoteHostConfig needs { SecretStore, std.sys.Fs, std.sys.Clock } fails { QdxError } {
     validate_profile_name(req.name)?
     let url = normalize_remote_url(req.url)?
@@ -421,8 +422,14 @@ pub fn RemoteHostStore.add_remote(s: RemoteHostStore, req: AddRemoteHostRequest)
     // through `remotes_load`: a new key can only ever be written to the host's own entry.
     let old_secret_key: Option<str> = if remotes_get(manifest, req.name) is .Some(old) { old.secret_key.clone() } else { .None }
     let old_created_at: Option<str> = if remotes_get(manifest, req.name) is .Some(old) { old.created_at.clone() } else { .None }
+    // The key reaches the vault before the manifest that binds it to `url` is saved. Keep
+    // what the entry held until that save has gone through, so it can be put back when the
+    // save fails: the manifest on disk then still points the remote at its previous URL,
+    // which must not be left holding (and presenting) the new key.
+    let previous_secret: Option<qdx.crypto.SecretString> = .None
     let secret_key: Option<str> = if has_key && req.api_key is .Some(key) {
         let sk = if old_secret_key is .Some(existing) { existing.clone() } else { canonical_secret_key(req.name) }
+        previous_secret = SecretStore.get_secret(sk.clone())?
         SecretStore.set_secret(sk.clone(), key)?
         .Some(sk)
     } else {
@@ -441,12 +448,27 @@ pub fn RemoteHostStore.add_remote(s: RemoteHostStore, req: AddRemoteHostRequest)
     }
     remotes_upsert(mut manifest, req.name.clone(), entry.clone())
     if (try { remotes_save(s, manifest)? }) is .Err(e) {
-        if old_secret_key is .None && entry.secret_key is .Some(sk) {
-            let _ = try { SecretStore.delete_secret(sk)? }
+        // The manifest on disk still binds the entry to its previous URL, or to none at all:
+        // the key just written must not stay in the vault under it.
+        let reason = QdxError.display(e.clone())
+        if entry.secret_key is .Some(sk) {
+            if (try { restore_vault_secret(sk, previous_secret)? }) is .Err(rollback) {
+                fail .Config("remote host '${req.name}' was not saved ($reason) and its previous API key could not be restored from the local vault (${QdxError.display(rollback)}); re-add the remote host")
+            }
         }
         fail e.clone()
     }
     entry_to_config(req.name, entry)?
+}
+
+/// Puts a vault entry back as it was before `RemoteHostStore.add_remote` wrote to it: the
+/// value it held, or no entry at all when it held none.
+priv fn restore_vault_secret(key: str, previous: Option<qdx.crypto.SecretString>) needs { SecretStore } fails { QdxError } {
+    if previous is .Some(secret) {
+        SecretStore.set_secret(key, secret)?
+    } else {
+        SecretStore.delete_secret(key)?
+    }
 }
 
 /// Removes a remote host together with the key stored for it.

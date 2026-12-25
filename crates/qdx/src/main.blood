@@ -372,7 +372,7 @@ pub fn open_local(mut store: qdx.core.ProfileStore, registry: qdx.core.DriverReg
     match profile.driver {
         .Postgres => .Pg(qdx.pg.PgDriver.open(profile.tls_mode, secret)?),
         .Mongo => .Mongo(qdx.mongo.MongoDriver.open(profile.tls_mode, secret, profile.database)?),
-        .Redis | .Sqlite => fail unsupported(profile.driver),
+        .Redis | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => fail unsupported(profile.driver),
     }
 }
 

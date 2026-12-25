@@ -1278,9 +1278,10 @@ pub fn PgDriver.cancels_failed(d: PgDriver) -> u64 {
     d.inner.with_mutex { inner => inner.cancels_failed }
 }
 
-/// What a PostgreSQL driver can do.
+/// What a PostgreSQL driver can do: it speaks SQL, returns execution plans, runs transactions,
+/// has a fixed schema, and knows the foreign keys between its tables.
 pub fn pg_capabilities() -> qdx.core.DriverCapabilities {
-    qdx.core.DriverCapabilities.of(.SQL).with(.EXPLAIN).with(.TRANSACTIONS).with(.SCHEMA_STRICT)
+    qdx.core.DriverCapabilities.of(.SQL).with(.EXPLAIN).with(.TRANSACTIONS).with(.SCHEMA_STRICT).with(.FOREIGN_KEYS)
 }
 
 /// What the PostgreSQL driver package offers before any connection is open.

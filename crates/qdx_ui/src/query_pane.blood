@@ -88,10 +88,11 @@ pub fn quote_ident(ident: str) -> str {
 /// The text a query tab opens with for the container `container` of the namespace
 /// `namespace`: a read of its first rows, with every name quoted or serialized so a name a
 /// server sent cannot break out of it. A keyspace has no query to template, and comes back
-/// empty.
+/// empty; so does a driver this build speaks to with a quoting of its own (MySQL, MariaDB
+/// quote names in backticks), which it cannot open a tab for anyway.
 pub fn container_query_template(driver: qdx.core.DriverKind, r#namespace: str, container: str) -> str {
     match driver {
-        .Postgres | .Sqlite => {
+        .Postgres | .Sqlite | .Clickhouse | .Duckdb => {
             let from = quote_ident(r#namespace)
             let name = quote_ident(container)
             "SELECT *\nFROM $from.$name\nLIMIT 100;"
@@ -103,7 +104,7 @@ pub fn container_query_template(driver: qdx.core.DriverKind, r#namespace: str, c
             find.push("limit", std.json.Value.from_u64(100))
             json_pretty(find.finish())
         }
-        .Redis => ""
+        .Redis | .Mysql | .Mariadb => ""
     }
 }
 
@@ -114,7 +115,7 @@ pub fn container_query_template(driver: qdx.core.DriverKind, r#namespace: str, c
 /// plain read is.
 pub fn join_query_template(driver: qdx.core.DriverKind, r#namespace: str, container: str, snippet: str) -> str {
     match driver {
-        .Postgres | .Sqlite => {
+        .Postgres | .Sqlite | .Clickhouse | .Duckdb => {
             let from = quote_ident(r#namespace)
             let name = quote_ident(container)
             "SELECT *\nFROM $from.$name\n$snippet\nLIMIT 100;"
@@ -132,7 +133,7 @@ pub fn join_query_template(driver: qdx.core.DriverKind, r#namespace: str, contai
             aggregate.push("cursor", std.json.object().finish())
             json_pretty(aggregate.finish())
         }
-        .Redis => snippet.clone()
+        .Redis | .Mysql | .Mariadb => snippet.clone()
     }
 }
 
@@ -145,7 +146,7 @@ pub fn build_join_hints(driver: qdx.core.DriverKind, schema: Option<qdx.core.Obj
     let chips: Vec<(str, str)> = []
     if schema is .Some(schema) {
         match driver {
-            .Postgres | .Sqlite => {
+            .Postgres | .Sqlite | .Clickhouse | .Duckdb => {
                 for fk in schema.foreign_keys {
                     chips.push(("+ JOIN ${fk.referenced_table}.${fk.referenced_column}", "JOIN ${quote_ident(fk.referenced_schema)}.${quote_ident(fk.referenced_table)} ON ${quote_ident(schema.name)}.${quote_ident(fk.column)} = ${quote_ident(fk.referenced_table)}.${quote_ident(fk.referenced_column)}"))
                 }
@@ -167,7 +168,7 @@ pub fn build_join_hints(driver: qdx.core.DriverKind, schema: Option<qdx.core.Obj
                     }
                 }
             }
-            .Redis => ()
+            .Redis | .Mysql | .Mariadb => ()
         }
     }
     chips

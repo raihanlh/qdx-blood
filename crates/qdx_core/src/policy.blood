@@ -1439,13 +1439,14 @@ priv fn has_destructive(hazards: Vec<QueryHazard>) -> bool {
 /// Fails closed: SQL that does not scan or whose `SELECT` calls a function outside the
 /// allow-list, a MongoDB command that is not a recognised read (`find` / `aggregate` /
 /// `count` / `distinct`), and any text at all meant for a driver without rules (Redis,
-/// SQLite) are never `SafeRead`, so history redacts them and MCP excludes them.
+/// SQLite, ClickHouse, DuckDB, MySQL, MariaDB) are never `SafeRead`, so history redacts them
+/// and MCP excludes them.
 pub fn classify_query(driver: DriverKind, query: str, env: EnvironmentTag) -> QueryClassification {
     let hazards: Vec<QueryHazard> = []
     let (risk, verb) = match driver {
         .Postgres => classify_sql(query, mut hazards)
         .Mongo => classify_mongo(query, mut hazards)
-        .Redis | .Sqlite => classify_unsupported(driver, mut hazards)
+        .Redis | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => classify_unsupported(driver, mut hazards)
     }
     classified(risk, move verb, move hazards, env)
 }

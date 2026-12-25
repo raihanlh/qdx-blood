@@ -22,6 +22,7 @@ priv fn connection_uri(move text: str) -> Msg {
 pub fn env_short_label(env: qdx.core.EnvironmentTag) -> str {
     match env {
         .Local => "Local"
+        .Development => "Development"
         .Staging => "Staging"
         .Prod => "Production"
     }

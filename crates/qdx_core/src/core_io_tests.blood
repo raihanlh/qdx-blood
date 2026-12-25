@@ -112,10 +112,65 @@ priv fn ssl_data_sources() -> str {
         "    \"dev-ssl-disabled\": {\"provider\": \"postgresql\", \"driver\": \"postgres-jdbc\", \"name\": \"dev-ssl-disabled\", \"configuration\": {\"type\": \"dev\", \"host\": \"db.internal\", \"database\": \"app\", \"properties\": {\"ssl\": false}}},",
         "    \"disabled-handler\": {\"provider\": \"postgresql\", \"driver\": \"postgres-jdbc\", \"name\": \"disabled-handler\", \"configuration\": {\"type\": \"prod\", \"host\": \"db.internal\", \"database\": \"app\", \"handlers\": {\"ssl\": {\"enabled\": false, \"properties\": {\"sslmode\": \"verify-full\"}}}}},",
         "    \"off-handler\": {\"provider\": \"postgresql\", \"driver\": \"postgres-jdbc\", \"name\": \"off-handler\", \"configuration\": {\"type\": \"prod\", \"host\": \"db.internal\", \"database\": \"app\", \"handlers\": {\"mongo_ssl\": {\"enabled\": true, \"properties\": {\"sslMode\": \"Disable\"}}}}},",
+        "    \"prod-ssl-on\": {\"provider\": \"postgresql\", \"driver\": \"postgres-jdbc\", \"name\": \"prod-ssl-on\", \"configuration\": {\"type\": \"prod\", \"host\": \"db.internal\", \"database\": \"app\", \"properties\": {\"ssl\": true}}},",
+        "    \"unreadable-handler\": {\"provider\": \"mysql\", \"driver\": \"mysql8\", \"name\": \"unreadable-handler\", \"configuration\": {\"host\": \"db.internal\", \"handlers\": {\"mysql_ssl\": {\"enabled\": true, \"properties\": {\"sslMode\": \"some-future-mode\"}}}}},",
         "    \"url-only\": {\"provider\": \"postgresql\", \"driver\": \"postgres-jdbc\", \"name\": \"url-only\", \"configuration\": {\"url\": \"jdbc:postgresql://db.example.com:6543/analytics\"}}",
         "  }",
         "}",
     ], "\n")
+}
+
+/// A `data-sources.json` with the connections the extra drivers add: SQLite and DuckDB files
+/// named by their JDBC URL, a Redis cache, a ClickHouse server and a MariaDB server that each
+/// carry an SSL handler, and a driver `qdx` does not speak. No connection names a user.
+priv fn more_data_sources() -> str {
+    std.text.join([
+        "{",
+        "  \"connections\": {",
+        "    \"quack-1\": {\"provider\": \"duckdb\", \"driver\": \"duckdb_jdbc\", \"name\": \"Warehouse\", \"configuration\": {\"url\": \"jdbc:duckdb:/data/app/warehouse.duckdb\"}},",
+        "    \"quack-2\": {\"provider\": \"duckdb\", \"driver\": \"duckdb_jdbc\", \"name\": \"Duck Scratch\", \"configuration\": {\"url\": \"jdbc:duckdb:\"}},",
+        "    \"quack-3\": {\"provider\": \"duckdb\", \"driver\": \"duckdb_jdbc\", \"name\": \"Memory\", \"configuration\": {\"url\": \"jdbc:duckdb:memory\", \"database\": \"/stale.duckdb\"}},",
+        "    \"app-1\": {\"provider\": \"sqlite\", \"driver\": \"sqlite_jdbc\", \"name\": \"App\", \"configuration\": {\"url\": \"jdbc:sqlite:/data/app/db.sqlite3\"}},",
+        "    \"scratch-2\": {\"provider\": \"sqlite\", \"driver\": \"sqlite_jdbc\", \"name\": \"Sqlite Scratch\", \"configuration\": {\"url\": \"jdbc:sqlite::memory:\"}},",
+        "    \"url-override-3\": {\"provider\": \"sqlite\", \"driver\": \"sqlite_jdbc\", \"name\": \"Overridden\", \"configuration\": {\"url\": \"jdbc:sqlite:/from-url.db\", \"database\": \"/stale.db\"}},",
+        "    \"redis-1\": {\"provider\": \"redis\", \"driver\": \"redis\", \"name\": \"Local Cache\", \"configuration\": {\"host\": \"localhost\", \"port\": \"6379\", \"database\": \"0\"}},",
+        "    \"ch-1\": {\"provider\": \"clickhouse\", \"driver\": \"com.clickhouse.jdbc\", \"name\": \"Stats\", \"configuration\": {\"host\": \"ch.internal\", \"database\": \"analytics\", \"handlers\": {\"ssl\": {\"enabled\": true, \"properties\": {\"sslMode\": \"VERIFY_IDENTITY\"}}}}},",
+        "    \"maria-1\": {\"provider\": \"mariadb\", \"driver\": \"org.mariadb.jdbc.Driver\", \"name\": \"Shop\", \"configuration\": {\"host\": \"db.internal\", \"port\": 3307, \"database\": \"shop\", \"user\": \"app\", \"handlers\": {\"mysql_ssl\": {\"enabled\": true, \"properties\": {\"sslMode\": \"REQUIRED\"}}}}},",
+        "    \"unknown-4\": {\"provider\": \"some-new-db\", \"driver\": \"some-new-db\", \"name\": \"Future\", \"configuration\": {\"host\": \"localhost\"}}",
+        "  }",
+        "}",
+    ], "\n")
+}
+
+/// The candidate `discovery` lists for the connection `id`, or `.None`.
+priv fn find_candidate(discovery: DbeaverDiscoveryResult, id: str) -> Option<DbeaverConnectionCandidate> {
+    for candidate in discovery.candidates {
+        if candidate.id == id {
+            return .Some(candidate.clone())
+        }
+    }
+    .None
+}
+
+/// The URI template `discovery` lists for the connection `id`, or `missing`.
+priv fn uri_template_of(discovery: DbeaverDiscoveryResult, id: str) -> str {
+    let found = find_candidate(discovery, id)
+    if found is .Some(candidate) {
+        if candidate.uri_template is .Some(uri) {
+            return uri
+        }
+    }
+    "missing"
+}
+
+/// A connection configuration whose `mysql_ssl` handler is enabled and carries `properties`.
+priv fn handler_cfg(properties: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse("{\"handlers\": {\"mysql_ssl\": {\"enabled\": true, \"properties\": $properties}}}")?
+}
+
+/// A connection configuration whose `properties` are `properties`.
+priv fn props_cfg(properties: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse("{\"properties\": $properties}")?
 }
 
 /// The credentials the encrypted fixture holds: a PostgreSQL and a MongoDB connection, each
@@ -274,14 +329,179 @@ test "format_query re-flows the clauses of a query onto lines of their own and l
     assert kept == "SELECT a -- from here\nFROM t /* where x */\nWHERE b = \"select\" and c = 'from t'"
 }
 
-test "format_query keeps the extra quotes of SQLite whole and hands a Redis batch back as written" {
+test "format_query keeps the extra quotes of SQLite whole and formats a Redis batch line by line" {
     let sql = format_query(.Sqlite, "select `from here`, [select  me], `a``b`, \"c d\" from t where x = '`['")?
     assert sql == "SELECT `from here`, [select  me], `a``b`, \"c d\"\nFROM t\nWHERE x = '`['"
     // PostgreSQL quotes names with double quotes only: a backtick is an ordinary character
     // there, and a bracket opens an array whose contents are formatted like any other text.
     let array = format_query(.Postgres, "select `from`, arr[1  +  2], [select  me] from t")?
     assert array == "SELECT `from`, arr[1 + 2], [select me]\nFROM t"
-    assert format_query(.Redis, "  SET   k v\r\nGET k \n")? == "SET   k v\r\nGET k"
+    // A Redis batch has no clauses to re-flow. Each line is parsed the way the executor splits
+    // it and written back with single spaces, quoted only where the parser needs it; line
+    // endings, blank lines and trailing whitespace go, and a comment line is kept as written.
+    let batch = format_query(.Redis, "# health\r\n\r\n  PING\r\nINFO    server\nGET   \"cache:user:1\" \nSET k \"a  b\" \t 'c d'\n")?
+    assert batch == "# health\nPING\nINFO server\nGET cache:user:1\nSET k \"a  b\" \"c d\""
+    // A lone carriage return inside a line is argument whitespace to redis-cli, not a line end.
+    assert format_query(.Redis, "SET\ra  b\r")? == "SET a b"
+}
+
+test "format_query re-flows the SQL of MySQL, MariaDB, ClickHouse and DuckDB and keeps their backtick names whole" {
+    // MySQL and MariaDB quote names with backticks: a keyword inside one never opens a clause.
+    let mysql = format_query(.Mysql, "select `order`.`from here`, a from `order` where x = 1 limit 10")?
+    assert mysql == "SELECT `order`.`from here`, a\nFROM `order`\nWHERE x = 1\nLIMIT 10"
+    assert format_query(.Mariadb, "select `a b` from t")? == "SELECT `a b`\nFROM t"
+    // ClickHouse quotes names with backticks too.
+    let clickhouse = format_query(.Clickhouse, "select `from here`, a from t where x = 1 order by ts desc limit 10")?
+    assert clickhouse == "SELECT `from here`, a\nFROM t\nWHERE x = 1\nORDER BY ts desc\nLIMIT 10"
+    // A DuckDB `[` opens a list the way a ClickHouse `[` opens an array: either is left whole.
+    let duck = format_query(.Duckdb, "select [1,  2, 3] as xs, `from here` from t where x = 1 limit 10")?
+    assert duck == "SELECT [1,  2, 3] as xs, `from here`\nFROM t\nWHERE x = 1\nLIMIT 10"
+    // Each of them refuses an empty query like the others.
+    let drivers: Vec<DriverKind> = [.Mysql, .Mariadb, .Clickhouse, .Duckdb]
+    for driver in drivers {
+        assert refusal(try { format_query(driver, "   ")? }, "formatted") == "query error: query must not be empty"
+    }
+}
+
+test "a formatted Redis batch reads back as exactly the arguments of the original" {
+    // The original line, the arguments it splits into, and the line written back from them.
+    let original = r#"SET "k 1" "line\nbreak \"q\" \\ x\x41""#
+    let args = parse_redis_command_line(original)?
+    let expected: Vec<str> = ["SET", "k 1", "line\nbreak \"q\" \\ xA"]
+    assert args == expected
+    let reformatted = format_query(.Redis, original)?
+    assert reformatted == r#"SET "k 1" "line\nbreak \"q\" \\ xA""#
+    assert parse_redis_command_line(reformatted)? == args
+    // A line that does not parse is reported rather than reformatted into something else, and
+    // a batch with nothing but blanks or comments is refused.
+    let unterminated = refusal(try { format_query(.Redis, "GET \"unterminated")? }, "formatted")
+    assert unterminated == "query error: invalid Redis command: unterminated \" quote (a quoted argument must close on the same line)"
+    assert refusal(try { format_query(.Redis, "  \n\r\n")? }, "formatted") == "query error: query must not be empty"
+    // A batch of comments is those comments, trimmed and blank lines dropped; only text with
+    // nothing at all in it is refused.
+    assert format_query(.Redis, "  # only a comment\r\n\n")? == "# only a comment"
+    assert format_query(.Redis, "# c\n\n// d\r\n")? == "# c\n// d"
+}
+
+test "parse_redis_command_line splits the way redis-cli does, and redis_quote_arg is its inverse" {
+    // Single quotes are literal with no escapes; inside double quotes a backslash escapes the
+    // quote and itself, is \n, \r, \t, \b, \a or \xHH, and is otherwise dropped; text that
+    // touches, quoted or not, forms one argument; and an empty pair of quotes is an argument.
+    let args = parse_redis_command_line("SET 'a\\n b' \"c\\td\\x20e\" f\"g h\"i \"\" \"\\q\" \"bell\\a\x08\"")?
+    let expected: Vec<str> = ["SET", "a\\n b", "c\td e", "fg hi", "", "q", "bell\x07\x08"]
+    assert args.len() == expected.len()
+    for i in 0..expected.len() {
+        assert args[i] == expected[i]
+    }
+    let plain: Vec<str> = ["GET", "k", "v"]
+    assert parse_redis_command_line("  GET\tk v  ")? == plain
+    // Outside double quotes a backslash is an ordinary byte of the argument.
+    let dashed: Vec<str> = ["GET", "a\\nb"]
+    assert parse_redis_command_line("GET a\\nb")? == dashed
+    // Only ASCII whitespace separates arguments: a non-breaking space belongs to the argument.
+    let spaced: Vec<str> = ["SET", "a b", "c"]
+    assert parse_redis_command_line("SET a b c")? == spaced
+    // A quote that does not close on its own line is refused, whichever kind and however it ends.
+    let single = refusal(try { parse_redis_command_line("GET 'x")?; "" }, "parsed")
+    assert single == "query error: invalid Redis command: unterminated ' quote (a quoted argument must close on the same line)"
+    assert refusal(try { parse_redis_command_line("GET \"x")?; "" }, "parsed") == "query error: invalid Redis command: unterminated \" quote (a quoted argument must close on the same line)"
+    assert refusal(try { parse_redis_command_line("GET \"x\\")?; "" }, "parsed") == "query error: invalid Redis command: unterminated \" quote (a quoted argument must close on the same line)"
+    // `\x` takes exactly two hex digits and only covers ASCII bytes.
+    let digits = refusal(try { parse_redis_command_line("GET \"\\x4\"")?; "" }, "parsed")
+    assert digits == "query error: invalid Redis command: '\\x' must be followed by two hex digits"
+    let high = refusal(try { parse_redis_command_line("GET \"\\xff\"")?; "" }, "parsed")
+    assert high == "query error: invalid Redis command: '\\xHH' escapes only cover ASCII bytes; write other characters as UTF-8 text"
+
+    // Comment and blank lines: `#` or `//` once the ASCII whitespace in front is removed.
+    let comments: Vec<str> = ["", "   ", "# health", "\t// note", "  /* not a redis comment */"]
+    assert is_redis_comment_line(comments[0]) && is_redis_comment_line(comments[1]) && is_redis_comment_line(comments[2]) && is_redis_comment_line(comments[3])
+    // A `#` in the middle of a line is part of an argument, and a blank that is not one of the
+    // ASCII separators does not start a comment either.
+    assert !is_redis_comment_line("GET #x") && !is_redis_comment_line("a # b") && !is_redis_comment_line(comments[4])
+    assert !is_redis_comment_line(" # not a comment")
+
+    // Rendering is the parser's inverse: bare when nothing needs quoting, else `"..."`.
+    // A backslash on its own needs none, since outside quotes the parser reads it as it is.
+    let bare: Vec<str> = ["abc", "cache:user:1", "a#b", "a//b", "a:b", "/tmp/x", "k*", "a\\b"]
+    for arg in bare {
+        assert redis_quote_arg(arg) == arg
+        let back = parse_redis_command_line("GET ${arg}")?
+        assert back.len() == 2 && back[0] == "GET" && back[1] == arg
+    }
+    let quoted: Vec<(str, str)> = [
+        ("", "\"\""),
+        ("a b", "\"a b\""),
+        ("#x", "\"#x\""),
+        ("//x", "\"//x\""),
+        ("a\"b", "\"a\\\"b\""),
+        ("a'b", "\"a'b\""),
+        ("a\\ b", "\"a\\\\ b\""),
+        ("line\nbreak", "\"line\\nbreak\""),
+        ("a\tb", "\"a\\tb\""),
+        ("a\rb", "\"a\\rb\""),
+        ("a\x01b", "\"a\\x01b\""),
+        ("a b", "\"a b\""),
+    ]
+    for pair in quoted {
+        assert redis_quote_arg(pair.0) == pair.1
+        let back: Vec<str> = [pair.0.clone()]
+        assert parse_redis_command_line(pair.1.clone())? == back
+    }
+}
+
+test "a clause keyword matches ASCII letters without regard to case, where the keyword's bytes are" {
+    assert starts_with_ignore_ascii_case("fRoM t", "FROM")
+    assert starts_with_ignore_ascii_case("where", "WHERE")
+    assert starts_with_ignore_ascii_case("x", "")
+    assert !starts_with_ignore_ascii_case("fro", "FROM")
+    assert !starts_with_ignore_ascii_case("frm t", "FROM")
+    // Not an ASCII letter: the byte has to be the very same one. Only ASCII letters have
+    // their case folded, so `FRÖM` is no match for `fröm` (`Ö` is not `ö` in UTF-8) while
+    // `FRöm`, which differs in ASCII letters alone, is.
+    assert !starts_with_ignore_ascii_case("fröm", "FROM")
+    assert !starts_with_ignore_ascii_case("fröm", "FRÖM")
+    assert starts_with_ignore_ascii_case("fröm", "fröm")
+    assert starts_with_ignore_ascii_case("fröm", "FRöm")
+    // The keyword's length landing inside a multibyte character is no match, not a panic.
+    assert !starts_with_ignore_ascii_case("aéé b", "FROM")
+    assert !starts_with_ignore_ascii_case("é", "FROM")
+    // Either side may be spelled in lower case: what is compared is the letter, not its case.
+    assert starts_with_ignore_ascii_case("SQLITE:///tmp/app.db", "sqlite:")
+    assert starts_with_ignore_ascii_case("DuckDB:x", "duckdb:")
+    // The formatter reads the keyword only and leaves the text around it as it is.
+    assert format_query(.Postgres, "aéé b from t")? == "aéé b\nFROM t"
+    assert format_query(.Postgres, "sElEcT 1\n\nFrOm T")? == "SELECT 1\nFROM T"
+}
+
+test "format_query hands back a query past MAX_SQL_INPUT_BYTES exactly as it came, without looking at it" {
+    // Exactly at the limit is still formatted.
+    let head = "select 1 from t where x = '"
+    let at_limit = "$head${std.text.repeat("y", MAX_SQL_INPUT_BYTES - head.len() - 1)}'"
+    assert at_limit.len() == MAX_SQL_INPUT_BYTES
+    let formatted = format_query(.Postgres, at_limit.clone())?
+    assert formatted.starts_with("SELECT 1\nFROM t\nWHERE x = '")
+    // One byte over, a query comes back exactly as it was given, for every driver, and without
+    // being looked at: text that would be reported as unparsable is returned too.
+    let one_over = "$at_limit "
+    assert one_over.len() == MAX_SQL_INPUT_BYTES + 1
+    let drivers: Vec<DriverKind> = [.Postgres, .Sqlite, .Clickhouse, .Duckdb, .Mysql, .Mariadb, .Mongo, .Redis]
+    for driver in drivers {
+        assert format_query(driver, one_over.clone())? == one_over
+    }
+    let unclosed_json = "{\"find\": \"${std.text.repeat("x", MAX_SQL_INPUT_BYTES)}"
+    assert format_query(.Mongo, unclosed_json.clone())? == unclosed_json
+    let unclosed_quote = "GET \"${std.text.repeat("x", MAX_SQL_INPUT_BYTES)}"
+    assert format_query(.Redis, unclosed_quote.clone())? == unclosed_quote
+    // Oversized whitespace is handed back as well, where blank text under the limit is refused.
+    let blank = std.text.repeat(" ", MAX_SQL_INPUT_BYTES + 1)
+    assert format_query(.Postgres, blank.clone())? == blank
+    assert refusal(try { format_query(.Postgres, "  ")? }, "formatted") == "query error: query must not be empty"
+    // The limit is checked before any of the work: a far larger query costs one length
+    // comparison and the copy of the result. Formatted, this one would revisit a quarter of a
+    // million word starts.
+    let huge = std.text.repeat("select a from b where c ", 45_000)
+    assert huge.len() > 8 * MAX_SQL_INPUT_BYTES
+    assert format_query(.Postgres, huge.clone())? == huge
 }
 
 test "format_query indents a MongoDB command as JSON without changing a value" {
@@ -643,11 +863,14 @@ test "discover_dbeaver_workspace lists the connections by name with what the cre
         assert mongo.username == .Some("ro") && mongo.has_saved_password
         assert mongo.tls_mode == .VerifyFull && !mongo.tls_mode_explicit
         assert mongo.uri_template == .Some("mongodb://ro@mongo.example.com:27017/events?tls=true")
-        // A driver qdx cannot open stays unselected, whatever else is known about it.
+        // MySQL is a driver qdx speaks: the connection is selected, and with no SSL setting
+        // in DBeaver it takes the fail-closed default of its environment, carried in `ssl-mode`.
         let mysql = discovery.candidates[1]
-        assert mysql.id == "mysql-1" && mysql.catalog_id == "mysql" && mysql.driver_kind is .None
-        assert !mysql.selected && mysql.uri_template is .None && !mysql.has_saved_password
+        assert mysql.id == "mysql-1" && mysql.catalog_id == "mysql" && mysql.driver_kind == .Some(.Mysql)
+        assert mysql.selected && mysql.uri_template == .Some("mysql://mysql.example.com:3306/shop?ssl-mode=require")
+        assert !mysql.has_saved_password && mysql.username is .None
         assert mysql.env == .Local && mysql.port == .Some(3306) && mysql.database == .Some("shop")
+        assert mysql.tls_mode == .Require && !mysql.tls_mode_explicit
         // A workspace without the file, or with one that is not JSON or has no connections.
         let missing = try { discover_dbeaver_workspace(.Some(root.clone()))?; "" } catch { e => QdxError.display(e) }
         assert missing == "configuration error: DBeaver data-sources.json not found in '$root'"
@@ -672,13 +895,20 @@ test "import_dbeaver_candidates writes the decrypted passwords into the secret s
         let store = ProfileStore.with_path(std.path.join(root, "connections.toml"))
         provide { SecretStore.Memory(mem) } {
             let report = import_dbeaver_candidates(mut store, discovery, ["mongo-1", "mysql-1", "pg-1", "not-there"], true, false)?
-            // In the order they were listed: Analytics Mongo, Legacy MySQL, app-stg.
-            assert std.text.join(report.imported, " ") == "analytics-mongo app-stg"
-            assert report.skipped.len() == 1
-            assert report.skipped[0].0 == "Legacy MySQL" && report.skipped[0].1 == "driver 'mysql8' is not supported for import"
-            assert report.warnings.len() == 2
+            // In the order they were listed: Analytics Mongo, Legacy MySQL, app-stg. The MySQL
+            // connection saved no user and no password, so its profile has neither.
+            assert std.text.join(report.imported, " ") == "analytics-mongo legacy-mysql app-stg"
+            assert report.skipped.is_empty()
+            assert report.warnings.len() == 3
             assert report.warnings[0] == "analytics-mongo: no TLS setting found in DBeaver; imported with tls_mode 'verify-full' (edit the profile if this server does not support TLS)"
-            assert report.warnings[1] == "app-stg: no TLS setting found in DBeaver; imported with tls_mode 'require' (edit the profile if this server does not support TLS)"
+            assert report.warnings[1] == "legacy-mysql: no TLS setting found in DBeaver; imported with tls_mode 'require' (edit the profile if this server does not support TLS)"
+            assert report.warnings[2] == "app-stg: no TLS setting found in DBeaver; imported with tls_mode 'require' (edit the profile if this server does not support TLS)"
+            let shop = store.get_profile("legacy-mysql")?
+            assert shop.driver == .Mysql && shop.tls_mode == .Require && !shop.readonly && !shop.show_all_databases
+            assert shop.host == "mysql.example.com" && shop.port == .Some(3306) && shop.database == .Some("shop") && shop.username is .None
+            let shop_uri = store.resolve_secret("legacy-mysql")?
+            assert qdx.crypto.SecretString.expose(shop_uri) == "mysql://mysql.example.com:3306/shop?ssl-mode=require"
+            qdx.crypto.SecretString.wipe(mut shop_uri)
             // The decrypted password is in the credential of its profile, which a production
             // connection starts out readonly.
             let mongo = store.get_profile("analytics-mongo")?
@@ -709,7 +939,7 @@ test "import_dbeaver_candidates writes the decrypted passwords into the secret s
             let pg_after = store.resolve_secret("app-stg")?
             assert qdx.crypto.SecretString.expose(pg_after) == "postgres://postgres@localhost:5432/app?sslmode=require"
             qdx.crypto.SecretString.wipe(mut pg_after)
-            assert store.list_profiles()?.len() == 2
+            assert store.list_profiles()?.len() == 3
         }
     }
 }
@@ -765,27 +995,37 @@ test "a DBeaver SSL setting is imported as it is, never downgraded, and a missin
         let discovery = discover_dbeaver_workspace(.Some(workspace))?
         // No SSL setting: the fail-closed default of the environment.
         assert tls_summary(discovery, "prod-default") == "prod/verify-full/false"
-        assert tls_summary(discovery, "dev-default") == "staging/require/false"
+        assert tls_summary(discovery, "dev-default") == "dev/require/false"
         // An explicit setting is reproduced, and a verifying one is never taken down to `require`.
         assert tls_summary(discovery, "prod-ssl-verify") == "prod/verify-full/true"
         assert tls_summary(discovery, "prod-ssl-verify-ca") == "prod/verify-full/true"
-        assert tls_summary(discovery, "prod-ssl-enabled") == "prod/require/true"
+        // TLS that is only switched on names no level of verification: it fails closed to the
+        // strict mode, whether an SSL handler or a bare `ssl` property turned it on, and never
+        // to the unverified `require`.
+        assert tls_summary(discovery, "prod-ssl-enabled") == "prod/verify-full/true"
+        assert tls_summary(discovery, "prod-ssl-on") == "prod/verify-full/true"
         assert tls_summary(discovery, "prod-ssl-prefer") == "prod/prefer/true"
-        assert tls_summary(discovery, "dev-ssl-disabled") == "staging/disable/true"
+        assert tls_summary(discovery, "dev-ssl-disabled") == "dev/disable/true"
         // A disabled handler is no setting, whichever mode it carries; another driver's
         // handler that is on counts.
         assert tls_summary(discovery, "disabled-handler") == "prod/verify-full/false"
         assert tls_summary(discovery, "off-handler") == "prod/disable/true"
+        // A handler naming a mode qdx cannot read is a setting all the same, and the strict one.
+        assert tls_summary(discovery, "unreadable-handler") == "local/verify-full/true"
         // A connection that names its server only in a JDBC URL still gets a host, a port
         // and a database, and the mode its URI carries.
-        let url_only = discovery.candidates[9]
-        assert url_only.id == "url-only" && url_only.host == "db.example.com" && url_only.port == .Some(6543)
-        assert url_only.database == .Some("analytics") && url_only.env == .Local
-        assert url_only.uri_template == .Some("postgres://db.example.com:6543/analytics?sslmode=require")
+        if find_candidate(discovery, "url-only") is .Some(url_only) {
+            assert url_only.host == "db.example.com" && url_only.port == .Some(6543)
+            assert url_only.database == .Some("analytics") && url_only.env == .Local
+            assert url_only.uri_template == .Some("postgres://db.example.com:6543/analytics?sslmode=require")
+        } else {
+            assert false
+        }
+        assert discovery.candidates.len() == 12
     }
 }
 
-test "DBeaver drivers map to the two qdx can open, and the rest to nothing" {
+test "every DBeaver driver qdx speaks maps to its own kind, by provider or by driver class, and one it does not speak maps to nothing" {
     let pg = map_dbeaver_driver("postgresql", "postgres-jdbc")
     assert pg.0 == "postgres" && pg.1 == .Some(.Postgres)
     let by_driver = map_dbeaver_driver("", "postgresql")
@@ -794,21 +1034,213 @@ test "DBeaver drivers map to the two qdx can open, and the rest to nothing" {
     assert redshift.1 == .Some(.Postgres)
     let mongo = map_dbeaver_driver("MongoDB", "MongoDB")
     assert mongo.0 == "mongo" && mongo.1 == .Some(.Mongo)
-    // MariaDB is matched before MySQL: its driver names both.
-    let mariadb = map_dbeaver_driver("mariadb", "org.mariadb.jdbc.Driver")
-    assert mariadb.0 == "mariadb" && mariadb.1 is .None
-    let mysql = map_dbeaver_driver("MySQL", "com.mysql.cj.jdbc.Driver")
-    assert mysql.0 == "mysql" && mysql.1 is .None
     let sqlite = map_dbeaver_driver("sqlite", "sqlite_jdbc")
-    assert sqlite.0 == "sqlite" && sqlite.1 is .None
+    assert sqlite.0 == "sqlite" && sqlite.1 == .Some(.Sqlite)
+    // MariaDB is matched before MySQL: its driver class names both.
+    let mariadb = map_dbeaver_driver("mariadb", "org.mariadb.jdbc.Driver")
+    assert mariadb.0 == "mariadb" && mariadb.1 == .Some(.Mariadb)
+    let mysql = map_dbeaver_driver("MySQL", "com.mysql.cj.jdbc.Driver")
+    assert mysql.0 == "mysql" && mysql.1 == .Some(.Mysql)
+    assert map_dbeaver_driver("", "com.mysql.cj.jdbc.Driver").1 == .Some(.Mysql)
     let redis = map_dbeaver_driver("redis", "redis")
-    assert redis.0 == "redis" && redis.1 is .None
+    assert redis.0 == "redis" && redis.1 == .Some(.Redis)
     let clickhouse = map_dbeaver_driver("clickhouse", "com.clickhouse.jdbc")
-    assert clickhouse.0 == "clickhouse" && clickhouse.1 is .None
+    assert clickhouse.0 == "clickhouse" && clickhouse.1 == .Some(.Clickhouse)
     let duckdb = map_dbeaver_driver("duckdb", "duckdb_jdbc")
-    assert duckdb.0 == "duckdb" && duckdb.1 is .None
+    assert duckdb.0 == "duckdb" && duckdb.1 == .Some(.Duckdb)
+    // Every driver the catalog lists is one a DBeaver connection imports as: named by its
+    // provider, it comes back as itself.
+    for entry in driver_catalog() {
+        let kind = entry.driver_kind
+        let label = DriverKind.label(kind.unwrap_or(.Postgres))
+        let mapped = map_dbeaver_driver(label.clone(), "jdbc")
+        assert mapped.0 == label && mapped.1 == kind
+    }
+    // A driver qdx does not speak is recognised for what it is not, and imports as nothing.
     let unknown = map_dbeaver_driver("some-new-db", "some-new-db")
     assert unknown.0 == "unknown" && unknown.1 is .None
+}
+
+test "DBeaver connections of every driver qdx speaks are read: a file by its JDBC URL, a keyspace by its index, a server by its SSL handler" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let workspace = write_dbeaver_workspace(std.test.TempDir.path(dir), more_data_sources(), [])?
+        let discovery = discover_dbeaver_workspace(.Some(workspace))?
+        assert discovery.candidates.len() == 10
+        // A SQLite or DuckDB file is named by the path its JDBC URL holds, kept as it is,
+        // which no reading of host, port or database would have found.
+        assert uri_template_of(discovery, "quack-1") == "duckdb:///data/app/warehouse.duckdb"
+        assert uri_template_of(discovery, "app-1") == "sqlite:///data/app/db.sqlite3"
+        assert uri_template_of(discovery, "url-override-3") == "sqlite:///from-url.db"
+        // No path after the colon is the in-memory database, which is also what `jdbc:duckdb:memory`
+        // spells: never a host, and never a file called `memory`. The URL wins over a stale
+        // `database` field.
+        assert uri_template_of(discovery, "quack-2") == "duckdb://:memory:"
+        assert uri_template_of(discovery, "quack-3") == "duckdb://:memory:"
+        assert uri_template_of(discovery, "scratch-2") == "sqlite://:memory:"
+        // A file on disk has no transport to encrypt: no TLS is looked for, none is reported
+        // missing, and the file-based kinds are selected like the rest.
+        let files: Vec<str> = ["quack-1", "quack-2", "quack-3", "app-1", "scratch-2", "url-override-3"]
+        for id in files {
+            assert tls_summary(discovery, id.clone()) == "local/disable/true"
+            if find_candidate(discovery, id.clone()) is .Some(file) {
+                assert file.selected && file.host == "localhost" && file.port is .None && file.username is .None
+            } else {
+                assert false
+            }
+        }
+        if find_candidate(discovery, "quack-3") is .Some(memory) {
+            assert memory.driver_kind == .Some(.Duckdb) && memory.catalog_id == "duckdb" && memory.database == .Some(":memory:")
+        } else {
+            assert false
+        }
+        // No SSL setting in DBeaver for the cache: the fail-closed default of its environment,
+        // carried by the scheme and fragment of a Redis URI.
+        if find_candidate(discovery, "redis-1") is .Some(cache) {
+            assert cache.driver_kind == .Some(.Redis) && cache.catalog_id == "redis" && cache.selected
+            assert cache.port == .Some(6379) && cache.database == .Some("0") && cache.env == .Local
+            assert cache.uri_template == .Some("rediss://localhost:6379/0#insecure") && cache.tls_mode == .Require && !cache.tls_mode_explicit
+        } else {
+            assert false
+        }
+        // A Connector/J mode on an SSL handler is read as the driver means it: ClickHouse
+        // verifying the server, and MariaDB with `REQUIRED` the one mode that is `require`.
+        if find_candidate(discovery, "ch-1") is .Some(stats) {
+            assert stats.driver_kind == .Some(.Clickhouse) && stats.catalog_id == "clickhouse" && stats.selected
+            assert stats.host == "ch.internal" && stats.port == .Some(8123) && stats.database == .Some("analytics")
+            assert stats.tls_mode == .VerifyFull && stats.tls_mode_explicit
+            assert stats.uri_template == .Some("clickhouses://ch.internal:8123/analytics")
+        } else {
+            assert false
+        }
+        if find_candidate(discovery, "maria-1") is .Some(shop) {
+            assert shop.driver_kind == .Some(.Mariadb) && shop.catalog_id == "mariadb" && shop.selected
+            assert shop.host == "db.internal" && shop.port == .Some(3307) && shop.database == .Some("shop") && shop.username == .Some("app")
+            assert shop.tls_mode == .Require && shop.tls_mode_explicit
+            assert shop.uri_template == .Some("mariadb://app@db.internal:3307/shop?ssl-mode=require")
+        } else {
+            assert false
+        }
+        // A driver qdx does not speak stays unselected, whatever it was catalogued as.
+        if find_candidate(discovery, "unknown-4") is .Some(unknown) {
+            assert unknown.driver_kind is .None && unknown.catalog_id == "unknown"
+            assert !unknown.selected && unknown.uri_template is .None
+        } else {
+            assert false
+        }
+        // They all import, each with the URI its driver reads; the one qdx cannot open is skipped.
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        let store = ProfileStore.in_memory()
+        provide { SecretStore.Memory(mem) } {
+            let report = import_dbeaver_candidates(mut store, discovery, ["quack-2", "app-1", "redis-1", "ch-1", "maria-1", "unknown-4", "not-there"], false, false)?
+            assert std.text.join(report.imported, " ") == "app duck-scratch local-cache shop stats"
+            assert report.skipped.len() == 1
+            assert report.skipped[0].0 == "Future" && report.skipped[0].1 == "driver 'some-new-db' is not supported for import"
+            // Only the connection without any SSL setting of its own is reported: a file has
+            // none to look for, and an SSL handler is a setting.
+            assert report.warnings.len() == 1
+            assert report.warnings[0] == "local-cache: no TLS setting found in DBeaver; imported with tls_mode 'require' (edit the profile if this server does not support TLS)"
+            let scratch = store.get_profile("duck-scratch")?
+            let scratch_uri = store.resolve_secret("duck-scratch")?
+            assert scratch.driver == .Duckdb && scratch.host == "local" && scratch.port is .None && scratch.database == .Some(":memory:") && scratch.tls_mode == .Disable
+            assert qdx.crypto.SecretString.expose(scratch_uri) == "duckdb://:memory:"
+            qdx.crypto.SecretString.wipe(mut scratch_uri)
+            let app = store.get_profile("app")?
+            let app_uri = store.resolve_secret("app")?
+            assert app.driver == .Sqlite && app.database == .Some("/data/app/db.sqlite3") && app.tls_mode == .Disable
+            assert qdx.crypto.SecretString.expose(app_uri) == "sqlite:///data/app/db.sqlite3"
+            qdx.crypto.SecretString.wipe(mut app_uri)
+            let cache = store.get_profile("local-cache")?
+            let cache_uri = store.resolve_secret("local-cache")?
+            assert cache.driver == .Redis && cache.tls_mode == .Require && cache.port == .Some(6379) && cache.database == .Some("0")
+            assert qdx.crypto.SecretString.expose(cache_uri) == "rediss://localhost:6379/0#insecure"
+            qdx.crypto.SecretString.wipe(mut cache_uri)
+            let stats = store.get_profile("stats")?
+            let stats_uri = store.resolve_secret("stats")?
+            assert stats.driver == .Clickhouse && stats.tls_mode == .VerifyFull && stats.port == .Some(8123)
+            assert qdx.crypto.SecretString.expose(stats_uri) == "clickhouses://ch.internal:8123/analytics"
+            qdx.crypto.SecretString.wipe(mut stats_uri)
+            let shop = store.get_profile("shop")?
+            let shop_uri = store.resolve_secret("shop")?
+            assert shop.driver == .Mariadb && shop.tls_mode == .Require && shop.username == .Some("app") && !shop.show_all_databases
+            assert qdx.crypto.SecretString.expose(shop_uri) == "mariadb://app@db.internal:3307/shop?ssl-mode=require"
+            qdx.crypto.SecretString.wipe(mut shop_uri)
+            assert (try { store.get_profile("future")?; 0u64 }) is .Err(_)
+            assert store.list_profiles()?.len() == 5
+        }
+    }
+}
+
+test "a DBeaver SSL handler that is on fails closed: a mode qdx cannot read, or none at all, is VerifyFull" {
+    // The handler names a TLS mode, but not one qdx can read: the connection is imported with
+    // the strict mode, never with the unverified `require`.
+    let unreadable: Vec<str> = [
+        "{\"sslMode\": \"some-future-mode\"}",
+        "{\"ssl.mode\": \"\"}",
+        "{\"sslmode\": \"on\"}",
+        "{\"sslmode\": 1}",
+        "{\"sslmode\": null}",
+    ]
+    for properties in unreadable {
+        let cfg = handler_cfg(properties.clone())?
+        assert explicit_dbeaver_tls_mode(cfg.clone()) == .Some(.VerifyFull)
+        // It counts as an explicit setting, so the import does not report the connection as
+        // carrying no TLS setting either.
+        assert detect_dbeaver_tls_mode(cfg, .Development) == (.VerifyFull, true)
+    }
+    // A handler that only switches TLS on names no level of verification either, so it fails
+    // closed the same way: `require` would encrypt the connection while authenticating nobody.
+    let none: Vec<str> = ["{}", "{\"useSSL\": \"true\", \"connectTimeout\": \"10\"}"]
+    for properties in none {
+        assert explicit_dbeaver_tls_mode(handler_cfg(properties.clone())?) == .Some(.VerifyFull)
+    }
+    assert explicit_dbeaver_tls_mode(std.json.Value.parse("{\"handlers\": {\"mysql_ssl\": {\"enabled\": true}}}")?) == .Some(.VerifyFull)
+    assert explicit_dbeaver_tls_mode(std.json.Value.parse("{\"handlers\": {\"ssl\": {\"enabled\": true}, \"mysql_ssl\": {\"enabled\": false, \"properties\": {\"sslmode\": \"disable\"}}}}")?) == .Some(.VerifyFull)
+    // The first mode property decides, and it decides once: a readable one is taken at its
+    // word even with an unreadable one beside it, and an unreadable first one is not skipped
+    // for a readable second.
+    assert explicit_dbeaver_tls_mode(handler_cfg("{\"sslmode\": \"require\", \"sslMode\": \"some-future-mode\"}")?) == .Some(.Require)
+    assert explicit_dbeaver_tls_mode(handler_cfg("{\"sslmode\": \"on\", \"sslMode\": \"REQUIRED\"}")?) == .Some(.VerifyFull)
+    // The Connector/J spellings are read as the driver means them; `required` is the one that
+    // imports as `require`.
+    let modes: Vec<(str, TlsMode)> = [("VERIFY_IDENTITY", .VerifyFull), ("VERIFY_CA", .VerifyFull), ("REQUIRED", .Require), ("PREFERRED", .Prefer), ("DISABLED", .Disable)]
+    for pair in modes {
+        assert explicit_dbeaver_tls_mode(handler_cfg("{\"sslMode\": \"${pair.0}\"}")?) == .Some(pair.1)
+    }
+    // A handler that is off is no setting, whichever mode it carries; and `enabled` has to be
+    // the boolean, not the text.
+    assert explicit_dbeaver_tls_mode(std.json.Value.parse("{\"handlers\": {\"mysql_ssl\": {\"enabled\": false, \"properties\": {\"sslmode\": \"disable\"}}}}")?) is .None
+    assert explicit_dbeaver_tls_mode(std.json.Value.parse("{\"handlers\": {\"mysql_ssl\": {\"enabled\": \"true\", \"properties\": {\"sslmode\": \"disable\"}}}}")?) is .None
+}
+
+test "a bare ssl switch that is on fails closed, and require is imported only when a mode string names it" {
+    // A bare `ssl` switch says that TLS is used, not that the server is verified, so the
+    // connection takes the strict mode for it.
+    let switched_on: Vec<str> = ["{\"ssl\": true}", "{\"ssl\": \"true\"}", "{\"ssl\": \"TRUE\", \"connectTimeout\": \"10\"}"]
+    for properties in switched_on {
+        let cfg = props_cfg(properties.clone())?
+        assert explicit_dbeaver_tls_mode(cfg.clone()) == .Some(.VerifyFull)
+        // It is an explicit setting, so the import does not report the connection as carrying
+        // no TLS setting.
+        assert detect_dbeaver_tls_mode(cfg, .Development) == (.VerifyFull, true)
+    }
+    // A mode string is read even next to a bare switch, which then does not decide.
+    let named: Vec<(str, TlsMode)> = [
+        ("{\"sslmode\": \"require\"}", .Require),
+        ("{\"ssl\": true, \"sslMode\": \"REQUIRED\"}", .Require),
+        ("{\"ssl\": false, \"sslmode\": \"verify-full\"}", .VerifyFull),
+    ]
+    for pair in named {
+        assert explicit_dbeaver_tls_mode(props_cfg(pair.0.clone())?) == .Some(pair.1)
+    }
+    // Switched off is off.
+    assert explicit_dbeaver_tls_mode(props_cfg("{\"ssl\": false}")?) == .Some(.Disable)
+    assert explicit_dbeaver_tls_mode(props_cfg("{\"ssl\": \"false\"}")?) == .Some(.Disable)
+    // A value that is neither on nor off, with no mode string beside it, is no setting at all.
+    assert explicit_dbeaver_tls_mode(props_cfg("{\"ssl\": \"maybe\"}")?) is .None
+    assert explicit_dbeaver_tls_mode(props_cfg("{\"ssl\": 1}")?) is .None
 }
 
 test "DBeaver SSL mode strings, environments, JDBC URLs and names are read as qdx spells them" {
@@ -821,11 +1253,39 @@ test "DBeaver SSL mode strings, environments, JDBC URLs and names are read as qd
     assert parse_dbeaver_ssl_mode("allow") == .Some(.Prefer)
     assert parse_dbeaver_ssl_mode("disable") == .Some(.Disable)
     assert parse_dbeaver_ssl_mode("whatever") is .None
-    // A development server that is not on this machine counts as staging; one that is, as local.
+    // The `sslMode` values of MySQL Connector/J are read as the driver means them, in any
+    // letter case and with surrounding whitespace, like the PostgreSQL spellings.
+    let connector_j: Vec<(str, TlsMode)> = [
+        ("verify_identity", .VerifyFull),
+        ("VERIFY_IDENTITY", .VerifyFull),
+        (" Verify-Identity ", .VerifyFull),
+        ("VERIFY_CA", .VerifyFull),
+        ("required", .Require),
+        ("REQUIRED", .Require),
+        ("disabled", .Disable),
+        ("DISABLED", .Disable),
+        ("preferred", .Prefer),
+        ("PREFERRED", .Prefer),
+    ]
+    for pair in connector_j {
+        assert parse_dbeaver_ssl_mode(pair.0) == .Some(pair.1)
+    }
+    // A partial or otherwise unknown spelling is not a mode: it stays unrecognized, so that
+    // the caller fails closed instead of guessing one.
+    let not_modes: Vec<str> = ["verify", "identity", "verify-server-certificate", "on", "true", "", "disabled-mode", "verify-c"]
+    for unknown in not_modes {
+        assert parse_dbeaver_ssl_mode(unknown) is .None
+    }
+    // A development server that is not on this machine is a development environment of its
+    // own; one that is, a `local` or `docker` name, stays local.
     assert detect_dbeaver_environment("dev", "docker-postgres", "127.0.0.1") == .Local
-    assert detect_dbeaver_environment("dev", "acme-app-dev", "dev.internal") == .Staging
-    assert detect_dbeaver_environment("development", "shared-db", "10.0.1.5") == .Staging
+    assert detect_dbeaver_environment("dev", "acme-app-dev", "dev.internal") == .Development
+    assert detect_dbeaver_environment("development", "shared-db", "10.0.1.5") == .Development
     assert detect_dbeaver_environment("development", "shared-db", "localhost") == .Local
+    assert detect_dbeaver_environment("development", "shared-db", "::1") == .Local
+    assert detect_dbeaver_environment("dev", "core-local", "10.0.1.5") == .Local
+    assert detect_dbeaver_environment("development", "docker-main", "10.0.1.5") == .Local
+    assert detect_dbeaver_environment("", "shared-db", "10.0.1.5") == .Local
     assert detect_dbeaver_environment("stg", "core_staging", "stg.internal") == .Staging
     assert detect_dbeaver_environment("test", "main", "db.example.com") == .Staging
     // `uat` is only recognised in a name, not as a type.

@@ -2208,7 +2208,7 @@ test "the layer answers the catalog questions from the server's rows, each in it
         defer PgDriver.close(move driver)
         provide { qdx.core.DatabaseDriver.Pg(driver) } {
             assert qdx.core.DatabaseDriver.kind() == .Postgres
-            assert qdx.core.DriverCapabilities.label(qdx.core.DatabaseDriver.capabilities()) == "SQL | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT"
+            assert qdx.core.DriverCapabilities.label(qdx.core.DatabaseDriver.capabilities()) == "SQL | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT | FOREIGN_KEYS"
             let health = qdx.core.DatabaseDriver.health_check()?
             assert health.driver_version == "PostgreSQL 16.3"
             assert std.text.join(qdx.core.DatabaseDriver.list_databases()?, ",") == "app,analytics"
@@ -2219,7 +2219,7 @@ test "the layer answers the catalog questions from the server's rows, each in it
             assert size.estimated_rows == .Some(1200) && size.table_size_bytes == .Some(8192) && size.total_size_bytes == .Some(12288)
             // What a factory says about the package before any connection is open.
             assert qdx.core.DriverFactory.kind(qdx.pg.PgDriverFactory {}) == .Postgres
-            assert qdx.core.DriverCapabilities.label(qdx.core.DriverFactory.capabilities(qdx.pg.PgDriverFactory {})) == "SQL | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT"
+            assert qdx.core.DriverCapabilities.label(qdx.core.DriverFactory.capabilities(qdx.pg.PgDriverFactory {})) == "SQL | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT | FOREIGN_KEYS"
         }
         // Four calls, so four times over: the session is reset when taken, the transaction is
         // opened read-only and bounded on the server, and rolled back at the end.

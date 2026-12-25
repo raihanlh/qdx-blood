@@ -852,7 +852,8 @@ test "namespaces and databases are normalized once and passed on only in that fo
         let hidden = RemoteApiServer.new(profiled_store()?, server_config([test_key("all", ["*"], GOOD, true)?], ["app-pg"]))?
         assert answered(RemoteApiServer.handle(mut hidden, post("shop-mongo/health", "{}", GOOD)?, from)).status == 404
         let all = body_text(answered(RemoteApiServer.handle(mut hidden, get(CONNECTIONS_PATH, .Some(GOOD))?, from)))?
-        assert all.contains("\"name\":\"app-pg\"") && all.contains("\"capabilities\":29") && all.contains("\"readonly\":false") && !all.contains("wide-pg")
+        // SQL | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT | FOREIGN_KEYS.
+        assert all.contains("\"name\":\"app-pg\"") && all.contains("\"capabilities\":61") && all.contains("\"readonly\":false") && !all.contains("wide-pg")
         assert allows_connection([], "any") && allows_connection(["all"], "any") && allows_connection(["a"], "a") && !allows_connection(["a"], "b")
     }
 }
@@ -1115,6 +1116,24 @@ test "every request and every published connection round-trips through JSON" {
         assert (try { parse_driver_label("oracle")? }) is .Err(_) && parse_driver_label("PostgreSQL")? == .Postgres && parse_driver_label("mongodb")? == .Mongo && parse_driver_label("valkey")? == .Redis && parse_driver_label("sqlite3")? == .Sqlite
         assert echoed("plain") == "plain" && echoed("") == "<name>" && echoed(repeat_text("x", 65)) == "<name>" && echoed("a\x1bb") == "<name>"
     }
+}
+
+test "default_capabilities_for_driver lists every driver with the capabilities its driver advertises" {
+    // Relational either way: a server, or a single file (SQLite, DuckDB).
+    let relational = qdx.core.DriverCapabilities.of(.SQL).with(.EXPLAIN).with(.TRANSACTIONS).with(.SCHEMA_STRICT).with(.FOREIGN_KEYS)
+    let relational_kinds: Vec<qdx.core.DriverKind> = [.Postgres, .Sqlite, .Duckdb, .Mysql, .Mariadb]
+    for kind in relational_kinds {
+        assert default_capabilities_for_driver(kind) == relational
+    }
+    assert default_capabilities_for_driver(.Mongo) == qdx.core.DriverCapabilities.of(.DOCUMENT).with(.EXPLAIN)
+    // Tables of an OLAP store: plans to explain and a strict schema, but no transactions over
+    // HTTP and no foreign keys.
+    assert default_capabilities_for_driver(.Clickhouse) == qdx.core.DriverCapabilities.of(.SQL).with(.EXPLAIN).with(.SCHEMA_STRICT)
+    // A keyspace: no plans to explain, no transactions, no schema or foreign keys.
+    assert default_capabilities_for_driver(.Redis) == qdx.core.DriverCapabilities.of(.KEY_VALUE)
+    assert qdx.core.DriverCapabilities.label(default_capabilities_for_driver(.Redis)) == "KEY_VALUE"
+    // What a host sends for these on the wire.
+    assert qdx.core.DriverCapabilities.bits(relational) == 61 && qdx.core.DriverCapabilities.bits(qdx.core.DriverCapabilities.of(.KEY_VALUE)) == 64
 }
 
 test "every answer a driver can give round-trips through JSON, cell by cell" {
@@ -1504,9 +1523,10 @@ test "the client and the host speak over TLS with the host's self-signed certifi
             assert served == 8
             assert lines.len() == 14 && lines[0].starts_with("strict refused: ") && lines[0].contains("TLS handshake")
             assert lines[1].starts_with("discovered 4 in ") && lines[13].starts_with("lax discovered 4")
-            assert all.contains("connection app-pg postgres local readonly=false capabilities=SQL | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT")
+            assert all.contains("connection app-pg postgres local readonly=false capabilities=SQL | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT | FOREIGN_KEYS")
             assert all.contains("connection shop-mongo mongo local readonly=false capabilities=DOCUMENT | EXPLAIN")
-            assert all.contains("kind postgres capabilities=4") && all.contains("health stub 1.0") && all.contains("schema users rows=42")
+            // Five capabilities now: SQL, EXPLAIN, TRANSACTIONS, SCHEMA_STRICT and FOREIGN_KEYS.
+            assert all.contains("kind postgres capabilities=5") && all.contains("health stub 1.0") && all.contains("schema users rows=42")
             assert all.contains("query rows=7 truncated=true types=bytes,objectId eq=true") && all.contains("browse rows=2 ns=shop container=orders")
             assert lines[11].starts_with("refused: ") && lines[11].contains("at most 10 statements")
             assert all.contains("plan analyze=false children=1") && !all.contains("CLIENT-FAILED")

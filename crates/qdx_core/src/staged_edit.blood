@@ -122,13 +122,37 @@ pub fn StagedEditBatch.is_empty(b: StagedEditBatch) -> bool {
 pub fn StagedEditBatch.preview_sql(b: StagedEditBatch) -> str {
     let statements: Vec<str> = []
     for e in b.edits {
-        let predicates: Vec<str> = []
-        for key in e.primary_key {
-            predicates.push("\"${quote_ident(key.0)}\" = ${sql_literal(key.1)}")
-        }
-        statements.push("UPDATE \"${quote_ident(e.namespace)}\".\"${quote_ident(e.container)}\" SET \"${quote_ident(e.column)}\" = ${sql_literal(e.new_value)} WHERE ${std.text.join(predicates, " AND ")};")
+        statements.push(render_update(e, { name => "\"${quote_ident(name)}\"" }, { value => sql_literal(value) }))
     }
     std.text.join(statements, "\n")
+}
+
+/// The SQL the batch would run the MySQL and MariaDB way: every name in backticks, an embedded
+/// backtick doubled, as their servers read an identifier (`` `schema`.`table` ``), and one
+/// `UPDATE` per edit and one statement per line.
+///
+/// Text is a plain `'...'` literal with its quotes doubled, as MySQL reads one. It is never a
+/// PostgreSQL escape string (`E'...'`), which MySQL has no syntax for; a backslash in a value
+/// is therefore shown as it is, the way the PostgreSQL preview shows a value without one.
+pub fn StagedEditBatch.preview_mysql_sql(b: StagedEditBatch) -> str {
+    let statements: Vec<str> = []
+    for e in b.edits {
+        statements.push(render_update(e, { name => "`${quote_backtick_ident(name)}`" }, { value => mysql_sql_literal(value) }))
+    }
+    std.text.join(statements, "\n")
+}
+
+/// One edit as `UPDATE ... SET ... WHERE key = ...`: every identifier as `quote` writes it (a
+/// name between its quotes with an embedded one doubled, `"schema"."table"` for PostgreSQL and
+/// SQLite and `` `schema`.`table` `` for MySQL and MariaDB), and every value as `literal`
+/// writes it.
+priv fn render_update(e: StagedEdit, quote: (str) -> str, literal: (DataValue) -> str) -> str {
+    let predicates: Vec<str> = []
+    for key in e.primary_key {
+        predicates.push("${quote(key.0)} = ${literal(key.1)}")
+    }
+    let table = "${quote(e.namespace)}.${quote(e.container)}"
+    "UPDATE $table SET ${quote(e.column)} = ${literal(e.new_value)} WHERE ${std.text.join(predicates, " AND ")};"
 }
 
 /// The MongoDB commands the batch would run: one `updateOne` per edit, each pretty-printed
@@ -203,17 +227,39 @@ priv fn quote_ident(ident: str) -> str {
 /// `v` as a SQL literal: `NULL`, a number, a boolean, or its text as a string literal. Bytes
 /// and JSON are written as the text `DataValue.to_display_string` gives them.
 priv fn sql_literal(v: DataValue) -> str {
+    literal_with(v, sql_string)
+}
+
+/// `v` as a MySQL or MariaDB literal: the same as `sql_literal`, except that text is always the
+/// plain `'...'` MySQL reads, never a PostgreSQL escape string.
+priv fn mysql_sql_literal(v: DataValue) -> str {
+    literal_with(v, plain_string)
+}
+
+/// `v` as a literal, every kind of text written through `text_literal`.
+priv fn literal_with(v: DataValue, text_literal: (str) -> str) -> str {
     match v {
         .Null => "NULL"
         .Bool(b) => "$b"
         .Int(i) => "$i"
         .Float(f) => "$f"
         .Decimal(d) => d.clone()
-        .String(s) => sql_string(s)
-        .Timestamp(s) => sql_string(s)
-        .Uuid(s) => sql_string(s)
-        .ObjectId(s) => sql_string(s)
-        .Bytes(_) => sql_string(DataValue.to_display_string(v))
-        .Json(_) => sql_string(DataValue.to_display_string(v))
+        .String(s) => text_literal(s)
+        .Timestamp(s) => text_literal(s)
+        .Uuid(s) => text_literal(s)
+        .ObjectId(s) => text_literal(s)
+        .Bytes(_) => text_literal(DataValue.to_display_string(v))
+        .Json(_) => text_literal(DataValue.to_display_string(v))
     }
+}
+
+/// `text` as a plain string literal, with its quotes doubled: the form every SQL server reads
+/// the same way as long as the text holds no backslash.
+priv fn plain_string(text: str) -> str {
+    "'${text.replace("'", "''")}'"
+}
+
+/// A name in backticks for MySQL and MariaDB, an embedded backtick doubled.
+priv fn quote_backtick_ident(ident: str) -> str {
+    ident.replace("`", "``")
 }

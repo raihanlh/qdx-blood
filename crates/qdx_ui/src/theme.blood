@@ -265,6 +265,8 @@ pub fn Palette.risk(p: Palette, risk: qdx.core.QueryRiskLevel) -> Semantic {
 pub fn environment_tone(env: qdx.core.EnvironmentTag) -> Tone {
     match env {
         .Local => .Success
+        // A shared development server: neither this machine nor production.
+        .Development => .Info
         .Staging => .Warning
         .Prod => .Danger
     }

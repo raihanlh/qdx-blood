@@ -80,7 +80,7 @@ pub fn filter_placeholder(driver: qdx.core.DriverKind) -> str {
         .Postgres => "Filter tables and views…"
         .Mongo => "Filter collections…"
         .Redis => "Filter key prefixes…"
-        .Sqlite => "Filter tables…"
+        .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => "Filter tables…"
     }
 }
 

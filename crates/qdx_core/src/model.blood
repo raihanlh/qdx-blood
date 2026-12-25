@@ -19,15 +19,22 @@ pub enum DriverCapability {
     TRANSACTIONS
     /// Has a fixed schema: every row of a table has that table's columns.
     SCHEMA_STRICT
+    /// Knows the foreign keys between its tables, so `suggest_joins` can find the joins
+    /// they make possible.
+    FOREIGN_KEYS
+    /// Is a key-value store: its objects are key prefixes, not tables or collections.
+    KEY_VALUE
 }
 
 /// The name `DriverCapabilities.label` gives each capability, in the order it lists them.
-priv const CAPABILITY_ORDER: [DriverCapability; 5] = [
+priv const CAPABILITY_ORDER: [DriverCapability; 7] = [
     DriverCapability.SQL,
     DriverCapability.DOCUMENT,
     DriverCapability.EXPLAIN,
     DriverCapability.TRANSACTIONS,
     DriverCapability.SCHEMA_STRICT,
+    DriverCapability.FOREIGN_KEYS,
+    DriverCapability.KEY_VALUE,
 ]
 
 /// What a driver can do: any set of the `DriverCapability` flags.
@@ -85,8 +92,9 @@ pub fn DriverCapabilities.count(c: DriverCapabilities) -> u64 {
     c.flags.count()
 }
 
-/// The bits of `c`: one per capability in declaration order, so `SQL` is 1 and
-/// `SCHEMA_STRICT` is 16. This is the number a profile catalog and a remote host send.
+/// The bits of `c`: one per capability in declaration order, so `SQL` is 1,
+/// `SCHEMA_STRICT` is 16, `FOREIGN_KEYS` is 32 and `KEY_VALUE` is 64. This is the number a
+/// profile catalog and a remote host send.
 pub fn DriverCapabilities.bits(c: DriverCapabilities) -> u64 {
     std.Flags.bits(c.flags)
 }
@@ -125,6 +133,8 @@ pub fn DriverCapability.label(flag: DriverCapability) -> str {
         .EXPLAIN => "EXPLAIN"
         .TRANSACTIONS => "TRANSACTIONS"
         .SCHEMA_STRICT => "SCHEMA_STRICT"
+        .FOREIGN_KEYS => "FOREIGN_KEYS"
+        .KEY_VALUE => "KEY_VALUE"
     }
 }
 

@@ -84,6 +84,13 @@ priv const REDIS_DEFAULT_DATABASE: str = "0"
 /// The one schema a SQLite file has.
 priv const SQLITE_SCHEMA: str = "main"
 
+/// Database a ClickHouse profile connects to when neither the profile nor its URI names one.
+priv const CLICKHOUSE_DEFAULT_DATABASE: str = "default"
+
+/// Database a MySQL or MariaDB profile connects to when neither the profile nor its URI
+/// names one: there is none, so only an empty namespace (the connection's own) is allowed.
+priv const MYSQL_DEFAULT_DATABASE: str = ""
+
 /// The most a refusal repeats of a name taken from untrusted text.
 priv const MAX_ECHOED_NAME_BYTES: u64 = 64
 
@@ -581,7 +588,15 @@ fn default_namespace(profile: qdx.core.ConnectionProfile) -> str {
         .Postgres => "public".clone()
         .Mongo => option_text(profile.database, MONGO_DEFAULT_DATABASE),
         .Redis => option_text(profile.database, REDIS_DEFAULT_DATABASE),
-        .Sqlite => SQLITE_SCHEMA.clone(),
+        // A SQLite file has one schema, `main`, and that is its only namespace. A DuckDB
+        // database has that schema too, and may hold more: `main` is the one used when none
+        // is named.
+        .Sqlite | .Duckdb => SQLITE_SCHEMA.clone(),
+        // A ClickHouse namespace is a database, and the connection's own is the default.
+        .Clickhouse => option_text(profile.database, CLICKHOUSE_DEFAULT_DATABASE),
+        // A MySQL or MariaDB namespace is a database, and the connection's own is the
+        // default; a profile that connects to none has no default namespace.
+        .Mysql | .Mariadb => option_text(profile.database, MYSQL_DEFAULT_DATABASE),
     }
 }
 
@@ -602,9 +617,13 @@ fn ensure_namespace_allowed(profile: qdx.core.ConnectionProfile, ns: str) fails 
     let database = match profile.driver {
         // SQL schemas are inside the profile database and are never restricted.
         .Postgres => return
-        .Sqlite => SQLITE_SCHEMA.clone()
+        .Sqlite | .Duckdb => SQLITE_SCHEMA.clone()
         .Mongo => option_text(profile.database, MONGO_DEFAULT_DATABASE)
         .Redis => option_text(profile.database, REDIS_DEFAULT_DATABASE)
+        // A ClickHouse, MySQL or MariaDB namespace is a database: the connection's own is the
+        // boundary of a profile that must not reach any other database with its credentials.
+        .Clickhouse => option_text(profile.database, CLICKHOUSE_DEFAULT_DATABASE)
+        .Mysql | .Mariadb => option_text(profile.database, MYSQL_DEFAULT_DATABASE)
     }
     if profile.show_all_databases {
         return
@@ -626,7 +645,7 @@ fn ensure_query_readable(driver: qdx.core.DriverKind, text: str, policy: qdx.cor
         .Mongo => {
             let _ = qdx.core.parse_and_validate_mongo_command(text, policy)?
         }
-        .Redis | .Sqlite => fail .PolicyBlocked("queries are not available for ${qdx.core.DriverKind.display_name(driver)} profiles: the policy has no readonly rules for its commands, so no text can be verified as a read")
+        .Redis | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => fail .PolicyBlocked("queries are not available for ${qdx.core.DriverKind.display_name(driver)} profiles: the policy has no readonly rules for its commands, so no text can be verified as a read")
     }
 }
 
@@ -877,7 +896,7 @@ fn prepare_count(mut server: McpServer, call: Call, connection: str, object: str
                 .Mongo => {
                     let _ = qdx.core.parse_mongo_browse_filter(text.clone(), true)?
                 }
-                .Redis | .Sqlite => fail .PolicyBlocked("count_rows takes no filter for ${qdx.core.DriverKind.display_name(profile.driver)} profiles: the policy has no readonly rules for its commands")
+                .Redis | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => fail .PolicyBlocked("count_rows takes no filter for ${qdx.core.DriverKind.display_name(profile.driver)} profiles: the policy has no readonly rules for its commands")
             }
         }
     }

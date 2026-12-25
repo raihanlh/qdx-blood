@@ -339,7 +339,13 @@ fn apply_staged_edits(mut app: App, mut s: qdx.ui.UiState, connection: str, data
     let driver: Option<qdx.core.DriverKind> = if qdx.ui.UiState.connection(s, connection.clone()) is .Some(c) { .Some(c.driver) } else { .None }
     // The statements the batch runs, for the history and as a person reads them in the preview.
     let batch = qdx.core.StagedEditBatch { edits: edits.clone(), profile_name: .Some(connection.clone()), database: database.clone() }
-    let preview = if driver == .Some(.Mongo) { qdx.core.StagedEditBatch.preview_mql(batch) } else { qdx.core.StagedEditBatch.preview_sql(batch) }
+    let preview = if driver == .Some(.Mongo) {
+        qdx.core.StagedEditBatch.preview_mql(batch)
+    } else if driver == .Some(.Mysql) || driver == .Some(.Mariadb) {
+        qdx.core.StagedEditBatch.preview_mysql_sql(batch)
+    } else {
+        qdx.core.StagedEditBatch.preview_sql(batch)
+    }
     let applied = try { apply_on_connection(mut app, connection.clone(), database.clone(), edits, timeout_ms, locked)? }
     match move applied {
         .Err(e) => say_on_tab_of(mut s, connection, "the staged edits were not applied: ${qdx.core.QdxError.display(e)}"),

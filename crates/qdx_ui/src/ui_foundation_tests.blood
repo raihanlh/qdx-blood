@@ -326,7 +326,9 @@ test "the palette of each mode maps every tone to its colors and keeps its scrim
         assert Palette.semantic(pal, .Neutral) == Semantic { fill: pal.muted, ink: pal.text_muted }
         assert Palette.semantic(pal, .Accent) == Semantic { fill: pal.accent, ink: pal.on_accent }
         assert risk_tone(.SafeRead) == .Success && risk_tone(.Mutating) == .Warning && risk_tone(.Destructive) == .Danger
+        // A development server is its own environment, marked as information rather than a warning.
         assert environment_tone(.Local) == .Success && environment_tone(.Staging) == .Warning && environment_tone(.Prod) == .Danger
+        assert environment_tone(.Development) == .Info
         assert Palette.risk(pal, .Destructive) == pal.danger && Palette.environment(pal, .Prod) == pal.danger
         assert Palette.pill_ground(pal, .Neutral) == pal.muted && Palette.pill_ground(pal, .Accent) == pal.accent
 

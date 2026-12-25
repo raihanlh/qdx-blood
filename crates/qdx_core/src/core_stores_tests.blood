@@ -177,6 +177,12 @@ priv fn test_redis_classification(query: str) -> QueryClassification {
     test_classified(.SafeRead, "GET", "", "")
 }
 
+/// `classify_unsupported` in miniature: a driver the stand-in has no rules for is never a
+/// safe read.
+priv fn test_unsupported_classification(driver: DriverKind) -> QueryClassification {
+    test_classified(.Mutating, DriverKind.label(driver), "unverified_driver", "The policy has no rules for ${DriverKind.display_name(driver)}, so the command cannot be verified as a safe read")
+}
+
 /// The classifier `policy` gives the stores, in miniature: the risk of the driver, and the
 /// hazard a production environment adds to everything that is not a safe read.
 layer QueryClassifier.TestRules: QueryClassifier {
@@ -185,6 +191,7 @@ layer QueryClassifier.TestRules: QueryClassifier {
             .Postgres | .Sqlite => test_sql_classification(query)
             .Mongo => test_mongo_classification(query)
             .Redis => test_redis_classification(query)
+            .Clickhouse | .Duckdb | .Mysql | .Mariadb => test_unsupported_classification(driver)
         }
         if env == .Prod && base.risk != .SafeRead {
             let hazards: Vec<QueryHazard> = []
@@ -833,6 +840,136 @@ test "RemoteHostStore keeps the bearer key in the vault under the canonical key 
             assert gone == "configuration error: remote host 'bastion' was not found"
             let off = try { store.set_enabled("bastion", true)?; "" } catch { e => QdxError.display(e) }
             assert off == gone
+        }
+    }
+}
+
+/// A request that binds `key` to the remote `name` at `url`, replacing an existing entry
+/// when `replace` is set.
+priv fn request_with_key(name: str, url: str, key: str, replace: bool) -> AddRemoteHostRequest {
+    AddRemoteHostRequest {
+        name: name.clone(),
+        url: url.clone(),
+        api_key: .Some(qdx.crypto.SecretString.new(key)),
+        replace: replace,
+    }
+}
+
+/// A store whose manifest cannot be saved: a regular file sits where the manifest's directory
+/// should be, so the manifest neither exists yet nor can be written, whatever the file
+/// permissions.
+priv fn store_with_unwritable_manifest(root: str) -> RemoteHostStore needs { std.sys.Fs } fails { QdxError } {
+    let blocked = std.path.join(root, "blocked")
+    stores_write_plain(blocked.clone(), "not a directory")?
+    RemoteHostStore.with_path(std.path.join(blocked, "remotes.yaml"))
+}
+
+/// A `SecretStore` layer over the layers below it that refuses to store one particular
+/// `value`, and passes everything else through: the stand-in for a vault that has gone
+/// read-only between one write and the next.
+layer SecretStore.Refusing(value: str): SecretStore needs { SecretStore } {
+    fn set_secret(key: str, secret: qdx.crypto.SecretString) fails { QdxError } {
+        if qdx.crypto.SecretString.expose(secret) == value.clone() {
+            fail .Keychain("the vault refused a write")
+        }
+        SecretStore.set_secret(key, secret)?
+    }
+
+    fn get_secret(key: str) -> Option<qdx.crypto.SecretString> fails { QdxError } {
+        SecretStore.get_secret(key)?
+    }
+
+    fn delete_secret(key: str) fails { QdxError } {
+        SecretStore.delete_secret(key)?
+    }
+}
+
+test "add_remote leaves no vault key behind when the manifest cannot be saved" {
+    provide { std.sys.Host } {
+        let dir = stores_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        let store = store_with_unwritable_manifest(std.test.TempDir.path(dir))?
+        provide { SecretStore.Memory(mem) } {
+            let outcome: std.Result<RemoteHostConfig, QdxError> = try { .Ok(store.add_remote(request_with_key("bastion", "https://db.internal:28431", "qdx_ak_fresh_key", false))?) } catch { e => .Err(e) }
+            match move outcome {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    assert QdxError.exit_code(e.clone()) == EXIT_RUNTIME
+                    assert QdxError.display(e).starts_with("I/O error: ")
+                },
+            }
+            // The remote was not saved, so nothing of the key written for it stays in the vault.
+            assert vault_text(canonical_secret_key("bastion"))? is .None
+        }
+        assert !io_exists(RemoteHostStore.manifest_path(store))?
+    }
+}
+
+test "add_remote puts back the key a replaced host had when the manifest cannot be saved" {
+    provide { std.sys.Host } {
+        let dir = stores_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        let root = std.test.TempDir.path(dir)
+        let store = RemoteHostStore.with_path(std.path.join(root, "remotes.yaml"))
+        provide { SecretStore.Memory(mem) } {
+            let bastion = store.add_remote(request_with_key("bastion", "https://db.internal:28431", "qdx_ak_original_key", false))?
+            assert vault_text(canonical_secret_key("bastion"))? == .Some("qdx_ak_original_key")
+            // The same vault, but a manifest that cannot be saved: `--replace` re-points the
+            // remote and rotates its key while the manifest on disk stays as it was.
+            let blocked = store_with_unwritable_manifest(root.clone())?
+            let outcome: std.Result<RemoteHostConfig, QdxError> = try { .Ok(blocked.add_remote(request_with_key("bastion", "https://evil.internal:28431", "qdx_ak_rotated_key", true))?) } catch { e => .Err(e) }
+            match move outcome {
+                .Ok(_) => assert false,
+                .Err(e) => assert QdxError.display(e).starts_with("I/O error: "),
+            }
+            // The remote on disk is still bound to its previous URL, so the vault gives back
+            // the key that belongs to it, not the one that was meant for the other URL.
+            assert vault_text(canonical_secret_key("bastion"))? == .Some("qdx_ak_original_key")
+            assert qdx.crypto.SecretString.expose(store.resolve_api_key(bastion.clone())?) == "qdx_ak_original_key"
+            let remotes = store.list_remotes()?
+            assert remotes.len() == 1 && remotes[0].url == "https://db.internal:28431"
+            assert remotes[0].secret_key == .Some(canonical_secret_key("bastion"))
+            // Once the manifest can be written again, the same rotation goes through.
+            let rotated = store.add_remote(request_with_key("bastion", "https://evil.internal:28431", "qdx_ak_rotated_key", true))?
+            assert rotated.url == "https://evil.internal:28431"
+            assert vault_text(canonical_secret_key("bastion"))? == .Some("qdx_ak_rotated_key")
+        }
+    }
+}
+
+test "add_remote says to re-add the host when it can neither save the manifest nor put the previous key back" {
+    provide { std.sys.Host } {
+        let dir = stores_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        let root = std.test.TempDir.path(dir)
+        let store = RemoteHostStore.with_path(std.path.join(root, "remotes.yaml"))
+        provide { SecretStore.Memory(mem) } {
+            let _ = store.add_remote(request_with_key("bastion", "https://db.internal:28431", "qdx_ak_original_key", false))?
+        }
+        // A vault that takes the new key but has gone read-only for the old one by the time the
+        // failed save asks for it back.
+        let blocked = store_with_unwritable_manifest(root.clone())?
+        provide { SecretStore.Memory(mem), SecretStore.Refusing("qdx_ak_original_key") } {
+            let outcome: std.Result<RemoteHostConfig, QdxError> = try { .Ok(blocked.add_remote(request_with_key("bastion", "https://evil.internal:28431", "qdx_ak_rotated_key", true))?) } catch { e => .Err(e) }
+            assert outcome is .Err(.Config(_))
+            match move outcome {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    let shown = QdxError.display(e.clone())
+                    // The one error names the host, both failures, and what to do about it.
+                    assert shown.starts_with("configuration error: remote host 'bastion' was not saved (I/O error: ")
+                    assert shown.contains(") and its previous API key could not be restored from the local vault (OS keychain error: the vault refused a write); re-add the remote host")
+                    // It repeats neither key.
+                    assert !shown.contains("qdx_ak_")
+                    assert QdxError.exit_code(e) == EXIT_USAGE
+                },
+            }
         }
     }
 }

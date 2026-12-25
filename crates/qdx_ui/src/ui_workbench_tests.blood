@@ -1240,6 +1240,9 @@ test "the joins a hint offers, the queries it opens, and the cell values the ins
     // What the bars and the plan say.
     assert staged_count_label(1) == "1 staged edit" && staged_count_label(3) == "3 staged edits"
     assert preview_label(.Postgres) == "Preview SQL" && preview_label(.Mongo) == "Preview MQL"
+    // Every driver that stages cell edits as SQL previews them as SQL, the new ones included.
+    assert preview_label(.Sqlite) == "Preview SQL" && preview_label(.Clickhouse) == "Preview SQL" && preview_label(.Duckdb) == "Preview SQL"
+    assert preview_label(.Mysql) == "Preview SQL" && preview_label(.Mariadb) == "Preview SQL" && preview_label(.Redis) == "Preview SQL"
     assert target_label("local", .None, .Local, false) == "local · local · rw" && target_label("prod", .Some("app"), .Prod, true) == "prod / app · prod · readonly"
     let plan = wb_plan()
     let root_cost: f64 = 24.5
