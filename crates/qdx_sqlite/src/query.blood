@@ -1,0 +1,460 @@
+/// The calls that run caller-supplied SQL: ad-hoc statement batches, the browse and count
+/// queries, query plans, and the staged cell edits.
+///
+/// Nothing a caller types reaches the engine before the policy has parsed it: the statements
+/// `qdx.core.validate_sql_statements_for_driver` hands back for the SQLite dialect are the only
+/// ones that run, each exactly as rendered. Under a readonly policy that refuses every write,
+/// and under every policy it refuses what reaches outside the profile's database: `ATTACH`,
+/// `DETACH` and `VACUUM INTO`.
+namespace qdx.sqlite
+
+/// Most staged edits a single transaction applies.
+pub const MAX_STAGED_EDITS: u64 = 500
+
+/// `ident` between double quotes with every quote in it doubled, ready to name an object: a
+/// doubled quote can never end the identifier and let the rest of the text be read as SQL.
+pub fn quote_ident(ident: str) -> str {
+    "\"${ident.replace("\"", "\"\"")}\""
+}
+
+/// `"namespace"."name"`, with every embedded quote doubled.
+pub fn qualified(r#namespace: str, name: str) -> str {
+    "${quote_ident(r#namespace)}.${quote_ident(name)}"
+}
+
+/// `"namespace"."table"."column"`, each part one quoted identifier.
+pub fn qualified_column(r#namespace: str, table: str, column: str) -> str {
+    "${qualified(r#namespace, table)}.${quote_ident(column)}"
+}
+
+/// Whether a call may change the database: only when both the policy and the profile say so.
+fn allows_writes(policy: qdx.core.ExecutionPolicy, profile_readonly: bool) -> bool fails { qdx.core.QdxError } {
+    if policy.readonly {
+        return false
+    }
+    if profile_readonly {
+        fail .ReadOnlyViolation("cannot run a write on a readonly connection profile")
+    }
+    true
+}
+
+/// Runs a caller's statement batch. Nothing but the statements the policy hands back run, and
+/// each runs exactly as rendered.
+pub fn execute_query(conn: SqliteConn, profile_readonly: bool, sql: str, policy: qdx.core.ExecutionPolicy) -> Vec<qdx.core.QueryResult> needs { Engine, std.sys.Clock } fails { qdx.core.QdxError } {
+    let may_write = allows_writes(policy, profile_readonly)?
+    // Validated before the connection is touched, so a rejected batch never waits for one.
+    let statements = qdx.core.validate_sql_statements_for_driver(.Sqlite, sql, policy)?
+    let mode = if may_write { Mode.ReadWrite } else { Mode.ReadOnly }
+    begin_call(conn, mode, policy.timeout_ms)?
+    defer end_call(conn)
+    run_batch(conn, statements, may_write, policy.max_rows, policy.timeout_ms)?
+}
+
+/// Counts the rows of `namespace.name`, narrowed by `filter`. The filter is spliced into the
+/// statement and the whole statement is validated under a readonly policy, whatever policy
+/// the caller carries: a count never needs to change anything.
+pub fn count_rows(conn: SqliteConn, r#namespace: str, name: str, filter: Option<str>, policy: qdx.core.ExecutionPolicy) -> u64 needs { Engine } fails { qdx.core.QdxError } {
+    let sql = "SELECT COUNT(*) FROM ${qualified(r#namespace, name)}"
+    if filter is .Some(clause) {
+        let predicate = qdx.core.normalize_sql_where_clause_for_driver(.Sqlite, clause)?
+        if !predicate.is_empty() {
+            sql.push(" WHERE ")
+            sql.push(predicate)
+        }
+    }
+    let statements = qdx.core.validate_sql_statements_for_driver(.Sqlite, sql, qdx.core.ExecutionPolicy { readonly: true, ..policy })?
+    if statements.len() != 1 {
+        fail .Query("row count must stay a single statement, got ${statements.len()}")
+    }
+    let statement = statements[0].clone()
+    begin_call(conn, .ReadOnly, policy.timeout_ms)?
+    defer end_call(conn)
+    std.num.max(scalar_int(conn, statement, policy.timeout_ms)?, 0).to_u64()
+}
+
+/// Browses one object with the query the policy builds and verifies.
+pub fn browse_object(conn: SqliteConn, request: qdx.core.BrowseRequest, policy: qdx.core.ExecutionPolicy) -> qdx.core.QueryResult needs { Engine, std.sys.Clock } fails { qdx.core.QdxError } {
+    let built = qdx.core.build_sql_browse_query_for_driver(.Sqlite, request, policy)?
+    let max_rows = std.num.min(request.limit, policy.max_rows)
+    let started = std.sys.Clock.now()
+    begin_call(conn, .ReadOnly, policy.timeout_ms)?
+    defer end_call(conn)
+    // One statement, so the whole result-size budget is its own.
+    let stmt = prepare(conn, built.sql, policy.timeout_ms)?
+    defer finalize_quiet(conn, stmt)
+    let budget = ByteBudget.new(MAX_RESULT_BYTES)
+    let fetched = fetch(conn, stmt, max_rows, mut budget, false, policy.timeout_ms)?
+    let (tabular, warnings) = Fetched.into_result(fetched, max_rows)
+    qdx.core.QueryResult {
+        statement_index: 0,
+        elapsed_ms: (std.sys.Clock.now() - started) / 1_000_000,
+        result: .Tabular(tabular),
+        warnings,
+    }
+}
+
+/// Plans a statement with `EXPLAIN QUERY PLAN`, which compiles it without running it.
+///
+/// SQLite has no `EXPLAIN ANALYZE`: it cannot run a statement and report what it actually
+/// did, so a request for one is refused rather than answered with estimates.
+pub fn explain_query(conn: SqliteConn, sql: str, analyze: bool, policy: qdx.core.ExecutionPolicy) -> qdx.core.ExplainPlan needs { Engine } fails { qdx.core.QdxError } {
+    if analyze {
+        fail .InvalidInput("SQLite has no EXPLAIN ANALYZE: it can only estimate a plan, not measure one")
+    }
+    let statements = qdx.core.validate_sql_statements_for_driver(.Sqlite, sql, policy)?
+    let first = try statements.get(0)
+    let target = match move first {
+        .Ok(stmt) => stmt,
+        .Err(_) => fail .Query("nothing to explain"),
+    }
+    begin_call(conn, .ReadOnly, policy.timeout_ms)?
+    defer end_call(conn)
+    let budget = ByteBudget.new(MAX_RESULT_BYTES)
+    let rows = query_rows(conn, "EXPLAIN QUERY PLAN $target", [], CATALOG_MAX_ROWS, policy.timeout_ms)?
+    let plan: Vec<PlanRow> = []
+    for row in move rows {
+        plan.push(PlanRow { id: cell_int(row, 0), parent: cell_int(row, 1), detail: cell_text(row, 3) })
+    }
+    explain_plan(plan)
+}
+
+/// Applies staged cell edits in one transaction, or none of them.
+pub fn apply_staged_edits(conn: SqliteConn, profile_readonly: bool, edits: [qdx.core.StagedEdit], policy: qdx.core.ExecutionPolicy) -> qdx.core.MutationResult needs { Engine } fails { qdx.core.QdxError } {
+    if policy.readonly {
+        fail .ReadOnlyViolation("cannot apply staged edits while connection is readonly")
+    }
+    if profile_readonly {
+        fail .ReadOnlyViolation("cannot apply staged edits: the connection profile is readonly")
+    }
+    if edits.is_empty() {
+        return qdx.core.MutationResult { affected_rows: 0, summary: "No staged edits to apply" }
+    }
+    if edits.len() > MAX_STAGED_EDITS {
+        fail .Query("too many staged edits: ${edits.len()} exceeds the limit of $MAX_STAGED_EDITS per transaction")
+    }
+    // Every statement is built, and every edit refused, before the transaction opens.
+    let statements: Vec<str> = []
+    let values: Vec<Vec<Param>> = []
+    for edit in edits {
+        statements.push(edit_statement(edit)?)
+        values.push(edit_values(edit))
+    }
+    let count = statements.len()
+    begin_call(conn, .ReadWrite, policy.timeout_ms)?
+    defer end_call(conn)
+    exec(conn, "BEGIN IMMEDIATE", policy.timeout_ms)?
+    let applied = try apply_edits(conn, statements, values, policy.timeout_ms)
+    match move applied {
+        // The failed edit, and the ones staged with it, are rolled back.
+        .Err(e) => {
+            let _ = try exec(conn, "ROLLBACK", policy.timeout_ms)
+            fail e
+        },
+        .Ok(updated) => {
+            exec(conn, "COMMIT", policy.timeout_ms)?
+            qdx.core.MutationResult { affected_rows: updated, summary: "Applied $count staged edit(s); $updated row(s) updated" }
+        },
+    }
+}
+
+/// Runs a statement batch. Several statements that may write are one transaction, so a
+/// statement that fails, or a batch that runs out of time, leaves none of the earlier ones
+/// applied; a batch that begins and ends transactions, or attaches databases, of its own is
+/// left to do so, since SQLite allows neither inside a transaction.
+fn run_batch(conn: SqliteConn, statements: Vec<str>, may_write: bool, max_rows: u64, timeout_ms: u64) -> Vec<qdx.core.QueryResult> needs { Engine, std.sys.Clock } fails { qdx.core.QdxError } {
+    let budget = ByteBudget.new(MAX_RESULT_BYTES)
+    if may_write && statements.len() > 1 && !any_controls_its_own(statements) {
+        exec(conn, "BEGIN IMMEDIATE", timeout_ms)?
+        let outcome = try run_statements(conn, statements, may_write, max_rows, mut budget, timeout_ms)
+        match move outcome {
+            // An error returns through here and rolls the batch back.
+            .Err(e) => {
+                let _ = try exec(conn, "ROLLBACK", timeout_ms)
+                fail e
+            },
+            .Ok(results) => {
+                exec(conn, "COMMIT", timeout_ms)?
+                results
+            },
+        }
+    } else {
+        let results = run_statements(conn, statements, may_write, max_rows, mut budget, timeout_ms)?
+        // Whatever became of the batch, a transaction it left open is rolled back here and now:
+        // it must not hold the database for the next call, which starts afresh.
+        if may_write && Engine.autocommit(conn.handle) == 0 {
+            exec(conn, "ROLLBACK", timeout_ms)?
+            if results.get_view(results.len() - 1) is .Some(_) {
+                results[results.len() - 1].warnings.push("The batch left a transaction open; it was rolled back")
+            }
+        }
+        results
+    }
+}
+
+/// Whether any statement of `statements` begins or ends a transaction, or attaches or
+/// detaches a database: things a batch does on its own, outside any transaction qdx would
+/// open for it.
+fn any_controls_its_own(statements: Vec<str>) -> bool {
+    for stmt in statements {
+        if controls_its_own(stmt) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a rendered statement begins or ends a transaction, or attaches or detaches a
+/// database.
+pub fn controls_its_own(stmt: str) -> bool {
+    let keyword = leading_keyword(stmt)
+    keyword == "BEGIN"
+        || keyword == "START"
+        || keyword == "COMMIT"
+        || keyword == "END"
+        || keyword == "ROLLBACK"
+        || keyword == "ATTACH"
+        || keyword == "DETACH"
+}
+
+/// The first word of `stmt` in upper case: the keyword that heads it.
+fn leading_keyword(stmt: str) -> str {
+    let text = stmt.trim_start()
+    let end: u64 = 0
+    while end < text.len() && is_ascii_alpha(text.byte(end)) {
+        end += 1
+    }
+    std.text.ascii_upper_str(text[..end].clone())
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// Runs the statements one after the other and reports each one, all charged to the batch's
+/// shared byte `budget`. A statement that fails ends the batch through its error.
+fn run_statements(conn: SqliteConn, statements: Vec<str>, may_write: bool, max_rows: u64, mut budget: ByteBudget, timeout_ms: u64) -> Vec<qdx.core.QueryResult> needs { Engine, std.sys.Clock } fails { qdx.core.QdxError } {
+    let results: Vec<qdx.core.QueryResult> = []
+    let index: u64 = 0
+    for sql in statements {
+        let started = std.sys.Clock.now()
+        let (result, warnings) = run_statement(conn, sql, may_write, max_rows, mut budget, timeout_ms)?
+        results.push(qdx.core.QueryResult {
+            statement_index: index,
+            elapsed_ms: (std.sys.Clock.now() - started) / 1_000_000,
+            result,
+            warnings,
+        })
+        index += 1
+    }
+    results
+}
+
+/// Runs one rendered statement: one that returns no rows is a mutation, counted by what it
+/// changed, and one that returns rows is a result set.
+fn run_statement(conn: SqliteConn, sql: str, may_write: bool, max_rows: u64, mut budget: ByteBudget, timeout_ms: u64) -> (qdx.core.QueryResultKind, Vec<str>) needs { Engine } fails { qdx.core.QdxError } {
+    let stmt = prepare(conn, sql, timeout_ms)?
+    defer finalize_quiet(conn, stmt)
+    if Engine.column_count(stmt) == 0 {
+        // `changes()` answers for the last INSERT/UPDATE/DELETE on the connection, so a
+        // CREATE TABLE right after one would report its rows; the running total cannot.
+        let before = Engine.total_changes(conn.handle)
+        while step(conn, stmt, timeout_ms)? {
+            // A statement with no columns has no row to keep.
+        }
+        let after = Engine.total_changes(conn.handle)
+        let affected = if after > before { (after - before).to_u64() } else { 0 }
+        return (
+            .Mutation(qdx.core.MutationResult { affected_rows: affected, summary: "$affected row(s) affected" }),
+            [],
+        )
+    }
+    let fetched = fetch(conn, stmt, max_rows, mut budget, may_write, timeout_ms)?
+    let (tabular, warnings) = Fetched.into_result(fetched, max_rows)
+    (.Tabular(tabular), warnings)
+}
+
+/// One row of `EXPLAIN QUERY PLAN`: a node of the plan, the node it belongs to, and what it
+/// does.
+priv struct PlanRow {
+    id: i64
+    parent: i64
+    detail: str
+}
+
+/// The plan as a tree. The rows whose parent is 0 are the top of the plan; a single one is
+/// the root, several hang under a root standing for the plan as a whole.
+pub fn explain_plan(rows: Vec<PlanRow>) -> qdx.core.ExplainPlan {
+    let tops = nodes_under(rows, 0)
+    let single = tops.len() == 1
+    let root: qdx.core.ExplainNode = qdx.core.ExplainNode {
+        operation: "QUERY PLAN",
+        relation: .None,
+        startup_cost: .None,
+        total_cost: .None,
+        estimated_rows: .None,
+        actual_time_ms: .None,
+        actual_rows: .None,
+        detail: .None,
+        children: tops,
+    }
+    if single {
+        let only = try root.children.pop()
+        match move only {
+            .Ok(node) => root = node,
+            .Err(_) => (),
+        }
+    }
+    let raw = std.buf.new<std.json.Value>()
+    for row in rows {
+        std.buf.push(mut raw, plan_row_json(row))
+    }
+    qdx.core.ExplainPlan {
+        root,
+        // SQLite's plan is an outline of what it would do: it costs nothing out and measures
+        // nothing.
+        total_cost: .None,
+        execution_time_ms: .None,
+        raw_json: .List { items: raw },
+    }
+}
+
+/// One plan row as the JSON a view that wants every field reads.
+fn plan_row_json(row: PlanRow) -> std.json.Value {
+    let record = std.json.object()
+    record.push("id", std.json.Value.from_i64(row.id))
+    record.push("parent", std.json.Value.from_i64(row.parent))
+    record.push("detail", .Str { value: row.detail.clone() })
+    record.finish()
+}
+
+/// The nodes whose parent is `parent`, in the order the plan lists them.
+fn nodes_under(rows: Vec<PlanRow>, parent: i64) -> Vec<qdx.core.ExplainNode> {
+    let out: Vec<qdx.core.ExplainNode> = []
+    for row in rows {
+        if row.parent == parent {
+            let (operation, relation) = split_detail(row.detail)
+            out.push(qdx.core.ExplainNode {
+                operation,
+                relation,
+                startup_cost: .None,
+                total_cost: .None,
+                estimated_rows: .None,
+                actual_time_ms: .None,
+                actual_rows: .None,
+                detail: .Some(row.detail.clone()),
+                children: nodes_under(rows, row.id),
+            })
+        }
+    }
+    out
+}
+
+/// The words of a detail line that name what the node reads, after which the relation follows.
+const PLAN_READS: [str; 4] = ["SCAN", "SEARCH", "CO-ROUTINE", "MATERIALIZE"]
+
+/// Reads the detail line of a plan node as its operation and, when the line names what the
+/// node reads, that relation: `SCAN users USING INDEX ...` is a `SCAN` of `users`. A line
+/// that reads nothing, such as `USE TEMP B-TREE FOR ORDER BY`, is all operation.
+pub fn split_detail(detail: str) -> (str, Option<str>) {
+    let words = detail.split(" ")
+    let at: u64 = 0
+    let found = false
+    while at < words.len() {
+        if reads_word(words[at].clone()) {
+            found = true
+            break
+        }
+        at += 1
+    }
+    if !found {
+        return (detail.clone(), .None)
+    }
+    let relation_at = at + 1
+    // `SCAN TABLE users` (older SQLite) and `SEARCH SUBQUERY 1` name the kind of thing read
+    // before the thing itself.
+    if relation_at < words.len() && (words[relation_at] == "TABLE" || words[relation_at] == "SUBQUERY") {
+        relation_at += 1
+    }
+    let head: Vec<str> = []
+    for i in 0..relation_at {
+        if words.get_view(i) is .Some(word) {
+            head.push(word.to_owned())
+        }
+    }
+    let operation = std.text.join(head, " ")
+    let relation: Option<str> = .None
+    if relation_at < words.len() {
+        relation = .Some(std.text.trim_matches(words[relation_at].clone(), ","))
+    }
+    (operation, relation)
+}
+
+fn reads_word(word: str) -> bool {
+    for candidate in PLAN_READS {
+        if word == candidate {
+            return true
+        }
+    }
+    false
+}
+
+/// The `UPDATE` of one staged edit, with every identifier quoted and every value bound.
+fn edit_statement(edit: qdx.core.StagedEdit) -> str fails { qdx.core.QdxError } {
+    if !std.text.eq_ignore_ascii_case(edit.r#namespace, NAMESPACE) {
+        fail .Query("staged edit names schema '${edit.r#namespace}': a SQLite database has only the '$NAMESPACE' schema")
+    }
+    if edit.primary_key.is_empty() {
+        fail .Query("table '$NAMESPACE.${edit.container}' has no primary key for safe row update")
+    }
+    let key: Vec<str> = []
+    let number: u64 = 2
+    for pair in edit.primary_key {
+        key.push("${quote_ident(pair.0.clone())} = ?$number")
+        number += 1
+    }
+    "UPDATE ${qualified(NAMESPACE, edit.container.clone())} SET ${quote_ident(edit.column.clone())} = ?1 WHERE ${std.text.join(key, " AND ")}"
+}
+
+/// The bound values of one staged edit: the new cell first, then the key, in the order the
+/// statement's parameters are numbered.
+fn edit_values(edit: qdx.core.StagedEdit) -> Vec<Param> {
+    let values: Vec<Param> = [bind_value(edit.new_value)]
+    for pair in edit.primary_key {
+        values.push(bind_value(pair.1))
+    }
+    values
+}
+
+/// A cell as SQLite reads it back: bytes as a BLOB, JSON as its text, and a boolean as the
+/// integer SQLite keeps it as.
+fn bind_value(value: qdx.core.DataValue) -> Param {
+    match value {
+        .Null => .Null
+        .Bool(on) => .Int(if on { 1 } else { 0 }),
+        .Int(v) => .Int(v)
+        .Float(v) => .Real(v)
+        .Bytes(bytes) => .Blob(bytes.clone()),
+        .Json(doc) => .Text(std.json.Value.encode(doc)),
+        .Decimal(v) | .String(v) | .Timestamp(v) | .Uuid(v) | .ObjectId(v) => .Text(v.clone()),
+    }
+}
+
+/// Runs every edit's statement inside the open transaction and returns how many rows they
+/// updated. The first edit that reaches other than one row fails the batch.
+fn apply_edits(conn: SqliteConn, statements: Vec<str>, values: Vec<Vec<Param>>, timeout_ms: u64) -> u64 needs { Engine } fails { qdx.core.QdxError } {
+    let updated: u64 = 0
+    let index: u64 = 0
+    for sql in statements {
+        let affected = match values.get_view(index) {
+            .Some(params) => run_change(conn, sql, params.view_of(), timeout_ms)?,
+            .None => 0,
+        }
+        // The key identifies one row; an edit that reached more is not the one that was staged.
+        if affected > 1 {
+            fail .Query("staged edit changed $affected rows: its key does not identify one row")
+        }
+        updated += affected
+        index += 1
+    }
+    updated
+}

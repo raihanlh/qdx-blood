@@ -1,0 +1,439 @@
+/// The SQLite driver: how a stored URI names the database file, the driver that holds the one
+/// connection to it, and the layer that makes a live driver a `qdx.core.DatabaseDriver`.
+///
+/// SQLite keeps one database in a single local file, or in memory (`:memory:`). A SQLite
+/// database has one schema, `main`, which is the driver's namespace; its containers are the
+/// tables and views `sqlite_master` lists.
+///
+/// Every operation the layer answers follows the same rules. Nothing a caller types reaches
+/// SQLite before the policy has parsed it: only the statement `qdx.core` hands back runs,
+/// exactly as rendered, and that is refused under every policy when it reaches outside the
+/// profile's database (`ATTACH`, `DETACH`, `VACUUM INTO`). Every call re-asserts the engine
+/// bounds and the mode on the connection (`conn.blood`), and a call is interrupted when it
+/// outlives the policy's timeout. And every value a caller names, an object, a schema, a cell
+/// being edited, reaches the engine as a bound parameter.
+namespace qdx.sqlite
+
+/// The in-memory database a `sqlite://` URI may name.
+pub const MEMORY_PATH: str = ":memory:"
+
+/// The refusal of a connection URI. It says what is wrong; a `sqlite://` URI carries no
+/// credential, so there is nothing in it to keep out of the message.
+priv fn bad_uri(detail: str) -> qdx.core.QdxError {
+    .Config("invalid SQLite connection URI: $detail")
+}
+
+/// The value of a hex digit, or 255 for a byte that is not one.
+priv fn hex_value(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        return b - '0'
+    }
+    if b >= 'a' && b <= 'f' {
+        return b - 'a' + 10
+    }
+    if b >= 'A' && b <= 'F' {
+        return b - 'A' + 10
+    }
+    255
+}
+
+/// Decodes the `%XX` escapes of `value`. A `%` that starts no escape is kept as written; bytes
+/// that do not decode to valid UTF-8 are refused, since qdx could not carry such a file name
+/// in a profile.
+fn percent_decode_strict(value: str) -> str fails { qdx.core.QdxError } {
+    if !value.contains("%") {
+        return value.clone()
+    }
+    let out: Vec<u8> = Vec.with_capacity(value.len())
+    let i: u64 = 0
+    while i < value.len() {
+        if value.byte(i) == '%' && i + 2 < value.len() {
+            let hi = hex_value(value.byte(i + 1))
+            let lo = hex_value(value.byte(i + 2))
+            if hi != 255 && lo != 255 {
+                out.push_byte(hi * 16 + lo)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(value.byte(i))
+        i += 1
+    }
+    let decoded = try std.text.from_utf8(out)
+    match move decoded {
+        .Ok(text) => text,
+        .Err(_) => fail bad_uri("the database path does not decode to valid UTF-8"),
+    }
+}
+
+/// True when `path` is written as one of SQLite's own `file:` URIs.
+fn names_file_uri(path: str) -> bool {
+    std.text.ascii_lower_str(path).starts_with("file:")
+}
+
+/// The database file named by what follows the `//` of a `sqlite://` URI: an absolute path
+/// (`sqlite:///abs/path` keeps its leading slash), or a path relative to the working directory
+/// (`sqlite://rel/path`, `sqlite://./rel.db`). The text is read as exactly that, a file name,
+/// and never through the rules of a network URL: there a `?` or `#` would start a query or a
+/// fragment, an `@` in the first segment credentials, and a `:` in it a port (which would also
+/// drop the colon from the file name: `file:/tmp/x.db` reading back as `file/tmp/x.db`). Each
+/// of those is refused in the position a URL would give it a meaning.
+fn file_path_from_uri_tail(tail: str) -> str fails { qdx.core.QdxError } {
+    if tail.contains("?") {
+        fail bad_uri("SQLite URIs carry no query parameters: the engine's own URI and configuration parameters are never passed through; give the plain path of the database file")
+    }
+    if tail.contains("#") {
+        fail bad_uri("SQLite URIs carry no fragment")
+    }
+    // Only the first segment of a relative path is where a URL would look for these; in an
+    // absolute path, and after the first slash, both are ordinary bytes of a file name.
+    if !tail.starts_with("/") {
+        let first_segment = match try tail.find("/") {
+            .Ok(end) => tail[..end].clone(),
+            .Err(_) => tail.clone(),
+        }
+        if first_segment.contains("@") {
+            fail bad_uri("SQLite URIs carry no credentials (user:password@ is not supported)")
+        }
+        if first_segment.contains(":") {
+            fail bad_uri("SQLite URIs carry no port")
+        }
+    }
+    // Spaces and non-ASCII bytes may arrive percent-encoded, as a URL would write them.
+    let path = percent_decode_strict(tail)?
+    if path.is_empty() || path.ends_with("/") {
+        fail bad_uri("the URI names no database file")
+    }
+    if path.contains("\x00") {
+        fail bad_uri("the database path must not contain NUL bytes")
+    }
+    if names_file_uri(path) {
+        fail bad_uri("URI filenames (`file:...`) are not supported; give the plain path of the database file")
+    }
+    path
+}
+
+/// The file, or `:memory:`, a stored `sqlite://` URI names, read by the same rules that accept
+/// it for a profile: `sqlite:///abs/path/db.sqlite`, `sqlite://rel/path` (relative to the
+/// working directory), `sqlite://:memory:` and `sqlite::memory:`. Nothing else about a URI is
+/// honoured on purpose: credentials, a port, a query string and a fragment are refused rather
+/// than silently dropped, and so is the engine's own `file:` URI syntax, whose parameters
+/// (`vfs`, `mode`, `cache`, `immutable`, ...) decide how a file is opened: none of them may
+/// reach the engine through a profile.
+pub fn database_path(uri: str) -> str fails { qdx.core.QdxError } {
+    let text = uri.trim()
+    let colon = match try text.find(":") {
+        .Ok(at) => at,
+        .Err(_) => fail bad_uri("expected sqlite:///path/to/database"),
+    }
+    let given = text[..colon].clone()
+    let rest = text[colon + 1..].clone()
+    if !std.text.eq_ignore_ascii_case(given, "sqlite") {
+        fail bad_uri("expected sqlite:// URI for SQLite, got $given://")
+    }
+    if std.text.eq_ignore_ascii_case(rest, MEMORY_PATH) {
+        return MEMORY_PATH.clone()
+    }
+    if !rest.starts_with("//") {
+        fail bad_uri("expected sqlite:///path/to/database")
+    }
+    let tail = rest[2..].clone()
+    if std.text.eq_ignore_ascii_case(tail, MEMORY_PATH) {
+        return MEMORY_PATH.clone()
+    }
+    file_path_from_uri_tail(tail)?
+}
+
+/// Refuses a namespace other than the database's only schema.
+pub fn ensure_namespace(r#namespace: str) fails { qdx.core.QdxError } {
+    if std.text.eq_ignore_ascii_case(r#namespace, NAMESPACE) {
+        return
+    }
+    fail .Query("unknown schema '${r#namespace}': a SQLite database has only the '$NAMESPACE' schema")
+}
+
+/// How SQLite itself is holding the database while a call runs, as the engine reports it back.
+@derive(Copy, Eq, Show)
+pub struct ReadonlyGuards {
+    /// `PRAGMA query_only` is on: SQLite refuses every change, whatever statement asks.
+    pub query_only: bool
+    /// How many databases may be attached; no call allows any.
+    pub attached_limit: i32
+}
+
+/// Every bound the engine holds a connection to, as it reports them back: what the tests read
+/// to prove the limits are on, and still on, for a call in either mode.
+@derive(Copy, Eq, Show)
+pub struct EngineLimits {
+    /// `SQLITE_LIMIT_ATTACHED`: no second database may be attached.
+    pub attached: i32
+    /// `SQLITE_LIMIT_LENGTH`: the longest value the engine will build.
+    pub length: i32
+    /// `SQLITE_LIMIT_COLUMN`: the widest row the engine will build.
+    pub column: i32
+    /// `PRAGMA hard_heap_limit` as the engine reports it: 64 MiB on an engine with memory
+    /// accounting, and 0 on one built without it, which can hold no heap limit.
+    pub hard_heap_limit: i64
+    /// Whether this engine can hold a hard heap limit at all. It is put on for every call
+    /// either way; where it holds, a call that finds it gone is refused. Where it cannot, a
+    /// row is still bounded by the column limit times the length limit.
+    pub heap_limit_enforced: bool
+}
+
+/// A live SQLite driver holding the one connection to the database.
+///
+/// `linear`: every driver must reach `SqliteDriver.close`, which releases its connection;
+/// Blood refuses a path that drops one (`linear_not_consumed`). It is the connection type a
+/// `qdx.core.ConnectionManager` pools: a root opens one with `SqliteDriver.open`, hands it to
+/// `DatabaseDriver.Sqlite`, and calls `SqliteDriver.close` on it once, when the profile is
+/// disconnected.
+pub linear struct SqliteDriver {
+    priv conn: SqliteConn
+    /// The profile may never change the database, whatever policy a call carries.
+    priv profile_readonly: bool
+}
+
+/// Opens the database the stored URI `secret_uri` names, read by `database_path`: read-only
+/// when the profile is readonly, and read-write (creating the file if it does not exist)
+/// otherwise.
+///
+/// The file is opened here rather than on first use, so a path that cannot be opened is
+/// reported where an unreachable server would be. `secret_uri` is the exposed text of the
+/// stored URI: a root hands over `qdx.crypto.SecretString.expose(..)`, since a `sqlite://` URI
+/// names a file and carries no credential.
+pub fn SqliteDriver.open(profile: qdx.core.ConnectionProfile, secret_uri: str) -> SqliteDriver needs { Engine } fails { qdx.core.QdxError } {
+    let path = database_path(secret_uri)?
+    let read_only = profile.readonly
+    SqliteDriver { conn: SqliteConn.open(path, read_only)?, profile_readonly: read_only }
+}
+
+/// Opens a driver on the database file `path` (or `:memory:`) directly: read-only when
+/// `read_only` is set, and read-write (creating the file if it does not exist) otherwise. What
+/// a caller that has already read its URI, and a test around a live engine, builds.
+pub fn SqliteDriver.connect(path: str, read_only: bool) -> SqliteDriver needs { Engine } fails { qdx.core.QdxError } {
+    SqliteDriver { conn: SqliteConn.open(path, read_only)?, profile_readonly: read_only }
+}
+
+/// Closes the driver: its connection is released with every statement still open on it. A
+/// root calls this once, when the profile is disconnected.
+pub fn SqliteDriver.close(move d: SqliteDriver) needs { Engine } {
+    // Taking the driver apart is what consumes the `linear` value, and hands its connection
+    // on to the one release a connection has.
+    let SqliteDriver { conn, .. } = move d
+    SqliteConn.close(move conn)
+}
+
+/// True when the profile the driver was opened for may never change the database.
+pub fn SqliteDriver.profile_readonly(d: SqliteDriver) -> bool {
+    d.profile_readonly
+}
+
+/// The readonly guards as SQLite holds them for a call in `mode`: whether it is `query_only`,
+/// and how many other databases it may have attached.
+pub fn SqliteDriver.readonly_guards(d: SqliteDriver, mode: Mode) -> ReadonlyGuards needs { Engine } fails { qdx.core.QdxError } {
+    begin_call(d.conn, mode, METADATA_TIMEOUT_MS)?
+    defer end_call(d.conn)
+    let query_only = scalar_int(d.conn, "PRAGMA query_only", METADATA_TIMEOUT_MS)?
+    let attached = limit(d.conn, LIMIT_ATTACHED)?
+    ReadonlyGuards { query_only: query_only != 0, attached_limit: attached }
+}
+
+/// Every bound the engine holds the connection to, read inside a call in `mode`: what proves
+/// that the limits put on at open are put back on for a call, whichever mode it is in.
+pub fn SqliteDriver.limits(d: SqliteDriver, mode: Mode) -> EngineLimits needs { Engine } fails { qdx.core.QdxError } {
+    begin_call(d.conn, mode, METADATA_TIMEOUT_MS)?
+    defer end_call(d.conn)
+    EngineLimits {
+        attached: limit(d.conn, LIMIT_ATTACHED)?,
+        length: limit(d.conn, LIMIT_LENGTH)?,
+        column: limit(d.conn, LIMIT_COLUMN)?,
+        hard_heap_limit: scalar_int(d.conn, "PRAGMA hard_heap_limit", METADATA_TIMEOUT_MS)?,
+        heap_limit_enforced: Engine.heap_enforced(d.conn.handle) == 1,
+    }
+}
+
+/// Runs `sql` on the connection exactly as the engine sees it, with NO policy in front of it,
+/// and returns what the statements answered. The bounds of the connection are put on and the
+/// deadline armed all the same. It is what the tests of this package prove the engine's own
+/// refusals with, and it is not public: a caller's SQL never goes through here.
+fn SqliteDriver.run_unchecked(d: SqliteDriver, mode: Mode, sql: str, max_rows: u64, timeout_ms: u64) -> Vec<qdx.core.QueryResult> needs { Engine, std.sys.Clock } fails { qdx.core.QdxError } {
+    let statements: Vec<str> = split_statements(sql)
+    let may_write = mode == .ReadWrite && !d.profile_readonly
+    begin_call(d.conn, mode, timeout_ms)?
+    defer end_call(d.conn)
+    run_batch(d.conn, statements, may_write, max_rows, timeout_ms)?
+}
+
+/// Cuts `sql` into its statements on the semicolons outside every quote and comment. Only
+/// `run_unchecked` needs this: a caller's batch is split by the validator, which also proves
+/// each statement reads back as itself.
+fn split_statements(sql: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let current: Vec<u8> = []
+    let i: u64 = 0
+    let quote: u8 = 0
+    let line_comment = false
+    let block_comment = false
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if line_comment {
+            current.push_byte(b)
+            if b == '\n' {
+                line_comment = false
+            }
+            i += 1
+            continue
+        }
+        if block_comment {
+            current.push_byte(b)
+            if b == '*' && i + 1 < sql.len() && sql.byte(i + 1) == '/' {
+                current.push_byte('/')
+                i += 2
+                block_comment = false
+                continue
+            }
+            i += 1
+            continue
+        }
+        if quote != 0 {
+            current.push_byte(b)
+            if b == quote {
+                if i + 1 < sql.len() && sql.byte(i + 1) == quote {
+                    current.push_byte(quote)
+                    i += 2
+                    continue
+                }
+                quote = 0
+            }
+            i += 1
+            continue
+        }
+        if b == '\'' || b == '"' || b == '`' {
+            quote = b
+            current.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == '-' && i + 1 < sql.len() && sql.byte(i + 1) == '-' {
+            line_comment = true
+            current.push_byte(b)
+            current.push_byte('-')
+            i += 2
+            continue
+        }
+        if b == '/' && i + 1 < sql.len() && sql.byte(i + 1) == '*' {
+            block_comment = true
+            current.push_byte(b)
+            current.push_byte('*')
+            i += 2
+            continue
+        }
+        if b == ';' {
+            push_statement(mut out, move current)
+            current = []
+            i += 1
+            continue
+        }
+        current.push_byte(b)
+        i += 1
+    }
+    push_statement(mut out, move current)
+    out
+}
+
+/// Adds the text of the bytes `statement` to `out` when there is any besides whitespace. The
+/// bytes are a slice of valid UTF-8 cut at an ASCII semicolon, so they read back as text.
+fn push_statement(mut out: Vec<str>, move statement: Vec<u8>) {
+    let decoded = try std.text.from_utf8(statement)
+    match move decoded {
+        .Ok(text) => {
+            let trimmed = text.trim()
+            if !trimmed.is_empty() {
+                out.push(trimmed.clone())
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+/// What the SQLite driver can do: it speaks SQL, returns execution plans, runs transactions,
+/// has a fixed schema, and knows the foreign keys between its tables.
+pub fn sqlite_capabilities() -> qdx.core.DriverCapabilities {
+    qdx.core.DriverCapabilities.of(.SQL).with(.EXPLAIN).with(.TRANSACTIONS).with(.SCHEMA_STRICT).with(.FOREIGN_KEYS)
+}
+
+/// What the SQLite driver package offers before any connection is open.
+@derive(Copy, Eq, Show)
+pub struct SqliteDriverFactory {}
+
+impl qdx.core.DriverFactory for SqliteDriverFactory {
+    fn kind(f: SqliteDriverFactory) -> qdx.core.DriverKind {
+        .Sqlite
+    }
+
+    fn capabilities(f: SqliteDriverFactory) -> qdx.core.DriverCapabilities {
+        sqlite_capabilities()
+    }
+}
+
+/// `qdx.core.DatabaseDriver` over a live `SqliteDriver`.
+///
+/// A root provides it with the engine service beside the layer, as in
+/// `provide { std.sys.Host, qdx.sqlite.Engine, DatabaseDriver.Sqlite(driver) }`.
+pub layer qdx.core.DatabaseDriver.Sqlite(driver: SqliteDriver): qdx.core.DatabaseDriver needs { Engine, std.sys.Clock } {
+    fn kind() -> qdx.core.DriverKind {
+        .Sqlite
+    }
+
+    fn capabilities() -> qdx.core.DriverCapabilities {
+        sqlite_capabilities()
+    }
+
+    fn health_check() -> qdx.core.ConnectionHealth fails { qdx.core.QdxError } {
+        health_check(driver.conn)?
+    }
+
+    fn list_databases() -> Vec<str> fails { qdx.core.QdxError } {
+        [NAMESPACE.clone()]
+    }
+
+    fn introspect_schema() -> qdx.core.SchemaTree fails { qdx.core.QdxError } {
+        introspect_schema(driver.conn)?
+    }
+
+    fn describe_object(r#namespace: str, name: str) -> qdx.core.ObjectSchema fails { qdx.core.QdxError } {
+        ensure_namespace(r#namespace)?
+        describe_object(driver.conn, name)?
+    }
+
+    fn object_stats(r#namespace: str, name: str) -> qdx.core.ObjectStats fails { qdx.core.QdxError } {
+        ensure_namespace(r#namespace)?
+        object_stats(driver.conn, name)?
+    }
+
+    fn count_rows(r#namespace: str, name: str, filter: Option<str>, policy: qdx.core.ExecutionPolicy) -> u64 fails { qdx.core.QdxError } {
+        ensure_namespace(r#namespace)?
+        count_rows(driver.conn, r#namespace, name, filter, policy)?
+    }
+
+    fn suggest_joins(r#namespace: Option<str>, object: Option<str>) -> Vec<qdx.core.JoinSuggestion> fails { qdx.core.QdxError } {
+        suggest_joins(driver.conn, r#namespace, object)?
+    }
+
+    fn execute_query(query: str, policy: qdx.core.ExecutionPolicy) -> Vec<qdx.core.QueryResult> fails { qdx.core.QdxError } {
+        execute_query(driver.conn, driver.profile_readonly, query, policy)?
+    }
+
+    fn browse_object(request: qdx.core.BrowseRequest, policy: qdx.core.ExecutionPolicy) -> qdx.core.QueryResult fails { qdx.core.QdxError } {
+        ensure_namespace(request.r#namespace)?
+        browse_object(driver.conn, request, policy)?
+    }
+
+    fn explain_query(query: str, analyze: bool, policy: qdx.core.ExecutionPolicy) -> qdx.core.ExplainPlan fails { qdx.core.QdxError } {
+        explain_query(driver.conn, query, analyze, policy)?
+    }
+
+    fn apply_staged_edits(edits: [qdx.core.StagedEdit], policy: qdx.core.ExecutionPolicy) -> qdx.core.MutationResult fails { qdx.core.QdxError } {
+        apply_staged_edits(driver.conn, driver.profile_readonly, edits, policy)?
+    }
+}

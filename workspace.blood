@@ -8,6 +8,7 @@ Workspace {
         "crates/qdx_core",
         "crates/qdx_mongo",
         "crates/qdx_pg",
+        "crates/qdx_sqlite",
         "crates/qdx_cli",
         "crates/qdx_mcp",
         "crates/qdx_remote",

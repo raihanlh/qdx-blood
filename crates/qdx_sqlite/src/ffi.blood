@@ -1,0 +1,71 @@
+/// Raw SQLite entry points, each a thin wrapper over the system `libsqlite3` in `c/qdx_sqlite.c`.
+///
+/// Trust boundary: `ffi` compiles that shim and links the engine, which runs as trusted native
+/// code. The operations are `priv`, so other packages reach the engine only through the checked
+/// wrappers in `conn.blood`, which each name this service in `needs`. Program roots and tests
+/// wire it with `provide { qdx.sqlite.Engine } { ... }`.
+///
+/// Every operation returns `C_OK` (`0`) or one of the `C_E_*` causes, which the wrappers sort
+/// into `QdxError`; `step` returns `C_ROW` (`1`) for a row and `C_DONE` (`0`) once the statement
+/// is finished. A connection and a statement are each a `u64` handle to what the shim keeps;
+/// `close` and `finalize` are what release them. Slices arrive as a pointer and a length, and
+/// are never NUL-terminated. An operation that fails writes a NUL-terminated description into
+/// its `err` buffer, and the flags are `1` for true and `0` for false.
+///
+/// The bounds of the package live in the shim, on the engine side: `begin_call` is what puts
+/// them on a connection before every call and fails closed when SQLite does not confirm them.
+namespace qdx.sqlite
+
+pub shareable extern service Engine {
+    /// Opens the database file `path` (or `:memory:`), read-only or read-write, hardened. Writes the handle to `handle`; `0` with the reason in `err` when it could not be.
+    priv fn open(path: [u8], read_only: i32, mut handle: std.ffi.CSize, mut err: [u8]) -> i32 = "qdx_sqlite_open"
+    /// Releases the connection with every statement still open on it.
+    priv fn close(handle: u64) -> i32 = "qdx_sqlite_close"
+    /// Gets the connection ready for a call: `query_only` on for a readonly call, every bound put back on and read back, and the deadline of `timeout_ms` armed.
+    priv fn begin_call(handle: u64, read_only: i32, timeout_ms: u64, mut err: [u8]) -> i32 = "qdx_sqlite_begin_call"
+    /// Ends the call: the deadline is disarmed and a transaction the call left open is rolled back.
+    priv fn end_call(handle: u64, mut err: [u8]) -> i32 = "qdx_sqlite_end_call"
+    /// The current value of the `sqlite3_limit` bound `limit_id`.
+    priv fn get_limit(handle: u64, limit_id: i32) -> i32 = "qdx_sqlite_get_limit"
+    /// `1` when the engine was built with memory accounting and so can hold `PRAGMA hard_heap_limit`; `0` when it cannot.
+    priv fn heap_enforced(handle: u64) -> i32 = "qdx_sqlite_heap_enforced"
+    /// How many rows every statement on the connection has changed so far, as a running total.
+    priv fn total_changes(handle: u64) -> i64 = "qdx_sqlite_total_changes"
+    /// `1` when no transaction is open on the connection, `0` when one is.
+    priv fn autocommit(handle: u64) -> i32 = "qdx_sqlite_autocommit"
+    /// Runs `sql` to the end, every statement in it, answering no rows: the driver's own control statements.
+    priv fn exec(handle: u64, sql: [u8], mut err: [u8]) -> i32 = "qdx_sqlite_exec"
+    /// Prepares the one statement in `sql` and writes its handle to `stmt`; text after the first statement is refused.
+    priv fn prepare(handle: u64, sql: [u8], mut stmt: std.ffi.CSize, mut err: [u8]) -> i32 = "qdx_sqlite_prepare"
+    /// Releases a prepared statement.
+    priv fn finalize(handle: u64, stmt: u64) -> i32 = "qdx_sqlite_finalize"
+    /// Puts a prepared statement back to its start, without its bound values.
+    priv fn reset(stmt: u64) -> i32 = "qdx_sqlite_reset"
+    /// Advances `stmt`: `C_ROW` for a row, `C_DONE` at its end, negative when it failed or ran past the deadline.
+    priv fn step(handle: u64, stmt: u64, mut err: [u8]) -> i32 = "qdx_sqlite_step"
+    /// `1` when the statement changes nothing of the database file, as a `SELECT` does.
+    priv fn stmt_readonly(stmt: u64) -> i32 = "qdx_sqlite_stmt_readonly"
+    /// How many parameters the statement takes.
+    priv fn param_count(stmt: u64) -> i32 = "qdx_sqlite_param_count"
+    priv fn bind_null(stmt: u64, index: i32) -> i32 = "qdx_sqlite_bind_null"
+    priv fn bind_int64(stmt: u64, index: i32, value: i64) -> i32 = "qdx_sqlite_bind_int64"
+    priv fn bind_double(stmt: u64, index: i32, value: f64) -> i32 = "qdx_sqlite_bind_double"
+    /// Binds `text` as a UTF-8 text value; the engine takes a copy.
+    priv fn bind_text(stmt: u64, index: i32, text: [u8]) -> i32 = "qdx_sqlite_bind_text"
+    /// Binds `blob` as a BLOB, an empty one included; the engine takes a copy.
+    priv fn bind_blob(stmt: u64, index: i32, blob: [u8]) -> i32 = "qdx_sqlite_bind_blob"
+    /// How many columns each row of the statement has; `0` for a statement that answers no rows.
+    priv fn column_count(stmt: u64) -> i32 = "qdx_sqlite_column_count"
+    /// Copies the name of column `index` to `out` and returns its length, which may be more than `out` holds; negative when there is no such column.
+    priv fn column_name(stmt: u64, index: i32, mut out: [u8]) -> i32 = "qdx_sqlite_column_name"
+    /// Copies the declared type of column `index` to `out` and returns its length; negative when the column has none.
+    priv fn column_decltype(stmt: u64, index: i32, mut out: [u8]) -> i32 = "qdx_sqlite_column_decltype"
+    /// The storage class of column `index` of the current row (`TYPE_INTEGER` .. `TYPE_NULL`); `0` when there is no such column.
+    priv fn column_type(stmt: u64, index: i32) -> i32 = "qdx_sqlite_column_type"
+    /// The size in bytes of the TEXT or BLOB in column `index`, known before any of it is copied.
+    priv fn column_bytes(stmt: u64, index: i32) -> i64 = "qdx_sqlite_column_bytes"
+    priv fn column_int64(stmt: u64, index: i32) -> i64 = "qdx_sqlite_column_int64"
+    priv fn column_double(stmt: u64, index: i32) -> f64 = "qdx_sqlite_column_double"
+    /// Copies at most `out.len()` bytes of the TEXT or BLOB in column `index` to `out` and returns the value's whole length.
+    priv fn column_copy(stmt: u64, index: i32, mut out: [u8]) -> i64 = "qdx_sqlite_column_copy"
+}

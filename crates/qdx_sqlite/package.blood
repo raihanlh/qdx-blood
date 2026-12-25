@@ -1,0 +1,73 @@
+/// `qdx.sqlite`: the SQLite driver `qdx` speaks with, over the C shim in `c/`.
+///
+/// The engine itself is the system `libsqlite3`, linked with `-lsqlite3` and compiled against
+/// the SDK's own `<sqlite3.h>`; the shim is the only C in this package and adds no behaviour of
+/// its own beyond the bounds the policy depends on, which it enforces on the engine side so no
+/// caller can skip them. Every connection is opened with the defensive switch on, extension
+/// loading off, and no database attachable (`SQLITE_LIMIT_ATTACHED = 0`); a value is bounded to
+/// twice the per-cell cap (`SQLITE_LIMIT_LENGTH = 2 MiB + 1`), a row to 256 columns
+/// (`SQLITE_LIMIT_COLUMN`), and the engine heap to 64 MiB (`PRAGMA hard_heap_limit`). All of
+/// these are re-asserted and read back at the start of every call, together with the mode of
+/// the call (`PRAGMA query_only` for a readonly one), and a call that outlives its deadline is
+/// interrupted. `ATTACH`, `DETACH` and `VACUUM INTO` are refused under every policy by
+/// `qdx.core.validate_sql_statements_for_driver` before the engine hears of them, and the
+/// attached-database limit of 0 makes the engine refuse them too.
+///
+/// One bound depends on how the engine was built. SQLite never enforces a heap limit on an
+/// engine compiled with `DEFAULT_MEMSTATUS=0`, which keeps no memory accounting, and the macOS
+/// system library is built that way: there `PRAGMA hard_heap_limit` reads back 0 whatever one
+/// sets. The PRAGMA is put on for every call all the same (it binds on any engine that can
+/// take it), where the engine has accounting it must read back as set or the connection is
+/// refused, and `SqliteDriver.limits` reports which of the two the engine guarantees. A row is
+/// bounded either way by the column limit times the length limit.
+///
+/// `qdx.core` reaches `qdx.crypto` and `qdx.keychain` through their C shims, so the edge to it
+/// is opted in with `allow_ffi: true`. The `DatabaseDriver.Sqlite` layer names this package's
+/// own extern service, `qdx.sqlite.Engine`, in its `needs`; a root provides it beside the
+/// layer, as in `provide { std.sys.Host, qdx.sqlite.Engine, DatabaseDriver.Sqlite(driver) }`.
+Package {
+    name: "qdx.sqlite"
+    ffi: Ffi {
+        symbols: [
+            "qdx_sqlite_open",
+            "qdx_sqlite_close",
+            "qdx_sqlite_begin_call",
+            "qdx_sqlite_end_call",
+            "qdx_sqlite_get_limit",
+            "qdx_sqlite_heap_enforced",
+            "qdx_sqlite_total_changes",
+            "qdx_sqlite_autocommit",
+            "qdx_sqlite_exec",
+            "qdx_sqlite_prepare",
+            "qdx_sqlite_finalize",
+            "qdx_sqlite_reset",
+            "qdx_sqlite_step",
+            "qdx_sqlite_stmt_readonly",
+            "qdx_sqlite_param_count",
+            "qdx_sqlite_bind_null",
+            "qdx_sqlite_bind_int64",
+            "qdx_sqlite_bind_double",
+            "qdx_sqlite_bind_text",
+            "qdx_sqlite_bind_blob",
+            "qdx_sqlite_column_count",
+            "qdx_sqlite_column_name",
+            "qdx_sqlite_column_decltype",
+            "qdx_sqlite_column_type",
+            "qdx_sqlite_column_bytes",
+            "qdx_sqlite_column_int64",
+            "qdx_sqlite_column_double",
+            "qdx_sqlite_column_copy",
+        ]
+        common: Link {
+            c_sources: ["c/qdx_sqlite.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+        macos: Link {
+            libs: ["sqlite3"]
+        }
+        linux: Link {
+            libs: ["sqlite3"]
+        }
+    }
+    deps: [ Dep { name: "qdx.core", source: .Path { path: "../qdx_core" }, allow_ffi: true } ]
+}

@@ -1,0 +1,1295 @@
+/// Live tests of the driver against the real engine: every operation of the
+/// `DatabaseDriver` service over an in-memory database and a database file, the readonly
+/// policy in front of the engine and the engine behind it, the host-escape refusals under
+/// both policies, writes, staged edits, timeouts, byte caps and the limits put back on for
+/// every call.
+///
+/// Every test wires the providers the way a program root does: `provide { std.sys.Host,
+/// Engine }`, and the layer of the driver where a test goes through it.
+namespace qdx.sqlite
+
+/// Tables with a foreign key between them, an index and a view over both.
+const SEED: str = "
+CREATE TABLE users (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    plan TEXT DEFAULT 'free'
+);
+CREATE TABLE orders (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    total REAL
+);
+CREATE INDEX idx_orders_user ON orders(user_id);
+CREATE VIEW big_orders AS
+    SELECT o.id, o.total, u.name AS user_name
+    FROM orders o JOIN users u ON u.id = o.user_id
+    WHERE o.total > 100;
+INSERT INTO users (id, name, plan) VALUES (1, 'Ada', 'pro'), (2, 'Grace', 'free');
+INSERT INTO orders (id, user_id, total) VALUES (10, 1, 250.5), (11, 1, 20.0), (12, 2, 300.0);
+"
+
+/// A recursive query that would run for a long time: what a timeout is proven with.
+const RUNAWAY: str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000000) SELECT max(x) FROM c"
+
+priv fn policy(readonly: bool, max_rows: u64) -> qdx.core.ExecutionPolicy {
+    qdx.core.ExecutionPolicy { readonly, max_rows, timeout_ms: 5_000 }
+}
+
+priv fn slow(readonly: bool, max_rows: u64, timeout_ms: u64) -> qdx.core.ExecutionPolicy {
+    qdx.core.ExecutionPolicy { readonly, max_rows, timeout_ms }
+}
+
+priv fn profile(readonly: bool) -> qdx.core.ConnectionProfile {
+    qdx.core.ConnectionProfile {
+        name: "app",
+        driver: .Sqlite,
+        env: .Local,
+        readonly,
+        show_all_databases: false,
+        host: "local",
+        port: .None,
+        database: .None,
+        username: .None,
+        tls_mode: .Disable,
+        secret_key: "",
+        remote: .None,
+        created_at: "2025-01-01T00:00:00Z",
+        updated_at: "2025-01-01T00:00:00Z",
+    }
+}
+
+/// A database seeded with `SEED`, opened writable. For `:memory:` this is the only connection
+/// the data ever lives in. A database that cannot be seeded is closed before it is let go.
+priv fn seeded(path: str) -> SqliteDriver needs { Engine, std.sys.Clock } fails { qdx.core.QdxError } {
+    let d = SqliteDriver.connect(path, false)?
+    let seeded = try execute_query(d.conn, false, SEED, policy(false, 100))
+    match move seeded {
+        .Ok(_) => d,
+        .Err(e) => {
+            SqliteDriver.close(move d)
+            fail e
+        },
+    }
+}
+
+/// The cells of a result as their display text; a mutation as its count.
+priv fn cells(result: qdx.core.QueryResult) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    match result.result {
+        .Tabular(tabular) => {
+            for row in tabular.rows {
+                let line: Vec<str> = []
+                for cell in row {
+                    line.push(qdx.core.DataValue.to_display_string(cell))
+                }
+                out.push(line)
+            }
+        },
+        .Mutation(m) => {
+            let line: Vec<str> = ["${m.affected_rows} row(s) affected"]
+            out.push(line)
+        },
+        .Documents(_) => (),
+    }
+    out
+}
+
+/// The rows of a tabular result.
+priv fn tabular_rows(result: qdx.core.QueryResult) -> Vec<Vec<qdx.core.DataValue>> {
+    let out: Vec<Vec<qdx.core.DataValue>> = []
+    match result.result {
+        .Tabular(tabular) => {
+            for row in tabular.rows {
+                out.push(row.clone())
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// The type labels of a tabular result's columns.
+priv fn types(result: qdx.core.QueryResult) -> Vec<str> {
+    let out: Vec<str> = []
+    match result.result {
+        .Tabular(tabular) => {
+            for column in tabular.columns {
+                out.push(column.data_type.clone())
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// Whether the tabular result was truncated, with its total unknown.
+priv fn truncated(result: qdx.core.QueryResult) -> bool {
+    match result.result {
+        .Tabular(t) => t.truncated && t.total_rows is .None,
+        _ => false,
+    }
+}
+
+/// Whether the tabular result is whole, with exactly `total` rows in all.
+priv fn whole(result: qdx.core.QueryResult, total: u64) -> bool {
+    match result.result {
+        .Tabular(t) => !t.truncated && t.total_rows == .Some(total),
+        _ => false,
+    }
+}
+
+/// Whether `table` holds exactly the cells of `want`, compared as values: a REAL is a REAL
+/// whatever its display text.
+priv fn same_cells(table: Vec<Vec<qdx.core.DataValue>>, want: Vec<Vec<qdx.core.DataValue>>) -> bool {
+    if table.len() != want.len() {
+        return false
+    }
+    for i in 0..table.len() {
+        if table[i].len() != want[i].len() {
+            return false
+        }
+        for j in 0..table[i].len() {
+            if !qdx.core.DataValue.eq(table[i][j].clone(), want[i][j].clone()) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Runs one readonly statement and hands back its rows as display text.
+priv fn rows(d: SqliteDriver, sql: str) -> Vec<Vec<str>> needs { Engine, std.sys.Clock } fails { qdx.core.QdxError } {
+    let results = execute_query(d.conn, d.profile_readonly, sql, policy(true, 1_000))?
+    assert results.len() == 1
+    cells(results[0])
+}
+
+/// The single display text of a one-row, one-column readonly statement.
+priv fn single(d: SqliteDriver, sql: str) -> str needs { Engine, std.sys.Clock } fails { qdx.core.QdxError } {
+    let table = rows(d, sql)?
+    assert table.len() == 1 && table[0].len() == 1
+    table[0][0].clone()
+}
+
+/// The text of how `run` was refused, or `none` when it went through.
+priv fn refusal(run: Result<(), qdx.core.QdxError>) -> str {
+    match run {
+        .Ok(_) => "none",
+        .Err(e) => qdx.core.QdxError.display(e),
+    }
+}
+
+/// `sql` exactly as the engine sees it, with no policy in front of it, on a call of `mode`.
+priv fn attempt(d: SqliteDriver, mode: Mode, sql: str) -> str needs { Engine, std.sys.Clock } {
+    let run = try SqliteDriver.run_unchecked(d, mode, sql, 100, 5_000)
+    let outcome: Result<(), qdx.core.QdxError> = match move run {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+    refusal(outcome)
+}
+
+/// `sql` under a readonly policy, as the caller is told it was refused.
+priv fn readonly_refusal(d: SqliteDriver, sql: str) -> str needs { Engine, std.sys.Clock } {
+    let run = try execute_query(d.conn, d.profile_readonly, sql, policy(true, 100))
+    let outcome: Result<(), qdx.core.QdxError> = match move run {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+    refusal(outcome)
+}
+
+/// Whether `e` is the timeout of exactly `ms` milliseconds.
+priv fn is_timeout(e: qdx.core.QdxError, ms: u64) -> bool {
+    match e {
+        .Timeout(got) => got == ms,
+        _ => false,
+    }
+}
+
+/// Every detail line of a plan, top of the tree first.
+priv fn details(node: qdx.core.ExplainNode) -> Vec<str> {
+    let out: Vec<str> = []
+    if node.detail is .Some(text) {
+        out.push(text.clone())
+    }
+    for child in node.children {
+        out.append_move(details(child))
+    }
+    out
+}
+
+/// Whether any of `lines` starts with `prefix` and holds `part`.
+priv fn any_line(lines: Vec<str>, prefix: str, part: str) -> bool {
+    for line in lines {
+        if line.starts_with(prefix) && line.contains(part) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn edit(r#namespace: str, container: str, column: str, key: Vec<(str, qdx.core.DataValue)>, new_value: qdx.core.DataValue) -> qdx.core.StagedEdit {
+    qdx.core.StagedEdit { id: std.Uuid.nil(), r#namespace: r#namespace.clone(), container: container.clone(), primary_key: key.clone(), column: column.clone(), old_value: .Null, new_value: new_value.clone() }
+}
+
+priv fn browse_in(r#namespace: str, filter: Option<str>, order_by: Option<str>, limit: u64, offset: u64) -> qdx.core.BrowseRequest {
+    qdx.core.BrowseRequest { r#namespace: r#namespace.clone(), container: "orders", filter: filter.clone(), order_by: order_by.clone(), limit, offset }
+}
+
+priv fn browse(filter: Option<str>, order_by: Option<str>, limit: u64, offset: u64) -> qdx.core.BrowseRequest {
+    browse_in("main", filter, order_by, limit, offset)
+}
+
+/// `text` repeated `count` times, joined with `sep`.
+priv fn repeated(text: str, count: u64, sep: str) -> str {
+    let out: Vec<str> = []
+    for _ in 0..count {
+        out.push(text.clone())
+    }
+    std.text.join(out, sep)
+}
+
+/// `SELECT` with `count` columns of `text`.
+priv fn select_of(text: str, count: u64) -> str {
+    "SELECT ${repeated(text, count, ",")}"
+}
+
+/// Fetches `sql` on the connection inside its running call, under `budget`.
+priv fn collect(conn: SqliteConn, sql: str, max_rows: u64, mut budget: ByteBudget) -> Fetched needs { Engine } fails { qdx.core.QdxError } {
+    let stmt = prepare(conn, sql, METADATA_TIMEOUT_MS)?
+    defer finalize_quiet(conn, stmt)
+    fetch(conn, stmt, max_rows, mut budget, false, METADATA_TIMEOUT_MS)?
+}
+
+test "a URI names a plain file or memory, and nothing that smuggles engine parameters" {
+    for (uri, path) in [
+        ("sqlite:///abs/app.db", "/abs/app.db"),
+        (" sqlite:///abs/app.db ", "/abs/app.db"),
+        ("sqlite://rel/app.db", "rel/app.db"),
+        ("sqlite://./app.db", "./app.db"),
+        ("sqlite://:memory:", ":memory:"),
+        ("sqlite::memory:", ":memory:"),
+        ("sqlite:///tmp/with%20space.db", "/tmp/with space.db"),
+        ("sqlite:///My%20Folder/caf%C3%A9.db", "/My Folder/café.db"),
+        ("SQLITE:///App.db", "/App.db"),
+        ("sqlite:////tmp/x.db", "//tmp/x.db"),
+        ("sqlite:///tmp/a:b@c", "/tmp/a:b@c"),
+        ("sqlite:///tmp/a%2Fb", "/tmp/a/b"),
+    ] {
+        assert database_path(uri)? == path
+    }
+    for (uri, words) in [
+        ("postgres://localhost/app", "expected sqlite:// URI"),
+        ("sqlite3:///x", "expected sqlite:// URI"),
+        ("sqlite://", "names no database file"),
+        ("sqlite:///", "names no database file"),
+        ("sqlite:", "expected sqlite:///path/to/database"),
+        ("sqlite", "expected sqlite:///path/to/database"),
+        ("sqlite:other", "expected sqlite:///path/to/database"),
+        ("file:/tmp/app.db?mode=rw", "expected sqlite:// URI"),
+        ("sqlite:///tmp/app.db?vfs=unix", "carry no query parameters"),
+        ("sqlite:///tmp/app.db#frag", "carry no fragment"),
+        ("sqlite://user:pw@/tmp/app.db", "carry no credentials"),
+        ("sqlite://host:123/x", "carry no port"),
+        ("sqlite://file:/tmp/x.db", "carry no port"),
+        ("sqlite:///tmp/%ff.db", "valid UTF-8"),
+    ] {
+        let outcome = try database_path(uri)
+        match move outcome {
+            .Ok(_) => assert false,
+            .Err(e) => assert qdx.core.QdxError.display(e).contains(words),
+        }
+    }
+}
+
+test "only the one schema is known" {
+    ensure_namespace("main")?
+    ensure_namespace("MAIN")?
+    match try ensure_namespace("public") {
+        .Ok(_) => assert false,
+        .Err(e) => assert qdx.core.QdxError.display(e).contains("only the 'main' schema"),
+    }
+}
+
+test "health check reports the engine version, and the driver knows its one schema" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer SqliteDriver.close(move d)
+        provide { qdx.core.DatabaseDriver.Sqlite(d) } {
+            let health = qdx.core.DatabaseDriver.health_check()?
+            assert health.driver_version.starts_with("SQLite 3.")
+            assert health.latency_ms < 5_000
+            assert qdx.core.DatabaseDriver.kind() == .Sqlite
+            assert qdx.core.DriverCapabilities.label(qdx.core.DatabaseDriver.capabilities()) == "SQL | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT | FOREIGN_KEYS"
+            assert qdx.core.DatabaseDriver.list_databases()? == ["main"]
+            // What a factory says about the package before any connection is open.
+            assert qdx.core.DriverFactory.kind(SqliteDriverFactory {}) == .Sqlite
+            assert qdx.core.DriverCapabilities.label(qdx.core.DriverFactory.capabilities(SqliteDriverFactory {})) == "SQL | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT | FOREIGN_KEYS"
+        }
+    }
+}
+
+test "the factory opens a profile on its database file, and refuses a URI of another driver" {
+    provide { std.sys.Host, Engine } {
+        let dir = std.test.TempDir.with_prefix("qdx-sqlite-factory")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = std.path.join(std.test.TempDir.path(dir), "factory.db")
+        let d = SqliteDriver.open(profile(false), "sqlite://$file")?
+        defer SqliteDriver.close(move d)
+        assert rows(d, "SELECT 1")? == [["1"]]
+        assert std.sys.Fs.exists(file)?
+        // A stored URI that is not a SQLite database is refused where the connection is made.
+        match try SqliteDriver.open(profile(true), "postgres://localhost/app") {
+            .Ok(other) => {
+                SqliteDriver.close(move other)
+                assert false
+            },
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("expected sqlite:// URI"),
+        }
+    }
+}
+
+test "schema introspection lists tables and views under main with columns, keys, foreign keys and indexes" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer SqliteDriver.close(move d)
+        provide { qdx.core.DatabaseDriver.Sqlite(d) } {
+            let tree = qdx.core.DatabaseDriver.introspect_schema()?
+            assert tree.namespaces.len() == 1
+            let ns = tree.namespaces[0]
+            assert ns.name == NAMESPACE && ns.kind == qdx.core.NamespaceKind.Schema
+            let listed: Vec<str> = []
+            for container in ns.containers {
+                listed.push("${container.name}:${qdx.core.ContainerKind.label(container.kind)}")
+                assert container.estimated_rows is .None
+            }
+            assert listed == ["big_orders:view", "orders:table", "users:table"]
+
+            let users = qdx.core.DatabaseDriver.describe_object("main", "users")?
+            assert users.kind == qdx.core.ContainerKind.Table && users.namespace == "main" && users.name == "users"
+            let columns: Vec<str> = []
+            for f in users.fields {
+                columns.push("${f.name}|${f.data_type}|nullable=${f.nullable}|pk=${f.is_primary_key}")
+            }
+            assert columns == ["id|INTEGER|nullable=false|pk=true", "name|TEXT|nullable=false|pk=false", "plan|TEXT|nullable=true|pk=false"]
+            assert users.fields[2].default_value == .Some("'free'")
+            assert users.primary_key == ["id"]
+            assert users.foreign_keys.is_empty() && users.indexes.is_empty()
+
+            // The schema is matched whatever its letter case.
+            let orders = qdx.core.DatabaseDriver.describe_object("MAIN", "orders")?
+            assert orders.namespace == "main" && orders.primary_key == ["id"]
+            assert orders.foreign_keys.len() == 1
+            let key = orders.foreign_keys[0]
+            assert key.name == "fk_orders_user_id" && key.column == "user_id"
+            assert key.referenced_schema == "main" && key.referenced_table == "users" && key.referenced_column == "id"
+            assert orders.indexes.len() == 1
+            let index = orders.indexes[0]
+            assert index.name == "idx_orders_user" && index.columns == ["user_id"] && !index.is_unique && !index.is_primary
+
+            let view = qdx.core.DatabaseDriver.describe_object("main", "big_orders")?
+            assert view.kind == qdx.core.ContainerKind.View
+            let names: Vec<str> = []
+            for f in view.fields {
+                names.push(f.name.clone())
+            }
+            assert names == ["id", "total", "user_name"]
+            assert view.indexes.is_empty() && view.primary_key.is_empty() && view.foreign_keys.is_empty()
+
+            // Unknown names are reported as such, and no schema but `main` exists.
+            match try qdx.core.DatabaseDriver.describe_object("main", "nope") {
+                .Err(e) => assert qdx.core.QdxError.display(e).contains("object 'main.nope' not found"),
+                .Ok(_) => assert false,
+            }
+            for refused in [
+                refusal_of(try qdx.core.DatabaseDriver.describe_object("public", "users")),
+                refusal_of(try qdx.core.DatabaseDriver.object_stats("public", "users")),
+                refusal_of(try qdx.core.DatabaseDriver.count_rows("public", "users", .None, policy(true, 10))),
+                refusal_of(try qdx.core.DatabaseDriver.browse_object(browse_in("public", .None, .None, 10, 0), policy(true, 10))),
+            ] {
+                assert refused.contains("only the 'main' schema")
+            }
+
+            // SQLite keeps no size per object; the rows are counted when asked.
+            let stats = qdx.core.DatabaseDriver.object_stats("main", "orders")?
+            assert stats.estimated_rows == .Some(3) && stats.table_size_bytes is .None && stats.total_size_bytes is .None
+        }
+    }
+}
+
+/// The refusal text of `run`, whatever it answers: what a test of refusals collects.
+priv fn refusal_of<T>(run: Result<T, qdx.core.QdxError>) -> str {
+    match run {
+        .Ok(_) => "none",
+        .Err(e) => qdx.core.QdxError.display(e),
+    }
+}
+
+test "foreign keys suggest joins, and either side of the key answers to its name" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer SqliteDriver.close(move d)
+        let joins = suggest_joins(d.conn, .None, .None)?
+        assert joins.len() == 1
+        let join = joins[0]
+        assert join.from_namespace == "main" && join.from_object == "orders" && join.from_field == "user_id"
+        assert join.to_namespace == "main" && join.to_object == "users" && join.to_field == "id"
+        assert join.constraint_name == "fk_orders_user_id"
+        assert join.snippet == r#"JOIN "main"."users" ON "main"."orders"."user_id" = "main"."users"."id""#
+        assert suggest_joins(d.conn, .Some("main"), .Some("Users"))?.len() == 1
+        assert suggest_joins(d.conn, .Some("main"), .Some("big_orders"))?.is_empty()
+        assert suggest_joins(d.conn, .Some("public"), .None)?.is_empty()
+    }
+}
+
+test "create, read, update and delete run through the policy unchanged, and every value kind comes back as itself" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer SqliteDriver.close(move d)
+        // Each statement of a write batch is reported on its own.
+        let results = execute_query(d.conn, false, "INSERT INTO users (id, name) VALUES (3, 'Linus'); UPDATE users SET plan = 'pro' WHERE id = 2; DELETE FROM orders WHERE id = 11;", policy(false, 100))?
+        assert results.len() == 3
+        let reported: Vec<str> = []
+        for r in results {
+            match r.result {
+                .Mutation(m) => {
+                    assert r.warnings.is_empty()
+                    reported.push("${r.statement_index}:${m.summary}")
+                },
+                _ => assert false,
+            }
+        }
+        assert reported == ["0:1 row(s) affected", "1:1 row(s) affected", "2:1 row(s) affected"]
+        assert rows(d, "SELECT name, plan FROM users ORDER BY id")? == [["Ada", "pro"], ["Grace", "pro"], ["Linus", "free"]]
+
+        // A schema change changes nothing it can count, and says so rather than repeating the
+        // row count of the statement before it.
+        let results = execute_query(d.conn, false, "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)", policy(false, 100))?
+        assert cells(results[0]) == [["0 row(s) affected"]]
+
+        // A view over both tables, and a join along the foreign key, read back as written: the
+        // REAL totals as REALs, whatever their display text.
+        let view = execute_query(d.conn, false, "SELECT * FROM big_orders ORDER BY id", policy(true, 100))?
+        let want: Vec<Vec<qdx.core.DataValue>> = [[.Int(10), .Float(250.5), .String("Ada")], [.Int(12), .Float(300.0), .String("Grace")]]
+        assert same_cells(tabular_rows(view[0]), want)
+        let joined = execute_query(d.conn, false, "SELECT u.name, o.total FROM orders o JOIN users u ON u.id = o.user_id ORDER BY o.id", policy(true, 100))?
+        let want: Vec<Vec<qdx.core.DataValue>> = [[.String("Ada"), .Float(250.5)], [.String("Grace"), .Float(300.0)]]
+        assert same_cells(tabular_rows(joined[0]), want)
+
+        // Every kind of value SQLite holds comes back as what it is, an empty BLOB included,
+        // and text that is not UTF-8 is kept as bytes, as SQLite stores it.
+        let results = execute_query(d.conn, false, "SELECT 1, 1.5, 'text', x'ff41', NULL, 9223372036854775807, cast(x'fffe' AS TEXT), x''", policy(true, 10))?
+        assert results.len() == 1
+        assert types(results[0]) == ["integer", "real", "text", "blob", "null", "integer", "blob", "blob"]
+        let table = tabular_rows(results[0])
+        assert table.len() == 1
+        let row = table[0]
+        assert qdx.core.DataValue.eq(row[0], .Int(1))
+        assert qdx.core.DataValue.eq(row[1], .Float(1.5))
+        assert qdx.core.DataValue.eq(row[2], .String("text"))
+        assert qdx.core.DataValue.eq(row[3], .Bytes([0xff, 0x41]))
+        assert qdx.core.DataValue.is_null(row[4])
+        assert qdx.core.DataValue.eq(row[5], .Int(9223372036854775807))
+        assert qdx.core.DataValue.eq(row[6], .Bytes([0xff, 0xfe]))
+        assert qdx.core.DataValue.eq(row[7], .Bytes([]))
+        assert whole(results[0], 1)
+        assert results[0].warnings.is_empty() && results[0].elapsed_ms < 5_000
+    }
+}
+
+test "browse and count honour the filter and the caps" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer SqliteDriver.close(move d)
+        provide { qdx.core.DatabaseDriver.Sqlite(d) } {
+            let page = qdx.core.DatabaseDriver.browse_object(browse(.None, .Some("id DESC"), 2, 0), policy(true, 100))?
+            let columns: Vec<str> = []
+            match page.result {
+                .Tabular(t) => {
+                    for c in t.columns {
+                        columns.push(c.name.clone())
+                    }
+                },
+                _ => assert false,
+            }
+            assert columns == ["id", "user_id", "total"]
+            let first_page: Vec<Vec<qdx.core.DataValue>> = [[.Int(12), .Int(2), .Float(300.0)], [.Int(11), .Int(1), .Float(20.0)]]
+            assert same_cells(tabular_rows(page), first_page)
+            assert truncated(page)
+            assert page.warnings == ["Result truncated at 2 row limit"]
+
+            // The rest of the table is the next page, and it knows it is the last.
+            let next = qdx.core.DatabaseDriver.browse_object(browse(.None, .Some("id DESC"), 2, 2), policy(true, 100))?
+            let last_page: Vec<Vec<qdx.core.DataValue>> = [[.Int(10), .Int(1), .Float(250.5)]]
+            assert same_cells(tabular_rows(next), last_page)
+            assert whole(next, 1) && next.warnings.is_empty()
+
+            // A predicate narrows the browse.
+            let filtered = qdx.core.DatabaseDriver.browse_object(browse(.Some("WHERE total > 100"), .None, 10, 0), policy(true, 100))?
+            assert types(filtered) == ["integer", "integer", "real"]
+            assert whole(filtered, 2)
+            // A query of the caller's own is run as written, its LIMIT included.
+            let limited = qdx.core.DatabaseDriver.browse_object(browse(.Some("SELECT id FROM orders ORDER BY id LIMIT 1"), .None, 10, 0), policy(true, 100))?
+            assert cells(limited) == [["10"]]
+
+            // The policy's row cap bounds the browse whatever it asks for.
+            let capped = qdx.core.DatabaseDriver.browse_object(browse(.None, .None, 1_000, 0), policy(true, 2))?
+            assert tabular_rows(capped).len() == 2 && truncated(capped)
+
+            // What a filter may not do: hide a second statement in itself, or anything but read.
+            let cases: Vec<(Option<str>, Option<str>)> = []
+            cases.push((.Some("1 = 1; DROP TABLE orders"), .None))
+            cases.push((.Some("id IN (SELECT id FROM orders); DELETE FROM orders"), .None))
+            cases.push((.Some("id IN (1) --"), .None))
+            cases.push((.Some("load_extension('evil') IS NOT NULL"), .None))
+            cases.push((.None, .Some("id; DELETE FROM orders")))
+            cases.push((.None, .Some("id; VACUUM INTO 'x'")))
+            for (filter, order_by) in cases {
+                match try qdx.core.DatabaseDriver.browse_object(browse(filter, order_by, 10, 0), policy(true, 100)) {
+                    .Err(e) => assert e is .ReadOnlyViolation(_) | .PolicyBlocked(_) | .Query(_),
+                    .Ok(_) => assert false,
+                }
+            }
+            assert qdx.core.DatabaseDriver.count_rows("main", "orders", .None, policy(true, 10))? == 3
+            assert qdx.core.DatabaseDriver.count_rows("main", "orders", .Some("WHERE user_id = 1"), policy(true, 10))? == 2
+            assert qdx.core.DatabaseDriver.count_rows("main", "orders", .Some("user_id = (SELECT id FROM users WHERE name = 'Grace')"), policy(true, 10))? == 1
+            // A count is a read whatever policy the caller carries, and a stacked statement is refused.
+            assert qdx.core.DatabaseDriver.count_rows("main", "orders", .Some("1 = 1"), policy(false, 10))? == 3
+            match try qdx.core.DatabaseDriver.count_rows("main", "orders", .Some("1 = 1; DROP TABLE orders"), policy(true, 10)) {
+                .Err(_) => (),
+                .Ok(_) => assert false,
+            }
+            // A filter that names nothing is the engine's to refuse, through the driver.
+            match try qdx.core.DatabaseDriver.count_rows("main", "orders", .Some("nope = 1"), policy(true, 10)) {
+                .Err(e) => assert qdx.core.QdxError.display(e).contains("no such column: nope"),
+                .Ok(_) => assert false,
+            }
+        }
+    }
+}
+
+test "plan lines split into operation and relation, and plan rows become a tree" {
+    let cases: Vec<(str, str, Option<str>)> = []
+    cases.push(("SCAN users", "SCAN", .Some("users")))
+    cases.push(("SEARCH users USING INTEGER PRIMARY KEY (rowid=?)", "SEARCH", .Some("users")))
+    cases.push(("SCAN users AS u", "SCAN", .Some("users")))
+    cases.push(("SCAN TABLE users", "SCAN TABLE", .Some("users")))
+    cases.push(("SEARCH SUBQUERY 1 AS orders", "SEARCH SUBQUERY", .Some("1")))
+    cases.push(("USE TEMP B-TREE FOR ORDER BY", "USE TEMP B-TREE FOR ORDER BY", .None))
+    cases.push(("CORRELATED SCALAR SUBQUERY 2", "CORRELATED SCALAR SUBQUERY 2", .None))
+    for (detail, operation, relation) in cases {
+        let (got_operation, got_relation) = split_detail(detail)
+        assert got_operation == operation && got_relation == relation
+    }
+    let plan = explain_plan([PlanRow { id: 2, parent: 0, detail: "SEARCH users USING INTEGER PRIMARY KEY (rowid=?)" }, PlanRow { id: 3, parent: 0, detail: "SCAN orders" }, PlanRow { id: 1, parent: 0, detail: "USE TEMP B-TREE FOR ORDER BY" }])
+    assert plan.root.operation == "QUERY PLAN" && plan.root.children.len() == 3
+    assert plan.root.children[1].operation == "SCAN" && plan.root.children[1].relation == .Some("orders")
+    assert plan.root.children[1].children.is_empty()
+    assert plan.total_cost is .None && plan.execution_time_ms is .None
+    assert plan.raw_json is .List { .. }
+    // A single top node is the root of the plan.
+    let single = explain_plan([PlanRow { id: 2, parent: 0, detail: "SCAN t" }, PlanRow { id: 3, parent: 2, detail: "SCALAR SUBQUERY" }])
+    assert single.root.operation == "SCAN" && single.root.relation == .Some("t")
+    assert single.root.children.len() == 1 && single.root.children[0].detail == .Some("SCALAR SUBQUERY")
+}
+
+test "EXPLAIN QUERY PLAN outlines a statement without running it" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer SqliteDriver.close(move d)
+        provide { qdx.core.DatabaseDriver.Sqlite(d) } {
+            let plan = qdx.core.DatabaseDriver.explain_query("SELECT o.id FROM orders o JOIN users u ON u.id = o.user_id WHERE u.name = 'Ada'", false, policy(true, 100))?
+            // An outline: SQLite costs nothing out and measures nothing.
+            assert plan.total_cost is .None && plan.execution_time_ms is .None
+            assert plan.root.operation == "QUERY PLAN" && plan.root.children.len() == 2
+            let lines = details(plan.root)
+            assert any_line(lines, "SEARCH o USING", "idx_orders_user")
+            assert any_line(lines, "SCAN u", "")
+            // A plan names what it would read, never a row it does not fetch.
+            for line in lines {
+                assert !line.contains("250.5")
+            }
+            assert plan.raw_json is .List { .. }
+
+            // A plan of a write is still only a plan; a readonly policy will not even outline one.
+            let _ = qdx.core.DatabaseDriver.explain_query("DELETE FROM orders", false, policy(false, 100))?
+            match try qdx.core.DatabaseDriver.explain_query("DELETE FROM orders", false, policy(true, 100)) {
+                .Err(e) => assert e is .ReadOnlyViolation(_),
+                .Ok(_) => assert false,
+            }
+            assert qdx.core.DatabaseDriver.count_rows("main", "orders", .None, policy(true, 10))? == 3
+            // A read may not be explained past the readonly rules.
+            match try qdx.core.DatabaseDriver.explain_query("SELECT load_extension('evil')", false, policy(true, 100)) {
+                .Err(e) => assert e is .ReadOnlyViolation(_),
+                .Ok(_) => assert false,
+            }
+            // SQLite cannot measure a plan, so it is not asked to pretend to.
+            match try qdx.core.DatabaseDriver.explain_query("SELECT * FROM orders", true, policy(true, 100)) {
+                .Err(e) => assert e is .InvalidInput(_),
+                .Ok(_) => assert false,
+            }
+            match try qdx.core.DatabaseDriver.explain_query("   ", false, policy(true, 100)) {
+                .Err(_) => (),
+                .Ok(_) => assert false,
+            }
+        }
+    }
+}
+
+test "a readonly policy refuses every change before the engine sees it" {
+    provide { std.sys.Host, Engine } {
+        // Even on a profile that may write, a readonly policy lets nothing but reads through.
+        let d = seeded(":memory:")?
+        defer SqliteDriver.close(move d)
+        let before = rows(d, "SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM orders)")?
+        for sql in [
+            "INSERT INTO users (id, name) VALUES (9, 'X')",
+            "DELETE FROM users",
+            "UPDATE users SET plan = 'pro'",
+            "CREATE TABLE x (y)",
+            "DROP TABLE users",
+            "ALTER TABLE users ADD COLUMN extra TEXT",
+            "REPLACE INTO users (id, name) VALUES (9, 'X')",
+            "ATTACH DATABASE ':memory:' AS other",
+            "DETACH DATABASE other",
+            "VACUUM INTO '/tmp/qdx-never-written.db'",
+            "VACUUM",
+            "PRAGMA user_version = 7",
+            "PRAGMA journal_mode = OFF",
+            "REINDEX",
+            "ANALYZE",
+            "SAVEPOINT sp",
+            "RELEASE SAVEPOINT sp",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "SELECT load_extension('evil')",
+            "SELECT evil.load_extension('evil')",
+            "SELECT fts3_tokenizer('simple')",
+            "SELECT readfile('/etc/hosts')",
+            "SELECT writefile('/tmp/qdx-never-written', 'x')",
+            "SELECT randomblob(1000000000)",
+            "SELECT sqlite_compileoption_get(1)",
+            "SELECT sqlite_source_id()",
+            "SELECT 1; DELETE FROM users",
+            "SELECT * FROM users, (SELECT 1 UNION ALL SELECT load_extension('evil'))",
+            "SELECT 1 /* hidden */; PRAGMA user_version = 7",
+            "SELECT 1 FOR UPDATE",
+        ] {
+            assert readonly_refusal(d, sql).starts_with("operation blocked by readonly policy")
+        }
+        assert rows(d, "SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM orders)")? == before
+        assert !std.sys.Fs.exists("/tmp/qdx-never-written.db")? && !std.sys.Fs.exists("/tmp/qdx-never-written")?
+    }
+}
+
+test "the engine holds the database read-only behind the policy" {
+    provide { std.sys.Host, Engine } {
+        // A profile that may write has its connection held read-only for every readonly call ...
+        let writable = seeded(":memory:")?
+        defer SqliteDriver.close(move writable)
+        let guards = ReadonlyGuards { query_only: true, attached_limit: 0 }
+        assert SqliteDriver.readonly_guards(writable, .ReadOnly)? == guards
+        // ... and one that may not never opens the file any other way.
+        let dir = std.test.TempDir.with_prefix("qdx-sqlite-guards")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = std.path.join(std.test.TempDir.path(dir), "locked.db")
+        let writer = seeded(file.clone())?
+        SqliteDriver.close(move writer)
+        let locked = SqliteDriver.connect(file, true)?
+        defer SqliteDriver.close(move locked)
+        assert SqliteDriver.readonly_guards(locked, .ReadWrite)? == guards
+
+        // A readonly profile refuses a write even when the caller hands it a writable policy.
+        match try execute_query(locked.conn, locked.profile_readonly, "INSERT INTO users (id, name) VALUES (9, 'X')", policy(false, 100)) {
+            .Err(e) => assert e is .ReadOnlyViolation(_),
+            .Ok(_) => assert false,
+        }
+        assert single(locked, "SELECT count(*) FROM users")? == "2"
+        // It reads, browses, counts and explains as any connection does.
+        assert count_rows(locked.conn, "main", "orders", .None, policy(true, 10))? == 3
+        // The plan of one table is that single scan, the root of the tree.
+        let plan = explain_query(locked.conn, "SELECT * FROM orders", false, policy(true, 10))?
+        assert plan.root.operation == "SCAN" && plan.root.relation == .Some("orders")
+        assert browse_object(locked.conn, browse(.None, .None, 10, 0), policy(true, 10))?.warnings.is_empty()
+
+        // The engine itself, behind the policy: a connection opened read-only refuses every
+        // change at the engine, whatever statement asks, and whatever mode the call asks for.
+        for (sql, refused_by) in [
+            ("INSERT INTO users (id, name) VALUES (7, 'Seven')", "attempt to write a readonly database"),
+            ("UPDATE users SET name = 'x'", "attempt to write a readonly database"),
+            ("DELETE FROM users", "attempt to write a readonly database"),
+            ("DROP TABLE users", "attempt to write a readonly database"),
+            ("CREATE TABLE t (x)", "attempt to write a readonly database"),
+            // The file functions exist only in the `sqlite3` shell, never in the engine.
+            ("SELECT readfile('/etc/hosts')", "no such function: readfile"),
+            ("SELECT writefile('/tmp/qdx-never-written', 'x')", "no such function: writefile"),
+        ] {
+            assert attempt(locked, .ReadWrite, sql).contains(refused_by)
+        }
+        assert !std.sys.Fs.exists("/tmp/qdx-never-written")?
+        // Loading an extension is out of reach on every engine: refused as not authorized
+        // where the loader exists, and no function at all where it was never built (the macOS
+        // system library), which the shim establishes when it opens the connection.
+        let loader = attempt(locked, .ReadWrite, "SELECT load_extension('evil')")
+        assert loader.contains("not authorized") || loader.contains("no such function: load_extension")
+        assert attempt(locked, .ReadWrite, "SELECT count(*) FROM users") == "none"
+        // What only reads still goes through a readonly call on a writable connection.
+        assert attempt(writable, .ReadOnly, "SELECT count(*) FROM users") == "none"
+    }
+}
+
+test "ATTACH, DETACH and VACUUM INTO are refused under every policy, by the policy and by the engine" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer SqliteDriver.close(move d)
+        let dir = std.test.TempDir.with_prefix("qdx-sqlite-escape")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        // Another database on the machine, holding a row of its own.
+        let other_path = std.path.join(root, "other.db")
+        let other = SqliteDriver.connect(other_path.clone(), false)?
+        defer SqliteDriver.close(move other)
+        let _ = execute_query(other.conn, false, "CREATE TABLE t (x); INSERT INTO t VALUES ('kept')", policy(false, 10))?
+        let copy = std.path.join(root, "copy.db")
+
+        // The policy refuses them first, whatever mode the caller asked for, naming the
+        // statement: by its head under a readonly policy, and as the file it reaches under a
+        // policy that may write. (Under a readonly policy a stacked batch is named by the
+        // head of the statement that was refused.)
+        let cases: Vec<(str, str, str)> = []
+        cases.push(("ATTACH DATABASE '$other_path' AS other", "ATTACH", "ATTACH"))
+        cases.push(("ATTACH DATABASE ':memory:' AS other", "ATTACH", "ATTACH"))
+        cases.push(("attach database '/tmp/x.db' as x", "ATTACH", "ATTACH"))
+        cases.push(("ATTACH /* x */ DATABASE ':memory:' AS other", "ATTACH", "ATTACH"))
+        cases.push(("DETACH DATABASE other", "DETACH", "DETACH"))
+        cases.push(("DETACH other", "DETACH", "DETACH"))
+        cases.push(("detach database x", "DETACH", "DETACH"))
+        cases.push(("VACUUM INTO '$copy'", "VACUUM", "VACUUM INTO"))
+        cases.push(("VACUUM main INTO '$copy'", "VACUUM", "VACUUM INTO"))
+        cases.push(("vacuum into '$copy'", "VACUUM", "VACUUM INTO"))
+        cases.push(("VACUUM /* a b c d e f g h i j */ main /* k l m n o p */ INTO '$copy'", "VACUUM", "VACUUM INTO"))
+        cases.push(("SELECT 1; ATTACH DATABASE ':memory:' AS other", "ATTACH", "ATTACH"))
+        cases.push(("SELECT 1; VACUUM INTO '$copy'", "VACUUM", "VACUUM INTO"))
+        for readonly in [true, false] {
+            for (sql, readonly_verb, write_verb) in cases {
+                let run = try execute_query(d.conn, d.profile_readonly, sql, policy(readonly, 100))
+                match move run {
+                    .Ok(_) => assert false,
+                    .Err(e) => {
+                        assert e is .ReadOnlyViolation(_) | .PolicyBlocked(_)
+                        // The refusal echoes the head of the statement as the caller wrote it.
+                        let verb = if readonly { readonly_verb.clone() } else { write_verb.clone() }
+                        assert std.text.ascii_lower_str(qdx.core.QdxError.display(e)).contains(std.text.ascii_lower_str(verb))
+                    },
+                }
+            }
+        }
+        // With no policy in front of the engine at all, the attached-database limit of 0 is what
+        // stops them, in either mode, and nothing stays attached for the statement after.
+        for mode in [Mode.ReadOnly, Mode.ReadWrite] {
+            for (sql, refused_by) in [
+                ("ATTACH DATABASE '$other_path' AS other", "too many attached databases"),
+                ("ATTACH DATABASE ':memory:' AS other", "too many attached databases"),
+                ("VACUUM INTO '$copy'", "too many attached databases"),
+                ("VACUUM", "too many attached databases"),
+            ] {
+                assert attempt(d, mode, sql).contains(refused_by)
+            }
+            assert attempt(d, mode, "SELECT * FROM other.t").contains("no such table: other.t")
+        }
+        // The other database was neither read nor written, and no copy of the profile's
+        // database was made.
+        let reader = SqliteDriver.connect(other_path, true)?
+        defer SqliteDriver.close(move reader)
+        assert single(reader, "SELECT x FROM t")? == "kept"
+        assert !std.sys.Fs.exists(copy)?
+    }
+}
+
+test "an in-memory database lives as long as its connection" {
+    provide { std.sys.Host, Engine } {
+        let d = SqliteDriver.open(profile(false), "sqlite::memory:")?
+        defer SqliteDriver.close(move d)
+        let _ = execute_query(d.conn, false, SEED, policy(false, 100))?
+        // A readonly call on the same connection reads what a writable one wrote.
+        assert single(d, "SELECT count(*) FROM users")? == "2"
+        assert d.profile_readonly == false
+        // Another connection is another, empty database.
+        let other = SqliteDriver.open(profile(false), "sqlite://:memory:")?
+        defer SqliteDriver.close(move other)
+        let tree = introspect_schema(other.conn)?
+        assert tree.namespaces.len() == 1 && tree.namespaces[0].containers.is_empty()
+        // Its writable calls change it and nothing else: no file can be attached to it and
+        // `VACUUM INTO` cannot copy it out, in either mode.
+        let dir = std.test.TempDir.with_prefix("qdx-sqlite-memory")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let copy = std.path.join(std.test.TempDir.path(dir), "copy.db")
+        for mode in [Mode.ReadOnly, Mode.ReadWrite] {
+            assert attempt(d, mode, "ATTACH DATABASE ':memory:' AS other").contains("too many attached databases")
+            assert attempt(d, mode, "VACUUM INTO '$copy'").contains("too many attached databases")
+        }
+        assert !std.sys.Fs.exists(copy)?
+        // Opened read-only, an in-memory database is empty and stays that way.
+        let empty = SqliteDriver.connect(":memory:", true)?
+        defer SqliteDriver.close(move empty)
+        assert attempt(empty, .ReadWrite, "CREATE TABLE t (x)").contains("attempt to write a readonly database")
+        assert attempt(empty, .ReadWrite, "SELECT sqlite_version()") == "none"
+    }
+}
+
+test "a database file keeps what a writable profile wrote, and a readonly one never creates its file" {
+    provide { std.sys.Host, Engine } {
+        let dir = std.test.TempDir.with_prefix("qdx-sqlite-file")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let missing = std.path.join(root, "missing.db")
+        // A readonly profile on a file that is not there is refused, and the file stays absent.
+        match try SqliteDriver.open(profile(true), "sqlite://$missing") {
+            .Ok(d) => {
+                SqliteDriver.close(move d)
+                assert false
+            },
+            .Err(e) => assert qdx.core.QdxError.display(e).starts_with("connection error:"),
+        }
+        assert !std.sys.Fs.exists(missing)?
+        // A profile that may write creates it, as the `sqlite3` shell does.
+        let created = SqliteDriver.open(profile(false), "sqlite://$missing")?
+        // Nothing below may fail between the open and the close: the connection is closed
+        // here, on this path and no other, before the file is read back.
+        let seeded = try execute_query(created.conn, false, SEED, policy(false, 100))
+        let wrote = match move seeded {
+            .Ok(results) => results.len() == 6,
+            .Err(_) => false,
+        }
+        let fresh = try rows(created, "SELECT 1")
+        let answered = match move fresh {
+            .Ok(table) => table == [["1"]],
+            .Err(_) => false,
+        }
+        SqliteDriver.close(move created)
+        assert wrote && answered
+        assert std.sys.Fs.exists(missing)?
+        // What was written is still there once the connection is gone, for a readonly profile.
+        let locked = SqliteDriver.open(profile(true), "sqlite://$missing")?
+        defer SqliteDriver.close(move locked)
+        assert locked.profile_readonly
+        assert rows(locked, "SELECT count(*) FROM orders")? == [["3"]]
+        // A path that names a directory cannot be opened either way.
+        match try SqliteDriver.connect(root.clone(), true) {
+            .Ok(d) => {
+                SqliteDriver.close(move d)
+                assert false
+            },
+            .Err(e) => assert qdx.core.QdxError.display(e).starts_with("connection error:"),
+        }
+    }
+}
+
+test "a call that outlives its deadline is interrupted, and the connection is handed on intact" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer SqliteDriver.close(move d)
+        let started = std.sys.Clock.now()
+        match try execute_query(d.conn, false, RUNAWAY, slow(true, 100, 200)) {
+            .Err(e) => assert is_timeout(e, 200),
+            .Ok(_) => assert false,
+        }
+        assert std.sys.Clock.now() - started < 5_000_000_000
+        // The connection is handed on intact: nothing is left running or open.
+        assert rows(d, "SELECT 1")? == [["1"]]
+        assert SqliteDriver.readonly_guards(d, .ReadOnly)? == ReadonlyGuards { query_only: true, attached_limit: 0 }
+
+        // A write batch that runs out of time is rolled back whole.
+        match try execute_query(d.conn, false, "INSERT INTO users (id, name) VALUES (3, 'Linus'); $RUNAWAY; INSERT INTO users (id, name) VALUES (4, 'Four')", slow(false, 100, 200)) {
+            .Err(e) => assert is_timeout(e, 200),
+            .Ok(_) => assert false,
+        }
+        assert single(d, "SELECT count(*) FROM users")? == "2"
+        assert SqliteDriver.readonly_guards(d, .ReadWrite)? == ReadonlyGuards { query_only: false, attached_limit: 0 }
+        // A count is bounded the same way, and a plan of a runaway is only a plan.
+        match try count_rows(d.conn, "main", "orders", .Some("id IN ($RUNAWAY)"), slow(true, 100, 200)) {
+            .Err(e) => assert is_timeout(e, 200),
+            .Ok(_) => assert false,
+        }
+        assert explain_query(d.conn, RUNAWAY, false, slow(true, 100, 200))?.root.operation == "QUERY PLAN"
+
+        // A lock held by another connection is waited for until the deadline and no longer.
+        // The holder keeps its transaction open inside a call of its own.
+        let dir = std.test.TempDir.with_prefix("qdx-sqlite-lock")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = std.path.join(std.test.TempDir.path(dir), "locked.db")
+        let holder = seeded(file.clone())?
+        defer SqliteDriver.close(move holder)
+        begin_call(holder.conn, .ReadWrite, 60_000)?
+        defer end_call(holder.conn)
+        exec(holder.conn, "BEGIN EXCLUSIVE", 60_000)?
+        exec(holder.conn, "INSERT INTO users (id, name) VALUES (9, 'Nine')", 60_000)?
+        let waiter = SqliteDriver.connect(file, false)?
+        defer SqliteDriver.close(move waiter)
+        let started = std.sys.Clock.now()
+        match try execute_query(waiter.conn, false, "INSERT INTO users (id, name) VALUES (1, 'One')", slow(false, 10, 300)) {
+            .Err(e) => assert is_timeout(e, 300),
+            .Ok(_) => assert false,
+        }
+        assert std.sys.Clock.now() - started < 5_000_000_000
+        // The holder's call ends, so its transaction is rolled back: the file is free again,
+        // and the waiter's next call goes through.
+        end_call(holder.conn)
+        let _ = execute_query(waiter.conn, false, "INSERT INTO users (id, name) VALUES (3, 'Three')", policy(false, 10))?
+        assert single(waiter, "SELECT count(*) FROM users")? == "3"
+    }
+}
+
+test "a cell over the per-cell limit is cut, and a batch stops at the result-size limit" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer SqliteDriver.close(move d)
+        // A cell of 2 MiB is cut to 1 MiB, and the result says so.
+        let results = execute_query(d.conn, false, "SELECT length(x), x FROM (SELECT printf('%.*c', 2097152, 'x') AS x)", policy(true, 100))?
+        assert results.len() == 1
+        assert types(results[0]) == ["integer", "text"]
+        let table = tabular_rows(results[0])
+        assert qdx.core.DataValue.eq(table[0][0], .Int(2 * 1024 * 1024))
+        match table[0][1] {
+            .String(cell) => {
+                assert cell.len() <= MAX_CELL_BYTES
+                assert cell.starts_with("xxxx") && cell.ends_with("…[truncated from 2097152 bytes]")
+            },
+            _ => assert false,
+        }
+        assert results[0].warnings == ["1 cell(s) exceeded the 1 MiB per-cell limit and were truncated"]
+
+        // A BLOB of 2 MiB is cut to 1 MiB of bytes, and counted the same way.
+        let results = execute_query(d.conn, false, "SELECT length(x), x FROM (SELECT zeroblob(2097152) AS x)", policy(true, 100))?
+        let table = tabular_rows(results[0])
+        assert qdx.core.DataValue.eq(table[0][0], .Int(2 * 1024 * 1024))
+        assert qdx.core.DataValue.eq(table[0][1], .Bytes(std.Vec.zeroed_u8(MAX_CELL_BYTES)))
+        assert results[0].warnings == ["1 cell(s) exceeded the 1 MiB per-cell limit and were truncated"]
+
+        // A cell of exactly the cap is kept whole and says nothing.
+        let results = execute_query(d.conn, false, "SELECT length(x) FROM (SELECT printf('%.*c', 1048576, 'x') AS x)", policy(true, 100))?
+        assert results[0].warnings.is_empty()
+        assert qdx.core.DataValue.eq(tabular_rows(results[0])[0][0], .Int(1048576))
+
+        // Forty cells just over the cap overrun the 16 MiB a batch may keep: the result stops
+        // there, and says why.
+        let results = execute_query(d.conn, false, "SELECT printf('%.*c', 1048577, 'x') AS x FROM (WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 40) SELECT x FROM n)", policy(true, 1_000))?
+        let table = tabular_rows(results[0])
+        assert table.len() >= 14 && table.len() < 40
+        assert truncated(results[0])
+        assert results[0].warnings.len() == 2
+        assert results[0].warnings[0].ends_with("exceeded the 1 MiB per-cell limit and were truncated")
+        assert results[0].warnings[1] == "Result truncated at the 16 MiB result-size limit for the batch; narrow the queries"
+
+        // A value the engine would build in qdx's own memory is bounded to 2 * MAX_CELL_BYTES + 1
+        // before anything is allocated for it: one of exactly that size is fine, one more is refused.
+        assert attempt(d, .ReadOnly, "SELECT zeroblob(2097153)") == "none"
+        assert attempt(d, .ReadOnly, "SELECT zeroblob(2097154)").contains("string or blob too big")
+    }
+}
+
+test "the limits are the documented sizes, and put back on for a call in either mode" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer SqliteDriver.close(move d)
+        assert MAX_RESULT_BYTES == 16 * 1024 * 1024 && MAX_CELL_BYTES == 1024 * 1024 && MAX_COLUMNS == 256
+        assert MAX_LENGTH_LIMIT == 2 * MAX_CELL_BYTES + 1 && HARD_HEAP_LIMIT == 67_108_864
+        // `PRAGMA hard_heap_limit = 67108864` is put on for every call. An engine built with
+        // memory accounting reads it back as set; one built without it (the macOS system
+        // library) can hold no heap limit, reads back 0, and says so. Anything else is neither.
+        let held = SqliteDriver.limits(d, .ReadOnly)?
+        assert held.heap_limit_enforced == (held.hard_heap_limit == HARD_HEAP_LIMIT.to_i64())
+        let expected = EngineLimits { attached: NO_ATTACHED_DATABASES, length: MAX_LENGTH_LIMIT.to_i32(), column: MAX_COLUMNS.to_i32(), hard_heap_limit: held.hard_heap_limit, heap_limit_enforced: held.heap_limit_enforced }
+        // The limits hold for a call in either mode: nothing of a call puts them back.
+        assert SqliteDriver.limits(d, .ReadWrite)? == expected
+
+        // As many result columns as the limit allows go through; one more is refused by the
+        // engine, before there is any row to hold, in either mode.
+        assert attempt(d, .ReadOnly, select_of("1", MAX_COLUMNS)) == "none"
+        assert attempt(d, .ReadWrite, select_of("1", MAX_COLUMNS)) == "none"
+        let too_wide = select_of("1", MAX_COLUMNS + 1)
+        for mode in [Mode.ReadOnly, Mode.ReadWrite] {
+            assert attempt(d, mode, too_wide.clone()).contains("too many columns")
+        }
+        // Nor can a table with a wider row be made to read from.
+        let columns: Vec<str> = []
+        for i in 0..MAX_COLUMNS {
+            columns.push("c$i")
+        }
+        assert attempt(d, .ReadWrite, "CREATE TABLE wide (${std.text.join(columns.clone(), ",")})") == "none"
+        columns.push("c$MAX_COLUMNS")
+        assert attempt(d, .ReadWrite, "CREATE TABLE too_wide (${std.text.join(columns, ",")})").contains("too many columns")
+        assert attempt(d, .ReadOnly, "SELECT * FROM wide") == "none"
+
+        // A call that may write can undo the heap limit and switch the connection to read-only
+        // from its own SQL: the next call puts every bound back before anything runs on it.
+        let _ = execute_query(d.conn, false, "PRAGMA hard_heap_limit = 0", policy(false, 10))?
+        let _ = execute_query(d.conn, false, "PRAGMA query_only = ON", policy(false, 10))?
+        assert SqliteDriver.limits(d, .ReadWrite)? == expected
+        assert SqliteDriver.readonly_guards(d, .ReadWrite)? == ReadonlyGuards { query_only: false, attached_limit: 0 }
+        let _ = execute_query(d.conn, false, "INSERT INTO users (id, name) VALUES (3, 'Linus')", policy(false, 10))?
+        assert single(d, "SELECT count(*) FROM users")? == "3"
+        assert SqliteDriver.limits(d, .ReadOnly)? == expected
+        assert SqliteDriver.readonly_guards(d, .ReadOnly)? == ReadonlyGuards { query_only: true, attached_limit: 0 }
+
+        // Where the engine holds a heap limit, a wide row that would allocate hundreds of MiB
+        // is stopped by it.
+        if held.heap_limit_enforced {
+            assert attempt(d, .ReadOnly, select_of("hex(zeroblob(1000000))", MAX_COLUMNS)).contains("out of memory")
+            assert SqliteDriver.limits(d, .ReadOnly)? == expected
+        }
+
+        // A connection opened read-only is held to the same limits and width.
+        let dir = std.test.TempDir.with_prefix("qdx-sqlite-limits")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = std.path.join(std.test.TempDir.path(dir), "limited.db")
+        let writer = seeded(file.clone())?
+        SqliteDriver.close(move writer)
+        let locked = SqliteDriver.connect(file, true)?
+        defer SqliteDriver.close(move locked)
+        assert SqliteDriver.limits(locked, .ReadWrite)? == expected
+        assert attempt(locked, .ReadWrite, too_wide).contains("too many columns")
+        assert SqliteDriver.readonly_guards(locked, .ReadWrite)? == ReadonlyGuards { query_only: true, attached_limit: 0 }
+    }
+}
+
+test "a row is charged cell by cell before any of it is kept" {
+    provide { std.sys.Host, Engine } {
+        let d = SqliteDriver.connect(":memory:", false)?
+        defer SqliteDriver.close(move d)
+        begin_call(d.conn, .ReadOnly, METADATA_TIMEOUT_MS)?
+        defer end_call(d.conn)
+        // Each cell holds sixty bytes of text, charged with its `DataValue` slot.
+        let cell = 60 + DATA_VALUE_SLOT_BYTES
+        let three_cells = "SELECT '${repeated("a", 60, "")}', '${repeated("b", 60, "")}', '${repeated("c", 60, "")}'"
+        // Room for two cells and ten spare bytes: the third would not fit. Nothing of it is
+        // copied, the row is dropped whole, and the budget is exhausted.
+        let budget = ByteBudget.new(2 * cell + 10)
+        let outcome = collect(d.conn, three_cells.clone(), 10, mut budget)?
+        assert outcome.exhausted && outcome.rows.is_empty()
+        assert ByteBudget.exhausted(budget) && budget.remaining == 10
+        let (table, warnings) = Fetched.into_result(outcome, 10)
+        assert table.rows.is_empty() && table.truncated && table.total_rows is .None
+        assert warnings.len() == 1 && warnings[0].contains("result-size limit")
+        // A budget that was spent keeps nothing for a later statement, which says so rather
+        // than coming back as an empty result.
+        let outcome = collect(d.conn, three_cells, 10, mut budget)?
+        assert outcome.rows.is_empty() && outcome.exhausted
+
+        // An exact fit keeps the row, down to the budget's last byte.
+        let budget = ByteBudget.new(3 * cell)
+        let outcome = collect(d.conn, "SELECT '${repeated("a", 60, "")}', '${repeated("b", 60, "")}', '${repeated("c", 60, "")}'", 10, mut budget)?
+        assert outcome.rows.len() == 1 && !outcome.exhausted && !ByteBudget.exhausted(budget) && budget.remaining == 0
+
+        // Row by row, the budget runs out between the rows it fits.
+        let rows_of = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3) SELECT '${repeated("a", 60, "")}' FROM c"
+        let budget = ByteBudget.new(3 * cell - 1)
+        let outcome = collect(d.conn, rows_of, 10, mut budget)?
+        assert outcome.rows.len() == 2 && outcome.exhausted
+        let (table, _) = Fetched.into_result(outcome, 10)
+        assert table.rows.len() == 2 && table.truncated && table.total_rows is .None
+
+        // The row cap is a stop of its own: one row past it proves the cap, and is not kept.
+        let budget = ByteBudget.new(MAX_RESULT_BYTES)
+        let outcome = collect(d.conn, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3) SELECT x FROM c", 1, mut budget)?
+        assert outcome.rows.len() == 2 && !outcome.exhausted
+        let (table, warnings) = Fetched.into_result(outcome, 1)
+        assert table.rows.len() == 1 && table.truncated && warnings == ["Result truncated at 1 row limit"]
+
+        // A budget gives what it has room for, down to its last byte, and then refuses
+        // everything, a free cell included.
+        let budget = ByteBudget.new(10)
+        assert ByteBudget.charge(mut budget, 4) && ByteBudget.charge(mut budget, 6) && budget.remaining == 0
+        assert !ByteBudget.charge(mut budget, 1) && ByteBudget.exhausted(budget)
+        assert !ByteBudget.charge(mut budget, 0)
+
+        // A row wider than the whole budget is dropped before it is held: as many cells as a
+        // row may have, each a share of the whole result budget.
+        let budget = ByteBudget.new(MAX_RESULT_BYTES)
+        let outcome = collect(d.conn, select_of("zeroblob(${MAX_RESULT_BYTES / MAX_COLUMNS})", MAX_COLUMNS), 1, mut budget)?
+        assert outcome.rows.is_empty() && outcome.exhausted && outcome.columns.len() == MAX_COLUMNS
+        let (table, warnings) = Fetched.into_result(outcome, 1)
+        assert table.rows.is_empty() && table.truncated
+        assert warnings.len() == 1 && warnings[0].contains("result-size limit")
+    }
+}
+
+test "error text is cut on a character boundary" {
+    let short = "attempt to write a readonly database"
+    assert truncate_utf8(short, MAX_ERROR_BYTES) == short
+    // Each `é` is two bytes, so a limit that falls inside one must back up to its start.
+    let long = repeated("é", 600, "")
+    let cut = truncate_utf8(long.clone(), MAX_ERROR_BYTES)
+    assert cut.ends_with("… [truncated]") && cut.len() <= MAX_ERROR_BYTES
+    assert char_boundary(long.clone(), MAX_ERROR_BYTES - 1) == MAX_ERROR_BYTES - 2
+    assert char_boundary(long, MAX_ERROR_BYTES) == MAX_ERROR_BYTES
+}
+
+test "a write that returns rows still runs to its end" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer SqliteDriver.close(move d)
+        let results = execute_query(d.conn, false, "INSERT INTO orders (id, user_id, total) WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 50) SELECT 100 + x, 1, 1.0 FROM n RETURNING id", policy(false, 5))?
+        assert cells(results[0]).len() == 5
+        assert results[0].warnings == ["Result truncated at 5 row limit"]
+        // Only five rows were kept, but all fifty orders were inserted: the statement was read
+        // to its end, since it does its work as its rows come back.
+        assert count_rows(d.conn, "main", "orders", .None, policy(true, 10))? == 53
+    }
+}
+
+test "staged edits apply together or not at all" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer SqliteDriver.close(move d)
+        provide { qdx.core.DatabaseDriver.Sqlite(d) } {
+            let one = edit("main", "users", "plan", [("id", .Int(2))], .String("enterprise"))
+            // A readonly policy refuses them before the transaction opens; an empty batch is done.
+            match try qdx.core.DatabaseDriver.apply_staged_edits([one.clone()], policy(true, 100)) {
+                .Err(e) => assert e is .ReadOnlyViolation(_),
+                .Ok(_) => assert false,
+            }
+            let nothing = qdx.core.DatabaseDriver.apply_staged_edits([], policy(false, 100))?
+            assert nothing.affected_rows == 0 && nothing.summary == "No staged edits to apply"
+            // Two edits on two tables, of two value kinds.
+            let edits = [one.clone(), edit("main", "orders", "total", [("id", .Int(11))], .Float(99.5))]
+            let applied = qdx.core.DatabaseDriver.apply_staged_edits(edits, policy(false, 100))?
+            assert applied.affected_rows == 2 && applied.summary == "Applied 2 staged edit(s); 2 row(s) updated"
+            assert single(d, "SELECT plan FROM users WHERE id = 2")? == "enterprise"
+            assert single(d, "SELECT total FROM orders WHERE id = 11")? == "99.5"
+
+            // A composite key, and a NULL: the cell is set, not skipped.
+            let _ = execute_query(d.conn, false, "CREATE TABLE parts (a INTEGER, b TEXT, v TEXT, PRIMARY KEY (a, b)); INSERT INTO parts VALUES (1, 'x', 'old'), (1, 'y', 'old')", policy(false, 10))?
+            let null = edit("main", "parts", "v", [("a", .Int(1)), ("b", .String("x"))], .Null)
+            assert qdx.core.DatabaseDriver.apply_staged_edits([null], policy(false, 100))?.affected_rows == 1
+            assert rows(d, "SELECT v IS NULL FROM parts ORDER BY b")? == [["1"], ["0"]]
+
+            // A row that is gone updates nothing and is counted as such.
+            let gone = edit("main", "users", "plan", [("id", .Int(999))], .String("x"))
+            assert qdx.core.DatabaseDriver.apply_staged_edits([gone], policy(false, 100))?.affected_rows == 0
+
+            // A "key" that matches two rows is not one: the edit, and the one staged with it,
+            // are rolled back.
+            let _ = execute_query(d.conn, false, "CREATE TABLE dup (n INTEGER); INSERT INTO dup VALUES (1), (1)", policy(false, 10))?
+            let valid = edit("main", "users", "plan", [("id", .Int(1))], .String("changed"))
+            let ambiguous = edit("main", "dup", "n", [("n", .Int(1))], .Int(0))
+            match try qdx.core.DatabaseDriver.apply_staged_edits([valid, ambiguous], policy(false, 100)) {
+                .Err(e) => assert qdx.core.QdxError.display(e).contains("changed 2 rows"),
+                .Ok(_) => assert false,
+            }
+            assert single(d, "SELECT plan FROM users WHERE id = 1")? == "pro"
+            assert single(d, "SELECT count(*) FROM dup WHERE n = 0")? == "0"
+
+            // Names are quoted, values bound: nothing in an edit can become SQL.
+            let _ = execute_query(d.conn, false, r#"CREATE TABLE "od""d" (id INTEGER PRIMARY KEY, "v;--" TEXT)"#, policy(false, 10))?
+            let _ = execute_query(d.conn, false, r#"INSERT INTO "od""d" VALUES (1, 'old')"#, policy(false, 10))?
+            let hostile = edit("main", "od\"d", "v;--", [("id", .Int(1))], .String("'); DROP TABLE users; --"))
+            assert qdx.core.DatabaseDriver.apply_staged_edits([hostile], policy(false, 100))?.affected_rows == 1
+            assert single(d, r#"SELECT "v;--" FROM "od""d""#)? == "'); DROP TABLE users; --"
+            assert single(d, "SELECT count(*) FROM users")? == "2"
+
+            // Edits qdx cannot make safely are refused before anything runs.
+            for (bad, words) in [
+                (edit("public", "users", "plan", [("id", .Int(1))], .Null), "only the 'main' schema"),
+                (edit("main", "users", "plan", [], .Null), "no primary key"),
+            ] {
+                match try qdx.core.DatabaseDriver.apply_staged_edits([bad.clone()], policy(false, 100)) {
+                    .Err(e) => assert qdx.core.QdxError.display(e).contains(words),
+                    .Ok(_) => assert false,
+                }
+            }
+            // Too many edits for one transaction are refused before it opens.
+            let many: Vec<qdx.core.StagedEdit> = []
+            for _ in 0..(MAX_STAGED_EDITS + 1) {
+                many.push(one.clone())
+            }
+            match try qdx.core.DatabaseDriver.apply_staged_edits(many, policy(false, 100)) {
+                .Err(e) => assert qdx.core.QdxError.display(e).contains("too many staged edits"),
+                .Ok(_) => assert false,
+            }
+
+            // A readonly profile never applies an edit, whatever policy it is handed.
+            let locked = SqliteDriver.connect(":memory:", true)?
+            defer SqliteDriver.close(move locked)
+            match try apply_staged_edits(locked.conn, locked.profile_readonly, [one], policy(false, 100)) {
+                .Err(e) => assert e is .ReadOnlyViolation(_),
+                .Ok(_) => assert false,
+            }
+        }
+    }
+}
+
+test "write batches are atomic unless they manage their own transactions" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer SqliteDriver.close(move d)
+        // A statement that fails takes the rest of its batch with it.
+        match try execute_query(d.conn, false, "INSERT INTO users (id, name) VALUES (3, 'Linus'); INSERT INTO users (id) VALUES (4)", policy(false, 100)) {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("NOT NULL"),
+            .Ok(_) => assert false,
+        }
+        assert single(d, "SELECT count(*) FROM users")? == "2"
+        // With SQLITE_LIMIT_ATTACHED = 0 enforced on every connection, VACUUM is refused because
+        // SQLite's VACUUM requires attaching a temporary rebuild database.
+        match try execute_query(d.conn, false, "VACUUM", policy(false, 100)) {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("too many attached databases"),
+            .Ok(_) => assert false,
+        }
+        // A script that opens and closes a transaction of its own is left to do so.
+        let results = execute_query(d.conn, false, "BEGIN; INSERT INTO users (id, name) VALUES (3, 'Linus'); COMMIT;", policy(false, 100))?
+        assert results.len() == 3
+        assert single(d, "SELECT count(*) FROM users")? == "3"
+        // One that leaves its transaction open has it rolled back rather than held, and is told.
+        let results = execute_query(d.conn, false, "BEGIN; INSERT INTO users (id, name) VALUES (4, 'Four');", policy(false, 100))?
+        assert results.len() == 2
+        assert results[1].warnings == ["The batch left a transaction open; it was rolled back"]
+        assert single(d, "SELECT count(*) FROM users")? == "3"
+        // The next call starts afresh: nothing is held, and a write goes through.
+        begin_call(d.conn, .ReadOnly, METADATA_TIMEOUT_MS)?
+        assert Engine.autocommit(d.conn.handle) == 1
+        end_call(d.conn)
+        let _ = execute_query(d.conn, false, "INSERT INTO users (id, name) VALUES (4, 'Four')", policy(false, 100))?
+        assert single(d, "SELECT count(*) FROM users")? == "4"
+        // A single statement is not wrapped in a transaction of qdx's own, and says nothing.
+        let results = execute_query(d.conn, false, "INSERT INTO users (id, name) VALUES (5, 'Five')", policy(false, 100))?
+        assert results.len() == 1 && results[0].warnings.is_empty()
+        assert single(d, "SELECT count(*) FROM users")? == "5"
+    }
+}
+
+test "failed statements report SQLite's words and leave the connection usable" {
+    provide { std.sys.Host, Engine } {
+        let d = seeded(":memory:")?
+        defer SqliteDriver.close(move d)
+        match try execute_query(d.conn, false, "SELECT * FROM missing", policy(true, 10)) {
+            .Err(e) => assert qdx.core.QdxError.display(e).contains("no such table: missing"),
+            .Ok(_) => assert false,
+        }
+        match try execute_query(d.conn, false, "SELECT FROM WHERE (", policy(true, 10)) {
+            .Err(e) => assert e is .Query(_),
+            .Ok(_) => assert false,
+        }
+        match try execute_query(d.conn, false, "   ", policy(true, 10)) {
+            .Err(_) => (),
+            .Ok(_) => assert false,
+        }
+        // What the defensive switch forbids, under a policy that may write anything else: the
+        // schema may not be written directly, in any way.
+        for sql in ["INSERT INTO sqlite_master VALUES (1, 2, 3, 4, 5)", "UPDATE sqlite_master SET name = 'y'", "DELETE FROM sqlite_master"] {
+            match try execute_query(d.conn, false, sql, policy(false, 10)) {
+                .Err(e) => assert qdx.core.QdxError.display(e).contains("sqlite_master may not be modified"),
+                .Ok(_) => assert false,
+            }
+        }
+        // The connection still answers, and its limits are still on.
+        assert rows(d, "SELECT 1")? == [["1"]]
+        assert SqliteDriver.limits(d, .ReadOnly)?.attached == 0
+
+        // The driver splits a script of its own on the semicolons outside quotes and comments.
+        let parts = split_statements("SELECT 1; -- a; b\nSELECT 'x;y', \"z;w\" FROM t /* ; */ WHERE a = 1;; SELECT 2")
+        assert parts == ["SELECT 1", "-- a; b\nSELECT 'x;y', \"z;w\" FROM t /* ; */ WHERE a = 1", "SELECT 2"]
+    }
+}

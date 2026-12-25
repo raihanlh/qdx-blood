@@ -1,0 +1,348 @@
+/// Reading the structure of the database: its objects, and their columns, keys and indexes.
+///
+/// Everything here is driver-authored SQL with every name passed as a bound parameter, run
+/// under the read-only rules of the connection (`Mode.ReadOnly`, `PRAGMA query_only` on). The
+/// caller's text never reaches these statements: a name is a `?1`, never spliced in.
+namespace qdx.sqlite
+
+/// Most rows one catalog statement keeps; the catalog of any database there is fits well under
+/// this, and a database that has more is cut off like any other result.
+pub const CATALOG_MAX_ROWS: u64 = 100_000
+
+/// Most join suggestions reported.
+const MAX_JOIN_SUGGESTIONS: u64 = 100
+
+/// The text of cell `index` of `row` as a catalog statement answers it: a `NULL` or a missing
+/// cell is the empty text.
+fn cell_text(row: Vec<qdx.core.DataValue>, index: u64) -> str {
+    if row.get_view(index) is .Some(value) {
+        match value {
+            .String(text) => return text.clone(),
+            .Bytes(bytes) => return std.text.from_utf8_lossy(bytes.view_of()),
+            .Int(n) => return "$n",
+            .Float(f) => return "$f",
+            _ => (),
+        }
+    }
+    ""
+}
+
+/// The text of cell `index` of `row`, or `.None` when it is `NULL` or missing.
+fn cell_opt_text(row: Vec<qdx.core.DataValue>, index: u64) -> Option<str> {
+    if row.get_view(index) is .Some(value) {
+        if value is .Null {
+            return .None
+        }
+        return .Some(cell_text(row, index))
+    }
+    .None
+}
+
+/// The whole number in cell `index` of `row`, or `0` when it is `NULL`, missing or not a number.
+fn cell_int(row: Vec<qdx.core.DataValue>, index: u64) -> i64 {
+    if row.get_view(index) is .Some(value) {
+        match value {
+            .Int(n) => return n,
+            .Float(f) => return f.to_i64(),
+            _ => (),
+        }
+    }
+    0
+}
+
+/// Answers with the version of SQLite that runs the database and how long that took.
+pub fn health_check(conn: SqliteConn) -> qdx.core.ConnectionHealth needs { Engine, std.sys.Clock } fails { qdx.core.QdxError } {
+    let started = std.sys.Clock.now()
+    begin_call(conn, .ReadOnly, METADATA_TIMEOUT_MS)?
+    defer end_call(conn)
+    let version = scalar_text(conn, "SELECT sqlite_version()", METADATA_TIMEOUT_MS)?
+    let text = version ?? ""
+    qdx.core.ConnectionHealth { driver_version: "SQLite $text", latency_ms: (std.sys.Clock.now() - started) / 1_000_000 }
+}
+
+/// Lists the tables and views of the database under its one schema.
+pub fn introspect_schema(conn: SqliteConn) -> qdx.core.SchemaTree needs { Engine } fails { qdx.core.QdxError } {
+    begin_call(conn, .ReadOnly, METADATA_TIMEOUT_MS)?
+    defer end_call(conn)
+    let rows = query_rows(conn, "SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND substr(name, 1, 7) <> 'sqlite_' ORDER BY name", [], CATALOG_MAX_ROWS, METADATA_TIMEOUT_MS)?
+    let containers: Vec<qdx.core.ContainerNode> = []
+    for row in move rows {
+        let kind = if cell_text(row, 1) == "view" { qdx.core.ContainerKind.View } else { qdx.core.ContainerKind.Table }
+        containers.push(qdx.core.ContainerNode {
+            name: cell_text(row, 0),
+            kind,
+            // SQLite keeps no row counts of its own, and counting every table on each refresh
+            // would read each one whole.
+            estimated_rows: .None,
+        })
+    }
+    let namespaces: Vec<qdx.core.NamespaceNode> = [
+        qdx.core.NamespaceNode { name: NAMESPACE.clone(), kind: qdx.core.NamespaceKind.Schema, containers },
+    ]
+    qdx.core.SchemaTree { namespaces }
+}
+
+/// The kind of the object called `name`, or `.None` when the database has no such table or
+/// view.
+fn object_kind(conn: SqliteConn, name: str) -> Option<qdx.core.ContainerKind> needs { Engine } fails { qdx.core.QdxError } {
+    let rows = query_rows(conn, "SELECT type FROM sqlite_master WHERE name = ?1", [Param.Text(name.clone())], 1, METADATA_TIMEOUT_MS)?
+    let first = try rows.get(0)
+    match move first {
+        .Err(_) => .None,
+        .Ok(row) => .Some(if cell_text(row, 0) == "view" { qdx.core.ContainerKind.View } else { qdx.core.ContainerKind.Table }),
+    }
+}
+
+/// One column of a table or view, with the position (counted from 1) it holds in the primary
+/// key, or 0 when it is not part of it.
+priv struct Column {
+    field: qdx.core.FieldInfo
+    pk_position: i64
+}
+
+/// The columns of `table` in their declared order, as `PRAGMA table_info` reports them.
+fn table_info(conn: SqliteConn, table: str) -> Vec<Column> needs { Engine } fails { qdx.core.QdxError } {
+    let rows = query_rows(conn, r#"SELECT name, type, "notnull", dflt_value, pk FROM pragma_table_info(?1) ORDER BY cid"#, [Param.Text(table.clone())], CATALOG_MAX_ROWS, METADATA_TIMEOUT_MS)?
+    let columns: Vec<Column> = []
+    for row in move rows {
+        let pk_position = cell_int(row, 4)
+        columns.push(Column {
+            field: qdx.core.FieldInfo {
+                name: cell_text(row, 0),
+                // A column may be declared without a type at all.
+                data_type: cell_text(row, 1),
+                // A key column of a `WITHOUT ROWID` table never holds NULL, whether or not
+                // it says `NOT NULL`.
+                nullable: cell_int(row, 2) == 0 && pk_position == 0,
+                default_value: cell_opt_text(row, 3),
+                is_primary_key: pk_position > 0,
+                comment: .None,
+            },
+            pk_position,
+        })
+    }
+    columns
+}
+
+/// One column of a foreign key of a table. A key spanning several columns has one row per
+/// column, numbered by `seq` from 0.
+priv struct ForeignKeyRow {
+    seq: i64
+    parent: str
+    source: str
+    /// The column of the parent table the key points at, when the key names it.
+    target: Option<str>
+}
+
+fn foreign_key_rows(conn: SqliteConn, table: str) -> Vec<ForeignKeyRow> needs { Engine } fails { qdx.core.QdxError } {
+    let rows = query_rows(conn, r#"SELECT seq, "table", "from", "to" FROM pragma_foreign_key_list(?1) ORDER BY id, seq"#, [Param.Text(table.clone())], CATALOG_MAX_ROWS, METADATA_TIMEOUT_MS)?
+    let keys: Vec<ForeignKeyRow> = []
+    for row in move rows {
+        keys.push(ForeignKeyRow { seq: cell_int(row, 0), parent: cell_text(row, 1), source: cell_text(row, 2), target: cell_opt_text(row, 3) })
+    }
+    keys
+}
+
+/// The column of `parent` a foreign key points at: the one it names, or else the parent's own
+/// primary key (its first column), or its `rowid` when it declares none.
+fn referenced_column(conn: SqliteConn, parent: str, to: Option<str>) -> str needs { Engine } fails { qdx.core.QdxError } {
+    if to is .Some(named) {
+        if !named.is_empty() {
+            return named.clone()
+        }
+    }
+    let columns = table_info(conn, parent.clone())?
+    let found: Option<str> = .None
+    let best_position: i64 = 0
+    for column in move columns {
+        if column.field.is_primary_key && (found is .None || column.pk_position < best_position) {
+            found = .Some(column.field.name.clone())
+            best_position = column.pk_position
+        }
+    }
+    found ?? "rowid"
+}
+
+/// The indexes of `table`: each one's name, whether it is unique, and where SQLite says it
+/// came from (`c` created, `u` a UNIQUE constraint, `pk` the primary key).
+priv struct IndexRow {
+    name: str
+    unique: bool
+    origin: str
+}
+
+fn index_list(conn: SqliteConn, table: str) -> Vec<IndexRow> needs { Engine } fails { qdx.core.QdxError } {
+    let rows = query_rows(conn, r#"SELECT name, "unique", origin FROM pragma_index_list(?1) ORDER BY seq"#, [Param.Text(table.clone())], CATALOG_MAX_ROWS, METADATA_TIMEOUT_MS)?
+    let indexes: Vec<IndexRow> = []
+    for row in move rows {
+        indexes.push(IndexRow { name: cell_text(row, 0), unique: cell_int(row, 1) != 0, origin: cell_text(row, 2) })
+    }
+    indexes
+}
+
+/// The indexed columns in their order inside the index. An index on an expression has no
+/// column to name.
+fn index_columns(conn: SqliteConn, index: str) -> Vec<str> needs { Engine } fails { qdx.core.QdxError } {
+    let rows = query_rows(conn, "SELECT name FROM pragma_index_info(?1) ORDER BY seqno", [Param.Text(index.clone())], CATALOG_MAX_ROWS, METADATA_TIMEOUT_MS)?
+    let names: Vec<str> = []
+    for row in move rows {
+        names.push(cell_opt_text(row, 0) ?? "(expression)")
+    }
+    names
+}
+
+/// Describes one table or view: its columns, primary key, foreign keys and indexes.
+pub fn describe_object(conn: SqliteConn, name: str) -> qdx.core.ObjectSchema needs { Engine } fails { qdx.core.QdxError } {
+    begin_call(conn, .ReadOnly, METADATA_TIMEOUT_MS)?
+    defer end_call(conn)
+    let found = object_kind(conn, name.clone())?
+    let kind = match move found {
+        .Some(kind) => kind,
+        .None => fail .Query("object '$NAMESPACE.$name' not found"),
+    }
+    let fields = table_info(conn, name.clone())?
+
+    let keyed: Vec<Column> = []
+    for column in fields {
+        if column.field.is_primary_key {
+            keyed.push(column.clone())
+        }
+    }
+    // The key's columns in key order: SQLite numbers them from 1.
+    let primary_key: Vec<str> = []
+    let next: i64 = 1
+    loop {
+        let found = false
+        for column in keyed {
+            if column.pk_position == next {
+                primary_key.push(column.field.name.clone())
+                found = true
+            }
+        }
+        if !found || primary_key.len() >= keyed.len() {
+            break
+        }
+        next += 1
+    }
+
+    let foreign_keys: Vec<qdx.core.ForeignKeyInfo> = []
+    for key in foreign_key_rows(conn, name.clone())? {
+        let referenced = referenced_column(conn, key.parent.clone(), key.target.clone())?
+        foreign_keys.push(qdx.core.ForeignKeyInfo {
+            // SQLite foreign keys are unnamed; this is the name PostgreSQL would give one.
+            name: "fk_${name}_${key.source}",
+            column: key.source.clone(),
+            referenced_schema: NAMESPACE.clone(),
+            referenced_table: key.parent.clone(),
+            referenced_column: referenced,
+        })
+    }
+
+    let indexes: Vec<qdx.core.IndexInfo> = []
+    for index in index_list(conn, name.clone())? {
+        let columns = index_columns(conn, index.name.clone())?
+        indexes.push(qdx.core.IndexInfo {
+            name: index.name.clone(),
+            columns,
+            is_unique: index.unique,
+            is_primary: index.origin == "pk",
+            // SQLite records where an index came from (`c`, `u`, `pk`), not what kind it is.
+            index_type: .None,
+        })
+    }
+
+    let fields_only: Vec<qdx.core.FieldInfo> = []
+    for column in move fields {
+        fields_only.push(column.field)
+    }
+    qdx.core.ObjectSchema { r#namespace: NAMESPACE.clone(), name: name.clone(), kind, fields: fields_only, primary_key, foreign_keys, indexes, estimated_rows: .None, sampled_docs: .None }
+}
+
+/// Counts the rows of one table or view. SQLite keeps no size per object, so none is reported.
+pub fn object_stats(conn: SqliteConn, name: str) -> qdx.core.ObjectStats needs { Engine } fails { qdx.core.QdxError } {
+    begin_call(conn, .ReadOnly, METADATA_TIMEOUT_MS)?
+    defer end_call(conn)
+    if object_kind(conn, name.clone())? is .None {
+        fail .Query("object '$NAMESPACE.$name' not found")
+    }
+    let count = scalar_int(conn, "SELECT COUNT(*) FROM ${qualified(NAMESPACE, name)}", METADATA_TIMEOUT_MS)?
+    qdx.core.ObjectStats {
+        r#namespace: NAMESPACE.clone(),
+        name: name.clone(),
+        estimated_rows: .Some(std.num.max(count, 0).to_u64()),
+        table_size_bytes: .None,
+        index_size_bytes: .None,
+        total_size_bytes: .None,
+    }
+}
+
+/// Suggests joins along the foreign keys of `object`, or of every table when no object is
+/// named; only the first column of a key spanning several takes part.
+pub fn suggest_joins(conn: SqliteConn, r#namespace: Option<str>, object: Option<str>) -> Vec<qdx.core.JoinSuggestion> needs { Engine } fails { qdx.core.QdxError } {
+    // The database has one schema: asked for another, there is nothing to suggest.
+    if r#namespace is .Some(asked) {
+        if !std.text.eq_ignore_ascii_case(asked, NAMESPACE) {
+            return []
+        }
+    }
+    begin_call(conn, .ReadOnly, METADATA_TIMEOUT_MS)?
+    defer end_call(conn)
+    let rows = query_rows(conn, "SELECT name FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_' ORDER BY name", [], CATALOG_MAX_ROWS, METADATA_TIMEOUT_MS)?
+    let tables: Vec<str> = []
+    for row in move rows {
+        tables.push(cell_text(row, 0))
+    }
+    let out: Vec<qdx.core.JoinSuggestion> = []
+    for table in tables {
+        if out.len() >= MAX_JOIN_SUGGESTIONS {
+            break
+        }
+        for key in foreign_key_rows(conn, table.clone())? {
+            if key.seq != 0 {
+                continue
+            }
+            // Either side of the key may be the one asked for.
+            if !(eq_any(object, table.clone()) || eq_any(object, key.parent.clone())) {
+                continue
+            }
+            // A key whose parent table is missing (or belongs to SQLite itself) joins nothing.
+            if !tables_any(tables, key.parent.clone()) {
+                continue
+            }
+            let to = referenced_column(conn, key.parent.clone(), key.target.clone())?
+            out.push(qdx.core.JoinSuggestion {
+                from_namespace: NAMESPACE.clone(),
+                from_object: table.clone(),
+                from_field: key.source.clone(),
+                to_namespace: NAMESPACE.clone(),
+                to_object: key.parent.clone(),
+                to_field: to.clone(),
+                // SQLite foreign keys are unnamed; this is the name PostgreSQL would give one.
+                constraint_name: "fk_${table}_${key.source}",
+                snippet: "JOIN ${qualified(NAMESPACE, key.parent)} ON ${qualified_column(NAMESPACE, table, key.source)} = ${qualified_column(NAMESPACE, key.parent, to)}",
+            })
+            if out.len() >= MAX_JOIN_SUGGESTIONS {
+                break
+            }
+        }
+    }
+    out
+}
+
+/// True when `object` is `.None` or names `name`, whatever the letter case.
+fn eq_any(object: Option<str>, name: str) -> bool {
+    if object is .Some(asked) {
+        return std.text.eq_ignore_ascii_case(asked, name)
+    }
+    true
+}
+
+/// True when any of `names` is `name`, whatever the letter case.
+fn tables_any(names: Vec<str>, name: str) -> bool {
+    for other in names {
+        if std.text.eq_ignore_ascii_case(other, name) {
+            return true
+        }
+    }
+    false
+}

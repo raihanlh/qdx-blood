@@ -1,0 +1,659 @@
+/// The connection to a SQLite database through `c/qdx_sqlite.c`, and the deadline, error and
+/// byte rules every call runs under.
+///
+/// A connection is `linear`: every one must reach `SqliteConn.close`, which is what releases
+/// the engine's connection with every statement still open on it; Blood refuses a path that
+/// drops one (`linear_not_consumed`), so a driver never leaks its connection.
+///
+/// Every operation on a connection runs inside a call: `begin_call` puts the connection in the
+/// mode of the call (`PRAGMA query_only` for a readonly one), puts every bound back on it and
+/// reads it back, failing closed when SQLite does not confirm, and arms the deadline; `end_call`
+/// disarms the deadline and rolls back a transaction the call left open. The bounds live in the
+/// shim, on the engine side, so no caller can skip them: no database attachable
+/// (`SQLITE_LIMIT_ATTACHED = 0`), a value of at most `MAX_LENGTH_LIMIT`
+/// (`SQLITE_LIMIT_LENGTH`), a row of at most `MAX_COLUMNS` (`SQLITE_LIMIT_COLUMN`), and the
+/// engine heap at `HARD_HEAP_LIMIT` (`PRAGMA hard_heap_limit`), all re-asserted on every call.
+namespace qdx.sqlite
+
+// Status codes the C shim returns.
+priv const C_OK: i32 = 0
+priv const C_ROW: i32 = 1
+priv const C_DONE: i32 = 0
+priv const C_E_TIMEOUT: i32 = -2
+priv const C_E_REFUSED: i32 = -4
+priv const C_E_CLOSED: i32 = -5
+
+/// The `sqlite3_limit` bounds the shim puts on every connection, by their engine identifiers.
+pub const LIMIT_LENGTH: i32 = 0
+pub const LIMIT_COLUMN: i32 = 2
+pub const LIMIT_ATTACHED: i32 = 7
+
+/// The storage classes of a cell, as `sqlite3_column_type` numbers them.
+pub const TYPE_INTEGER: i32 = 1
+pub const TYPE_FLOAT: i32 = 2
+pub const TYPE_TEXT: i32 = 3
+pub const TYPE_BLOB: i32 = 4
+pub const TYPE_NULL: i32 = 5
+
+/// Aggregate bytes of decoded rows one query batch keeps. Every row is charged as it arrives
+/// and a batch that reaches this is cut short with a warning.
+///
+/// It bounds the engine too: no string, blob or row SQLite builds in memory may be larger,
+/// since a larger one could never have been kept.
+pub const MAX_RESULT_BYTES: u64 = 16 * 1024 * 1024
+/// Longest `String` or `Bytes` cell kept; anything larger is cut down to this size.
+pub const MAX_CELL_BYTES: u64 = 1024 * 1024
+/// Most columns a row may have, on every connection. Each cell is copied out as its row is
+/// decoded and charged to the byte budget, so the engine is not left free to build a row of
+/// its default 2,000 columns for qdx to walk.
+pub const MAX_COLUMNS: u64 = 256
+/// What `SQLITE_LIMIT_LENGTH` is set to on every connection: twice the cell cap, plus one, so
+/// a value of exactly `2 * MAX_CELL_BYTES` still fits and is cut per cell, while a larger one
+/// is refused before anything is allocated for it.
+pub const MAX_LENGTH_LIMIT: u64 = 2 * 1024 * 1024 + 1
+/// How many other databases a connection may have attached: none, on every connection and for a
+/// call in either mode. The engine then refuses `ATTACH` and the one `VACUUM INTO` makes for its
+/// copy, so no file but the profile's own is ever within reach.
+pub const NO_ATTACHED_DATABASES: i32 = 0
+/// The engine heap bound (`PRAGMA hard_heap_limit`), in bytes: 64 MiB, so a wide row cannot
+/// allocate gigabytes inside qdx's own process.
+///
+/// The PRAGMA is put on for every call on every engine. An engine compiled with
+/// `DEFAULT_MEMSTATUS=0` keeps no memory accounting, and SQLite documents that its heap limits
+/// are then never enforced: there the PRAGMA reads back 0 (the macOS system library is built
+/// that way). Any other engine must read it back as set, or the connection is refused. What
+/// the engine guarantees is reported as `EngineLimits.heap_limit_enforced`.
+pub const HARD_HEAP_LIMIT: u64 = 67_108_864
+/// Deadline, in milliseconds, of the calls that take no policy (`health_check`, schema
+/// introspection, ...).
+pub const METADATA_TIMEOUT_MS: u64 = 5_000
+/// Longest error text handed back, so a small statement cannot make qdx allocate a huge
+/// message.
+pub const MAX_ERROR_BYTES: u64 = 1024
+const TRUNCATED_SUFFIX: str = "… [truncated]"
+/// The heap slot one decoded cell takes next to its content, so the byte budget tracks real
+/// memory rather than only the large payloads.
+pub const DATA_VALUE_SLOT_BYTES: u64 = 32
+/// Room a text cell over the cap leaves for the marker that names its original size: the
+/// marker is at most `…[truncated from ` (17 bytes), twenty digits and ` bytes]` (7).
+const CAP_MARKER_ROOM: u64 = 64
+
+/// The one namespace of a SQLite database: every object lives in the `main` schema.
+pub const NAMESPACE: str = "main"
+
+/// Type label of a column that has shown no value but `NULL` (or no row at all).
+const NULL_TYPE: str = "null"
+
+/// What one call may do to the database while it holds the connection.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// Changes nothing: `PRAGMA query_only` is on.
+    ReadOnly
+    /// May change the profile's own database. No other database can be reached in either
+    /// mode, since nothing can be attached.
+    ReadWrite
+}
+
+/// The connection to the database, held by the one driver that opened it.
+///
+/// `linear`: every connection must reach `close`, which releases it. A connection is used by
+/// one call at a time, and its settings always belong to the call in progress.
+pub linear struct SqliteConn {
+    /// The shim's handle to the engine connection.
+    priv handle: u64
+    /// The connection was opened read-only: SQLite itself then refuses every change to the
+    /// database file, whatever a later call asks for.
+    priv opened_read_only: bool
+}
+
+priv fn flag(value: bool) -> i32 {
+    if value {
+        1
+    } else {
+        0
+    }
+}
+
+/// The NUL-terminated text in `buf`, cut at its first NUL. The shim may have truncated the text
+/// by bytes, so the end can fall inside a character: the cut is backed up to the character
+/// boundary before it, and anything that is still not UTF-8 is read lossily rather than refused,
+/// since it is an error text on its way to a person.
+priv fn buffer_text(buf: [u8]) -> str {
+    let end: u64 = 0
+    while end < buf.len() {
+        if buf[end] == 0 {
+            break
+        }
+        end += 1
+    }
+    let cut = end
+    while cut > 0 && end - cut < 4 {
+        let decoded = try std.text.from_utf8_slice(buf[..cut])
+        if decoded is .Ok(text) {
+            return text.clone()
+        }
+        cut -= 1
+    }
+    std.text.from_utf8_lossy(buf[..end])
+}
+
+/// The start byte of the character that contains byte `index`, i.e. the latest position at
+/// or before it where a UTF-8 string may be cut.
+pub fn char_boundary(text: str, index: u64) -> u64 {
+    let cut = std.num.min(index, text.len())
+    while !std.text.is_char_boundary(text, cut) {
+        cut -= 1
+    }
+    cut
+}
+
+/// `text` cut to at most `max_bytes`, on a UTF-8 character boundary, and marked when something
+/// was cut.
+pub fn truncate_utf8(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let kept = std.num.max(max_bytes, TRUNCATED_SUFFIX.len()) - TRUNCATED_SUFFIX.len()
+    let at = char_boundary(text, kept)
+    "${text[..at]}$TRUNCATED_SUFFIX"
+}
+
+/// The qdx error for a failed shim call that ended with status `rc`. A call the shim gave up
+/// because its deadline passed is the timeout it was; a mode or bound SQLite did not confirm is
+/// a readonly violation; anything else keeps SQLite's own words, cut to a bounded length.
+fn shim_error(rc: i32, err: [u8], timeout_ms: u64) -> qdx.core.QdxError {
+    if rc == C_E_TIMEOUT {
+        return .Timeout(timeout_ms)
+    }
+    let text = truncate_utf8(buffer_text(err), MAX_ERROR_BYTES)
+    if rc == C_E_REFUSED {
+        return .ReadOnlyViolation(text)
+    }
+    if rc == C_E_CLOSED {
+        return .Connection(text)
+    }
+    .Query(text)
+}
+
+/// Opens the connection to the file `path`, or to a private in-memory database when `path` is
+/// `:memory:`: read-only when `read_only` is set, and read-write (creating the file if it does
+/// not exist) otherwise.
+///
+/// No second database can be attached to the connection, whichever way it was opened: `ATTACH`
+/// (and the one `VACUUM INTO` makes for its copy) is refused from the start, so nothing outside
+/// the profile's own database is ever within reach. The shim hands the connection out only once
+/// it is hardened and every bound was read back as set; a connection that cannot be is refused
+/// here, where an unreachable server would be.
+pub fn SqliteConn.open(path: str, read_only: bool) -> SqliteConn needs { Engine } fails { qdx.core.QdxError } {
+    let handle = std.ffi.CSize.from_u64(0)
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Engine.open(path, flag(read_only), mut handle, mut err)
+    if rc != C_OK {
+        fail .Connection(truncate_utf8(buffer_text(err), MAX_ERROR_BYTES))
+    }
+    SqliteConn { handle: handle.to_u64(), opened_read_only: read_only }
+}
+
+/// Releases the connection, with every statement still open on it. The one release a
+/// connection has.
+pub fn SqliteConn.close(move c: SqliteConn) needs { Engine } {
+    // Taking the handle apart is what consumes the `linear` value; the shim refuses only a
+    // handle it never handed out, and letting that pass would leak the connection.
+    let SqliteConn { handle, .. } = move c
+    assert Engine.close(handle) == C_OK
+}
+
+/// Gets the connection ready for a call in `mode`: it is held to that mode, every bound is put
+/// back on and read back, and nothing running for longer than `timeout_ms`. Fails closed when
+/// SQLite does not confirm any of it, so a call never runs on a connection in another state.
+///
+/// The mode is re-asserted by every call rather than left on the connection, so it is always
+/// the one of the call in progress. A connection opened read-only is never put back: it stays
+/// `query_only` whatever mode is asked for.
+///
+/// Only the operations of this package begin and end calls, each one around the statements the
+/// policy handed back: nothing of this is public, so no caller runs a statement of its own
+/// outside the policy.
+fn begin_call(conn: SqliteConn, mode: Mode, timeout_ms: u64) needs { Engine } fails { qdx.core.QdxError } {
+    let err: [u8; 1024] = [0; 1024]
+    let read_only = conn.opened_read_only || mode == .ReadOnly
+    let rc = Engine.begin_call(conn.handle, flag(read_only), timeout_ms, mut err)
+    if rc != C_OK {
+        fail shim_error(rc, err, timeout_ms)
+    }
+}
+
+/// Ends the call running on `conn`: its deadline is disarmed, so its interrupt can only ever
+/// have reached the call it was armed for, and a transaction the call left open is rolled back
+/// here and now: it must not hold the database for the next call, which starts afresh.
+fn end_call(conn: SqliteConn) needs { Engine } {
+    let err: [u8; 1024] = [0; 1024]
+    let _ = Engine.end_call(conn.handle, mut err)
+}
+
+/// Prepares the one statement `sql` on `conn`, which must be inside a call. Text after the
+/// first statement is refused by the shim. The caller releases the statement with
+/// `finalize_quiet` before the call ends.
+fn prepare(conn: SqliteConn, sql: str, timeout_ms: u64) -> u64 needs { Engine } fails { qdx.core.QdxError } {
+    let stmt = std.ffi.CSize.from_u64(0)
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Engine.prepare(conn.handle, sql, mut stmt, mut err)
+    if rc != C_OK {
+        fail shim_error(rc, err, timeout_ms)
+    }
+    stmt.to_u64()
+}
+
+/// Releases a prepared statement: what an unfinished statement needs too, since one would keep
+/// its read transaction open and stand in the way of the next writer.
+fn finalize_quiet(conn: SqliteConn, stmt: u64) needs { Engine } {
+    let _ = Engine.finalize(conn.handle, stmt)
+}
+
+/// Runs `sql` to the end, every statement in it, answering no rows: what the driver's own
+/// control statements go through (`BEGIN IMMEDIATE`, `COMMIT`, `ROLLBACK`).
+fn exec(conn: SqliteConn, sql: str, timeout_ms: u64) needs { Engine } fails { qdx.core.QdxError } {
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Engine.exec(conn.handle, sql, mut err)
+    if rc != C_OK {
+        fail shim_error(rc, err, timeout_ms)
+    }
+}
+
+/// Advances `stmt` to its next row, or returns `false` once the statement is done.
+fn step(conn: SqliteConn, stmt: u64, timeout_ms: u64) -> bool needs { Engine } fails { qdx.core.QdxError } {
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Engine.step(conn.handle, stmt, mut err)
+    if rc == C_ROW {
+        return true
+    }
+    if rc == C_DONE {
+        return false
+    }
+    fail shim_error(rc, err, timeout_ms)
+}
+
+/// The name of column `index` of `stmt`, as the engine reports it (UTF-8).
+fn column_name(stmt: u64, index: u64) -> str needs { Engine } fails { qdx.core.QdxError } {
+    let small: [u8; 256] = [0; 256]
+    let len = Engine.column_name(stmt, index.to_i32(), mut small)
+    if len < 0 {
+        fail .Serialization("the statement has no name for column $index")
+    }
+    if len <= 256 {
+        return std.text.from_utf8_lossy(small[..len.to_u64()])
+    }
+    // A name longer than the small buffer: read it again into one that fits it.
+    let big = std.Vec.zeroed_u8(len.to_u64())
+    let again = Engine.column_name(stmt, index.to_i32(), mut big.view_of_mut())
+    if again < 0 {
+        fail .Serialization("the statement has no name for column $index")
+    }
+    std.text.from_utf8_lossy(big.view_of()[..std.num.min(again.to_u64(), big.len())])
+}
+
+/// The current value of the `sqlite3_limit` bound `limit_id` as the engine holds it, read
+/// inside a call.
+fn limit(conn: SqliteConn, limit_id: i32) -> i32 needs { Engine } fails { qdx.core.QdxError } {
+    let value = Engine.get_limit(conn.handle, limit_id)
+    if value < 0 {
+        fail .InvalidInput("SQLite knows no limit $limit_id")
+    }
+    value
+}
+
+/// The first `n` bytes of the TEXT or BLOB in column `index` of the current row, copied out of
+/// the row after its size was known and charged.
+fn read_prefix(stmt: u64, index: u64, n: u64) -> Vec<u8> needs { Engine } fails { qdx.core.QdxError } {
+    let out = std.Vec.zeroed_u8(n)
+    if n == 0 {
+        return out
+    }
+    let got = Engine.column_copy(stmt, index.to_i32(), mut out.view_of_mut())
+    if got < 0 {
+        fail .Serialization("column $index of the row could not be read")
+    }
+    out
+}
+
+/// SQLite's name for the kind of value a cell holds, as `typeof()` reports it.
+pub fn storage_class(cell: qdx.core.DataValue) -> str {
+    match cell {
+        .Int(_) => "integer",
+        .Float(_) => "real",
+        .Bytes(_) => "blob",
+        _ => "text",
+    }
+}
+
+/// The longest prefix of a text cell of `len` bytes, over [`MAX_CELL_BYTES`], that closed by a
+/// marker naming the original size still fits in [`MAX_CELL_BYTES`]. The cut is moved back to
+/// a character boundary; a prefix that is not UTF-8 where it was cut is kept as bytes, as
+/// SQLite stores it, rather than rewritten with replacement characters.
+fn capped_text(stmt: u64, index: u64, len: u64) -> qdx.core.DataValue needs { Engine } fails { qdx.core.QdxError } {
+    let keep = MAX_CELL_BYTES - CAP_MARKER_ROOM
+    let bytes = read_prefix(stmt, index, keep)?
+    let cut = keep
+    while cut > 0 && keep - cut < 4 {
+        let decoded = try std.text.from_utf8_slice(bytes.view_of()[..cut])
+        if decoded is .Ok(text) {
+            return .String("$text…[truncated from $len bytes]")
+        }
+        cut -= 1
+    }
+    .Bytes(bytes)
+}
+
+/// Decodes one cell, cut down to [`MAX_CELL_BYTES`] when it is larger and counted in
+/// `fetched.capped_cells` when it had to be cut. Text that is not UTF-8 is kept as bytes, as
+/// SQLite stores it. The cell was charged against the budget before this was called.
+fn decode_cell(stmt: u64, index: u64, kind: i32, mut fetched: Fetched) -> qdx.core.DataValue needs { Engine } fails { qdx.core.QdxError } {
+    if kind == TYPE_NULL {
+        return .Null
+    }
+    if kind == TYPE_INTEGER {
+        return .Int(Engine.column_int64(stmt, index.to_i32()))
+    }
+    if kind == TYPE_FLOAT {
+        return .Float(Engine.column_double(stmt, index.to_i32()))
+    }
+    let len = Engine.column_bytes(stmt, index.to_i32())
+    if len < 0 {
+        fail .Serialization("column $index of the row could not be read")
+    }
+    if len.to_u64() > MAX_CELL_BYTES {
+        // A cell over the cap is cut down to it, and counted.
+        fetched.capped_cells += 1
+        if kind == TYPE_BLOB {
+            return .Bytes(read_prefix(stmt, index, MAX_CELL_BYTES)?)
+        }
+        return capped_text(stmt, index, len.to_u64())?
+    }
+    let bytes = read_prefix(stmt, index, len.to_u64())?
+    if kind == TYPE_BLOB {
+        return .Bytes(bytes)
+    }
+    let decoded = try std.text.from_utf8_slice(bytes.view_of())
+    match move decoded {
+        .Ok(text) => .String(text),
+        .Err(_) => .Bytes(bytes),
+    }
+}
+
+/// Heap bytes a cell will occupy once decoded, known before anything of it is copied: its
+/// content, cut to [`MAX_CELL_BYTES`], so a single wide row never holds more than the budget,
+/// however many columns it has.
+fn cell_bytes(stmt: u64, index: u64, kind: i32) -> u64 needs { Engine } {
+    if kind == TYPE_TEXT || kind == TYPE_BLOB {
+        let len = Engine.column_bytes(stmt, index.to_i32())
+        if len > 0 {
+            return std.num.min(len.to_u64(), MAX_CELL_BYTES)
+        }
+    }
+    0
+}
+
+/// Decodes one row into cells already capped at [`MAX_CELL_BYTES`], each charged against
+/// `budget` before it is copied.
+///
+/// Returns `.None` when the next cell would not fit in what the budget has left: nothing of
+/// that cell is copied, the budget is exhausted, and the row is dropped whole.
+fn decode_row(stmt: u64, mut fetched: Fetched, mut budget: ByteBudget) -> Option<Vec<qdx.core.DataValue>> needs { Engine } fails { qdx.core.QdxError } {
+    let count = fetched.columns.len()
+    let cells: Vec<qdx.core.DataValue> = Vec.with_capacity(count)
+    for ix in 0..count {
+        let kind = Engine.column_type(stmt, ix.to_i32())
+        if kind < TYPE_INTEGER || kind > TYPE_NULL {
+            fail .Serialization("column $ix of the row has no storage class")
+        }
+        // Charged before anything of the cell is copied.
+        if !ByteBudget.charge(mut budget, cell_bytes(stmt, ix, kind) + DATA_VALUE_SLOT_BYTES) {
+            return .None
+        }
+        let cell = decode_cell(stmt, ix, kind, mut fetched)?
+        // A SQLite column has no fixed type: the label is settled by the first value the
+        // column shows, and any column can hold NULL.
+        if !qdx.core.DataValue.is_null(cell) && fetched.columns[ix].data_type == NULL_TYPE {
+            fetched.columns[ix].data_type = storage_class(cell)
+        }
+        cells.push(cell)
+    }
+    .Some(cells)
+}
+
+/// The rows one statement returned, measured as they arrived and before the row cap is
+/// applied. They were charged against the [`ByteBudget`] the whole batch shares.
+pub struct Fetched {
+    pub columns: Vec<qdx.core.ColumnMeta> = []
+    /// One row of cells, in the order of `columns`.
+    pub rows: Vec<Vec<qdx.core.DataValue>> = []
+    /// Rows kept before the row cap is proven to be hit: `max_rows + 1`.
+    pub cap: u64 = 1
+    /// A row was dropped because the batch's byte budget could not fit it.
+    pub exhausted: bool = false
+    /// Cells cut down to [`MAX_CELL_BYTES`].
+    pub capped_cells: u64 = 0
+}
+
+/// The empty result of a statement with the columns `names`, allowed to keep `max_rows` rows.
+pub fn Fetched.new(move names: Vec<str>, max_rows: u64) -> Fetched {
+    let columns: Vec<qdx.core.ColumnMeta> = []
+    for name in move names {
+        columns.push(qdx.core.ColumnMeta { name, data_type: NULL_TYPE.clone(), nullable: true, is_primary_key: false })
+    }
+    let cap = if max_rows == std.u64.MAX { max_rows } else { max_rows + 1 }
+    Fetched { columns, cap }
+}
+
+/// Applies the row cap and spells out every reason the result is incomplete.
+pub fn Fetched.into_result(move f: Fetched, max_rows: u64) -> (qdx.core.TabularResult, Vec<str>) {
+    let warnings: Vec<str> = []
+    if f.capped_cells > 0 {
+        warnings.push("${f.capped_cells} cell(s) exceeded the ${MAX_CELL_BYTES / (1024 * 1024)} MiB per-cell limit and were truncated")
+    }
+    if f.exhausted {
+        warnings.push("Result truncated at the ${MAX_RESULT_BYTES / (1024 * 1024)} MiB result-size limit for the batch; narrow the queries")
+    }
+    // The statement was bounded by one row more than the cap, so a full hand means rows were
+    // left behind.
+    let row_truncated = f.rows.len() > max_rows
+    if row_truncated {
+        warnings.push("Result truncated at $max_rows row limit")
+    }
+    let take_count = std.num.min(f.rows.len(), max_rows)
+    f.rows.truncate(take_count)
+    let truncated = f.exhausted || row_truncated
+    let total_rows: Option<u64> = if truncated { .None } else { .Some(take_count) }
+    (
+        qdx.core.TabularResult {
+            columns: f.columns,
+            rows: f.rows,
+            total_rows,
+            truncated,
+        },
+        warnings,
+    )
+}
+
+/// Memory budget shared by every statement of one batch: a batch of N statements keeps at most
+/// [`MAX_RESULT_BYTES`] of rows in total rather than N times that.
+///
+/// It is charged cell by cell, before each cell is copied out of its row, so a row wider than
+/// what is left is dropped before any more of it is held.
+pub struct ByteBudget {
+    pub remaining: u64
+    /// A charge did not fit. Every charge after it is refused, so the batch keeps nothing more.
+    pub exhausted: bool = false
+}
+
+/// A budget of `limit` bytes.
+pub fn ByteBudget.new(limit: u64) -> ByteBudget {
+    ByteBudget { remaining: limit }
+}
+
+/// Charges `bytes`, or returns `false` when they would not fit in what is left. Nothing is
+/// charged then, and the budget is exhausted: nothing more is kept in the batch.
+pub fn ByteBudget.charge(mut b: ByteBudget, bytes: u64) -> bool {
+    if b.exhausted || bytes > b.remaining {
+        b.exhausted = true
+        return false
+    }
+    b.remaining -= bytes
+    true
+}
+
+/// Whether a charge did not fit, and nothing more will.
+pub fn ByteBudget.exhausted(b: ByteBudget) -> bool {
+    b.exhausted
+}
+
+/// Decodes the rows of a prepared statement as they are produced, capping oversized cells and
+/// charging each cell against the batch's `budget` before it is kept. It stops keeping rows at
+/// `max_rows + 1` (the extra one proves the row cap was hit) or at the first cell that does
+/// not fit the budget, which drops its row whole.
+///
+/// A statement that changes rows as it returns them (`RETURNING`) has only done part of its
+/// work while its rows are being read, so when it may write it is read to the end, past the
+/// rows kept. A statement that only reads is left unfinished instead: there is nothing to
+/// finish, and reading a large table for no kept row would only burn the time budget.
+fn fetch(conn: SqliteConn, stmt: u64, max_rows: u64, mut budget: ByteBudget, may_write: bool, timeout_ms: u64) -> Fetched needs { Engine } fails { qdx.core.QdxError } {
+    let drain = may_write && Engine.stmt_readonly(stmt) == 0
+    let names: Vec<str> = []
+    for ix in 0..Engine.column_count(stmt).to_u64() {
+        names.push(column_name(stmt, ix)?)
+    }
+    let fetched = Fetched.new(move names, max_rows)
+    loop {
+        if !step(conn, stmt, timeout_ms)? {
+            break
+        }
+        let beyond_cap = fetched.rows.len() >= fetched.cap
+        // The budget may have been spent by this statement or by an earlier one of the batch.
+        let beyond_budget = !beyond_cap && ByteBudget.exhausted(budget)
+        if beyond_cap || beyond_budget {
+            if beyond_budget {
+                fetched.exhausted = true
+            }
+            // Nothing more is kept: the rest is only read, when `drain` is set.
+            if !drain {
+                break
+            }
+            continue
+        }
+        match decode_row(stmt, mut fetched, mut budget)? {
+            .Some(cells) => fetched.rows.push(cells),
+            // A cell of the row would not fit: nothing of it was copied, the row is dropped
+            // whole, and nothing more is kept.
+            .None => fetched.exhausted = true,
+        }
+    }
+    fetched
+}
+
+/// One bound parameter of a statement the driver builds itself.
+pub enum Param {
+    Null
+    Int(i64)
+    Real(f64)
+    Text(str)
+    Blob(Vec<u8>)
+}
+
+/// Binds `params` to `stmt`, in order, as the numbered parameters the statement names.
+fn bind_params(stmt: u64, params: [Param]) needs { Engine } fails { qdx.core.QdxError } {
+    if Engine.param_count(stmt).to_u64() != params.len() {
+        fail .Serialization("the statement takes another number of parameters than were bound")
+    }
+    let index: u64 = 1
+    for p in params {
+        let rc = match p {
+            .Null => Engine.bind_null(stmt, index.to_i32()),
+            .Int(v) => Engine.bind_int64(stmt, index.to_i32(), v),
+            .Real(v) => Engine.bind_double(stmt, index.to_i32(), v),
+            .Text(text) => Engine.bind_text(stmt, index.to_i32(), text),
+            .Blob(bytes) => Engine.bind_blob(stmt, index.to_i32(), bytes.view_of()),
+        }
+        if rc != C_OK {
+            fail .Serialization("the engine refused a bound value")
+        }
+        index += 1
+    }
+}
+
+/// The rows `sql` answers with `params` bound, each decoded and charged against a budget of
+/// its own, at most `max_rows` of them kept. Inside a call, for a statement of the driver's
+/// own; a caller's batch shares one budget through `fetch` instead.
+fn query_rows(conn: SqliteConn, sql: str, params: [Param], max_rows: u64, timeout_ms: u64) -> Vec<Vec<qdx.core.DataValue>> needs { Engine } fails { qdx.core.QdxError } {
+    let stmt = prepare(conn, sql, timeout_ms)?
+    defer finalize_quiet(conn, stmt)
+    bind_params(stmt, params)?
+    let budget = ByteBudget.new(MAX_RESULT_BYTES)
+    let fetched = fetch(conn, stmt, max_rows, mut budget, false, timeout_ms)?
+    let Fetched { rows, .. } = move fetched
+    rows
+}
+
+/// The whole number in the first cell of the one row `sql` answers. Inside a call.
+fn scalar_int(conn: SqliteConn, sql: str, timeout_ms: u64) -> i64 needs { Engine } fails { qdx.core.QdxError } {
+    let rows = query_rows(conn, sql, [], 1, timeout_ms)?
+    let first = try rows.get(0)
+    let row = match move first {
+        .Ok(row) => row,
+        .Err(_) => fail .Serialization("the engine sent no row where a value belongs"),
+    }
+    let cell = try row.get(0)
+    match move cell {
+        .Ok(value) => match value {
+            .Int(n) => n,
+            .Float(f) => f.to_i64(),
+            // A PRAGMA may answer its number as text; read it as the number it spells.
+            .String(text) => {
+                let parsed: Option<i64> = try std.num.parse_i64(text.trim())
+                if parsed is .Some(n) {
+                    return n
+                }
+                fail .Serialization("the engine sent no number where one belongs")
+            },
+            _ => fail .Serialization("the engine sent no number where one belongs"),
+        },
+        .Err(_) => fail .Serialization("the engine sent no cell where a value belongs"),
+    }
+}
+
+/// The text in the first cell of the one row `sql` answers, or `.None` when it answered no row
+/// or `NULL`. Inside a call.
+fn scalar_text(conn: SqliteConn, sql: str, timeout_ms: u64) -> Option<str> needs { Engine } fails { qdx.core.QdxError } {
+    let rows = query_rows(conn, sql, [], 1, timeout_ms)?
+    if rows.get_view(0) is .Some(row) {
+        if row.get_view(0) is .Some(cell) {
+            match cell {
+                .String(text) => return .Some(text.clone()),
+                .Bytes(bytes) => return .Some(std.text.from_utf8_lossy(bytes.view_of())),
+                .Int(n) => return .Some("$n"),
+                .Float(f) => return .Some("$f"),
+                _ => (),
+            }
+        }
+    }
+    .None
+}
+
+/// Runs the statement `sql` with `params` bound to its end and returns how many rows it
+/// changed, by the difference in the connection's running total: `changes()` would answer for
+/// the last INSERT/UPDATE/DELETE on the connection, so a `CREATE TABLE` right after one would
+/// report its rows. Inside a call.
+fn run_change(conn: SqliteConn, sql: str, params: [Param], timeout_ms: u64) -> u64 needs { Engine } fails { qdx.core.QdxError } {
+    let stmt = prepare(conn, sql, timeout_ms)?
+    defer finalize_quiet(conn, stmt)
+    bind_params(stmt, params)?
+    let before = Engine.total_changes(conn.handle)
+    while step(conn, stmt, timeout_ms)? {
+        // A statement asked for its changes answers no rows; any it does answer are drained.
+    }
+    let after = Engine.total_changes(conn.handle)
+    if after > before {
+        (after - before).to_u64()
+    } else {
+        0
+    }
+}
