@@ -1,0 +1,115 @@
+/// The floating bar over the workbench while cell edits are staged: how many there are, where
+/// they would run, and `Preview`, `Discard` and `Apply`.
+///
+/// The zone is one function that draws into the `ui.View<Msg>` it is handed, in the colors of
+/// the `Palette` it is given, and draws nothing at all while nothing is staged. Nothing here
+/// owns state or talks to a database: the statements the preview shows are the ones
+/// `qdx.core` renders from the batch, and applying them is only ever asked for, never done.
+/// `Apply` asks once more before it does: the first press arms the bar, and only `Confirm
+/// apply` hands the edits over.
+namespace qdx.ui
+
+/// The most bytes of the preview, cut where a character begins, so a batch of many edits
+/// cannot grow past the window.
+pub const MAX_PREVIEW_BYTES: u64 = 2400
+
+/// What the `Preview` button is called for `driver`: the edits run as SQL, or as MongoDB
+/// commands.
+pub fn preview_label(driver: qdx.core.DriverKind) -> str {
+    match driver {
+        .Mongo => "Preview MQL"
+        .Postgres | .Redis | .Sqlite => "Preview SQL"
+    }
+}
+
+/// How many edits are staged, as the bar says it.
+pub fn staged_count_label(count: u64) -> str {
+    if count == 1 {
+        "1 staged edit"
+    } else {
+        "$count staged edits"
+    }
+}
+
+/// The driver of the connection the staged edits are bound to, and PostgreSQL for a batch
+/// that is bound to no connection.
+pub fn staged_driver(s: UiState) -> qdx.core.DriverKind {
+    if s.staged.profile_name is .Some(profile) {
+        if UiState.connection(s, profile) is .Some(c) {
+            return c.driver
+        }
+    }
+    .Postgres
+}
+
+/// Where the staged edits would run, as the bar says it: the connection, with its database in
+/// between when it is not the profile's own.
+pub fn staged_target(s: UiState) -> str {
+    let name = if s.staged.profile_name is .Some(profile) { profile.trim() } else { "" }
+    if s.staged.database is .Some(db) {
+        "$name / ${db.trim()}"
+    } else {
+        name
+    }
+}
+
+/// The statements the staged edits of `s` would run, for a person to read before confirming
+/// them: one per edit, as `qdx.core` renders them for the driver of their connection.
+pub fn staged_preview(s: UiState) -> str {
+    let text = if staged_driver(s) == .Mongo { qdx.core.StagedEditBatch.preview_mql(s.staged) } else { qdx.core.StagedEditBatch.preview_sql(s.staged) }
+    capped(text, MAX_PREVIEW_BYTES)
+}
+
+/// The bar, floating over the bottom of the workbench and letting the pointer through
+/// everywhere but on itself; with the preview above it while it is open. Nothing is drawn
+/// while nothing is staged.
+pub fn staged_bar(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
+    if qdx.core.StagedEditBatch.is_empty(s.staged) {
+        return
+    }
+    let count = qdx.core.StagedEditBatch.len(s.staged)
+    let target = staged_target(s)
+    let layer = v.style(ui.Style { blocks_input: false, ..ui.Style.plain() })
+    let bar = v.style(ui.Style { shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.30, ..ui.Style.plain().with_bg(p.popover).with_border(1.0, p.border).with_radius(RADIUS_LARGE) })
+    let summary = v.style(Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM))
+    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let plain = v.style(Palette.compact_button(p, p.button, p.text))
+    let primary = v.style(Palette.compact_button(p, p.primary, p.on_accent))
+    let danger = v.style(Palette.compact_button(p, p.danger.fill, p.on_accent))
+    let note = v.style(ui.Style { text_trim: .Cap, ..Palette.ink_text(p, p.danger.ink, TEXT_SMALL, ui.FACE_REGULAR) })
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        v.col("float", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 16.0 } }) { mut v =>
+            if s.staged_preview_open {
+                staged_preview_card(mut v, "preview", p, staged_preview(s))
+            }
+            v.row("bar", ui.Box { w: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 6.0), style: bar }) { mut v =>
+                v.rect("mark", ui.Box.fixed(8.0, 8.0).with_style(v.style(Palette.dot(p, .Warning))))
+                v.text("count", staged_count_label(count), summary)
+                v.text("target", "on $target", quiet)
+                v.button_styled("preview", preview_label(staged_driver(s)), plain, Msg.StagedPreview)
+                v.button_styled("discard", "Discard", plain, Msg.StagedDiscard)
+                if s.staged_armed {
+                    v.text("ask", "Apply them to '$target'?", summary)
+                    v.button_styled("confirm", "Confirm apply", danger, Msg.StagedConfirm)
+                    v.button_styled("cancel", "Cancel", plain, Msg.StagedCancel)
+                } else {
+                    v.button_styled("apply", "Apply", primary, Msg.StagedApply)
+                }
+            }
+            if s.staged_note is .Some(text) {
+                v.text_box("note", text, .Fill, .Hug, note)
+            }
+        }
+    }
+}
+
+/// The statements the staged edits would run, in a card of their own above the bar.
+priv fn staged_preview_card(mut v: ui.View<Msg>, key: str, p: Palette, text: str) {
+    let title = v.style(Palette.text(p, TEXT_BODY, ui.FACE_SEMIBOLD))
+    let code = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MONO))
+    let card = v.style(ui.Style { shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.30, ..Palette.well(p) })
+    v.col(key, ui.Box { w: .Fill, max_w: 760.0, gap: 6.0, pad: ui.Insets.all(12.0), style: card }) { mut v =>
+        v.text("title", "Staged Changes Preview", title)
+        v.text("sql", text, code)
+    }
+}

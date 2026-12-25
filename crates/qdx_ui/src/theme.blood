@@ -363,6 +363,27 @@ pub fn Palette.disabled_button(p: Palette) -> ui.Style {
         .with_pad_xy(12.0, 6.0)
 }
 
+/// A compact button, for a toolbar, a chip or one segment of a switch: the text small and the
+/// padding tight.
+pub fn Palette.compact_button(p: Palette, fill: ui.Color, ink: ui.Color) -> ui.Style {
+    ui.Style { font: ui.Font.sized(TEXT_SMALL, ui.FACE_MEDIUM), pad: ui.Insets.xy(8.0, 3.0), ..Palette.button(p, fill, ink) }
+}
+
+/// One segment of a segmented switch, lit while it is the one chosen and quiet otherwise.
+pub fn Palette.segment(p: Palette, chosen: bool) -> ui.Style {
+    if chosen {
+        Palette.compact_button(p, p.selection, p.text_strong)
+    } else {
+        Palette.compact_button(p, p.table_head, p.text_muted)
+    }
+}
+
+/// A row of a list or a tree, which lightens under the pointer.
+pub fn Palette.list_row(p: Palette, fill: ui.Color) -> ui.Style {
+    ui.Style.plain().with_bg(fill).with_hover_bg(p.hover).with_radius(RADIUS)
+}
+
+
 /// The ground of a pill in `tone`: the canvas with `TINT` of the tone's color, the muted fill
 /// for a neutral one, and the accent itself for the accent.
 pub fn Palette.pill_ground(p: Palette, tone: Tone) -> ui.Color {

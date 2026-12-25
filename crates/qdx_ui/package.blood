@@ -4,8 +4,12 @@
 /// the messages it sends, the keyboard actions a person binds to, and the primitives the
 /// workbench is assembled from: a tab strip, a status bar, a risk badge, a results grid, the
 /// confirmation dialog of a destructive or production mutation, and the drag state of a
-/// resizable pane. Nothing here talks to a database: a risk is the one `qdx.core` judged, and
-/// a row is the model a driver handed back.
+/// resizable pane. Over them sit the zones of the desktop workbench, each a view drawn from
+/// that state: the sidebar with the connection switcher and the schema tree, the query pane
+/// with its editor and live risk badge, the results as a grid or as documents, the inspector
+/// and the staged-edit bar, and `workbench.blood`, which puts the three zones together with
+/// the keyboard bindings and the update a window loop calls. Nothing here talks to a database:
+/// a risk is the one `qdx.core` judged, and a row is the model a driver handed back.
 ///
 /// `qdx.core` reaches `qdx.crypto`, `qdx.keychain` and `qdx.mongo_wire` through their C shims,
 /// so the edge to it is opted in with `allow_ffi: true`, as it is for every package that

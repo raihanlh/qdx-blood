@@ -1,0 +1,290 @@
+/// The results of the open tab, under its editor or its browse bar: the rows as a grid or as
+/// JSON documents, the plan of the last explain, the runs of the tab, and what it says while
+/// the server is waited for, when nothing came back and when something went wrong.
+///
+/// The zone is one function that draws into the `ui.View<Msg>` it is handed, in the colors of
+/// the `Palette` it is given. Nothing here owns state or talks to a database: a row is the
+/// model a driver handed back, and the grid itself is `data_table`, the primitive of
+/// `widgets.blood`.
+namespace qdx.ui
+
+/// The most documents the JSON view lays out. What is over this is left out, and the view
+/// says so under its last document.
+pub const MAX_JSON_DOCUMENTS: u64 = 200
+
+/// The most bytes of an error, a document or a query the results show, cut where a character
+/// begins, so one long server message cannot hold the window still.
+pub const MAX_SHOWN_BYTES: u64 = 4000
+
+/// The most levels of an execution plan the explain view lays out, and the most children of
+/// one node.
+pub const MAX_PLAN_DEPTH: u64 = 12
+pub const MAX_PLAN_CHILDREN: u64 = 16
+
+/// The first `limit` bytes of `text`, cut where a character begins, with a mark when
+/// something was cut.
+pub fn capped(text: str, limit: u64) -> str {
+    if text.len() <= limit {
+        return text.clone()
+    }
+    let end = text.floor_char_boundary(limit)
+    "${text[..end]}…"
+}
+
+/// The first line of `text`, trimmed.
+pub fn first_line(text: str) -> str {
+    let cut = text.find("\n") ?? text.len()
+    text[..cut].trim()
+}
+
+/// `v` indented for reading. A value that was just built always reads back, so the compact
+/// form is only the fallback that keeps a document from going missing.
+pub fn json_pretty(v: std.json.Value) -> str {
+    let compact = std.json.Value.encode(v)
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact
+    }
+}
+
+/// Row `ix` of `t` as one JSON document. A result with the single `value` column a document
+/// store's documents are projected on shows each document whole; any other result shows the
+/// row as one object, a field per column.
+pub fn row_document(t: qdx.core.TabularResult, ix: u64) -> std.json.Value {
+    let row = t.rows[ix]
+    if t.columns.len() == 1 {
+        if row.get_view(0) is .Some(.Json(document)) {
+            return document.clone()
+        }
+    }
+    let out = std.json.object()
+    for j in 0..t.columns.len() {
+        if row.get_view(j) is .Some(cell) {
+            out.push(t.columns[j].name, qdx.core.DataValue.to_json_value(cell.clone()))
+        } else {
+            out.push(t.columns[j].name, .Null)
+        }
+    }
+    out.finish()
+}
+
+/// What one node of an execution plan says besides what it does: its relation, its cost, the
+/// rows the server expects and, under `EXPLAIN ANALYZE`, the time and rows it took.
+pub fn plan_facts(node: qdx.core.ExplainNode) -> str {
+    let out = ""
+    if node.relation is .Some(relation) {
+        out.push(" on $relation")
+    }
+    if node.total_cost is .Some(cost) {
+        out.push("  · cost $cost")
+    }
+    if node.estimated_rows is .Some(rows) {
+        out.push("  · rows $rows")
+    }
+    if node.actual_time_ms is .Some(ms) {
+        out.push("  · took ${ms} ms")
+    }
+    if node.actual_rows is .Some(rows) {
+        out.push("  · returned $rows")
+    }
+    if node.detail is .Some(detail) {
+        out.push("  · $detail")
+    }
+    out
+}
+
+priv fn select_row_msg(ix: u64) -> Msg {
+    Msg.SelectRow(ix)
+}
+
+/// One segment of the switch over the results, lit while it is the one shown.
+priv fn segment(mut v: ui.View<Msg>, key: str, p: Palette, label: str, chosen: bool, move msg: Msg) {
+    v.button_styled(key, label, v.style(Palette.segment(p, chosen)), move msg)
+}
+
+/// What the tab shows under its editor: a switch between its results, its explain plan and
+/// its history, the Table / JSON switch when it has rows, and below it whichever of the three
+/// is shown.
+pub fn results_grid(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
+    v.col(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if UiState.active(s) is .Some(tab) {
+            let rows: Option<u64> = if tab.result.rows is .Some(t) { .Some(t.rows.len()) } else { .None }
+            results_head(mut v, "head", p, tab.view, tab.history.len(), rows, tab.result.as_json)
+            match tab.view {
+                .History => history_list(mut v, "history", p, tab.history)
+                .Explain => explain_plan(mut v, "explain", p, tab.plan)
+                .Rows => results_body(mut v, "rows", p, tab.result)
+            }
+        }
+    }
+}
+
+/// The switch over the results, with the Table / JSON switch on its right when there are rows
+/// to show either way.
+priv fn results_head(mut v: ui.View<Msg>, key: str, p: Palette, shown: ResultsView, runs: u64, rows: Option<u64>, as_json: bool) {
+    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let history = if runs == 0 { "History" } else { "History ($runs)" }
+    v.row(key, ui.Box { w: .Fill, gap: 4.0, align: .Center, pad: ui.Insets.xy(10.0, 4.0), style: v.style(Palette.surface(p, p.table_head)) }) { mut v =>
+        segment(mut v, "results", p, "Results", shown == .Rows, Msg.ShowResults(.Rows))
+        segment(mut v, "explain", p, "Explain plan", shown == .Explain, Msg.ShowResults(.Explain))
+        segment(mut v, "history", p, history, shown == .History, Msg.ShowResults(.History))
+        v.spacer("gap", .Fill, .Hug)
+        if rows is .Some(count) {
+            segment(mut v, "table", p, "Table", !as_json, Msg.ShowJson(false))
+            segment(mut v, "json", p, "JSON", as_json, Msg.ShowJson(true))
+            v.text("count", "$count rows", quiet)
+        }
+    }
+}
+
+/// The rows of a tab as its state leaves them: a line while the server is waited for; the
+/// error on its own when nothing came back with it; a hint when nothing has run yet; and
+/// otherwise the documents or the grid, with the error over them when the last run failed
+/// after an earlier one brought rows.
+priv fn results_body(mut v: ui.View<Msg>, key: str, p: Palette, r: ResultState) {
+    let waiting = v.style(Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM))
+    if r.loading {
+        v.col(key, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+            v.text("title", "Running…", waiting)
+        }
+    } else if r.rows is .None {
+        if r.last_error is .Some(message) {
+            error_state(mut v, key, p, message)
+        } else {
+            empty_state(mut v, key, p, "No rows returned", "Run a query or select a table or collection.")
+        }
+    } else if r.rows is .Some(t) {
+        v.col(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if r.last_error is .Some(message) {
+                error_banner(mut v, "error", p, message)
+            }
+            if r.as_json {
+                json_documents(mut v, "documents", p, t, r.selected)
+            } else {
+                data_table(mut v, "grid", p, t, r.selected, select_row_msg)
+            }
+        }
+    }
+}
+
+/// Why the last run or browse came back with nothing, and nothing else.
+priv fn error_state(mut v: ui.View<Msg>, key: str, p: Palette, message: str) {
+    let title = v.style(Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM))
+    let detail = v.style(ui.Style { text_align: .Some(ui.TextAlign.Center), ..Palette.ink_text(p, p.danger.ink, TEXT_SMALL, ui.FACE_MONO) })
+    v.col(key, ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+        v.text("title", "Query failed", title)
+        v.text("message", capped(message, MAX_SHOWN_BYTES), detail)
+    }
+}
+
+/// The error of the last run, over the rows an earlier one brought back.
+priv fn error_banner(mut v: ui.View<Msg>, key: str, p: Palette, message: str) {
+    let ink = v.style(ui.Style { text_trim: .Cap, ..Palette.ink_text(p, p.danger.ink, TEXT_SMALL, ui.FACE_MONO) })
+    let ground = v.style(Palette.surface(p, Palette.pill_ground(p, .Danger)))
+    v.row(key, ui.Box { w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 4.0), style: ground }) { mut v =>
+        v.rect("mark", ui.Box.fixed(6.0, 6.0).with_style(v.style(Palette.dot(p, .Danger))))
+        v.text("message", "Last run failed: $message", ink)
+    }
+}
+
+/// The rows of `t` as JSON documents, each under its number, the selected one highlighted.
+/// Pressing a document selects its row, counted from the first.
+pub fn json_documents(mut v: ui.View<Msg>, key: str, p: Palette, t: qdx.core.TabularResult, selected: Option<u64>) {
+    let head = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM))
+    let json = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MONO))
+    let note = v.style(Palette.ink_text(p, p.warning.ink, TEXT_SMALL, ui.FACE_REGULAR))
+    let shown = std.num.min(t.rows.len(), MAX_JSON_DOCUMENTS)
+    v.scroll(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for ix in 0..shown {
+            let is_selected = selected is .Some(at) && at == ix
+            let ground = v.style(ui.Style.plain().with_bg(if is_selected { p.selection } else { p.table }).with_hover_bg(p.table_hover))
+            let number = ix + 1
+            v.row_at("document", ix, ui.Box { w: .Fill, gap: 4.0, align: .Start, pad: ui.Insets.xy(10.0, 6.0), style: ground }) { mut v =>
+                v.text("head", "Document #$number", head)
+                v.text("json", capped(json_pretty(row_document(t, ix)), MAX_SHOWN_BYTES), json)
+            }
+            v.on_click(Msg.SelectRow(ix))
+        }
+        if t.rows.len() > shown {
+            v.row("note-row", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 4.0), style: v.style(Palette.surface(p, p.well)) }) { mut v =>
+                v.text("note", "Showing the first $shown of ${t.rows.len()} documents", note)
+            }
+        }
+    }
+}
+
+/// The runs of the tab, the latest first: how each was judged, what ran, what it brought
+/// back, and `Restore` to put its query back into the editor.
+pub fn history_list(mut v: ui.View<Msg>, key: str, p: Palette, history: Vec<TabHistoryEntry>) {
+    if history.is_empty() {
+        empty_state(mut v, key, p, "No query history yet", "Queries run in this tab appear here, the latest first, ready to go back into the editor.")
+        return
+    }
+    let query = v.style(ui.Style { text_trim: .Cap, ..Palette.text(p, TEXT_SMALL, ui.FACE_MONO) })
+    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let restore = v.style(Palette.compact_button(p, p.button, p.text))
+    v.scroll(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for ix in 0..history.len() {
+            let entry = history[ix]
+            let ground = v.style(ui.Style.plain().with_bg(p.table).with_hover_bg(p.table_hover))
+            v.row_at("run", ix, ui.Box { w: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 4.0), style: ground }) { mut v =>
+                risk_badge(mut v, "risk", p, entry.risk)
+                v.col("text", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("query", capped(first_line(entry.query), 160), query)
+                    v.text("facts", "${entry.row_count} rows · ${entry.elapsed_ms} ms", quiet)
+                }
+                v.button_styled("restore", "Restore", restore, Msg.RestoreQuery(ix))
+            }
+        }
+    }
+}
+
+/// The execution plan of the last explain: its cost and, under `EXPLAIN ANALYZE`, how long
+/// running the statement took, then the plan a node to a line, each level one step further in.
+pub fn explain_plan(mut v: ui.View<Msg>, key: str, p: Palette, plan: Option<qdx.core.ExplainPlan>) {
+    if plan is .None {
+        empty_state(mut v, key, p, "No explain plan", "Press ⇧⌘E to plan the query instead of running it.")
+        return
+    }
+    let title = v.style(Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM))
+    let facts = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    v.scroll(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("summary", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+            v.text("title", "Execution plan", title)
+            if plan is .Some(held) {
+                if held.execution_time_ms is .Some(ms) {
+                    v.text("time", "Execution time: $ms ms", facts)
+                }
+                if held.total_cost is .Some(cost) {
+                    v.text("cost", "Total cost: $cost", facts)
+                }
+            }
+        }
+        if plan is .Some(held) {
+            let _ = plan_node(mut v, p, held.root, 0, 0)
+        }
+    }
+}
+
+/// One node of the plan on a line of its own, its children under it, each a step further in.
+/// Returns the number the node after it takes.
+priv fn plan_node(mut v: ui.View<Msg>, p: Palette, node: qdx.core.ExplainNode, depth: u64, serial: u64) -> u64 {
+    let operation = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MONO))
+    let facts = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_MONO))
+    let pad = ui.Insets { left: 12.0 + 14.0 * depth.to_f32(), top: 2.0, right: 10.0, bottom: 2.0 }
+    v.row_at("node", serial, ui.Box { w: .Fill, gap: 8.0, align: .Start, pad: pad }) { mut v =>
+        v.text("operation", node.operation, operation)
+        v.col("facts", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text("facts", plan_facts(node), facts)
+        }
+    }
+    let next = serial + 1
+    if depth + 1 < MAX_PLAN_DEPTH {
+        let children = std.num.min(node.children.len(), MAX_PLAN_CHILDREN)
+        for i in 0..children {
+            next = plan_node(mut v, p, node.children[i], depth + 1, next)
+        }
+    }
+    next
+}

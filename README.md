@@ -17,6 +17,7 @@ A Blood (`0.0.21`) rewrite of [`qdx`](../qdx) — universal database connector f
 | `qdx.cli` | `crates/qdx_cli` | CLI parser, subcommands, `table`/`json`/`jsonl`/`csv` formatters, exit codes (`0`/`1`/`2`/`3`), typed confirmation |
 | `qdx.mcp` | `crates/qdx_mcp` | Safe-tools-only JSON-RPC 2.0 MCP server (15 tools, 3 resources, `stdio` + Streamable HTTP/TLS) and client installer |
 | `qdx.remote` | `crates/qdx_remote` | Remote HTTP/HTTPS API server (pre-verify auth throttling, IPv4/`/64` caps, stale key cache cutoff, TLS SAN checks) and `HttpRemoteConnector` |
+| `qdx.ui` | `crates/qdx_ui` | Desktop workbench on Blood's `ui` packages: palette, model, keyboard actions and primitives, and the three-zone views (sidebar, query pane, results grid, inspector, staged-edit bar) with headless tests |
 | `qdx` | `crates/qdx` | Root executable (`qdx.main`) |
 
 ## Build, Test & Run
@@ -42,4 +43,4 @@ blood build qdx.main -o ./qdx-bin
 
 - All 7 security audit-round invariants from `qdx/AGENTS.md` are documented in [AGENTS.md](AGENTS.md).
 - Blood `0.0.21` refuses keg-only Homebrew paths; OpenSSL is linked from `/opt/homebrew/include` and `/opt/homebrew/lib` (OpenSSL 4.1.1 on this machine).
-- All 352 workspace tests pass (`blood test`), and the native headless binary builds to ~2.7 MB on macOS arm64.
+- All 373 workspace tests pass (`blood test`), and the native headless binary builds to ~2.7 MB on macOS arm64.

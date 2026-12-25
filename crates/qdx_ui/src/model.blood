@@ -13,6 +13,13 @@ pub const DEFAULT_PAGE_SIZE: u64 = 100
 /// The most characters of a query a confirmation shows.
 pub const PREVIEW_CHARS: u64 = 280
 
+/// The most runs one tab keeps in its history, the oldest going first.
+pub const MAX_TAB_HISTORY: u64 = 50
+
+/// The id of no tab. Ids start at `1`, so a message that names it asks for nothing: it is
+/// what the tab strip's message comes to when it names a position no tab holds.
+pub const NO_TAB: u64 = 0
+
 /// The width the sidebar opens at, and how far a person may drag it, in points.
 pub const SIDEBAR_WIDTH: f32 = 240.0
 pub const SIDEBAR_MIN: f32 = 160.0
@@ -69,6 +76,8 @@ pub struct ResultState {
     pub loading: bool = false
     /// Why the last run or browse came back with nothing.
     pub last_error: Option<str> = .None
+    /// True when the rows are shown as JSON documents rather than as a grid.
+    pub as_json: bool = false
 }
 
 /// An open tab on one table, view or collection.
@@ -95,6 +104,11 @@ pub struct QueryTabState {
     pub risk: Option<RiskBadge> = .None
     /// How long the last run took, in milliseconds.
     pub elapsed_ms: Option<u64> = .None
+    /// The line the entry field of the editor is on, counted from the first line of
+    /// `query_text`, which holds every line, the one in the entry field included.
+    pub caret_line: u64 = 0
+    /// A value per `:param` of `query_text`, in name order.
+    pub params: Vec<(str, str)> = []
 }
 
 /// What an open tab shows.
@@ -116,9 +130,10 @@ pub fn ActiveTab.editor(t: ActiveTab) -> Option<view QueryTabState> {
     }
 }
 
-/// Replaces the query of the editor of `t` with `text`. True when `t` has an editor: a browse
-/// tab is left as it was.
+/// Replaces the query of the editor of `t` with `text`, the entry field on its last line. True
+/// when `t` has an editor: a browse tab is left as it was.
 pub fn ActiveTab.set_query_text(mut t: ActiveTab, move text: str) -> bool {
+    let caret = last_line(text)
     let held = std.mem.replace(mut t, ActiveTab.Query(QueryTabState {}))
     match move held {
         .Browse(b) => {
@@ -126,14 +141,50 @@ pub fn ActiveTab.set_query_text(mut t: ActiveTab, move text: str) -> bool {
             false
         }
         .Query(q) => {
-            t = .Query(QueryTabState { query_text: move text, ..q })
+            t = .Query(QueryTabState { query_text: move text, caret_line: caret, ..q })
             true
         }
         .Draft(q) => {
-            t = .Draft(QueryTabState { query_text: move text, ..q })
+            t = .Draft(QueryTabState { query_text: move text, caret_line: caret, ..q })
             true
         }
     }
+}
+
+/// Applies `edit` to the editor of `t`, in place. True when `t` has an editor: a browse tab
+/// is left as it was.
+pub fn ActiveTab.edit_editor(mut t: ActiveTab, edit: (mut QueryTabState) -> ()) -> bool {
+    let held = std.mem.replace(mut t, ActiveTab.Query(QueryTabState {}))
+    match move held {
+        .Browse(b) => {
+            t = .Browse(b)
+            false
+        }
+        .Query(q) => {
+            edit(mut q)
+            t = .Query(move q)
+            true
+        }
+        .Draft(q) => {
+            edit(mut q)
+            t = .Draft(move q)
+            true
+        }
+    }
+}
+
+/// The lines of `text`, as an editor shows them: an empty text is one empty line.
+pub fn split_lines(text: str) -> Vec<str> {
+    let lines = text.split("\n")
+    if lines.is_empty() {
+        lines.push("")
+    }
+    lines
+}
+
+/// Where the last line of `text` is, counted from the first.
+pub fn last_line(text: str) -> u64 {
+    split_lines(text).len() - 1
 }
 
 /// One open tab of the workbench.
@@ -147,6 +198,65 @@ pub struct WorkspaceTab {
     pub kind: ActiveTab
     /// What the tab shows under its editor or its browse bar.
     pub result: ResultState = ResultState {}
+    /// The draft of an agent the tab is reviewing, while it is one.
+    pub draft: Option<DraftBanner> = .None
+    /// The structure of the object a browse tab is open on, once a driver described it.
+    pub schema: Option<qdx.core.ObjectSchema> = .None
+    /// The plan of the last explain, once one ran.
+    pub plan: Option<qdx.core.ExplainPlan> = .None
+    /// Which of its results, its plan or its history the tab shows.
+    pub view: ResultsView = .Rows
+    /// The runs of this tab, the latest first.
+    pub history: Vec<TabHistoryEntry> = []
+}
+
+/// What a tab shows under its editor or its browse bar: the rows a run brought back, the plan
+/// of the last explain, or the runs of the tab.
+@derive(Copy, Eq, Show)
+pub enum ResultsView {
+    Rows
+    Explain
+    History
+}
+
+/// The query an agent proposed, as the tab reviewing it carries it. The query itself is in
+/// the editor of the tab.
+pub struct DraftBanner {
+    pub id: str
+    pub title: str
+    pub rationale: str
+    /// What the classifier made of the query when the draft was created.
+    pub risk: qdx.core.QueryRiskLevel
+}
+
+/// One run of a tab, as its history lists it.
+pub struct TabHistoryEntry {
+    pub query: str
+    pub risk: qdx.core.QueryRiskLevel
+    pub row_count: u64
+    pub elapsed_ms: u64
+}
+
+/// The cell of the selected row a person is changing in the inspector.
+pub struct CellEdit {
+    pub column: str
+    /// What was typed as the new value.
+    pub value: str = ""
+    /// Why the value cannot be staged, when it cannot.
+    pub error: Option<str> = .None
+}
+
+/// The schema tree of one connection, as a driver handed it back.
+pub struct ConnectionSchema {
+    pub connection: str
+    pub tree: qdx.core.SchemaTree
+}
+
+/// What the right inspector shows: the row that is selected, or the columns of the object.
+@derive(Copy, Eq, Show)
+pub enum InspectorSection {
+    Row
+    Schema
 }
 
 /// How a query was judged, as the badge over the results shows it.
@@ -231,13 +341,31 @@ pub fn PendingConfirmDialog.can_confirm(d: PendingConfirmDialog) -> bool {
     d.risk != .SafeRead && (!d.requires_typed_confirmation || PendingConfirmDialog.name_matches(d))
 }
 
+/// The draft `d` as the tab reviewing it carries it.
+pub fn DraftBanner.of(d: qdx.core.QueryDraft) -> DraftBanner {
+    DraftBanner {
+        id: d.id.clone(),
+        title: d.title.clone(),
+        rationale: d.rationale.clone(),
+        risk: d.risk,
+    }
+}
+
 /// What a message asks for beyond the state.
 pub enum Effect {
     /// Nothing: the message was state alone, or was refused.
     None
-    /// Classify `query`, and then run it on the tab `tab_id`, or plan it when `explain` is
-    /// true. It is the whole query of the editor, or only what was selected in it.
+    /// Run `query` on the tab `tab_id`, or plan it when `explain` is true. It is the whole
+    /// query of the editor, or only what was selected in it. A run that comes back from
+    /// `workbench_update` has been judged already: it is a safe read, or one the
+    /// confirmation was given for; the classifier judges it again before anything is sent.
     Run { tab_id: u64, query: str, explain: bool }
+    /// Apply `edits` on `connection`, and on `database` when it is not the profile's own, in
+    /// one batch under the write policy. They are no longer staged: nothing stays that could
+    /// be applied twice.
+    ApplyStaged { connection: str, database: Option<str>, edits: Vec<qdx.core.StagedEdit> }
+    /// The draft `draft_id` was dismissed in the workbench: mark it dismissed in the store.
+    DraftDismissed { draft_id: str }
 }
 
 /// What a widget tells the workbench.
@@ -258,6 +386,76 @@ pub enum Msg {
     ConfirmAccepted
     /// `Cancel` of the confirmation was pressed.
     ConfirmCancelled
+
+    // The sidebar.
+    /// The connection switcher was pressed: it opens, or closes.
+    ToggleSwitcher
+    /// The connection `name` was picked in the switcher.
+    PickConnection(str)
+    /// The readonly lock of the connection the sidebar shows was pressed.
+    ToggleReadonly
+    /// `text` was typed into the filter over the schema tree.
+    FilterChanged(str)
+    /// The namespace `name` of the schema tree was pressed: it opens, or closes.
+    ToggleNamespace(str)
+    /// The container `container` of the namespace `namespace` was pressed: it opens in a
+    /// browse tab.
+    OpenContainer { r#namespace: str, container: str }
+    /// The draft at `ix` of the sidebar's list was pressed: it opens for review.
+    OpenDraft(u64)
+
+    // The query pane.
+    /// `text` is the new text of the line the entry field of the editor is on.
+    QueryLine(str)
+    /// Return in the editor, or its new-line button: the entry field moves to the next line.
+    QueryNewline
+    /// The line `ix` of the editor was pressed: the entry field moves there.
+    EditLine(u64)
+    /// The remove-line button of the editor: the line the entry field is on is taken out.
+    RemoveLine
+    /// `value` is the new value of the parameter `name` of the open tab's query.
+    ParamChanged { name: str, value: str }
+    /// The hint chip `ix` was pressed: on a browsed object a query tab opens with the join in
+    /// place over it, and otherwise the join goes into the editor.
+    UseHint(u64)
+    /// `Keep in editor` of the MCP draft banner: the tab becomes a plain query tab.
+    KeepDraft
+    /// `Dismiss` of the MCP draft banner: the tab closes and the draft is put away.
+    DismissDraft
+    /// The object of the open browse tab was asked for in a query: a query tab opens with a
+    /// template for its first rows.
+    OpenInQuery
+    /// The rows of the open tab are to be shown as JSON documents rather than as a grid
+    /// (`true`), or the other way round.
+    ShowJson(bool)
+    /// The open tab was asked for its results, its explain plan or its history.
+    ShowResults(ResultsView)
+    /// The run `ix` of the open tab's history was pressed: its query goes back into the editor.
+    RestoreQuery(u64)
+
+    // The inspector.
+    /// The inspector was asked for its `section`.
+    ShowInspector(InspectorSection)
+    /// `Edit` of the column `column` was pressed in the inspector.
+    EditCell(str)
+    /// `text` was typed as the new value of the cell being edited.
+    CellDraft(str)
+    /// `Stage` was pressed: the cell being edited becomes a staged edit.
+    StageCell
+    /// The cell being edited is left as it was.
+    CancelEdit
+
+    // The staged bar.
+    /// `Preview` was pressed: the statements the staged edits would run are shown, or hidden.
+    StagedPreview
+    /// `Discard` was pressed: every staged edit is thrown away.
+    StagedDiscard
+    /// `Apply` was pressed: the bar asks to confirm it.
+    StagedApply
+    /// `Apply` was confirmed: the staged edits are handed over to be applied.
+    StagedConfirm
+    /// `Apply` was not confirmed after all.
+    StagedCancel
 }
 
 /// The state a workbench window is drawn from.
@@ -282,6 +480,34 @@ pub struct UiState {
     pub pending_confirm: Option<PendingConfirmDialog> = .None
     /// The id the next tab gets.
     pub next_tab_id: u64 = 1
+    /// The schema tree of each connection a driver introspected.
+    pub schemas: Vec<ConnectionSchema> = []
+    /// The drafts an agent proposed that wait for review, as the sidebar lists them.
+    pub drafts: Vec<qdx.core.QueryDraft> = []
+    /// The connection the sidebar shows and a new tab opens on: the first one until one is
+    /// picked, or a tab is opened or selected.
+    pub selected_connection: Option<str> = .None
+    /// True while the connection switcher lists the connections.
+    pub switcher_open: bool = false
+    /// The text of the filter over the schema tree.
+    pub sidebar_filter: str = ""
+    /// The namespaces of the schema tree that are closed, each as `namespace_key` writes it.
+    pub collapsed: Vec<str> = []
+    /// What the inspector shows.
+    pub inspector_section: InspectorSection = .Row
+    /// The cell of the selected row being changed in the inspector, while one is.
+    pub editing: Option<CellEdit> = .None
+    /// The cell edits staged in the inspector, bound to the connection and database they were
+    /// staged for.
+    pub staged: qdx.core.StagedEditBatch = qdx.core.StagedEditBatch {}
+    /// True while the staged bar shows the statements the edits would run.
+    pub staged_preview_open: bool = false
+    /// True once `Apply` was pressed and the staged bar asks to confirm it.
+    pub staged_armed: bool = false
+    /// What the staged bar says went wrong, until something else is staged.
+    pub staged_note: Option<str> = .None
+    /// Counts the staged edits, to give each an id of its own.
+    pub edit_seq: u64 = 0
 }
 
 /// The connection called `name`, lent.
@@ -320,28 +546,95 @@ pub fn UiState.active(s: UiState) -> Option<view WorkspaceTab> {
     .None
 }
 
-/// Adds a query tab on the connection of the open tab, or on the first connection when no tab
-/// is open, and makes it the open one. `.None` when there is no connection to query.
-pub fn UiState.new_query_tab(mut s: UiState) -> Option<u64> {
-    let connection_name: Option<str> = if UiState.active(s) is .Some(tab) { .Some(tab.connection.clone()) } else if s.connections.len() > 0 { .Some(s.connections[0].name.clone()) } else { .None }
-    if connection_name is .Some(name) {
+/// Adds a tab called `title` on `c` that shows `kind`, makes it the open one and the
+/// connection of the sidebar, and returns its id.
+priv fn push_tab(mut s: UiState, c: ConnectionSummary, move title: str, move kind: ActiveTab) -> u64 {
+    let id = s.next_tab_id
+    s.next_tab_id += 1
+    s.tabs.push(WorkspaceTab { id: id, title: move title, connection: c.name.clone(), driver: c.driver, database: c.database.clone(), kind: move kind })
+    s.active_tab = .Some(id)
+    s.selected_connection = .Some(c.name.clone())
+    s.editing = .None
+    s.switcher_open = false
+    id
+}
+
+/// The connection the sidebar shows and a new tab opens on: the one that was picked, when it
+/// is still there, and otherwise the first.
+pub fn UiState.selected(s: UiState) -> Option<view ConnectionSummary> {
+    if s.selected_connection is .Some(name) {
         if UiState.connection(s, name) is .Some(c) {
-            let driver = c.driver
-            let database = c.database.clone()
-            let id = s.next_tab_id
-            s.next_tab_id += 1
-            s.tabs.push(WorkspaceTab { id: id, title: "Query $id", connection: name.clone(), driver: driver, database: database, kind: .Query(QueryTabState {}) })
-            s.active_tab = .Some(id)
+            return .Some(c)
+        }
+    }
+    if s.connections.len() > 0 {
+        return .Some(s.connections[0])
+    }
+    .None
+}
+
+/// Makes the connection `name` the one the sidebar shows and a new tab opens on, and closes
+/// the switcher. A name no connection has leaves the sidebar as it was.
+pub fn UiState.pick_connection(mut s: UiState, move name: str) {
+    s.switcher_open = false
+    if UiState.connection(s, name) is .Some(_) {
+        s.selected_connection = .Some(move name)
+    }
+}
+
+/// Adds a query tab on the connection the sidebar shows, and makes it the open one. The
+/// sidebar follows the open tab, so that is the connection of the open tab, unless another
+/// was picked in the switcher. `.None` when there is no connection to query.
+pub fn UiState.new_query_tab(mut s: UiState) -> Option<u64> {
+    let on: Option<ConnectionSummary> = if UiState.selected(s) is .Some(c) { .Some(c.to_owned()) } else { .None }
+    if on is .Some(c) {
+        let id = s.next_tab_id
+        return .Some(push_tab(mut s, c, "Query $id", .Query(QueryTabState {})))
+    }
+    .None
+}
+
+/// Opens the container `container` of the namespace `namespace` of the connection the sidebar
+/// shows in a browse tab, and makes it the open one. `.None` when there is no connection to
+/// browse.
+pub fn UiState.open_container(mut s: UiState, r#namespace: str, container: str) -> Option<u64> {
+    if UiState.selected(s) is .Some(c) {
+        let summary = c.to_owned()
+        let browse = BrowseTabState { r#namespace: r#namespace.clone(), container: container.clone() }
+        return .Some(push_tab(mut s, summary, "${r#namespace}.$container", .Browse(browse)))
+    }
+    .None
+}
+
+/// Opens the draft at `ix` of the list for review in a tab of its own, with its query in the
+/// editor and its banner over it, and makes it the open one. `.None` when there is no such
+/// draft, or no connection it is for.
+pub fn UiState.open_draft(mut s: UiState, ix: u64) -> Option<u64> {
+    if s.drafts.get_view(ix) is .Some(draft) {
+        if UiState.connection(s, draft.connection) is .Some(c) {
+            let summary = c.to_owned()
+            let title = draft.title.clone()
+            let banner = DraftBanner.of(draft)
+            let editor = QueryTabState { query_text: draft.query.clone(), caret_line: last_line(draft.query), params: draft.params.clone() }
+            let id = push_tab(mut s, summary, move title, .Draft(editor))
+            if tab_index(s, id) is .Some(at) {
+                s.tabs[at].draft = .Some(move banner)
+            }
             return .Some(id)
         }
     }
     .None
 }
 
-/// Makes the tab `id` the open one. An id no tab has leaves the open tab as it was.
+/// Makes the tab `id` the open one. The sidebar follows it to its connection. An id no tab
+/// has leaves the open tab as it was.
 pub fn UiState.select_tab(mut s: UiState, id: u64) {
-    if UiState.tab(s, id) is .Some(_) {
+    let picked: Option<str> = if UiState.tab(s, id) is .Some(tab) { .Some(tab.connection.clone()) } else { .None }
+    if picked is .Some(name) {
         s.active_tab = .Some(id)
+        s.selected_connection = .Some(name)
+        s.editing = .None
+        s.switcher_open = false
     }
 }
 
@@ -363,15 +656,28 @@ pub fn UiState.close_tab(mut s: UiState, id: u64) {
         if s.pending_confirm is .Some(d) && d.tab_id == id {
             s.pending_confirm = .None
         }
+        s.editing = .None
     }
 }
 
-/// Selects the row `ix` of what the open tab shows, when it shows such a row.
+/// Where the open tab is among the tabs, counted from the first, and `0` when no tab is open.
+pub fn UiState.active_index(s: UiState) -> u64 {
+    for i in 0..s.tabs.len() {
+        if s.active_tab is .Some(open) && open == s.tabs[i].id {
+            return i
+        }
+    }
+    0
+}
+
+/// Selects the row `ix` of what the open tab shows, when it shows such a row. A cell that
+/// was being changed in the inspector is left as it was, since it belonged to another row.
 pub fn UiState.select_row(mut s: UiState, ix: u64) {
     if s.active_tab is .Some(id) && tab_index(s, id) is .Some(at) {
         let found = if s.tabs[at].result.rows is .Some(t) { t.rows.len() } else { 0 }
         if ix < found {
             s.tabs[at].result.selected = .Some(ix)
+            s.editing = .None
         }
     }
 }
@@ -449,8 +755,698 @@ pub fn UiState.accept_confirm(mut s: UiState) -> Effect {
     .None
 }
 
+// The run.
+
+/// The word of the classifier on a run the tab `tab_id` asked for, before it goes ahead.
+///
+/// A safe read goes ahead at once. Anything else opens the confirmation of the tab's
+/// connection, and the run waits for it there. On a connection locked to readonly nothing
+/// but a safe read goes ahead: no dialog opens, and the refusal becomes the error of the tab.
+/// The confirmation hands a run back through `UiState.accept_confirm`, which is why a run
+/// that comes from there is never gated again.
+pub fn UiState.gate_run(mut s: UiState, tab_id: u64, move query: str, explain: bool) -> Effect {
+    let judged: Option<(qdx.core.DriverKind, qdx.core.EnvironmentTag, str, bool)> = if UiState.tab(s, tab_id) is .Some(tab) {
+        let (env, locked) = if UiState.connection(s, tab.connection) is .Some(c) { (c.env, c.readonly) } else { (qdx.core.EnvironmentTag.Local, false) }
+        .Some((tab.driver, env, tab.connection.clone(), locked))
+    } else {
+        .None
+    }
+    let .Some((driver, env, connection, locked)) = judged else { return .None }
+    let badge = RiskBadge.of(qdx.core.classify_query(driver, query, env))
+    if badge.risk == .SafeRead {
+        return .Run { tab_id: tab_id, query: move query, explain: explain }
+    }
+    if locked {
+        let level = qdx.core.QueryRiskLevel.label(badge.risk)
+        UiState.set_error(mut s, tab_id, "connection '$connection' is locked to readonly, so a $level query will not run: unlock it first")
+        return .None
+    }
+    if UiState.open_confirm(mut s, tab_id, badge, query, explain) {
+        return .None
+    }
+    .Run { tab_id: tab_id, query: move query, explain: explain }
+}
+
+/// How the query in the editor of the open tab was judged as it stands, for the badge over
+/// the results. `.None` for a tab with no editor, or a blank query, which says nothing until
+/// it is written.
+pub fn UiState.live_risk(s: UiState) -> Option<RiskBadge> {
+    if UiState.active(s) is .Some(tab) {
+        if ActiveTab.editor(tab.kind) is .Some(q) {
+            if q.query_text.trim().is_empty() {
+                return .None
+            }
+            let env = if UiState.connection(s, tab.connection) is .Some(c) { c.env } else { qdx.core.EnvironmentTag.Local }
+            return .Some(RiskBadge.of(qdx.core.classify_query(tab.driver, q.query_text, env)))
+        }
+    }
+    .None
+}
+
+/// Why the last run or browse of the tab `tab_id` came back with nothing. The tab stops
+/// loading; what it shows is left as it was.
+pub fn UiState.set_error(mut s: UiState, tab_id: u64, message: str) {
+    if tab_index(s, tab_id) is .Some(at) {
+        s.tabs[at].result.loading = false
+        s.tabs[at].result.last_error = .Some(message.clone())
+    }
+}
+
+/// Makes the tab `tab_id` show `rows`: what a run or a browse brought back. The error of the
+/// tab, the row it had selected and the cell being edited go, and the rows are what it shows
+/// rather than a plan or its history.
+pub fn UiState.set_rows(mut s: UiState, tab_id: u64, move rows: qdx.core.TabularResult) {
+    if tab_index(s, tab_id) is .Some(at) {
+        s.tabs[at].result.rows = .Some(move rows)
+        s.tabs[at].result.selected = .None
+        s.tabs[at].result.loading = false
+        s.tabs[at].result.last_error = .None
+        s.tabs[at].view = .Rows
+        s.editing = .None
+    }
+}
+
+/// Makes the tab `tab_id` show the plan of its last explain.
+pub fn UiState.set_plan(mut s: UiState, tab_id: u64, move plan: qdx.core.ExplainPlan) {
+    if tab_index(s, tab_id) is .Some(at) {
+        s.tabs[at].plan = .Some(move plan)
+        s.tabs[at].result.loading = false
+        s.tabs[at].result.last_error = .None
+        s.tabs[at].view = .Explain
+    }
+}
+
+/// Gives the tab `tab_id` the structure of the object it browses, as a driver described it.
+pub fn UiState.set_schema(mut s: UiState, tab_id: u64, move schema: qdx.core.ObjectSchema) {
+    if tab_index(s, tab_id) is .Some(at) {
+        s.tabs[at].schema = .Some(move schema)
+    }
+}
+
+/// Gives `connection` the schema tree a driver introspected, replacing the one it had.
+pub fn UiState.set_schema_tree(mut s: UiState, connection: str, move tree: qdx.core.SchemaTree) {
+    for c in mut s.schemas {
+        if c.connection == connection {
+            c.tree = move tree
+            return
+        }
+    }
+    s.schemas.push(ConnectionSchema { connection: connection.clone(), tree: move tree })
+}
+
+/// The schema tree of `connection`, when a driver gave it one.
+pub fn UiState.schema_tree(s: UiState, connection: str) -> Option<view qdx.core.SchemaTree> {
+    for c in s.schemas {
+        if c.connection == connection {
+            return .Some(c.tree)
+        }
+    }
+    .None
+}
+
+/// The drafts an agent proposed that wait for review, as the sidebar lists them.
+pub fn UiState.set_drafts(mut s: UiState, move drafts: Vec<qdx.core.QueryDraft>) {
+    s.drafts = move drafts
+}
+
+/// Puts a run of the tab `tab_id` at the head of its history, the latest first, and drops
+/// the oldest past `MAX_TAB_HISTORY`. The editor of the tab keeps how the run was judged and
+/// how long it took.
+pub fn UiState.record_run(mut s: UiState, tab_id: u64, query: str, risk: qdx.core.QueryRiskLevel, row_count: u64, elapsed_ms: u64) {
+    if tab_index(s, tab_id) is .Some(at) {
+        let entry = TabHistoryEntry { query: query.trim(), risk: risk, row_count: row_count, elapsed_ms: elapsed_ms }
+        let _ = try { s.tabs[at].history.insert(0, entry)? } catch { std.NotFound { .. } => () }
+        if s.tabs[at].history.len() > MAX_TAB_HISTORY {
+            s.tabs[at].history.truncate(MAX_TAB_HISTORY)
+        }
+        let _ = ActiveTab.edit_editor(mut s.tabs[at].kind) { mut q =>
+            q.risk = .Some(RiskBadge { risk: risk, verb: "", hazards: [], requires_typed_confirmation: false })
+            q.elapsed_ms = .Some(elapsed_ms)
+        }
+    }
+}
+
+// The editor.
+
+/// The line the entry field of `q` is on, brought inside the lines of its query when the
+/// query got shorter.
+pub fn QueryTabState.caret(q: QueryTabState) -> u64 {
+    let count = split_lines(q.query_text).len()
+    if q.caret_line < count { q.caret_line } else { count - 1 }
+}
+
+/// Applies `edit` to the editor of the open tab. False when no tab with an editor is open.
+pub fn UiState.edit_query(mut s: UiState, edit: (mut QueryTabState) -> ()) -> bool {
+    if s.active_tab is .Some(id) && tab_index(s, id) is .Some(at) {
+        return ActiveTab.edit_editor(mut s.tabs[at].kind, edit)
+    }
+    false
+}
+
+/// Makes `line` the text of the line the entry field of `q` is on.
+priv fn replace_line(mut q: QueryTabState, line: str) {
+    let lines = split_lines(q.query_text)
+    let at = QueryTabState.caret(q)
+    let _ = try { std.Vec.set(mut lines, at, line.clone())? } catch { std.NotFound { .. } => return }
+    q.query_text = std.text.join(lines, "\n")
+    q.caret_line = at
+}
+
+/// Moves the entry field of `q` to the line after the one it is on, adding an empty line
+/// when it was the last.
+priv fn new_line(mut q: QueryTabState) {
+    let lines = split_lines(q.query_text)
+    let at = QueryTabState.caret(q)
+    if at + 1 < lines.len() {
+        q.caret_line = at + 1
+        return
+    }
+    lines.push("")
+    q.query_text = std.text.join(lines, "\n")
+    q.caret_line = at + 1
+}
+
+/// Takes the line the entry field of `q` is on out of its query, and leaves the entry field
+/// on the line after it, or the one before when it was the last. A query of one line is only
+/// emptied.
+priv fn drop_line(mut q: QueryTabState) {
+    let lines = split_lines(q.query_text)
+    let at = QueryTabState.caret(q)
+    if lines.len() > 1 {
+        let _ = try { std.Vec.remove(mut lines, at)? } catch { std.NotFound { .. } => return }
+        q.query_text = std.text.join(lines, "\n")
+        q.caret_line = std.num.min(at, split_lines(q.query_text).len() - 1)
+    } else {
+        q.query_text = ""
+        q.caret_line = 0
+    }
+}
+
+/// The `:param` placeholders of the query of `q`, each once, in the order they first appear.
+pub fn QueryTabState.param_names(q: QueryTabState) -> Vec<str> {
+    qdx.core.extract_named_params(q.query_text)
+}
+
+/// The value given to the parameter `name`, when one was.
+pub fn QueryTabState.param_value(q: QueryTabState, name: str) -> Option<view str> {
+    for pair in q.params {
+        if pair.0 == name {
+            return .Some(pair.1)
+        }
+    }
+    .None
+}
+
+/// `params` with `name` given `value`, a name kept once, in name order.
+priv fn with_param(params: Vec<(str, str)>, name: str, value: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pair in params {
+        if pair.0 != name {
+            out.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    out.push((name.clone(), value.clone()))
+    qdx.core.normalize_params(out)
+}
+
+/// Gives the parameter `name` of the open tab's query the value `value`.
+pub fn UiState.set_param(mut s: UiState, name: str, value: str) {
+    let _ = UiState.edit_query(mut s) { mut q => q.params = with_param(q.params, name, value) }
+}
+
+/// The join hints of the open tab: a label and a snippet per foreign key of the object it
+/// browses, as `build_join_hints` makes them.
+pub fn UiState.hints(s: UiState) -> Vec<(str, str)> {
+    if UiState.active(s) is .Some(tab) {
+        let tree = UiState.schema_tree(s, tab.connection)
+        return build_join_hints(tab.driver, tab.schema, tree)
+    }
+    []
+}
+
+/// Opens the hint `ix` of the open tab where it belongs: on a browsed object, a query tab
+/// with the object's first rows joined as the hint says; on anything else, the snippet in the
+/// editor of the open tab, on a line of its own.
+pub fn UiState.use_hint(mut s: UiState, ix: u64) {
+    let hints = UiState.hints(s)
+    let snippet: Option<str> = if hints.get_view(ix) is .Some(hint) { .Some(hint.1.clone()) } else { .None }
+    let browsed: Option<(qdx.core.DriverKind, str, str)> = if UiState.active(s) is .Some(tab) {
+        if tab.kind is .Browse(b) {
+            .Some((tab.driver, b.namespace.clone(), b.container.clone()))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    if snippet is .None {
+        return
+    }
+    if browsed is .Some((driver, ns, container)) && snippet is .Some(snippet) {
+        let on: Option<ConnectionSummary> = if UiState.active(s) is .Some(tab) {
+            if UiState.connection(s, tab.connection) is .Some(c) { .Some(c.to_owned()) } else { .None }
+        } else {
+            .None
+        }
+        if on is .Some(c) {
+            let id = s.next_tab_id
+            let editor = QueryTabState { query_text: join_query_template(driver, ns, container, snippet), caret_line: 0 }
+            let _ = push_tab(mut s, c, "Query $id", .Query(editor))
+            return
+        }
+    }
+    if snippet is .Some(snippet) {
+        let _ = UiState.insert_snippet(mut s, snippet, false)
+    }
+}
+
+/// Puts `snippet` into the editor of the open tab, on a line of its own after what is there,
+/// or in place of it when `replace` is true or it is blank. A browse tab, or no tab at all,
+/// gets a query tab on the same connection with nothing but the snippet. The result is the id
+/// of the tab that took it, or `.None` when there is no connection to query.
+pub fn UiState.insert_snippet(mut s: UiState, snippet: str, replace: bool) -> Option<u64> {
+    if UiState.active(s) is .Some(tab) && ActiveTab.editor(tab.kind) is .Some(q) {
+        let whole = if replace || q.query_text.trim().is_empty() { snippet.clone() } else { "${q.query_text.trim()}\n$snippet" }
+        if s.active_tab is .Some(id) && tab_index(s, id) is .Some(at) {
+            let _ = ActiveTab.set_query_text(mut s.tabs[at].kind, move whole)
+            return .Some(id)
+        }
+    }
+    let on: Option<ConnectionSummary> = if UiState.active(s) is .Some(tab) {
+        if UiState.connection(s, tab.connection) is .Some(c) { .Some(c.to_owned()) } else { .None }
+    } else if UiState.selected(s) is .Some(c) {
+        .Some(c.to_owned())
+    } else {
+        .None
+    }
+    if on is .Some(c) {
+        let id = s.next_tab_id
+        let editor = QueryTabState { query_text: snippet.clone(), caret_line: last_line(snippet) }
+        return .Some(push_tab(mut s, c, "Query $id", .Query(editor)))
+    }
+    .None
+}
+
+/// Opens a query tab on the connection of the open browse tab with a template for the first
+/// rows of its object in the editor, and makes it the open one. `.None` when no browse tab is
+/// open, or its connection is gone.
+pub fn UiState.open_in_query(mut s: UiState) -> Option<u64> {
+    let asked: Option<(ConnectionSummary, qdx.core.DriverKind, str, str)> = if UiState.active(s) is .Some(tab) {
+        if tab.kind is .Browse(b) {
+            if UiState.connection(s, tab.connection) is .Some(c) {
+                .Some((c.to_owned(), tab.driver, b.namespace.clone(), b.container.clone()))
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    if asked is .Some((c, driver, ns, container)) {
+        let template = container_query_template(driver, ns, container)
+        let id = s.next_tab_id
+        let editor = QueryTabState { query_text: template, caret_line: 0 }
+        return .Some(push_tab(mut s, c, "Query $id", .Query(editor)))
+    }
+    .None
+}
+
+// The draft banner.
+
+/// `Keep in editor` of the draft banner: the open tab becomes a plain query tab that keeps
+/// the query.
+pub fn UiState.keep_draft(mut s: UiState) {
+    if s.active_tab is .Some(id) && tab_index(s, id) is .Some(at) {
+        if s.tabs[at].draft is .Some(_) {
+            s.tabs[at].draft = .None
+            let held = std.mem.replace(mut s.tabs[at].kind, ActiveTab.Query(QueryTabState {}))
+            s.tabs[at].kind = match move held {
+                .Draft(q) => .Query(q)
+                other => other
+            }
+        }
+    }
+}
+
+/// `Dismiss` of the draft banner: the tab closes, and the draft is left for the program to
+/// mark dismissed in the store.
+pub fn UiState.dismiss_draft(mut s: UiState) -> Effect {
+    let open: Option<(u64, str)> = if UiState.active(s) is .Some(tab) && tab.draft is .Some(d) { .Some((tab.id, d.id.clone())) } else { .None }
+    if open is .Some((tab_id, draft_id)) {
+        UiState.close_tab(mut s, tab_id)
+        return .DraftDismissed { draft_id: draft_id.clone() }
+    }
+    .None
+}
+
+// The results.
+
+/// Shows the rows of the open tab as JSON documents rather than as a grid, or the other way
+/// round.
+pub fn UiState.show_json(mut s: UiState, as_json: bool) {
+    if s.active_tab is .Some(id) && tab_index(s, id) is .Some(at) {
+        s.tabs[at].result.as_json = as_json
+    }
+}
+
+/// Makes the open tab show its results, its explain plan or its history.
+pub fn UiState.show_results(mut s: UiState, view: ResultsView) {
+    if s.active_tab is .Some(id) && tab_index(s, id) is .Some(at) {
+        s.tabs[at].view = view
+    }
+}
+
+/// Puts the query of the run `ix` of the open tab's history back into its editor, and shows
+/// the tab's results.
+pub fn UiState.restore_query(mut s: UiState, ix: u64) {
+    if s.active_tab is .Some(id) && tab_index(s, id) is .Some(at) {
+        if s.tabs[at].history.get_view(ix) is .Some(entry) {
+            let query = entry.query.clone()
+            s.tabs[at].view = .Rows
+            let _ = ActiveTab.set_query_text(mut s.tabs[at].kind, move query)
+        }
+    }
+}
+
+/// The cell `column` of the selected row of `r`, when `r` shows rows, a row is selected and
+/// the column is one of theirs.
+pub fn ResultState.selected_cell(r: ResultState, column: str) -> Option<view qdx.core.DataValue> {
+    if r.rows is .Some(t) {
+        if r.selected is .Some(ix) {
+            for j in 0..t.columns.len() {
+                if t.columns[j].name == column {
+                    if t.rows.get_view(ix) is .Some(row) {
+                        return row.get_view(j)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// The inspector.
+
+/// True when a cell of the selected row of the open tab can be staged as an edit. Nothing is
+/// ever keyed on a guessed column: the tab has to browse an object whose schema names a
+/// primary key, the selected row has to have every column of that key, and the connection
+/// must not be locked to readonly.
+pub fn UiState.can_edit(s: UiState) -> bool {
+    UiState.edit_blocker(s) is .None
+}
+
+/// Why a cell of the selected row of the open tab cannot be staged as an edit, when something
+/// blocks it, as `UiState.can_edit` tells it.
+pub fn UiState.edit_blocker(s: UiState) -> Option<str> {
+    if UiState.active(s) is .Some(tab) {
+        if tab.kind is .Browse(b) {
+            if UiState.connection(s, tab.connection) is .Some(c) && c.readonly {
+                return .Some("The connection is locked to readonly.")
+            }
+            if tab.schema is .Some(schema) {
+                if schema.primary_key.is_empty() {
+                    return .Some("The schema of ${b.container} names no primary key to key an edit on.")
+                }
+                for name in schema.primary_key {
+                    if ResultState.selected_cell(tab.result, name) is .None {
+                        return .Some("The selected row has no value for '$name', a column of the primary key.")
+                    }
+                }
+                return .None
+            }
+            return .Some("The structure of ${b.container} was not described, so it has no primary key to key an edit on.")
+        }
+    }
+    .None
+}
+
+/// A typed cell value as it was read.
+pub enum CellParse {
+    /// The value, of the kind the old one had.
+    Value(qdx.core.DataValue)
+    /// Why it could not be read.
+    Refused(str)
+}
+
+/// `text` as a new value for a cell whose old value is `old`: read as the old value's kind,
+/// so a number stays a number and a boolean a boolean. An empty text, or `NULL`, is `Null`.
+/// Anything else a column holds takes the text as it is.
+pub fn parse_cell(old: qdx.core.DataValue, text: str) -> CellParse {
+    let typed = text.trim()
+    if typed.is_empty() || typed == "NULL" {
+        return .Value(.Null)
+    }
+    match old {
+        .Int(_) => {
+            let parsed: Option<i64> = try { .Some(std.num.parse_i64(typed)?) } catch { _ => .None }
+            if parsed is .Some(n) {
+                return .Value(.Int(n))
+            }
+            .Refused("'$typed' is not a whole number, which is what this column holds")
+        }
+        .Float(_) => {
+            let parsed: Option<f64> = try { .Some(std.num.parse_f64(typed)?) } catch { _ => .None }
+            if parsed is .Some(n) {
+                return .Value(.Float(n))
+            }
+            .Refused("'$typed' is not a number, which is what this column holds")
+        }
+        .Bool(_) => {
+            let parsed: Option<bool> = try { .Some(std.num.parse_bool(typed)?) } catch { _ => .None }
+            if parsed is .Some(flag) {
+                return .Value(.Bool(flag))
+            }
+            .Refused("'$typed' is not true or false, which is what this column holds")
+        }
+        // An exact decimal stays exactly as it was typed, never through a double.
+        .Decimal(_) => .Value(.Decimal(typed.trim()))
+        _ => .Value(.String(text.trim()))
+    }
+}
+
+/// The id of the staged edit number `seq`: unique within the workbench, which is all a staged
+/// edit needs, since a batch is forgotten as soon as it is applied or discarded. Made from
+/// the count alone, so staging stays a change of the state and asks no service for randomness.
+priv fn edit_id(seq: u64) -> std.Uuid {
+    std.Uuid.v7_from(seq % 0x1000000000000, 0, 0)
+}
+
+/// The edit the cell being edited adds up to on the open tab, or why there is none.
+priv fn staged_cell(s: UiState) -> Result<qdx.core.StagedEdit, str> {
+    if s.editing is .Some(edit) {
+        if UiState.active(s) is .Some(tab) {
+            if tab.kind is .Browse(b) {
+                if tab.schema is .Some(schema) {
+                    let key: Vec<(str, qdx.core.DataValue)> = []
+                    for name in schema.primary_key {
+                        if ResultState.selected_cell(tab.result, name) is .Some(value) {
+                            key.push((name.clone(), value.to_owned()))
+                        } else {
+                            return .Err("the selected row has no value for '$name', a column of the primary key")
+                        }
+                    }
+                    let old: qdx.core.DataValue = if ResultState.selected_cell(tab.result, edit.column) is .Some(value) { value.to_owned() } else { .Null }
+                    let parsed = parse_cell(old, edit.value)
+                    match move parsed {
+                        .Refused(reason) => .Err(reason)
+                        .Value(value) => .Ok(qdx.core.StagedEdit {
+                            id: edit_id(s.edit_seq + 1),
+                            r#namespace: b.namespace.clone(),
+                            container: b.container.clone(),
+                            primary_key: move key,
+                            column: edit.column.clone(),
+                            old_value: old,
+                            new_value: move value,
+                        })
+                    }
+                } else {
+                    .Err("the structure of ${b.container} was not described, so there is no primary key to key an edit on")
+                }
+            } else {
+                .Err("only a row of a browsed table can be edited")
+            }
+        } else {
+            .Err("no tab is open")
+        }
+    } else {
+        .Err("no cell is being edited")
+    }
+}
+
+/// Writes `reason` into the cell being edited as why its value cannot be staged. Nothing
+/// happens when no cell is being edited.
+priv fn refuse_cell(mut s: UiState, reason: str) {
+    let value = if s.editing is .Some(e) { e.value.clone() } else { "" }
+    let column = if s.editing is .Some(e) { e.column.clone() } else { "" }
+    if s.editing is .Some(_) {
+        s.editing = .Some(CellEdit { column: column, value: value, error: .Some(reason.clone()) })
+    }
+}
+
+/// Stages the cell being edited as an edit on the connection of the open tab, and closes the
+/// editor of the cell. False, with the reason in the cell, when nothing can be staged.
+pub fn UiState.stage_cell(mut s: UiState) -> bool {
+    let tab_id = if s.active_tab is .Some(id) { id } else { NO_TAB }
+    let found = staged_cell(s)
+    match move found {
+        .Ok(edit) => {
+            s.edit_seq += 1
+            if UiState.stage_edit(mut s, tab_id, move edit) {
+                s.editing = .None
+                true
+            } else {
+                refuse_cell(mut s, "the edits already staged belong to another connection: apply or discard them first")
+                false
+            }
+        }
+        .Err(reason) => {
+            refuse_cell(mut s, reason)
+            false
+        }
+    }
+}
+
+/// True when `a`, a target as the batch keeps it, names `b`, a target as a tab does: both
+/// trimmed, and both blank or absent together.
+priv fn same_target(a: Option<str>, b: Option<str>) -> bool {
+    trimmed_target(a) == trimmed_target(b)
+}
+
+/// `v` trimmed, and `.None` when it is `.None` or nothing is left after trimming, which is
+/// how a batch keeps a target.
+priv fn trimmed_target(v: Option<str>) -> Option<str> {
+    if v is .Some(x) {
+        let text = x.trim()
+        if text.is_empty() {
+            return .None
+        }
+        return .Some(text)
+    }
+    .None
+}
+
+/// Stages `edit` for the connection and database of the tab `tab_id`, binding the batch to
+/// them.
+///
+/// A batch targets exactly one connection and database. Once it holds edits, an edit from
+/// another connection is refused, so a batch can never be applied to the wrong server. An
+/// edit is refused too on a connection locked to readonly, and for a tab that is not there.
+pub fn UiState.stage_edit(mut s: UiState, tab_id: u64, move edit: qdx.core.StagedEdit) -> bool {
+    let found: Option<(str, Option<str>, bool)> = if UiState.tab(s, tab_id) is .Some(tab) {
+        let locked = if UiState.connection(s, tab.connection) is .Some(c) { c.readonly } else { false }
+        .Some((tab.connection.trim(), tab.database.clone(), locked))
+    } else {
+        .None
+    }
+    let .Some((profile, database, locked)) = found else { return false }
+    if locked {
+        return false
+    }
+    if !qdx.core.StagedEditBatch.is_empty(s.staged) && !(same_target(s.staged.profile_name, .Some(profile.clone())) && same_target(s.staged.database, database.clone())) {
+        return false
+    }
+    qdx.core.StagedEditBatch.set_target(mut s.staged, .Some(profile), database)
+    qdx.core.StagedEditBatch.stage(mut s.staged, move edit)
+    s.staged_armed = false
+    s.staged_note = .None
+    true
+}
+
+// The staged bar.
+
+/// Discards every staged edit and forgets the target they were staged for, so a later edit
+/// can never inherit it.
+pub fn UiState.discard_staged(mut s: UiState) {
+    qdx.core.StagedEditBatch.discard_all(mut s.staged)
+    s.staged_preview_open = false
+    s.staged_armed = false
+    s.staged_note = .None
+}
+
+/// Hands the staged edits over to be applied where they were staged, and forgets them, so
+/// nothing stays staged that could be applied twice. `.None` when nothing is staged, or when
+/// the connection has been locked to readonly since: the edits are discarded then, and the
+/// bar says why.
+pub fn UiState.take_staged(mut s: UiState) -> Effect {
+    if qdx.core.StagedEditBatch.is_empty(s.staged) {
+        return .None
+    }
+    let locked = if s.staged.profile_name is .Some(profile) { UiState.connection(s, profile) is .Some(c) && c.readonly } else { false }
+    let connection = if s.staged.profile_name is .Some(profile) { profile.trim() } else { "" }
+    let database: Option<str> = if s.staged.database is .Some(db) { .Some(db.trim()) } else { .None }
+    if locked {
+        UiState.discard_staged(mut s)
+        s.staged_note = .Some("connection '$connection' is locked to readonly, so the staged edits were discarded")
+        return .None
+    }
+    let edits = std.mem.take(mut s.staged.edits)
+    UiState.discard_staged(mut s)
+    .ApplyStaged { connection: connection, database: database, edits: move edits }
+}
+
+/// Flips the readonly lock of the connection the sidebar shows. Locking a connection also
+/// discards the edits staged on it: a locked connection changes nothing, typed or staged.
+pub fn UiState.toggle_readonly(mut s: UiState) {
+    let target: Option<str> = if UiState.selected(s) is .Some(c) { .Some(c.name.clone()) } else { .None }
+    if target is .Some(name) {
+        for c in mut s.connections {
+            if c.name == name {
+                c.readonly = !c.readonly
+            }
+        }
+        let locked = if UiState.connection(s, name) is .Some(c) { c.readonly } else { false }
+        let staged_here = same_target(s.staged.profile_name, .Some(name))
+        if locked && staged_here {
+            UiState.discard_staged(mut s)
+        }
+    }
+}
+
+// The schema tree.
+
+/// The key a namespace of the schema tree is closed under: its connection and its name,
+/// neither of which can hold a NUL, around one.
+pub fn namespace_key(connection: str, r#namespace: str) -> str {
+    "$connection\x00${r#namespace}"
+}
+
+/// Opens or closes the namespace `name` of the connection the sidebar shows.
+pub fn UiState.toggle_namespace(mut s: UiState, move name: str) {
+    if UiState.selected(s) is .Some(c) {
+        let key = namespace_key(c.name, name)
+        if s.collapsed.contains(key.clone()) {
+            s.collapsed.retain { k => k != key }
+        } else {
+            s.collapsed.push(move key)
+        }
+    }
+}
+
+/// The schema tree of the connection the sidebar shows, as the filter and the closed
+/// namespaces leave it.
+pub fn UiState.tree(s: UiState) -> Vec<TreeNamespace> {
+    let out: Vec<TreeNamespace> = []
+    if UiState.selected(s) is .Some(c) {
+        if UiState.schema_tree(s, c.name) is .Some(tree) {
+            out.append_move(filter_tree(tree, s.sidebar_filter))
+            for ns in mut out {
+                if !ns.open {
+                    ns.open = !s.collapsed.contains(namespace_key(c.name, ns.name.clone()))
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Applies `msg` to the state, and says what it asks for beyond it.
 pub fn UiState.update(mut s: UiState, move msg: Msg) -> Effect {
+    // A confirmation is a modal: nothing beneath it is applied, whatever sends the message.
+    if s.pending_confirm is .Some(_) && !(msg is Msg.ConfirmTyped(_) || msg is Msg.ConfirmAccepted || msg is Msg.ConfirmCancelled) {
+        return .None
+    }
     match move msg {
         Msg.Action(action) => apply(mut s, action)
         Msg.SelectTab(id) => {
@@ -476,6 +1472,130 @@ pub fn UiState.update(mut s: UiState, move msg: Msg) -> Effect {
         Msg.ConfirmAccepted => UiState.accept_confirm(mut s)
         Msg.ConfirmCancelled => {
             s.pending_confirm = .None
+            .None
+        }
+
+        // The sidebar.
+        Msg.ToggleSwitcher => {
+            s.switcher_open = !s.switcher_open && !s.connections.is_empty()
+            .None
+        }
+        Msg.PickConnection(name) => {
+            UiState.pick_connection(mut s, move name)
+            .None
+        }
+        Msg.ToggleReadonly => {
+            UiState.toggle_readonly(mut s)
+            .None
+        }
+        Msg.FilterChanged(text) => {
+            s.sidebar_filter = move text
+            .None
+        }
+        Msg.ToggleNamespace(name) => {
+            UiState.toggle_namespace(mut s, move name)
+            .None
+        }
+        Msg.OpenContainer { r#namespace, container } => {
+            let _ = UiState.open_container(mut s, r#namespace, container)
+            .None
+        }
+        Msg.OpenDraft(ix) => {
+            let _ = UiState.open_draft(mut s, ix)
+            .None
+        }
+
+        // The query pane.
+        Msg.QueryLine(text) => {
+            let _ = UiState.edit_query(mut s) { mut q => replace_line(mut q, text) }
+            .None
+        }
+        Msg.QueryNewline => {
+            let _ = UiState.edit_query(mut s) { mut q => new_line(mut q) }
+            .None
+        }
+        Msg.EditLine(ix) => {
+            let _ = UiState.edit_query(mut s) { mut q => q.caret_line = std.num.min(ix, split_lines(q.query_text).len() - 1) }
+            .None
+        }
+        Msg.RemoveLine => {
+            let _ = UiState.edit_query(mut s) { mut q => drop_line(mut q) }
+            .None
+        }
+        Msg.ParamChanged { name, value } => {
+            UiState.set_param(mut s, name, value)
+            .None
+        }
+        Msg.UseHint(ix) => {
+            UiState.use_hint(mut s, ix)
+            .None
+        }
+        Msg.KeepDraft => {
+            UiState.keep_draft(mut s)
+            .None
+        }
+        Msg.DismissDraft => UiState.dismiss_draft(mut s),
+        Msg.OpenInQuery => {
+            let _ = UiState.open_in_query(mut s)
+            .None
+        }
+        Msg.ShowJson(as_json) => {
+            UiState.show_json(mut s, as_json)
+            .None
+        }
+        Msg.ShowResults(view) => {
+            UiState.show_results(mut s, view)
+            .None
+        }
+        Msg.RestoreQuery(ix) => {
+            UiState.restore_query(mut s, ix)
+            .None
+        }
+
+        // The inspector.
+        Msg.ShowInspector(section) => {
+            s.inspector_section = section
+            .None
+        }
+        Msg.EditCell(column) => {
+            s.editing = .Some(CellEdit { column: move column })
+            .None
+        }
+        Msg.CellDraft(text) => {
+            let column = if s.editing is .Some(e) { e.column.clone() } else { "" }
+            if s.editing is .Some(_) {
+                s.editing = .Some(CellEdit { column: column, value: move text })
+            }
+            .None
+        }
+        Msg.CancelEdit => {
+            s.editing = .None
+            .None
+        }
+        Msg.StageCell => {
+            let _ = UiState.stage_cell(mut s)
+            .None
+        }
+
+        // The staged bar.
+        Msg.StagedPreview => {
+            s.staged_preview_open = !s.staged_preview_open
+            s.staged_note = .None
+            .None
+        }
+        Msg.StagedDiscard => {
+            UiState.discard_staged(mut s)
+            .None
+        }
+        Msg.StagedApply => {
+            if !qdx.core.StagedEditBatch.is_empty(s.staged) {
+                s.staged_armed = true
+            }
+            .None
+        }
+        Msg.StagedConfirm => UiState.take_staged(mut s),
+        Msg.StagedCancel => {
+            s.staged_armed = false
             .None
         }
     }

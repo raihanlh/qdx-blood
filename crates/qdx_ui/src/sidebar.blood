@@ -1,0 +1,270 @@
+/// The left zone of the workbench: the connection switcher with the readonly lock, the
+/// filter and the schema tree of the connection it shows, and the drafts an agent left for
+/// review.
+///
+/// The zone is one function that draws into the `ui.View<Msg>` it is handed, in the colors of
+/// the `Palette` it is given. Nothing here owns state or talks to a database: a tree is the
+/// one a driver handed back, and what a row was pressed for comes back as a message. The
+/// tree is one for every driver: a PostgreSQL schema and a MongoDB database are both a
+/// namespace, and a table, a view and a collection are all listed under theirs the same way.
+namespace qdx.ui
+
+/// The height of one row of the schema tree, in points.
+pub const TREE_ROW_HEIGHT: f32 = 24.0
+
+/// One namespace of the schema tree as the sidebar lists it.
+pub struct TreeNamespace {
+    pub name: str
+    pub kind: qdx.core.NamespaceKind
+    /// The containers listed under the namespace.
+    pub containers: Vec<qdx.core.ContainerNode>
+    /// True when the sidebar lists the namespace open, its containers under it.
+    pub open: bool = false
+}
+
+/// The namespaces of `tree` as the sidebar lists them under `filter`, each with the containers
+/// to list under it. Names are compared without regard to letter case.
+///
+/// A namespace matches on its own name, which keeps every container it has, or on a
+/// container's name, which keeps only the containers that match. A blank filter keeps
+/// everything. Whatever a filter leaves is listed open: closing what a person just asked for
+/// would hide it from them.
+pub fn filter_tree(tree: qdx.core.SchemaTree, filter: str) -> Vec<TreeNamespace> {
+    let needle = std.text.ascii_lower_str(filter.trim())
+    let listing = !needle.is_empty()
+    let out: Vec<TreeNamespace> = []
+    for ns in tree.namespaces {
+        let named = listing && std.text.ascii_lower_str(ns.name).contains(needle)
+        let containers: Vec<qdx.core.ContainerNode> = []
+        if named || !listing {
+            for c in ns.containers {
+                containers.push(c.clone())
+            }
+        } else {
+            for c in ns.containers {
+                if std.text.ascii_lower_str(c.name).contains(needle) {
+                    containers.push(c.clone())
+                }
+            }
+        }
+        if named || !listing || !containers.is_empty() {
+            out.push(TreeNamespace { name: ns.name.clone(), kind: ns.kind, containers: move containers, open: listing })
+        }
+    }
+    out
+}
+
+/// What a namespace of `kind` is called in the tree.
+pub fn namespace_kind_label(kind: qdx.core.NamespaceKind) -> str {
+    match kind {
+        .Schema => "schema"
+        .Database => "database"
+    }
+}
+
+/// The glyph a container of `kind` is listed under: a grid for what holds rows, a framed pane
+/// for a view, a diamond for documents.
+pub fn container_glyph(kind: qdx.core.ContainerKind) -> str {
+    match kind {
+        .Table => "▦"
+        .View => "◫"
+        .MaterializedView => "▤"
+        .Collection => "❖"
+        .KeyPrefix => "≋"
+    }
+}
+
+/// What the filter over the schema tree asks for, by what the connection holds.
+pub fn filter_placeholder(driver: qdx.core.DriverKind) -> str {
+    match driver {
+        .Postgres => "Filter tables and views…"
+        .Mongo => "Filter collections…"
+        .Redis => "Filter key prefixes…"
+        .Sqlite => "Filter tables…"
+    }
+}
+
+/// The mark of a row that opens or closes something: pointing down while it is open.
+pub fn caret_glyph(open: bool) -> str {
+    if open {
+        "▴"
+    } else {
+        "▾"
+    }
+}
+
+/// The sidebar, as wide as its pane is dragged.
+///
+/// With no connection it says so and offers to add one. With one it shows the switcher pill,
+/// the lock, the filter and the tree of the connection the sidebar is on; pressing a table, a
+/// view or a collection opens it in a browse tab. Under all of it wait the drafts an agent
+/// proposed, each of which opens for review in a tab of its own.
+pub fn sidebar(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
+    let ground = v.style(Palette.panel(p, p.sidebar))
+    let heading = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_SEMIBOLD))
+    let add = v.style(Palette.plain_button(p))
+    v.col(key, ui.Box { w: .Fixed { pt: s.sidebar.size }, h: .Fill, style: ground }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+            v.text("title", "Connections", heading)
+            v.button_styled("add", "+", add, Msg.Action(Action.NewConnection))
+        }
+        if UiState.selected(s) is .Some(c) {
+            switcher(mut v, "switcher-row", p, c, s.switcher_open)
+            if s.switcher_open {
+                connection_list(mut v, "connections", p, s)
+            }
+            lock_row(mut v, "lock-row", p, c)
+            filter_row(mut v, "filter-row", p, s, c.driver)
+            schema_tree(mut v, "tree", p, s)
+        } else {
+            empty_state(mut v, "none", p, "No connections", "Add one to browse its tables or collections.")
+            v.row("new-row", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+                v.button_styled("new", "New connection…", add, Msg.Action(Action.NewConnection))
+            }
+        }
+        if !s.drafts.is_empty() {
+            draft_list(mut v, "drafts", p, s)
+        }
+    }
+}
+
+/// The pill of the connection switcher: the dot of the connection's environment, its name and
+/// environment, and a mark that says whether the list is open. Pressing it opens or closes
+/// the list.
+priv fn switcher(mut v: ui.View<Msg>, key: str, p: Palette, c: ConnectionSummary, open: bool) {
+    let name = v.style(Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM))
+    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let pill = v.style(Palette.button(p, p.button, p.text))
+    let dot = v.style(Palette.dot(p, environment_tone(c.env)))
+    v.row(key, ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+        v.row("switcher", ui.Box { w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 5.0), style: pill }) { mut v =>
+            v.rect("env", ui.Box.fixed(8.0, 8.0).with_style(dot))
+            v.text("name", c.name, name)
+            v.text("env", qdx.core.EnvironmentTag.label(c.env), quiet)
+            v.spacer("gap", .Fill, .Hug)
+            v.text("caret", caret_glyph(open), quiet)
+        }
+        // On the row, once it is closed: inside it the press would be taken by the last leaf.
+        v.on_click(Msg.ToggleSwitcher)
+    }
+}
+
+/// Every connection, the one the sidebar shows lifted out of the list. Pressing one makes it
+/// the shown connection.
+priv fn connection_list(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
+    let name = v.style(Palette.text(p, TEXT_BODY, ui.FACE_REGULAR))
+    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let locked = v.style(Palette.ink_text(p, p.warning.ink, TEXT_SMALL, ui.FACE_MEDIUM))
+    let current: Option<str> = if UiState.selected(s) is .Some(c) { .Some(c.name.clone()) } else { .None }
+    v.col(key, ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+        for ix in 0..s.connections.len() {
+            let c = s.connections[ix]
+            let chosen = current is .Some(picked) && picked == c.name
+            let ground = v.style(Palette.list_row(p, if chosen { p.selection } else { p.sidebar }))
+            let dot = v.style(Palette.dot(p, environment_tone(c.env)))
+            v.row_at("connection", ix, ui.Box { w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 4.0), style: ground }) { mut v =>
+                v.rect("env", ui.Box.fixed(8.0, 8.0).with_style(dot))
+                v.text("name", c.name, name)
+                v.text("env", qdx.core.EnvironmentTag.label(c.env), quiet)
+                if c.readonly {
+                    v.text("mode", "· readonly", locked)
+                }
+            }
+            v.on_click(Msg.PickConnection(c.name.clone()))
+        }
+    }
+}
+
+/// The readonly lock of the connection, as one button that says which way it is turned.
+priv fn lock_row(mut v: ui.View<Msg>, key: str, p: Palette, c: ConnectionSummary) {
+    let style = if c.readonly { Palette.button(p, Palette.pill_ground(p, .Warning), p.warning.ink) } else { Palette.button(p, p.button, p.text) }
+    let label = if c.readonly { "Readonly locked (click to unlock)" } else { "Read/write unlocked (click to lock)" }
+    v.row(key, ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 2.0) }) { mut v =>
+        v.button_styled("lock", label, v.style(style), Msg.ToggleReadonly)
+    }
+}
+
+priv fn filter_changed(move text: str) -> Msg {
+    Msg.FilterChanged(move text)
+}
+
+/// The filter over the schema tree, asking for what the connection holds.
+priv fn filter_row(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState, driver: qdx.core.DriverKind) {
+    let spec = ui.FieldSpec { h: .Fixed { pt: 28.0 }, font: .Some(ui.Font.sized(TEXT_SMALL, ui.FACE_REGULAR)), style: v.style(Palette.field(p)) }
+    v.row(key, ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+        v.field("filter", filter_placeholder(driver), s.sidebar_filter, spec, filter_changed)
+    }
+}
+
+/// The schema tree: a namespace to a group, its header a row that opens or closes it when
+/// pressed, and under an open one a row per container. Pressing a container opens it in a
+/// browse tab.
+priv fn schema_tree(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
+    let name = v.style(Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM))
+    let body = v.style(Palette.text(p, TEXT_BODY, ui.FACE_REGULAR))
+    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let faint = v.style(Palette.ink_text(p, p.text_faint, TEXT_SMALL, ui.FACE_REGULAR))
+    let tree = UiState.tree(s)
+    let filtered = !s.sidebar_filter.trim().is_empty()
+    v.scroll(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if tree.is_empty() {
+            v.col("none", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                if filtered {
+                    v.text("title", "Nothing matches", body)
+                    v.text("hint", "No table, view or collection is named like that.", quiet)
+                } else {
+                    v.text("title", "No schema loaded", body)
+                    v.text("hint", "The schema of this connection was not introspected.", quiet)
+                }
+            }
+        }
+        for i in 0..tree.len() {
+            let ns = tree[i]
+            let ground = v.style(Palette.list_row(p, p.sidebar))
+            v.col_at("namespace", i, ui.Box { w: .Fill }) { mut v =>
+                v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: TREE_ROW_HEIGHT }, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: ground }) { mut v =>
+                    v.text("caret", caret_glyph(ns.open), quiet)
+                    v.text("name", ns.name, name)
+                    v.text("kind", namespace_kind_label(ns.kind), faint)
+                    v.text("count", "${ns.containers.len()}", faint)
+                }
+                v.on_click(Msg.ToggleNamespace(ns.name.clone()))
+                if ns.open {
+                    for j in 0..ns.containers.len() {
+                        let c = ns.containers[j]
+                        let ground = v.style(Palette.list_row(p, p.sidebar))
+                        v.row_at("container", j, ui.Box { w: .Fill, h: .Fixed { pt: TREE_ROW_HEIGHT }, gap: 6.0, align: .Center, pad: ui.Insets.xy(20.0, 0.0), style: ground }) { mut v =>
+                            v.text("glyph", container_glyph(c.kind), quiet)
+                            v.text("name", c.name, body)
+                            v.text("kind", qdx.core.ContainerKind.label(c.kind), faint)
+                        }
+                        v.on_click(Msg.OpenContainer { r#namespace: ns.name.clone(), container: c.name.clone() })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The drafts an agent proposed that wait for review. Pressing one opens it in a tab.
+priv fn draft_list(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
+    let heading = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_SEMIBOLD))
+    let body = v.style(ui.Style { text_trim: .Cap, ..Palette.text(p, TEXT_BODY, ui.FACE_REGULAR) })
+    let mark = v.style(Palette.ink_text(p, p.accent, TEXT_BODY, ui.FACE_REGULAR))
+    v.col(key, ui.Box { w: .Fill, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 4.0) }) { mut v =>
+            v.text("title", "MCP Drafts (${s.drafts.len()})", heading)
+        }
+        for ix in 0..s.drafts.len() {
+            let d = s.drafts[ix]
+            let ground = v.style(Palette.list_row(p, p.sidebar))
+            v.row_at("draft", ix, ui.Box { w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 4.0), style: ground }) { mut v =>
+                v.text("mark", "✦", mark)
+                v.col("text", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                    v.text("title", d.title, body)
+                }
+            }
+            v.on_click(Msg.OpenDraft(ix))
+        }
+    }
+}

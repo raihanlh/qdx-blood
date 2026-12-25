@@ -291,6 +291,20 @@ pub fn data_table<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, t: qdx.core.Ta
     }
 }
 
+/// A pane with nothing in it yet: a line that says what is missing, and a quieter one that
+/// says what to do about it.
+pub fn empty_state<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, title: str, hint: str) {
+    let ground = v.style(Palette.panel(p, p.canvas))
+    let title_style = v.style(Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM))
+    let hint_style = v.style(ui.Style { text_align: .Some(ui.TextAlign.Center), ..Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR) })
+    v.col(key, ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .Center, pad: ui.Insets.all(24.0), style: ground }) { mut v =>
+        v.text("title", title, title_style)
+        if !hint.is_empty() {
+            v.text("hint", hint, hint_style)
+        }
+    }
+}
+
 /// The confirmation of a run that changes data or destroys something: what was found in the
 /// query, the start of the query as it will run, the name of the connection to type when the
 /// run asks for it, and the buttons to run it or to leave it.

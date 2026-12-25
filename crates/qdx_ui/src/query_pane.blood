@@ -1,0 +1,384 @@
+/// The middle zone of the workbench: the tab strip, and under it the open tab, which is the
+/// banner of a draft under review, the toolbar with the live risk badge, the hints a foreign
+/// key makes possible, the `:param` strip, the editor, and the results under all of it.
+///
+/// The zone is one function that draws into the `ui.View<Msg>` it is handed, in the colors of
+/// the `Palette` it is given. Nothing here owns state or talks to a database: a risk is the
+/// one `qdx.core` judged from the text in the editor, and the grid and the badge are the
+/// primitives of `widgets.blood`.
+namespace qdx.ui
+
+/// The height of one line of the query editor, in points.
+pub const EDITOR_LINE_HEIGHT: f32 = 22.0
+
+/// The width of the editor's line numbers, in points.
+pub const GUTTER_WIDTH: f32 = 34.0
+
+/// The most hint chips, and the most parameters, a tab lists.
+pub const MAX_HINTS: u64 = 8
+pub const MAX_PARAMS: u64 = 16
+
+/// What the tab strip says. The strip knows a tab only by its position, counted from the
+/// first; `tab_id_at` is what turns a position into the id the model knows a tab by.
+pub enum TabStripMsg {
+    /// The tab at position `ix` was pressed.
+    Pick(u64)
+    /// The close button of the tab at position `ix` was pressed.
+    Close(u64)
+    /// The `+` at the end of the strip was pressed.
+    Add
+}
+
+/// The id of the tab at position `ix` of `tabs`, counted from the first. An id is not a
+/// position: closing a tab moves every later one up, so the third tab may well be the one
+/// called `4`.
+pub fn tab_id_at(tabs: [WorkspaceTab], ix: u64) -> Option<u64> {
+    if ix < tabs.len() {
+        .Some(tabs[ix].id)
+    } else {
+        .None
+    }
+}
+
+priv fn strip_pick(ix: u64) -> TabStripMsg {
+    .Pick(ix)
+}
+
+priv fn strip_close(ix: u64) -> TabStripMsg {
+    .Close(ix)
+}
+
+/// The message of the tab strip on `tabs`, as the message the model takes: a position becomes
+/// the id of the tab that holds it, and a position no tab holds becomes `NO_TAB`, which asks
+/// for nothing.
+pub fn strip_wrap(tabs: [WorkspaceTab], move msg: TabStripMsg) -> Msg {
+    match move msg {
+        .Pick(ix) => if tab_id_at(tabs, ix) is .Some(id) { Msg.SelectTab(id) } else { Msg.SelectTab(NO_TAB) }
+        .Close(ix) => if tab_id_at(tabs, ix) is .Some(id) { Msg.CloseTab(id) } else { Msg.CloseTab(NO_TAB) }
+        .Add => Msg.NewTab
+    }
+}
+
+/// The tab strip of the workbench: one tab per open tab, the open one lifted out of the strip,
+/// and the `+` that opens a query tab.
+///
+/// `tab_bar` speaks in positions and the model in ids, so what the strip says is translated
+/// before it leaves the strip, against the tabs exactly as they are drawn: the message the
+/// workbench gets is `Msg.SelectTab` or `Msg.CloseTab` with the id of the tab that was
+/// pressed, never its position.
+pub fn draw_tab_strip(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
+    let titles: Vec<str> = []
+    for tab in s.tabs {
+        titles.push(tab.title.clone())
+    }
+    v.scope(key, |move m| strip_wrap(s.tabs.view_of(), move m)) { mut v =>
+        tab_bar(mut v, "strip", p, titles.view_of(), UiState.active_index(s), strip_pick, strip_close, TabStripMsg.Add)
+    }
+}
+
+/// `ident` quoted as an SQL identifier, an embedded quote doubled, so a name a server sent can
+/// never end the identifier and append statements of its own.
+pub fn quote_ident(ident: str) -> str {
+    let out = "\""
+    out.push(ident.replace("\"", "\"\""))
+    out.push("\"")
+    out
+}
+
+/// The text a query tab opens with for the container `container` of the namespace
+/// `namespace`: a read of its first rows, with every name quoted or serialized so a name a
+/// server sent cannot break out of it. A keyspace has no query to template, and comes back
+/// empty.
+pub fn container_query_template(driver: qdx.core.DriverKind, r#namespace: str, container: str) -> str {
+    match driver {
+        .Postgres | .Sqlite => {
+            let from = quote_ident(r#namespace)
+            let name = quote_ident(container)
+            "SELECT *\nFROM $from.$name\nLIMIT 100;"
+        }
+        .Mongo => {
+            let find = std.json.object()
+            find.push("find", .Str { value: container.clone() })
+            find.push("filter", std.json.object().finish())
+            find.push("limit", std.json.Value.from_u64(100))
+            json_pretty(find.finish())
+        }
+        .Redis => ""
+    }
+}
+
+/// The query a hint opens on the container `container` of the namespace `namespace`: the
+/// object's first rows, joined as the hint says. An SQL hint is a `JOIN` clause, and goes
+/// between the table and the limit; a MongoDB hint is a `$lookup` stage, and goes into an
+/// aggregation over the collection. Every name is quoted or serialized as the template for a
+/// plain read is.
+pub fn join_query_template(driver: qdx.core.DriverKind, r#namespace: str, container: str, snippet: str) -> str {
+    match driver {
+        .Postgres | .Sqlite => {
+            let from = quote_ident(r#namespace)
+            let name = quote_ident(container)
+            "SELECT *\nFROM $from.$name\n$snippet\nLIMIT 100;"
+        }
+        .Mongo => {
+            let stage: std.json.Value = try { std.json.Value.parse(snippet)? } catch { _ => .Null }
+            let stages: Vec<std.json.Value> = [stage]
+            let pipeline = std.buf.new<std.json.Value>()
+            for held in stages {
+                pipeline.push(held.clone())
+            }
+            let aggregate = std.json.object()
+            aggregate.push("aggregate", .Str { value: container.clone() })
+            aggregate.push("pipeline", .List { items: pipeline })
+            aggregate.push("cursor", std.json.object().finish())
+            json_pretty(aggregate.finish())
+        }
+        .Redis => snippet.clone()
+    }
+}
+
+/// The hint chips of a tab: one per foreign key of the object it browses, a label and the
+/// join the key makes possible, as SQL a person can paste into the editor with every
+/// identifier quoted. A collection gets a `$lookup` to each other collection of its database
+/// instead, at most four, since documents refer by field rather than by key. A tab that
+/// browses nothing, or an object that was not described, has no hints.
+pub fn build_join_hints(driver: qdx.core.DriverKind, schema: Option<qdx.core.ObjectSchema>, tree: Option<view qdx.core.SchemaTree>) -> Vec<(str, str)> {
+    let chips: Vec<(str, str)> = []
+    if schema is .Some(schema) {
+        match driver {
+            .Postgres | .Sqlite => {
+                for fk in schema.foreign_keys {
+                    chips.push(("+ JOIN ${fk.referenced_table}.${fk.referenced_column}", "JOIN ${quote_ident(fk.referenced_schema)}.${quote_ident(fk.referenced_table)} ON ${quote_ident(schema.name)}.${quote_ident(fk.column)} = ${quote_ident(fk.referenced_table)}.${quote_ident(fk.referenced_column)}"))
+                }
+            }
+            .Mongo => {
+                if tree is .Some(tree) {
+                    for ns in tree.namespaces {
+                        if chips.len() >= 4 {
+                            break
+                        }
+                        for cont in ns.containers {
+                            if chips.len() >= 4 {
+                                break
+                            }
+                            if cont.name != schema.name {
+                                chips.push(("+ $$lookup ${cont.name}", lookup_snippet(cont.name)))
+                            }
+                        }
+                    }
+                }
+            }
+            .Redis => ()
+        }
+    }
+    chips
+}
+
+/// A `$lookup` stage from the collection `from`'s point of view: the collection `name` joined
+/// on the field a document of `from` keeps for it.
+priv fn lookup_snippet(name: str) -> str {
+    let foreign = "_id"
+    let local = if name.ends_with("s") { "${name[..name.len() - 1]}_id" } else { "${name}_id" }
+    let lookup = std.json.object()
+    lookup.push("from", .Str { value: name.clone() })
+    lookup.push("localField", .Str { value: local })
+    lookup.push("foreignField", .Str { value: foreign })
+    lookup.push("as", .Str { value: name.clone() })
+    let stage = std.json.object()
+    stage.push(r"$lookup", lookup.finish())
+    json_pretty(stage.finish())
+}
+
+/// What the toolbar says a tab runs on: the connection with its database and environment, and
+/// whether it is locked to readonly.
+pub fn target_label(name: str, database: Option<str>, env: qdx.core.EnvironmentTag, readonly: bool) -> str {
+    let mode = if readonly { "readonly" } else { "rw" }
+    let environment = qdx.core.EnvironmentTag.label(env)
+    if database is .Some(db) {
+        "$name / $db · $environment · $mode"
+    } else {
+        "$name · $environment · $mode"
+    }
+}
+
+/// The query pane: the tab strip, and under it the open tab or, when none is open, a word
+/// about how to start.
+pub fn query_pane(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
+    let canvas = v.style(Palette.surface(p, p.canvas))
+    v.col(key, ui.Box { w: .Fill, h: .Fill, style: canvas }) { mut v =>
+        draw_tab_strip(mut v, "tabs", p, s)
+        if UiState.active(s) is .Some(tab) {
+            if tab.draft is .Some(d) {
+                draft_banner(mut v, "draft", p, d)
+            }
+            toolbar(mut v, "toolbar", p, s)
+            hints_row(mut v, "hints", p, UiState.hints(s))
+            if ActiveTab.editor(tab.kind) is .Some(q) {
+                params_strip(mut v, "params", p, q)
+                query_editor(mut v, "editor", p, q, s.editor.size)
+            }
+            if tab.kind is .Browse(b) {
+                browse_bar(mut v, "browse", p, b)
+            }
+            results_grid(mut v, "results", p, s)
+        } else {
+            empty_state(mut v, "empty", p, "Select a table or open a query tab", "Pick an object in the sidebar, or press ⌘T to start querying.")
+            v.row("start", ui.Box { w: .Fill, justify: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 12.0 } }) { mut v =>
+                v.button_styled("new", "New query tab", v.style(Palette.primary_button(p)), Msg.NewTab)
+            }
+        }
+    }
+}
+
+/// The bar over the editor: what the tab runs on, how the query in the editor was judged as it
+/// stands, and what can be done with it. A browse tab is offered the object in a query
+/// instead, since it has no editor to format, plan or run.
+priv fn toolbar(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
+    let plain = v.style(Palette.compact_button(p, p.button, p.text))
+    let primary = v.style(ui.Style { font: ui.Font.sized(TEXT_SMALL, ui.FACE_MEDIUM), pad: ui.Insets.xy(10.0, 3.0), ..Palette.button(p, p.primary, p.on_accent) })
+    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let target = v.style(Palette.pill(p, .Neutral))
+    v.row(key, ui.Box { w: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+        if UiState.active(s) is .Some(tab) {
+            let (env, readonly) = if UiState.connection(s, tab.connection) is .Some(c) { (c.env, c.readonly) } else { (qdx.core.EnvironmentTag.Local, false) }
+            v.text("target", target_label(tab.connection, tab.database, env, readonly), target)
+            if UiState.live_risk(s) is .Some(badge) {
+                risk_badge(mut v, "risk", p, badge.risk)
+            } else {
+                v.text("risk", "Nothing to run yet", quiet)
+            }
+            v.spacer("gap", .Fill, .Hug)
+            match tab.kind {
+                .Browse(_) => {
+                    v.button_styled("open-in-query", "Open in query", plain, Msg.OpenInQuery)
+                }
+                _ => {
+                    v.button_styled("format", "Format", plain, Msg.Action(Action.FormatQuery))
+                    v.button_styled("explain", "Explain", plain, Msg.Action(Action.ExplainQuery))
+                    v.button_styled("run", "Run ⌘↩", primary, Msg.Action(Action.RunQuery))
+                }
+            }
+        }
+    }
+}
+
+/// The banner of a draft an agent wrote, over the editor it is reviewed in: what it is, why
+/// the agent proposed it and how its query was judged when it was created. The person keeps
+/// the query in a plain tab, or dismisses the draft; running it goes through the toolbar like
+/// any other query, confirmation included.
+priv fn draft_banner(mut v: ui.View<Msg>, key: str, p: Palette, d: DraftBanner) {
+    let card = v.style(Palette.panel(p, p.card))
+    let mark = v.style(Palette.pill(p, .Accent))
+    let title = v.style(ui.Style { text_trim: .Cap, ..Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM) })
+    let rationale = v.style(ui.Style { text_trim: .Cap, ..Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR) })
+    let plain = v.style(Palette.compact_button(p, p.button, p.text))
+    let text = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
+    v.row(key, ui.Box { w: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 6.0), style: card }) { mut v =>
+        v.text("mark", "✦ MCP Draft", mark)
+        v.col("text", ui.Box { w: .Fill, gap: 2.0, style: text }) { mut v =>
+            v.text_box("title", d.title, .Fill, .Hug, title)
+            v.text_box("rationale", d.rationale, .Fill, .Hug, rationale)
+        }
+        risk_badge(mut v, "risk", p, d.risk)
+        v.button_styled("keep", "Keep in editor", plain, Msg.KeepDraft)
+        v.button_styled("dismiss", "Dismiss", plain, Msg.DismissDraft)
+    }
+}
+
+/// The hint chips of the open tab, each one a join the object it browses makes possible.
+/// Pressing a chip opens a query on that object with the join in place.
+priv fn hints_row(mut v: ui.View<Msg>, key: str, p: Palette, hints: Vec<(str, str)>) {
+    if hints.is_empty() {
+        return
+    }
+    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let chip = v.style(ui.Style { font: ui.Font.sized(TEXT_SMALL, ui.FACE_MONO), ..Palette.compact_button(p, p.well, p.info.ink) })
+    v.row(key, ui.Box { w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 4.0) }) { mut v =>
+        v.text("label", "Hints:", quiet)
+        let shown = std.num.min(hints.len(), MAX_HINTS)
+        for ix in 0..shown {
+            v.button_styled("hint$ix", hints[ix].0, chip, Msg.UseHint(ix))
+        }
+    }
+}
+
+/// The `:param` strip of the open tab's query: a field per placeholder, for the value it is
+/// given before the query runs.
+priv fn params_strip(mut v: ui.View<Msg>, key: str, p: Palette, q: QueryTabState) {
+    let names = QueryTabState.param_names(q)
+    if names.is_empty() {
+        return
+    }
+    let label = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM))
+    let name = v.style(Palette.ink_text(p, p.primary, TEXT_SMALL, ui.FACE_MONO))
+    let spec = ui.FieldSpec { w: .Fixed { pt: 160.0 }, h: .Fixed { pt: 24.0 }, font: .Some(ui.Font.sized(TEXT_SMALL, ui.FACE_MONO)), style: v.style(Palette.field(p)) }
+    v.row(key, ui.Box { w: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 4.0) }) { mut v =>
+        v.text("label", "Parameters", label)
+        let shown = std.num.min(names.len(), MAX_PARAMS)
+        for ix in 0..shown {
+            let param = names[ix]
+            let value = if QueryTabState.param_value(q, param) is .Some(held) { held.to_owned() } else { "" }
+            v.text("name$ix", ":$param", name)
+            v.field("param$ix", "Value", value, spec, |move text| Msg.ParamChanged { name: param.clone(), value: move text })
+        }
+    }
+}
+
+/// The bar of a browse tab: which object it shows.
+priv fn browse_bar(mut v: ui.View<Msg>, key: str, p: Palette, b: BrowseTabState) {
+    let name = v.style(Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM))
+    let hint = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    v.row(key, ui.Box { w: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+        v.text("object", "${b.namespace}.${b.container}", name)
+        v.text("hint", "The first rows of the object, as the sidebar opened it.", hint)
+    }
+}
+
+priv fn query_line(move text: str) -> Msg {
+    Msg.QueryLine(move text)
+}
+
+/// The query editor: a recessed well with a line number per line, the query one line to a
+/// row, and on the line the entry field is on that field in place of the text.
+///
+/// The field holds the whole of its line, and typing in it is the line's new text. Return in
+/// the field, or `New line`, moves the field to the line after, adding an empty line when it
+/// was the last; pressing another line moves the field there; `Remove line` takes the field's
+/// line out. So a query is written a line at a time and any line can be gone back to, and the
+/// text is never anything but what the model holds. Return is bound to the field itself, so it
+/// is Return in the editor only while the editor has the focus, and never in another field.
+pub fn query_editor(mut v: ui.View<Msg>, key: str, p: Palette, q: QueryTabState, height: f32) {
+    let well = v.style(Palette.well(p))
+    let faint = v.style(Palette.ink_text(p, p.text_faint, TEXT_SMALL, ui.FACE_MONO))
+    let gutter = v.style(ui.Style { text_align: .Some(ui.TextAlign.Right), ..Palette.ink_text(p, p.text_faint, TEXT_SMALL, ui.FACE_MONO) })
+    let code = v.style(ui.Style { text_trim: .Cap, ..Palette.text(p, TEXT_BODY, ui.FACE_MONO) })
+    let compact = v.style(Palette.compact_button(p, p.button, p.text))
+    let entry = ui.FieldSpec { w: .Fill, h: .Fixed { pt: EDITOR_LINE_HEIGHT }, font: .Some(ui.Font.sized(TEXT_BODY, ui.FACE_MONO)), style: v.style(ui.Style.plain().with_bg(p.well).with_pad_xy(4.0, 0.0)) }
+    let lines = split_lines(q.query_text)
+    let caret = QueryTabState.caret(q)
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: height }, style: well }) { mut v =>
+        v.row("tools", ui.Box { w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+            v.text("count", "${lines.len()} lines", faint)
+            v.spacer("gap", .Fill, .Hug)
+            v.button_styled("new-line", "New line ⏎", compact, Msg.QueryNewline)
+            v.button_styled("remove-line", "Remove line", compact, Msg.RemoveLine)
+        }
+        v.scroll("lines", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+            for ix in 0..lines.len() {
+                let at_caret = ix == caret
+                let number = ix + 1
+                v.row_at("line", ix, ui.Box { w: .Fill, h: .Fixed { pt: EDITOR_LINE_HEIGHT }, gap: 6.0, align: .Center }) { mut v =>
+                    v.text_box("gutter", "$number", .Fixed { pt: GUTTER_WIDTH }, .Hug, gutter)
+                    if at_caret {
+                        v.field("entry", "Type a query; Return starts a new line", lines[ix], entry, query_line)
+                        v.on_key(.Enter, ui.Mods {}, Msg.QueryNewline)
+                    } else {
+                        v.text_box("text", lines[ix], .Fill, .Hug, code)
+                    }
+                }
+                if !at_caret {
+                    v.on_click(Msg.EditLine(ix))
+                }
+            }
+        }
+    }
+}

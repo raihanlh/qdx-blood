@@ -1,0 +1,242 @@
+/// The right zone of the workbench: the drawer beside the results. On `Row` it shows the
+/// selected row field by field, with a way to stage a new value for one of them; on `Schema`
+/// it shows the columns of the browsed object with their type, whether they take `NULL`,
+/// whether they are a primary key, and the foreign keys and indexes they take part in.
+///
+/// The zone is one function that draws into the `ui.View<Msg>` it is handed, in the colors of
+/// the `Palette` it is given. Nothing here owns state or talks to a database: a row is the
+/// model a driver handed back, and a staged edit only ever asks for more than the state once
+/// it is applied from the staged bar.
+namespace qdx.ui
+
+priv fn cell_draft(move text: str) -> Msg {
+    Msg.CellDraft(move text)
+}
+
+/// The inspector, as wide as its pane is dragged, with the switch between its two sections and
+/// the button that closes it.
+pub fn inspector(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
+    let ground = v.style(Palette.panel(p, p.card))
+    let title = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_SEMIBOLD))
+    let cross = v.style(Palette.compact_button(p, p.button, p.text))
+    v.col(key, ui.Box { w: .Fixed { pt: s.inspector.size }, h: .Fill, style: ground }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+            v.text("title", "Inspector", title)
+            v.spacer("gap", .Fill, .Hug)
+            segment(mut v, "row", p, "Row", s.inspector_section == .Row, Msg.ShowInspector(.Row))
+            segment(mut v, "schema", p, "Schema", s.inspector_section == .Schema, Msg.ShowInspector(.Schema))
+            v.button_styled("close", "×", cross, Msg.Action(Action.ToggleInspector))
+        }
+        v.scroll("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if s.inspector_section == .Schema {
+                schema_section(mut v, "schema", p, s)
+            } else {
+                row_section(mut v, "row", p, s)
+            }
+        }
+    }
+}
+
+/// The selected row of the open tab, a field to a row: the name, the value (`NULL` in the
+/// quiet color), and `Edit` beside it. A field being edited shows the field the new value is
+/// typed into instead, with `Stage` and `Cancel`, and the reason under it when the value
+/// cannot be staged.
+///
+/// A value is only offered for a column the edit can be keyed on: the tab browses an object
+/// whose schema names a primary key, the row has that key, and the connection is not locked
+/// to readonly. The columns of the key itself are never offered, since an edit is found by
+/// them. Why nothing is offered is said at the top, once.
+priv fn row_section(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
+    let name = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM))
+    let value = v.style(ui.Style { text_trim: .Cap, ..Palette.text(p, TEXT_SMALL, ui.FACE_MONO) })
+    let null = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_MONO))
+    let key_mark = v.style(Palette.pill(p, .Accent))
+    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let refusal = v.style(ui.Style { text_trim: .Cap, ..Palette.ink_text(p, p.danger.ink, TEXT_SMALL, ui.FACE_REGULAR) })
+    let edit = v.style(Palette.compact_button(p, p.button, p.text))
+    let stage = v.style(Palette.compact_button(p, p.primary, p.on_accent))
+    let cancel = v.style(Palette.compact_button(p, p.button, p.text))
+    let field = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 24.0 }, font: .Some(ui.Font.sized(TEXT_SMALL, ui.FACE_MONO)), style: v.style(Palette.field(p)) }
+    if UiState.active(s) is .Some(tab) {
+        if tab.result.rows is .Some(t) {
+            if tab.result.selected is .Some(ix) {
+                if t.rows.get_view(ix) is .Some(row) {
+                    let key_columns = primary_key_columns(tab.schema)
+                    let blocker = UiState.edit_blocker(s)
+                    v.col(key, ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.all(10.0) }) { mut v =>
+                        v.text("object", tab.title, name)
+                        if blocker is .Some(reason) {
+                            v.text_box("blocker", reason, .Fill, .Hug, quiet)
+                        }
+                        for j in 0..t.columns.len() {
+                            let col = t.columns[j]
+                            let editing = s.editing is .Some(e) && e.column == col.name
+                            let is_key = key_columns.contains(col.name.clone())
+                            let ground = v.style(Palette.surface(p, if editing { p.well } else { p.card }))
+                            v.row_at("field", j, ui.Box { w: .Fill, gap: 8.0, align: .Start, pad: ui.Insets.xy(6.0, 4.0), style: ground }) { mut v =>
+                                v.col("cell", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                    v.row("name", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                                        v.text("name", col.name, name)
+                                        if is_key {
+                                            v.text("pk", "PK", key_mark)
+                                        }
+                                    }
+                                    let cell = row.get_view(j)
+                                    if cell is .None || cell is .Some(.Null) {
+                                        v.text("value", "NULL", null)
+                                    } else if cell is .Some(c) {
+                                        v.text_box("value", c.to_display_string(), .Fill, .Hug, value)
+                                    }
+                                }
+                                if editing {
+                                    if s.editing is .Some(e) {
+                                        v.col("change", ui.Box { w: .Fixed { pt: 200.0 }, gap: 4.0 }) { mut v =>
+                                            v.field("draft", "New value", e.value, field, cell_draft)
+                                            if e.error is .Some(reason) {
+                                                v.text_box("error", reason, .Fill, .Hug, refusal)
+                                            }
+                                            v.row("actions", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                                                v.button_styled("stage", "Stage", stage, Msg.StageCell)
+                                                v.button_styled("cancel", "Cancel", cancel, Msg.CancelEdit)
+                                            }
+                                        }
+                                    }
+                                } else if blocker is .None && !is_key {
+                                    v.button_styled("edit", "Edit", edit, Msg.EditCell(col.name.clone()))
+                                }
+                            }
+                        }
+                    }
+                    return
+                }
+            }
+        }
+    }
+    empty_state(mut v, key, p, "No row selected", "Select a row in the grid to inspect its fields.")
+}
+
+/// The columns of the primary key of `schema`, and none without a schema.
+priv fn primary_key_columns(schema: Option<qdx.core.ObjectSchema>) -> Vec<str> {
+    if schema is .Some(held) {
+        return held.primary_key.clone()
+    }
+    []
+}
+
+/// The foreign keys of `schema` that leave its column `column`.
+priv fn keys_from(schema: qdx.core.ObjectSchema, column: str) -> Vec<qdx.core.ForeignKeyInfo> {
+    let out: Vec<qdx.core.ForeignKeyInfo> = []
+    for fk in schema.foreign_keys {
+        if fk.column == column {
+            out.push(fk.clone())
+        }
+    }
+    out
+}
+
+/// The indexes of `schema` that cover its column `column`.
+priv fn indexes_on(schema: qdx.core.ObjectSchema, column: str) -> Vec<qdx.core.IndexInfo> {
+    let out: Vec<qdx.core.IndexInfo> = []
+    for idx in schema.indexes {
+        for indexed in idx.columns {
+            if indexed == column {
+                out.push(idx.clone())
+            }
+        }
+    }
+    out
+}
+
+/// What a field says about `NULL`.
+pub fn nullability(f: qdx.core.FieldInfo) -> str {
+    if f.nullable {
+        "nullable"
+    } else {
+        "NOT NULL"
+    }
+}
+
+/// An index on one line: its name, its columns in its order, and whether it is the primary
+/// one or unique.
+pub fn index_label(idx: qdx.core.IndexInfo) -> str {
+    let columns = std.text.join(idx.columns.clone(), ", ")
+    let kind = if idx.is_primary { " · primary" } else if idx.is_unique { " · unique" } else { "" }
+    "${idx.name} ($columns)$kind"
+}
+
+/// A foreign key on one line: the column it leaves and the column it points at.
+pub fn foreign_key_label(fk: qdx.core.ForeignKeyInfo) -> str {
+    "${fk.column} → ${fk.referenced_schema}.${fk.referenced_table}.${fk.referenced_column}"
+}
+
+/// The structure of the object the open tab browses: each field with its type, whether it
+/// takes `NULL`, its default and whether it is a primary key, the foreign keys that leave it
+/// and the indexes that cover it; then every foreign key and index of the object.
+priv fn schema_section(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
+    let heading = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_SEMIBOLD))
+    let name = v.style(ui.Style { text_trim: .Cap, ..Palette.text(p, TEXT_SMALL, ui.FACE_MONO) })
+    let type_ink = v.style(Palette.ink_text(p, p.info.ink, TEXT_SMALL, ui.FACE_REGULAR))
+    let key_mark = v.style(Palette.pill(p, .Accent))
+    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let link = v.style(Palette.ink_text(p, p.primary, TEXT_SMALL, ui.FACE_MONO))
+    let card = v.style(Palette.surface(p, p.card))
+    if UiState.active(s) is .Some(tab) {
+        if tab.schema is .Some(schema) {
+            v.col(key, ui.Box { w: .Fill, gap: 12.0, pad: ui.Insets.all(10.0) }) { mut v =>
+                v.col("fields", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.text("head", "Fields (${schema.fields.len()})", heading)
+                    for i in 0..schema.fields.len() {
+                        let f = schema.fields[i]
+                        let leaving = keys_from(schema, f.name)
+                        let covering = indexes_on(schema, f.name)
+                        v.row_at("field", i, ui.Box { w: .Fill, pad: ui.Insets.xy(6.0, 4.0), style: card }) { mut v =>
+                            v.col("meta", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                v.row("name", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                                    v.text("name", f.name, name)
+                                    v.text("type", f.data_type, type_ink)
+                                    if f.is_primary_key {
+                                        v.text("pk", "PK", key_mark)
+                                    }
+                                    v.text("null", nullability(f), quiet)
+                                }
+                                if f.default_value is .Some(default) {
+                                    v.text("default", "default $default", quiet)
+                                }
+                                for k in 0..leaving.len() {
+                                    v.row_at("fk", k, ui.Box { w: .Fill }) { mut v =>
+                                        v.text_box("label", "→ ${foreign_key_label(leaving[k])}", .Fill, .Hug, link)
+                                    }
+                                }
+                                for k in 0..covering.len() {
+                                    v.row_at("index", k, ui.Box { w: .Fill }) { mut v =>
+                                        v.text_box("label", index_label(covering[k]), .Fill, .Hug, quiet)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                v.col("foreign-keys", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.text("head", "Foreign keys (${schema.foreign_keys.len()})", heading)
+                    for i in 0..schema.foreign_keys.len() {
+                        let fk = schema.foreign_keys[i]
+                        v.row_at("key", i, ui.Box { w: .Fill, pad: ui.Insets.xy(6.0, 4.0), style: card }) { mut v =>
+                            v.text_box("label", foreign_key_label(fk), .Fill, .Hug, link)
+                        }
+                    }
+                }
+                v.col("indexes", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.text("head", "Indexes (${schema.indexes.len()})", heading)
+                    for i in 0..schema.indexes.len() {
+                        let idx = schema.indexes[i]
+                        v.row_at("index", i, ui.Box { w: .Fill, pad: ui.Insets.xy(6.0, 4.0), style: card }) { mut v =>
+                            v.text_box("label", index_label(idx), .Fill, .Hug, quiet)
+                        }
+                    }
+                }
+            }
+            return
+        }
+    }
+    empty_state(mut v, key, p, "No object metadata", "Browse a table or collection to see its columns, foreign keys and indexes.")
+}

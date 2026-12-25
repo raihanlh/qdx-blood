@@ -1,0 +1,94 @@
+/// The workbench: the three zones of the desktop window put together, and the two functions a
+/// window loop needs, `workbench_draw` and `workbench_update`.
+///
+/// The zones are the sidebar on the left, the query pane in the middle with its tab strip,
+/// editor and results, and the inspector on the right, with the status bar under all three.
+/// The staged bar floats over them while cell edits wait, and a confirmation covers everything
+/// while one is open. Every chord of every action is bound at the root. Nothing here owns
+/// state or talks to a database: the window is drawn from the `UiState` it is handed, and what
+/// a message asks for beyond the state comes back as an `Effect`, for the program to carry out.
+namespace qdx.ui
+
+priv fn action_msg(a: Action) -> Msg {
+    Msg.Action(a)
+}
+
+priv fn confirm_typed(move text: str) -> Msg {
+    Msg.ConfirmTyped(move text)
+}
+
+/// What the status bar says for `s`: the connection of the open tab with the latency of its
+/// last round trip, and how many rows the tab shows and whether that is all the query found.
+pub fn status_of(s: UiState) -> StatusModel {
+    if UiState.active(s) is .Some(tab) {
+        let connection: Option<ConnectionSummary> = if UiState.connection(s, tab.connection) is .Some(c) { .Some(c.to_owned()) } else { .None }
+        let latency: Option<u64> = if connection is .Some(c) { c.latency_ms } else { .None }
+        let count: Option<u64> = if tab.result.rows is .Some(t) { .Some(t.rows.len()) } else { .None }
+        let truncated = if tab.result.rows is .Some(t) { t.truncated } else { false }
+        return StatusModel {
+            connection: connection,
+            latency_ms: latency,
+            row_count: count,
+            truncated: truncated,
+        }
+    }
+    StatusModel {}
+}
+
+/// The workbench window, drawn from `s`: the sidebar, the query pane and the inspector side by
+/// side, each in its place only while it is toggled on; the status bar under them; the staged
+/// bar floating over the bottom; and the confirmation over everything while one is open.
+pub fn workbench_draw(s: UiState, mut v: ui.View<Msg>) {
+    bind(mut v, action_msg)
+    let pal = ThemeMode.palette(s.theme)
+    let root = v.style(Palette.surface(pal, pal.canvas))
+    v.stack("workbench", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.col("shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.row("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                if s.sidebar_visible {
+                    sidebar(mut v, "sidebar", pal, s)
+                }
+                v.col("center", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    query_pane(mut v, "pane", pal, s)
+                }
+                if s.inspector_visible {
+                    inspector(mut v, "inspector", pal, s)
+                }
+            }
+            status_bar(mut v, "status", pal, status_of(s))
+        }
+        staged_bar(mut v, "staged", pal, s)
+        if s.pending_confirm is .Some(d) {
+            alert_dialog(mut v, "confirm", pal, d, confirm_typed, Msg.ConfirmAccepted, Msg.ConfirmCancelled)
+        }
+    }
+}
+
+/// The whole of what one message does to the workbench: what it does to the state, and then,
+/// for a run the message asked for, the classifier's word on it before the run goes ahead.
+///
+/// `UiState.update` only says that a tab wants a query run. Here that wish is gated: a safe
+/// read comes back as the `Run` to carry out, anything else opens the confirmation of the
+/// tab's connection and comes back as nothing until the dialog hands the run back through
+/// `Msg.ConfirmAccepted`, which is never gated a second time. On a connection locked to
+/// readonly nothing but a safe read goes ahead.
+pub fn workbench_update(mut s: UiState, move msg: Msg) -> Effect {
+    let confirmed = msg is Msg.ConfirmAccepted
+    let effect = UiState.update(mut s, move msg)
+    if confirmed {
+        return effect
+    }
+    match move effect {
+        .Run { tab_id, query, explain } => UiState.gate_run(mut s, tab_id, move query, explain)
+        other => other
+    }
+}
+
+/// The `on` of the workbench for a window loop that carries out no effect, as a test's does:
+/// the message goes through `workbench_update`, and what it asks for beyond the state is let
+/// go. A program that runs queries writes its own `on` around `workbench_update`, and does
+/// there what the `Effect` asks for.
+pub fn workbench_on(mut s: UiState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let _ = workbench_update(mut s, move msg)
+    cmds
+}

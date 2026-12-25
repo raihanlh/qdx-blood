@@ -1,0 +1,1258 @@
+/// Tests for the workbench: the three zones drawn together in a windowless window and in the
+/// counting shell; the tab strip's positions turned into the model's ids; the risk badge that
+/// follows the editor; the confirmation a destructive run opens; the filter over the schema
+/// tree; and the staged bar.
+///
+/// The workbench is drawn from a `Wb` and told things through `workbench_update`, as a window
+/// loop tells it, and what each message asked for is kept. A frame is stepped into
+/// `ui.Window.headless`, which encodes it as a window on a display would, with
+/// `ui.OutlineText` so it comes out the same on every machine. What a frame presents is read
+/// back from the window's accessibility tree. Nothing here reaches a database.
+namespace qdx.ui
+
+priv struct Wb {
+    s: UiState = UiState {}
+    effects: Vec<Effect> = []
+}
+
+priv fn wb_draw(b: Wb, mut v: ui.View<Msg>) {
+    workbench_draw(b.s, mut v)
+}
+
+priv fn wb_on(mut b: Wb, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let effect = workbench_update(mut b.s, move msg)
+    b.effects.push(move effect)
+    cmds
+}
+
+/// True when `a` and `b` are within a hundredth of a point of each other.
+priv fn wb_near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.01
+}
+
+priv fn wb_len(text: str) -> u64 {
+    text.len()
+}
+
+/// True when reading `text` as a new value for a cell that held `old` gives `want`.
+priv fn wb_parses_to(old: qdx.core.DataValue, text: str, want: qdx.core.DataValue) -> bool {
+    if parse_cell(old, text) is .Value(held) {
+        return qdx.core.DataValue.eq(held, want)
+    }
+    false
+}
+
+/// True when reading `text` as a new value for a cell that held `old` is refused.
+priv fn wb_refused(old: qdx.core.DataValue, text: str) -> bool {
+    parse_cell(old, text) is .Refused(_)
+}
+
+/// `text` read back and written on one line, so a document printed for reading can be
+/// compared without depending on how it is indented. Empty when it is not JSON.
+priv fn wb_compact(text: str) -> str {
+    try { std.json.Value.encode(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => "" }
+}
+
+// The nodes of the workbench, by where they are drawn.
+priv fn wb_root() -> ui.Id {
+    ui.key("workbench")
+}
+
+priv fn wb_main() -> ui.Id {
+    wb_root().child("shell").child("main")
+}
+
+priv fn wb_sidebar() -> ui.Id {
+    wb_main().child("sidebar")
+}
+
+priv fn wb_pane() -> ui.Id {
+    wb_main().child("center").child("pane")
+}
+
+priv fn wb_inspector() -> ui.Id {
+    wb_main().child("inspector")
+}
+
+priv fn wb_strip() -> ui.Id {
+    wb_pane().child("tabs").child("strip")
+}
+
+priv fn wb_entry(line: u64) -> ui.Id {
+    wb_pane().child("editor").child("lines").child("line").index(line).child("entry")
+}
+
+priv fn wb_tree() -> ui.Id {
+    wb_sidebar().child("tree")
+}
+
+priv fn wb_filter() -> ui.Id {
+    wb_sidebar().child("filter-row").child("filter")
+}
+
+priv fn wb_results() -> ui.Id {
+    wb_pane().child("results")
+}
+
+priv fn wb_fields() -> ui.Id {
+    wb_inspector().child("body").child("row").child("field")
+}
+
+/// The part of the field `ix` of the inspector that changes its value while it is being edited.
+priv fn wb_change(ix: u64) -> ui.Id {
+    wb_fields().index(ix).child("change")
+}
+
+priv fn wb_bar() -> ui.Id {
+    wb_root().child("staged").child("float").child("bar")
+}
+
+/// The rect of `id` as the last frame presented it. Fails the test when nothing was.
+priv fn wb_rect<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect needs { std.test.Asserts } {
+    if w.rect_of(id) is .Some(r) {
+        return r
+    }
+    std.test.assert_msg(false, "nothing was presented for the node")
+    ui.Rect.zero()
+}
+
+/// The middle of `id` as the last frame presented it.
+priv fn wb_center<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> (f32, f32) needs { std.test.Asserts } {
+    let r = wb_rect(w, id)
+    (r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+/// The text of the node `id`, as the accessibility tree of the last frame says it without
+/// the role that follows it. `.None` when the frame has no such node. The tree says anything
+/// outside ASCII as a `?` for each of its bytes.
+priv fn wb_text<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<str> {
+    if w.a11y.node(id) is .None {
+        return .None
+    }
+    let said = w.a11y.speak(id)
+    // The tree says the role after the text, and the text itself may hold a comma: the role is what follows the last comma.
+    let cut = said.len()
+    let at = try { said.find(", ")? } catch { std.NotFound { .. } => said.len() }
+    while at < said.len() {
+        cut = at
+        at = try { said.find_from(", ", at + 2)? } catch { std.NotFound { .. } => said.len() }
+    }
+    .Some(said[..cut].clone())
+}
+
+/// Steps one frame of the workbench into the windowless window `sh`, drawn from the state as
+/// it is now: a change made outside a message is not anything the scene knows about.
+priv fn wb_frame(mut w: ui.Scene<Msg>, b: Wb, mut sh: ui.Window) {
+    w.invalidate()
+    let _ = w.step_with(b, mut sh, ui.OutlineText {}, wb_draw)
+}
+
+/// Presses and releases the pointer at `at` over the workbench.
+priv fn wb_click(mut w: ui.Scene<Msg>, mut b: Wb, at: (f32, f32)) {
+    let (x, y) = at
+    w.input_with(mut b, .Move { x, y }, wb_draw, wb_on)
+    w.input_with(mut b, .Down { x, y }, wb_draw, wb_on)
+    w.input_with(mut b, .Up { x, y }, wb_draw, wb_on)
+}
+
+/// Presses the node `id`, then steps the frame the press changed, so that the next press finds
+/// things where they are now.
+priv fn wb_tap(mut w: ui.Scene<Msg>, mut b: Wb, mut sh: ui.Window, id: ui.Id) needs { std.test.Asserts } {
+    let at = wb_center(w, id)
+    wb_click(mut w, mut b, at)
+    wb_frame(mut w, b, mut sh)
+}
+
+/// Sends `key` pressed with `mods` to the workbench.
+priv fn wb_key(mut w: ui.Scene<Msg>, mut b: Wb, key: ui.KeyIn, mods: ui.Mods) {
+    w.input_with(mut b, ui.Input.Key { key, mods }, wb_draw, wb_on)
+}
+
+/// Puts `text` in the field `id` in place of the `held` bytes it shows, as a person pasting
+/// over all of it. The field is given the focus first: an unfocused field takes no edit.
+priv fn wb_paste(mut w: ui.Scene<Msg>, mut b: Wb, id: ui.Id, held: u64, move text: str) {
+    w.input_with(mut b, .Focus { id: id }, wb_draw, wb_on)
+    let _ = w.edit_field_with(mut b, id, ui.FieldChange { operation: .Paste, text: move text, selection: ui.FieldSelection { anchor: 0u64, caret: held } }, wb_draw, wb_on)
+}
+
+/// Types `text` into the confirmation's field, over whatever was typed before it.
+priv fn wb_type_confirm(mut w: ui.Scene<Msg>, mut b: Wb, name: ui.Id, move text: str) {
+    let held = if b.s.pending_confirm is .Some(d) { d.typed.len() } else { 0 }
+    wb_paste(mut w, mut b, name, held, move text)
+}
+
+/// Draws one frame of the workbench from `b` into a windowless window and into the counting
+/// shell, and fails the test when either comes out idle or empty.
+priv fn wb_draws(b: Wb) needs { std.test.Asserts } {
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let kind = w.step_with(b, mut sh, ui.OutlineText {}, wb_draw)
+    assert !(kind is ui.engine.FrameKind.Idle) && sh.core.fb.quads.len() > 0 && sh.core.fb.runs.len() > 0
+    let counted = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    counted.prefer(.Instant)
+    let fake = ui.FakeShell {}
+    let counted_kind = counted.step_with(b, mut fake, ui.OutlineText {}, wb_draw)
+    assert !(counted_kind is ui.engine.FrameKind.Idle) && fake.quads > 0 && fake.runs > 0
+}
+
+/// A scene and a windowless window with one frame of the workbench drawn from `b`.
+priv fn wb_shown(b: Wb) -> (ui.Scene<Msg>, ui.Window) {
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(b, mut sh, ui.OutlineText {}, wb_draw)
+    (w, sh)
+}
+
+/// The effect number `n` among those that asked for something, counted from the first.
+priv fn wb_asked_effect(b: Wb, n: u64) -> Option<Effect> {
+    let seen: u64 = 0
+    for e in b.effects {
+        if !(e is .None) {
+            if seen == n {
+                return .Some(e.clone())
+            }
+            seen += 1
+        }
+    }
+    .None
+}
+
+/// The text of the editor of the open tab, and an empty text for a tab without one.
+priv fn wb_query(b: Wb) -> str {
+    if UiState.active(b.s) is .Some(tab) {
+        if ActiveTab.editor(tab.kind) is .Some(q) {
+            return q.query_text.clone()
+        }
+    }
+    ""
+}
+
+/// The line the entry field of the open tab's editor is on.
+priv fn wb_caret(b: Wb) -> u64 needs { std.test.Asserts } {
+    if UiState.active(b.s) is .Some(tab) {
+        if ActiveTab.editor(tab.kind) is .Some(q) {
+            return q.caret_line
+        }
+    }
+    std.test.assert_msg(false, "the open tab has no editor")
+    0
+}
+
+/// How many of the effects so far asked for something beyond the state.
+priv fn wb_asked(b: Wb) -> u64 {
+    let n: u64 = 0
+    for e in b.effects {
+        if !(e is .None) {
+            n += 1
+        }
+    }
+    n
+}
+
+/// How many of the effects so far asked for a run.
+priv fn wb_runs(b: Wb) -> u64 {
+    let n: u64 = 0
+    for e in b.effects {
+        if e is .Run { tab_id: _, query: _, explain: _ } {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Stages `value` for `column` of the row `row` of the tab `tab_id` the way the inspector
+/// does, message by message and without a window. True when one more edit is staged.
+priv fn wb_stage(mut b: Wb, tab_id: u64, row: u64, move column: str, move value: str) -> bool {
+    let before = qdx.core.StagedEditBatch.len(b.s.staged)
+    let _ = workbench_update(mut b.s, Msg.SelectTab(tab_id))
+    let _ = workbench_update(mut b.s, Msg.SelectRow(row))
+    let _ = workbench_update(mut b.s, Msg.EditCell(move column))
+    let _ = workbench_update(mut b.s, Msg.CellDraft(move value))
+    let _ = workbench_update(mut b.s, Msg.StageCell)
+    qdx.core.StagedEditBatch.len(b.s.staged) == before + 1
+}
+
+// Fixtures.
+priv fn wb_connection(move name: str, driver: qdx.core.DriverKind, env: qdx.core.EnvironmentTag) -> ConnectionSummary {
+    ConnectionSummary { name: move name, driver: driver, env: env }
+}
+
+priv fn wb_one_tab_on(move name: str, env: qdx.core.EnvironmentTag) -> (Wb, u64) needs { std.test.Asserts } {
+    let b = Wb {}
+    b.s.connections.push(wb_connection(move name, .Postgres, env))
+    if UiState.new_query_tab(mut b.s) is .Some(tab_id) {
+        return (b, tab_id)
+    }
+    std.test.assert_msg(false, "no query tab was opened")
+    (b, NO_TAB)
+}
+
+/// Two PostgreSQL connections, `local` with a schema tree, and one query tab on it.
+priv fn wb_pg_with_tree() -> (Wb, u64) needs { std.test.Asserts } {
+    let b = Wb {}
+    b.s.connections.push(wb_connection("local", .Postgres, .Local))
+    b.s.connections.push(wb_connection("prod-primary", .Postgres, .Prod))
+    UiState.set_schema_tree(mut b.s, "local", wb_pg_tree())
+    if UiState.new_query_tab(mut b.s) is .Some(tab_id) {
+        return (b, tab_id)
+    }
+    std.test.assert_msg(false, "no query tab was opened")
+    (b, NO_TAB)
+}
+
+priv fn wb_container(move name: str, kind: qdx.core.ContainerKind, estimated: Option<u64>) -> qdx.core.ContainerNode {
+    qdx.core.ContainerNode { name: move name, kind: kind, estimated_rows: estimated }
+}
+
+/// `public` with two tables and a view, and `analytics` with one table.
+priv fn wb_pg_tree() -> qdx.core.SchemaTree {
+    qdx.core.SchemaTree {
+        namespaces: [
+            qdx.core.NamespaceNode {
+                name: "public",
+                kind: .Schema,
+                containers: [wb_container("users", .Table, .Some(3)), wb_container("orders", .Table, .Some(1200)), wb_container("active_users", .View, .None)],
+            },
+            qdx.core.NamespaceNode {
+                name: "analytics",
+                kind: .Schema,
+                containers: [wb_container("events", .Table, .None)],
+            },
+        ],
+    }
+}
+
+/// `app` with two collections and `shop` with one.
+priv fn wb_mongo_tree() -> qdx.core.SchemaTree {
+    qdx.core.SchemaTree {
+        namespaces: [
+            qdx.core.NamespaceNode {
+                name: "app",
+                kind: .Database,
+                containers: [wb_container("users", .Collection, .Some(2)), wb_container("sessions", .Collection, .None)],
+            },
+            qdx.core.NamespaceNode {
+                name: "shop",
+                kind: .Database,
+                containers: [wb_container("orders", .Collection, .None)],
+            },
+        ],
+    }
+}
+
+/// An `id` primary key, a name, a count of logins and a nullable timestamp.
+priv fn wb_users_columns() -> Vec<qdx.core.ColumnMeta> {
+    let columns: Vec<qdx.core.ColumnMeta> = []
+    columns.push(qdx.core.ColumnMeta { name: "id", data_type: "int8", nullable: false, is_primary_key: true })
+    columns.push(qdx.core.ColumnMeta { name: "name", data_type: "text", nullable: false, is_primary_key: false })
+    columns.push(qdx.core.ColumnMeta { name: "logins", data_type: "int4", nullable: false, is_primary_key: false })
+    columns.push(qdx.core.ColumnMeta { name: "deleted_at", data_type: "timestamptz", nullable: true, is_primary_key: false })
+    columns
+}
+
+/// Three users, the middle one deleted.
+priv fn wb_users() -> qdx.core.TabularResult {
+    let rows: Vec<Vec<qdx.core.DataValue>> = []
+    rows.push(std.slice.to_vec([.Int(1), .String("ada"), .Int(7), .Null]))
+    rows.push(std.slice.to_vec([.Int(2), .String("grace"), .Int(12), .Timestamp("2026-01-05 10:00:00+00")]))
+    rows.push(std.slice.to_vec([.Int(3), .String("alan"), .Int(0), .Null]))
+    qdx.core.TabularResult { columns: wb_users_columns(), rows: move rows }
+}
+
+/// The structure of `public.users`: `id` is the primary key and has the one index.
+priv fn wb_users_schema() -> qdx.core.ObjectSchema {
+    qdx.core.ObjectSchema {
+        r#namespace: "public",
+        name: "users",
+        kind: .Table,
+        fields: [
+            qdx.core.FieldInfo { name: "id", data_type: "int8", nullable: false, is_primary_key: true },
+            qdx.core.FieldInfo { name: "name", data_type: "text", nullable: false },
+            qdx.core.FieldInfo { name: "logins", data_type: "int4", nullable: false, default_value: .Some("0") },
+            qdx.core.FieldInfo { name: "deleted_at", data_type: "timestamptz", nullable: true },
+        ],
+        primary_key: ["id"],
+        foreign_keys: [],
+        indexes: [qdx.core.IndexInfo { name: "users_pkey", columns: ["id"], is_unique: true, is_primary: true }],
+    }
+}
+
+/// The structure of `public.orders`: `user_id` points at `users.id`.
+priv fn wb_orders_schema() -> qdx.core.ObjectSchema {
+    qdx.core.ObjectSchema {
+        r#namespace: "public",
+        name: "orders",
+        kind: .Table,
+        fields: [
+            qdx.core.FieldInfo { name: "id", data_type: "int8", nullable: false, is_primary_key: true },
+            qdx.core.FieldInfo { name: "user_id", data_type: "int8", nullable: false },
+            qdx.core.FieldInfo { name: "total", data_type: "numeric", nullable: true },
+        ],
+        primary_key: ["id"],
+        foreign_keys: [qdx.core.ForeignKeyInfo { name: "orders_user_id_fkey", column: "user_id", referenced_schema: "public", referenced_table: "users", referenced_column: "id" }],
+        indexes: [
+            qdx.core.IndexInfo { name: "orders_pkey", columns: ["id"], is_unique: true, is_primary: true },
+            qdx.core.IndexInfo { name: "orders_user_id_idx", columns: ["user_id"], is_unique: false, is_primary: false },
+        ],
+    }
+}
+
+/// One order of `grace`, and one of `ada`.
+priv fn wb_orders() -> qdx.core.TabularResult {
+    let columns: Vec<qdx.core.ColumnMeta> = []
+    columns.push(qdx.core.ColumnMeta { name: "id", data_type: "int8", nullable: false, is_primary_key: true })
+    columns.push(qdx.core.ColumnMeta { name: "user_id", data_type: "int8", nullable: false, is_primary_key: false })
+    columns.push(qdx.core.ColumnMeta { name: "total", data_type: "numeric", nullable: true, is_primary_key: false })
+    let rows: Vec<Vec<qdx.core.DataValue>> = []
+    rows.push(std.slice.to_vec([.Int(1), .Int(2), .Decimal("12.50")]))
+    rows.push(std.slice.to_vec([.Int(2), .Int(1), .Null]))
+    qdx.core.TabularResult { columns: columns, rows: move rows }
+}
+
+priv fn wb_json(move text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn wb_one_cell(move value: qdx.core.DataValue) -> Vec<qdx.core.DataValue> {
+    let row: Vec<qdx.core.DataValue> = [value]
+    row
+}
+
+/// Two documents as a document store hands them back: one `value` column, a document a cell.
+priv fn wb_mongo_users() -> qdx.core.TabularResult {
+    let columns: Vec<qdx.core.ColumnMeta> = [qdx.core.ColumnMeta { name: "value", data_type: "json", nullable: true, is_primary_key: false }]
+    let rows: Vec<Vec<qdx.core.DataValue>> = []
+    rows.push(wb_one_cell(.Json(wb_json("{\"_id\": 1, \"name\": \"ada\", \"status\": \"active\"}"))))
+    rows.push(wb_one_cell(.Json(wb_json("{\"_id\": 2, \"name\": \"grace\", \"status\": \"idle\"}"))))
+    qdx.core.TabularResult { columns: columns, rows: move rows }
+}
+
+/// A plan of two scans under a join.
+priv fn wb_plan() -> qdx.core.ExplainPlan {
+    qdx.core.ExplainPlan {
+        root: qdx.core.ExplainNode {
+            operation: "Hash Join",
+            total_cost: .Some(24.5),
+            estimated_rows: .Some(100),
+            detail: .Some("Hash Cond: (orders.user_id = users.id)"),
+            children: [
+                qdx.core.ExplainNode { operation: "Seq Scan", relation: .Some("public.users"), total_cost: .Some(12.1), estimated_rows: .Some(3) },
+                qdx.core.ExplainNode { operation: "Seq Scan", relation: .Some("public.orders"), total_cost: .Some(11.2), estimated_rows: .Some(120) },
+            ],
+        },
+        total_cost: .Some(24.5),
+        execution_time_ms: .Some(0.42),
+        raw_json: .Null,
+    }
+}
+
+priv fn wb_draft(move id: str, move connection: str, move title: str, move query: str, move rationale: str) -> qdx.core.QueryDraft {
+    qdx.core.QueryDraft {
+        id: move id,
+        connection: move connection,
+        title: move title,
+        params: [],
+        query: move query,
+        rationale: move rationale,
+        risk: qdx.core.QueryRiskLevel.SafeRead,
+        hazards: [],
+        requires_typed_confirmation: false,
+        status: .Pending,
+        created_at: "2026-01-05T10:00:00Z",
+        updated_at: "2026-01-05T10:00:00Z",
+    }
+}
+
+/// A PostgreSQL workbench with two connections, a schema tree, a query tab with a parameter
+/// and a run behind it, a browse tab on `public.users` with its second row selected, and a
+/// draft waiting for review. The ids of the query tab and of the browse tab come back with it.
+priv fn wb_populated_pg() -> (Wb, u64, u64) needs { std.test.Asserts } {
+    let b = Wb {}
+    b.s.connections.push(wb_connection("local", .Postgres, .Local))
+    b.s.connections.push(wb_connection("prod-primary", .Postgres, .Prod))
+    UiState.set_schema_tree(mut b.s, "local", wb_pg_tree())
+    let .Some(query_id) = UiState.new_query_tab(mut b.s) else {
+        assert false
+        return (b, NO_TAB, NO_TAB)
+    }
+    let _ = ActiveTab.set_query_text(mut b.s.tabs[0].kind, "SELECT *\nFROM users\nWHERE id = :id")
+    UiState.record_run(mut b.s, query_id, "SELECT 1", .SafeRead, 1, 4)
+    let .Some(browse_id) = UiState.open_container(mut b.s, "public", "users") else {
+        assert false
+        return (b, query_id, NO_TAB)
+    }
+    UiState.set_schema(mut b.s, browse_id, wb_users_schema())
+    UiState.set_rows(mut b.s, browse_id, wb_users())
+    UiState.select_row(mut b.s, 1)
+    let drafts: Vec<qdx.core.QueryDraft> = [wb_draft("draft-1", "local", "Recent users", "SELECT *\nFROM users\nORDER BY id DESC\nLIMIT :n", "The newest users, for the retention review.")]
+    UiState.set_drafts(mut b.s, move drafts)
+    (b, query_id, browse_id)
+}
+
+/// A MongoDB workbench: a browse tab on `app.users` shown as documents, a query tab with a
+/// command and a plan, and a draft tab under review. The ids of the three tabs come back with
+/// it, in that order.
+priv fn wb_populated_mongo() -> (Wb, u64, u64, u64) needs { std.test.Asserts } {
+    let b = Wb {}
+    b.s.connections.push(wb_connection("staging-mongo", .Mongo, .Staging))
+    UiState.set_schema_tree(mut b.s, "staging-mongo", wb_mongo_tree())
+    let .Some(browse_id) = UiState.open_container(mut b.s, "app", "users") else {
+        assert false
+        return (b, NO_TAB, NO_TAB, NO_TAB)
+    }
+    UiState.set_rows(mut b.s, browse_id, wb_mongo_users())
+    UiState.select_row(mut b.s, 0)
+    UiState.show_json(mut b.s, true)
+    let .Some(query_id) = UiState.new_query_tab(mut b.s) else {
+        assert false
+        return (b, browse_id, NO_TAB, NO_TAB)
+    }
+    let _ = ActiveTab.set_query_text(mut b.s.tabs[1].kind, "{\"find\": \"users\",\n \"filter\": {\"status\": \"active\"},\n \"limit\": :limit}")
+    UiState.set_plan(mut b.s, query_id, wb_plan())
+    let drafts: Vec<qdx.core.QueryDraft> = [wb_draft("draft-9", "staging-mongo", "Active users", "{\"find\": \"users\", \"filter\": {\"status\": \"active\"}}", "Only the active users, for the launch checklist.")]
+    UiState.set_drafts(mut b.s, move drafts)
+    let .Some(draft_id) = UiState.open_draft(mut b.s, 0) else {
+        assert false
+        return (b, browse_id, query_id, NO_TAB)
+    }
+    (b, browse_id, query_id, draft_id)
+}
+
+test "the workbench draws its three zones in a windowless window and in the counting shell, empty and populated" {
+    // Empty: no connection, no tab, nothing staged, no confirmation.
+    let empty = Wb {}
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let kind = w.step_with(empty, mut sh, ui.OutlineText {}, wb_draw)
+    assert !(kind is ui.engine.FrameKind.Idle) && sh.core.fb.quads.len() > 0 && sh.core.fb.runs.len() > 0
+    // The three zones side by side, each as wide as its pane opens, and the status bar under them.
+    let sidebar = wb_rect(w, wb_sidebar())
+    let center = wb_rect(w, wb_main().child("center"))
+    let inspector = wb_rect(w, wb_inspector())
+    let status = wb_rect(w, wb_root().child("shell").child("status"))
+    assert wb_near(sidebar.w, SIDEBAR_WIDTH) && wb_near(inspector.w, INSPECTOR_WIDTH)
+    assert wb_near(sidebar.x + sidebar.w, center.x) && wb_near(center.x + center.w, inspector.x)
+    assert wb_near(sidebar.y, center.y) && wb_near(center.y, inspector.y)
+    assert wb_near(sidebar.y + sidebar.h, inspector.y + inspector.h) && wb_near(sidebar.y + sidebar.h, status.y)
+    assert wb_near(status.h, STATUS_BAR_HEIGHT)
+    assert w.rect_of(wb_root().child("staged")) is .None && w.rect_of(wb_root().child("confirm")) is .None
+    // With no connection and no tab, the sidebar and the middle each say how to start.
+    assert w.rect_of(wb_sidebar().child("none").child("title")) is .Some(_)
+    assert wb_text(w, wb_sidebar().child("none").child("title")) is .Some("No connections")
+    assert wb_text(w, wb_pane().child("empty").child("title")) is .Some("Select a table or open a query tab")
+    assert wb_text(w, wb_root().child("shell").child("status").child("connection").child("none")) is .Some("No active connection")
+
+    // The same empty frame in the shell that only counts what it is handed, and in the light mode.
+    let counted = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    counted.prefer(.Instant)
+    let fake = ui.FakeShell {}
+    let counted_kind = counted.step_with(empty, mut fake, ui.OutlineText {}, wb_draw)
+    assert !(counted_kind is ui.engine.FrameKind.Idle) && fake.quads > 0 && fake.runs > 0
+    let light = Wb { s: UiState { theme: .Light } }
+    let lite = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    lite.prefer(.Instant)
+    let lite_sh = ui.Window.headless(.Light)
+    let lite_kind = lite.step_with(light, mut lite_sh, ui.OutlineText {}, wb_draw)
+    assert !(lite_kind is ui.engine.FrameKind.Idle) && lite_sh.core.fb.quads.len() > 0
+
+    // Either zone can be put away, and the middle takes its place.
+    let bare = Wb { s: UiState { sidebar_visible: false, inspector_visible: false } }
+    wb_draws(bare)
+    let (bare_w, _) = wb_shown(bare)
+    assert bare_w.rect_of(wb_sidebar()) is .None && bare_w.rect_of(wb_inspector()) is .None
+    let bare_center = wb_rect(bare_w, wb_main().child("center"))
+    assert wb_near(bare_center.x, 0.0) && wb_near(bare_center.w, 1400.0)
+
+    // A PostgreSQL workbench with two connections, a schema tree, two tabs, a run behind one
+    // of them and a draft waiting.
+    let (pg, query_id, browse_id) = wb_populated_pg()
+    wb_draws(pg)
+    let (w, sh) = wb_shown(pg)
+    // The strip shows both tabs, the browse tab open.
+    assert w.rect_of(wb_strip().index(0)) is .Some(_) && w.rect_of(wb_strip().index(1)) is .Some(_) && w.rect_of(wb_strip().index(2)) is .None
+    assert wb_text(w, wb_strip().index(1).child("title")) is .Some("public.users")
+    // The sidebar lists the tree of the connection the open tab is on, and the draft below it.
+    assert w.rect_of(wb_tree().child("namespace").index(1)) is .Some(_) && w.rect_of(wb_tree().child("namespace").index(2)) is .None
+    assert w.rect_of(wb_tree().child("namespace").index(0).child("container").index(2)) is .Some(_) && w.rect_of(wb_tree().child("namespace").index(0).child("container").index(3)) is .None
+    assert w.rect_of(wb_sidebar().child("drafts").child("draft").index(0)) is .Some(_)
+    // The browse tab: its bar over the results, the grid with three rows, and the inspector on the selected row.
+    assert w.rect_of(wb_pane().child("browse").child("object")) is .Some(_) && w.rect_of(wb_pane().child("editor")) is .None
+    let grid = wb_results().child("rows").child("grid")
+    assert w.rect_of(grid.child("body").index(2)) is .Some(_) && w.rect_of(grid.child("body").index(3)) is .None
+    assert wb_text(w, wb_fields().index(1).child("cell").child("value")) is .Some("grace")
+    assert wb_text(w, wb_fields().index(3).child("cell").child("value")) is .Some("2026-01-05 10:00:00+00")
+    // The status bar names the connection of the open tab, unlocked, and counts its rows.
+    let status = wb_root().child("shell").child("status")
+    assert wb_text(w, status.child("connection").child("name")) is .Some("local (local)")
+    assert wb_text(w, status.child("connection").child("mode")) is .Some("?? read/write")
+    assert wb_text(w, status.child("facts").child("rows")) is .Some("3 rows")
+
+    // The query tab: three lines in its editor, the parameter it names, and its run in its history.
+    UiState.select_tab(mut pg.s, query_id)
+    let (w, sh) = wb_shown(pg)
+    let line = wb_pane().child("editor").child("lines").child("line")
+    assert w.rect_of(line.index(2)) is .Some(_) && w.rect_of(line.index(3)) is .None && w.rect_of(wb_entry(2)) is .Some(_)
+    assert wb_text(w, wb_pane().child("params").child("name0")) is .Some(":id") && w.rect_of(wb_pane().child("params").child("param0")) is .Some(_)
+    assert wb_text(w, wb_pane().child("toolbar").child("risk")) is .Some("Safe Read")
+    assert wb_text(w, wb_pane().child("toolbar").child("target")) is .Some("local ?? local ?? rw")
+    UiState.show_results(mut pg.s, .History)
+    let (w, sh) = wb_shown(pg)
+    assert wb_text(w, wb_results().child("history").child("run").index(0).child("text").child("query")) is .Some("SELECT 1")
+    // The columns of the browsed object, in the inspector's other section.
+    UiState.select_tab(mut pg.s, browse_id)
+    let _ = workbench_update(mut pg.s, Msg.ShowInspector(.Schema))
+    let (w, sh) = wb_shown(pg)
+    let schema = wb_inspector().child("body").child("schema")
+    assert wb_text(w, schema.child("fields").child("head")) is .Some("Fields (4)")
+    assert w.rect_of(schema.child("fields").child("field").index(0).child("meta").child("name").child("pk")) is .Some(_)
+    assert wb_text(w, schema.child("fields").child("field").index(3).child("meta").child("name").child("null")) is .Some("nullable")
+    assert wb_text(w, schema.child("indexes").child("head")) is .Some("Indexes (1)")
+
+    // With an edit staged the bar floats over the bottom, above nothing else; with a run
+    // waiting for its word the dialog covers everything.
+    let (staged, _, staged_browse) = wb_populated_pg()
+    assert wb_stage(mut staged, staged_browse, 0, "name", "Ada Lovelace")
+    wb_draws(staged)
+    let (staged_w, _) = wb_shown(staged)
+    let bar = wb_rect(staged_w, wb_bar())
+    assert bar.y > sidebar.y + sidebar.h * 0.5 && staged_w.rect_of(wb_root().child("confirm")) is .None
+    let (dialog, dialog_query, _) = wb_populated_pg()
+    UiState.select_tab(mut dialog.s, dialog_query)
+    let _ = ActiveTab.set_query_text(mut dialog.s.tabs[0].kind, "DROP TABLE public.users")
+    let _ = workbench_update(mut dialog.s, Msg.Action(Action.RunQuery))
+    assert dialog.s.pending_confirm is .Some(_)
+    wb_draws(dialog)
+
+    // A MongoDB workbench: databases and collections listed the same way, documents as JSON, a
+    // draft under its banner.
+    let (mongo, mongo_browse, mongo_query, _) = wb_populated_mongo()
+    wb_draws(mongo)
+    let (w, sh) = wb_shown(mongo)
+    assert wb_text(w, wb_pane().child("draft").child("mark")) is .Some("??? MCP Draft")
+    assert wb_text(w, wb_pane().child("draft").child("text").child("title")) is .Some("Active users")
+    assert wb_text(w, wb_pane().child("toolbar").child("target")) is .Some("staging-mongo ?? staging ?? rw")
+    assert w.rect_of(wb_pane().child("params")) is .None
+    // The query tab names a parameter, and shows the plan of its last run.
+    UiState.select_tab(mut mongo.s, mongo_query)
+    let (w, sh) = wb_shown(mongo)
+    assert wb_text(w, wb_pane().child("params").child("name0")) is .Some(":limit")
+    assert w.rect_of(wb_results().child("explain").child("node").index(1)) is .Some(_)
+    UiState.select_tab(mut mongo.s, mongo_browse)
+    let (w, sh) = wb_shown(mongo)
+    assert wb_text(w, wb_tree().child("namespace").index(0).child("header").child("kind")) is .Some("database")
+    assert wb_text(w, wb_tree().child("namespace").index(0).child("container").index(0).child("kind")) is .Some("collection")
+    let document = wb_results().child("rows").child("documents").child("document")
+    assert w.rect_of(document.index(1)) is .Some(_) && w.rect_of(document.index(2)) is .None
+    assert wb_text(w, document.index(1).child("head")) is .Some("Document #2")
+    let _ = mongo_query
+}
+
+test "the tab strip selects and closes tabs by their id, where it only knows their position" {
+    let (b, _) = wb_one_tab_on("local", .Local)
+    assert UiState.new_query_tab(mut b.s) is .Some(second) && second == 2
+    assert UiState.new_query_tab(mut b.s) is .Some(third) && third == 3
+    assert UiState.new_query_tab(mut b.s) is .Some(fourth) && fourth == 4
+    // With the first tab open, close it through the model, so that no tab is where its id
+    // says: 2, 3 and 4 sit at positions 0, 1 and 2, and the tab after the closed one is open.
+    assert b.s.active_tab is .Some(open) && open == 4
+    let _ = workbench_update(mut b.s, Msg.SelectTab(1))
+    assert workbench_update(mut b.s, Msg.CloseTab(1)) is .None
+    assert b.s.tabs.len() == 3 && b.s.tabs[0].id == 2 && b.s.tabs[1].id == 3 && b.s.tabs[2].id == 4
+    assert b.s.active_tab is .Some(open) && open == 2
+
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    wb_frame(mut w, b, mut sh)
+    let strip = wb_strip()
+    assert w.rect_of(strip.index(2)) is .Some(_) && w.rect_of(strip.index(3)) is .None
+    assert wb_text(w, strip.index(1).child("title")) is .Some("Query 3")
+
+    // Pressing the tab at position 1 opens the tab called 3: its id, never its position.
+    wb_tap(mut w, mut b, mut sh, strip.index(1).child("title"))
+    assert b.s.active_tab is .Some(open) && open == 3
+    // A tab is pressed beside its title as well as on it.
+    wb_click(mut w, mut b, (wb_rect(w, strip.index(2)).x + 2.0, wb_rect(w, strip.index(2)).y + wb_rect(w, strip.index(2)).h * 0.5))
+    assert b.s.active_tab is .Some(open) && open == 4
+
+    // The `+`, and ⌘T with it, each open a query tab on the connection of the open tab, and
+    // make it the open one.
+    wb_tap(mut w, mut b, mut sh, strip.child("add"))
+    wb_key(mut w, mut b, .Char { ch: 't' }, ui.Mods { cmd: true })
+    assert b.s.tabs.len() == 5 && b.s.tabs[4].id == 6 && b.s.active_tab is .Some(open) && open == 6
+
+    // Closing the tab in the middle while it is the open one: the tab after it opens, and
+    // every later tab moves up a position without changing id.
+    wb_tap(mut w, mut b, mut sh, strip.index(1).child("title"))
+    assert b.s.active_tab is .Some(open) && open == 3
+    wb_tap(mut w, mut b, mut sh, strip.index(1).child("close"))
+    assert b.s.tabs.len() == 4 && b.s.tabs[0].id == 2 && b.s.tabs[1].id == 4 && b.s.tabs[2].id == 5 && b.s.tabs[3].id == 6
+    assert b.s.active_tab is .Some(open) && open == 4
+
+    // Closing the last one while it is open opens the one before it.
+    wb_tap(mut w, mut b, mut sh, strip.index(3).child("title"))
+    wb_tap(mut w, mut b, mut sh, strip.index(3).child("close"))
+    assert b.s.tabs.len() == 3 && b.s.active_tab is .Some(open) && open == 5
+    // The rest go the same way, and with the last of them the middle says how to start again.
+    wb_tap(mut w, mut b, mut sh, strip.index(2).child("close"))
+    wb_tap(mut w, mut b, mut sh, strip.index(1).child("close"))
+    wb_tap(mut w, mut b, mut sh, strip.index(0).child("close"))
+    assert b.s.tabs.is_empty() && b.s.active_tab is .None
+    assert w.rect_of(strip.index(0)) is .None && w.rect_of(wb_pane().child("empty").child("title")) is .Some(_)
+
+    // A position no tab holds asks for nothing.
+    let orphan = strip_wrap(b.s.tabs.view_of(), .Close(0))
+    assert workbench_update(mut b.s, move orphan) is .None && b.s.tabs.is_empty()
+    assert tab_id_at(b.s.tabs.view_of(), 0) is .None
+}
+
+test "the risk badge follows the editor as it is typed, from a safe read through a mutation to a destruction" {
+    let (b, _) = wb_one_tab_on("local", .Local)
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    wb_frame(mut w, b, mut sh)
+    let entry = wb_entry(0)
+    // An empty editor says there is nothing to run yet.
+    assert UiState.live_risk(b.s) is .None && wb_text(w, wb_pane().child("toolbar").child("risk")) is .Some("Nothing to run yet")
+
+    // A safe read.
+    wb_paste(mut w, mut b, entry, 0, "SELECT 1")
+    wb_frame(mut w, b, mut sh)
+    assert wb_query(b) == "SELECT 1"
+    assert UiState.live_risk(b.s) is .Some(badge) && badge.risk == .SafeRead
+    assert wb_text(w, wb_pane().child("toolbar").child("risk")) is .Some("Safe Read")
+
+    // A mutation, typed over the read.
+    wb_paste(mut w, mut b, entry, wb_len("SELECT 1"), "DELETE FROM users WHERE id = 1")
+    wb_frame(mut w, b, mut sh)
+    assert UiState.live_risk(b.s) is .Some(badge) && badge.risk == .Mutating && badge.verb == "DELETE"
+    assert wb_text(w, wb_pane().child("toolbar").child("risk")) is .Some("Mutating")
+
+    // A destruction.
+    wb_paste(mut w, mut b, entry, wb_len("DELETE FROM users WHERE id = 1"), "DROP TABLE public.users")
+    wb_frame(mut w, b, mut sh)
+    assert UiState.live_risk(b.s) is .Some(badge) && badge.risk == .Destructive && badge.requires_typed_confirmation && !badge.hazards.is_empty()
+    assert wb_text(w, wb_pane().child("toolbar").child("risk")) is .Some("??? Destructive")
+
+    // And back to a read: the badge follows the text both ways.
+    wb_paste(mut w, mut b, entry, wb_len("DROP TABLE public.users"), "SELECT 2")
+    wb_frame(mut w, b, mut sh)
+    assert UiState.live_risk(b.s) is .Some(badge) && badge.risk == .SafeRead
+    assert wb_text(w, wb_pane().child("toolbar").child("risk")) is .Some("Safe Read")
+
+    // Return in the entry field starts the line after it, and the field moves there.
+    wb_paste(mut w, mut b, entry, wb_len("SELECT 2"), "SELECT *")
+    wb_key(mut w, mut b, .Enter, ui.Mods {})
+    assert wb_query(b) == "SELECT *\n" && wb_caret(b) == 1
+    wb_frame(mut w, b, mut sh)
+    wb_paste(mut w, mut b, wb_entry(1), 0, "FROM users")
+    assert wb_query(b) == "SELECT *\nFROM users" && wb_caret(b) == 1
+    wb_frame(mut w, b, mut sh)
+
+    // Pressing another line brings the entry field to it.
+    let line = wb_pane().child("editor").child("lines").child("line")
+    wb_tap(mut w, mut b, mut sh, line.index(0))
+    assert wb_caret(b) == 0 && wb_query(b) == "SELECT *\nFROM users"
+    // New line in the middle only moves down to the line that is there; at the end it adds one.
+    let tools = wb_pane().child("editor").child("tools")
+    wb_tap(mut w, mut b, mut sh, tools.child("new-line"))
+    assert wb_caret(b) == 1 && wb_query(b) == "SELECT *\nFROM users"
+    wb_tap(mut w, mut b, mut sh, tools.child("new-line"))
+    assert wb_caret(b) == 2 && wb_query(b) == "SELECT *\nFROM users\n"
+    // Remove line takes out the line the field is on.
+    wb_tap(mut w, mut b, mut sh, tools.child("remove-line"))
+    assert wb_caret(b) == 1 && wb_query(b) == "SELECT *\nFROM users"
+
+    // Return in another field is not Return in the editor.
+    wb_paste(mut w, mut b, wb_filter(), 0, "us")
+    wb_key(mut w, mut b, .Enter, ui.Mods {})
+    assert wb_query(b) == "SELECT *\nFROM users" && b.s.sidebar_filter == "us" && wb_caret(b) == 1
+}
+
+test "a destructive run opens its confirmation on the spot, which runs only once the connection is named exactly" {
+    let (b, tab_id) = wb_one_tab_on("prod-primary", .Prod)
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    wb_frame(mut w, b, mut sh)
+    wb_paste(mut w, mut b, wb_entry(0), 0, "DROP TABLE public.users")
+    wb_frame(mut w, b, mut sh)
+
+    // ⌘↩ asks for the run. The classifier judges it a destruction, so the dialog opens, and
+    // nothing is handed to the program until it has had its word.
+    let ran = wb_runs(b)
+    wb_key(mut w, mut b, .Enter, ui.Mods { cmd: true })
+    assert wb_runs(b) == ran
+    let .Some(d) = b.s.pending_confirm else {
+        assert false
+        return
+    }
+    assert d.tab_id == tab_id && d.risk == .Destructive && d.requires_typed_confirmation && d.connection_name == "prod-primary"
+    assert d.query == "DROP TABLE public.users" && !d.explain
+    wb_frame(mut w, b, mut sh)
+    let card = wb_root().child("confirm").child("card")
+    let run = card.child("buttons").child("run")
+    let name = card.child("name")
+    assert w.rect_of(card) is .Some(_) && w.control(run) is .None
+    assert wb_text(w, card.child("heading").child("title")) is .Some("Run DROP query on \"prod-primary\"?")
+    assert wb_text(w, card.child("preview").child("query")) is .Some("DROP TABLE public.users")
+
+    // Under the dialog nothing beneath it moves: the strip's `+` and ⌘T open no tab, and ⌘B
+    // moves no pane.
+    wb_tap(mut w, mut b, mut sh, wb_strip().child("add"))
+    wb_key(mut w, mut b, .Char { ch: 't' }, ui.Mods { cmd: true })
+    wb_key(mut w, mut b, .Char { ch: 'b' }, ui.Mods { cmd: true })
+    assert b.s.tabs.len() == 1 && b.s.sidebar_visible && b.s.pending_confirm is .Some(_)
+
+    // Every spelling but the name keeps Run shut.
+    for wrong in ["prod", "Prod-Primary", "PROD-PRIMARY", "prod-primary-2"] {
+        wb_type_confirm(mut w, mut b, name, wrong.clone())
+        wb_frame(mut w, b, mut sh)
+        if b.s.pending_confirm is .Some(held) {
+            assert held.typed == wrong && !PendingConfirmDialog.can_confirm(held)
+        } else {
+            assert false
+        }
+        assert w.control(run) is .None
+    }
+    // The name itself, with only whitespace added at its ends.
+    wb_type_confirm(mut w, mut b, name, "  prod-primary ")
+    wb_frame(mut w, b, mut sh)
+    assert b.s.pending_confirm is .Some(held) && PendingConfirmDialog.can_confirm(held)
+    assert w.control(run) is .Some(_)
+
+    // Pressing it hands the run over exactly as it was written, once, and the dialog closes.
+    wb_tap(mut w, mut b, mut sh, run)
+    assert wb_runs(b) == ran + 1 && b.s.pending_confirm is .None
+    assert b.effects[b.effects.len() - 1] is .Run { tab_id: on, query: asked, explain: false } && on == tab_id && asked == "DROP TABLE public.users"
+    assert w.rect_of(card) is .None
+
+    // A safe read needs no confirmation: it goes straight to the program.
+    wb_paste(mut w, mut b, wb_entry(0), wb_len("DROP TABLE public.users"), "SELECT 1")
+    wb_frame(mut w, b, mut sh)
+    wb_key(mut w, mut b, .Enter, ui.Mods { cmd: true })
+    assert wb_runs(b) == ran + 2 && b.s.pending_confirm is .None
+
+    // On a connection locked to readonly a mutation runs nothing and opens nothing: the
+    // refusal becomes the error of the tab, and the results say so.
+    let _ = workbench_update(mut b.s, Msg.ToggleReadonly)
+    assert UiState.connection(b.s, "prod-primary") is .Some(locked) && locked.readonly
+    wb_paste(mut w, mut b, wb_entry(0), wb_len("SELECT 1"), "DELETE FROM users WHERE id = 1")
+    wb_frame(mut w, b, mut sh)
+    wb_key(mut w, mut b, .Enter, ui.Mods { cmd: true })
+    assert wb_runs(b) == ran + 2 && b.s.pending_confirm is .None
+    assert b.s.tabs[0].result.last_error is .Some(refused) && refused.contains("locked to readonly")
+    wb_frame(mut w, b, mut sh)
+    assert wb_text(w, wb_results().child("rows").child("title")) is .Some("Query failed")
+
+    // Unlocked, the same mutation is a mutation on production, which asks for the name too;
+    // and Cancel closes the dialog with nothing run.
+    let _ = workbench_update(mut b.s, Msg.ToggleReadonly)
+    wb_key(mut w, mut b, .Enter, ui.Mods { cmd: true })
+    assert wb_runs(b) == ran + 2
+    assert b.s.pending_confirm is .Some(again) && again.risk == .Mutating && again.requires_typed_confirmation
+    wb_frame(mut w, b, mut sh)
+    wb_tap(mut w, mut b, mut sh, card.child("buttons").child("cancel"))
+    assert wb_runs(b) == ran + 2 && b.s.pending_confirm is .None
+}
+
+test "the filter of the sidebar narrows the schema tree to what is named like it" {
+    // The cut itself, apart from any window.
+    let all = filter_tree(wb_pg_tree(), "  ")
+    assert all.len() == 2 && all[0].name == "public" && all[0].containers.len() == 3 && !all[0].open
+    let users = filter_tree(wb_pg_tree(), " US ")
+    assert users.len() == 1 && users[0].name == "public" && users[0].open && users[0].containers.len() == 2
+    assert users[0].containers[0].name == "users" && users[0].containers[1].name == "active_users"
+    let events = filter_tree(wb_pg_tree(), "EVEN")
+    assert events.len() == 1 && events[0].name == "analytics" && events[0].containers.len() == 1 && events[0].containers[0].name == "events"
+    let named = filter_tree(wb_pg_tree(), "pub")
+    assert named.len() == 1 && named[0].name == "public" && named[0].containers.len() == 3
+    assert filter_tree(wb_pg_tree(), "zzz").is_empty()
+
+    let (b, _) = wb_pg_with_tree()
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    wb_frame(mut w, b, mut sh)
+    let tree = wb_tree()
+    let ns = tree.child("namespace")
+    // Unfiltered: two namespaces, three containers under the first.
+    assert w.rect_of(ns.index(1)) is .Some(_) && w.rect_of(ns.index(2)) is .None
+    assert w.rect_of(ns.index(0).child("container").index(2)) is .Some(_) && w.rect_of(ns.index(0).child("container").index(3)) is .None
+
+    // "us" leaves public, with users and the view named like it: orders and analytics are gone.
+    wb_paste(mut w, mut b, wb_filter(), 0, "us")
+    wb_frame(mut w, b, mut sh)
+    assert b.s.sidebar_filter == "us"
+    assert w.rect_of(ns.index(0)) is .Some(_) && w.rect_of(ns.index(1)) is .None
+    assert w.rect_of(ns.index(0).child("container").index(1)) is .Some(_) && w.rect_of(ns.index(0).child("container").index(2)) is .None
+    assert wb_text(w, ns.index(0).child("container").index(0).child("name")) is .Some("users")
+
+    // "EVEN" leaves analytics.events alone, whatever the case of the filter.
+    wb_paste(mut w, mut b, wb_filter(), wb_len("us"), "EVEN")
+    wb_frame(mut w, b, mut sh)
+    assert wb_text(w, ns.index(0).child("header").child("name")) is .Some("analytics") && w.rect_of(ns.index(1)) is .None
+    assert w.rect_of(ns.index(0).child("container").index(0)) is .Some(_) && w.rect_of(ns.index(0).child("container").index(1)) is .None
+
+    // A namespace's own name keeps every container it has.
+    wb_paste(mut w, mut b, wb_filter(), wb_len("EVEN"), "pub")
+    wb_frame(mut w, b, mut sh)
+    assert w.rect_of(ns.index(0).child("container").index(2)) is .Some(_) && w.rect_of(ns.index(1)) is .None
+
+    // A filter nothing is named like leaves nothing, and the tree says so.
+    wb_paste(mut w, mut b, wb_filter(), wb_len("pub"), "zzz")
+    wb_frame(mut w, b, mut sh)
+    assert w.rect_of(ns.index(0)) is .None && wb_text(w, tree.child("none").child("title")) is .Some("Nothing matches")
+    assert b.s.tree().is_empty()
+}
+
+test "the sidebar switches connection, turns the readonly lock, folds a namespace, and opens a table in a browse tab" {
+    let (b, _) = wb_pg_with_tree()
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    wb_frame(mut w, b, mut sh)
+    // The sidebar is on the connection of the open tab.
+    assert b.s.selected_connection is .Some(shown) && shown == "local"
+
+    // Pressing a table opens it in a browse tab on that connection.
+    let table = wb_tree().child("namespace").index(0).child("container").index(1)
+    wb_tap(mut w, mut b, mut sh, table)
+    assert b.s.tabs.len() == 2 && b.s.active_tab is .Some(open) && open == 2
+    if b.s.tabs[1].kind is .Browse(browse) {
+        assert browse.namespace == "public" && browse.container == "orders"
+    } else {
+        assert false
+    }
+    assert b.s.tabs[1].title == "public.orders" && b.s.tabs[1].connection == "local"
+
+    // A namespace header folds its containers away, and brings them back.
+    let ns = wb_tree().child("namespace")
+    wb_tap(mut w, mut b, mut sh, ns.index(0).child("header"))
+    assert w.rect_of(ns.index(0).child("container").index(0)) is .None && b.s.collapsed.len() == 1
+    wb_tap(mut w, mut b, mut sh, ns.index(0).child("header"))
+    assert w.rect_of(ns.index(0).child("container").index(2)) is .Some(_) && b.s.collapsed.is_empty()
+
+    // The switcher pill lists the connections; picking one shows its tree.
+    let pill = wb_sidebar().child("switcher-row").child("switcher")
+    assert wb_text(w, pill.child("name")) is .Some("local")
+    wb_tap(mut w, mut b, mut sh, pill)
+    assert b.s.switcher_open
+    let list = wb_sidebar().child("connections").child("connection")
+    assert w.rect_of(list.index(0)) is .Some(_) && w.rect_of(list.index(1)) is .Some(_) && w.rect_of(list.index(2)) is .None
+    wb_tap(mut w, mut b, mut sh, list.index(1))
+    assert b.s.selected_connection is .Some(shown) && shown == "prod-primary" && !b.s.switcher_open
+    assert wb_text(w, pill.child("name")) is .Some("prod-primary") && w.rect_of(wb_sidebar().child("connections")) is .None
+    // That connection's schema was never loaded, and the tree says so.
+    assert wb_text(w, wb_tree().child("none").child("title")) is .Some("No schema loaded")
+    // A new tab opens on the connection the sidebar shows.
+    wb_tap(mut w, mut b, mut sh, wb_strip().child("add"))
+    assert b.s.tabs.len() == 3 && b.s.tabs[2].connection == "prod-primary" && b.s.active_tab is .Some(open) && open == 3
+
+    // The lock belongs to the connection the sidebar shows.
+    let lock = wb_sidebar().child("lock-row").child("lock")
+    assert wb_text(w, lock) is .Some("Read/write unlocked (click to lock)")
+    wb_tap(mut w, mut b, mut sh, lock)
+    assert UiState.connection(b.s, "prod-primary") is .Some(locked) && locked.readonly
+    assert wb_text(w, lock) is .Some("Readonly locked (click to unlock)")
+    assert wb_text(w, wb_root().child("shell").child("status").child("connection").child("mode")) is .Some("?? readonly")
+    // The other connection is locked or unlocked on its own.
+    wb_tap(mut w, mut b, mut sh, pill)
+    wb_tap(mut w, mut b, mut sh, list.index(0))
+    assert wb_text(w, lock) is .Some("Read/write unlocked (click to lock)")
+    // A locked connection is marked in the switcher's list too.
+    wb_tap(mut w, mut b, mut sh, pill)
+    assert wb_text(w, list.index(1).child("mode")) is .Some("?? readonly") && w.rect_of(list.index(0).child("mode")) is .None
+}
+
+test "the staged edit bar counts the edits staged from the inspector, previews them, discards them and hands them over only once confirmed" {
+    let (b, _, browse_id) = wb_populated_pg()
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    wb_frame(mut w, b, mut sh)
+    // The second row is selected already, and nothing is staged: there is no bar.
+    assert b.s.active_tab is .Some(open) && open == browse_id && b.s.tabs[1].result.selected is .Some(1)
+    assert w.rect_of(wb_root().child("staged")) is .None
+
+    // Edit, then Stage: the new value of the second row's name becomes a staged edit.
+    wb_tap(mut w, mut b, mut sh, wb_fields().index(1).child("edit"))
+    assert b.s.editing is .Some(editing) && editing.column == "name" && editing.value == ""
+    wb_paste(mut w, mut b, wb_change(1).child("draft"), 0, "Ada Lovelace")
+    assert b.s.editing is .Some(editing) && editing.value == "Ada Lovelace"
+    wb_tap(mut w, mut b, mut sh, wb_change(1).child("actions").child("stage"))
+    assert b.s.staged.edits.len() == 1 && b.s.editing is .None
+    assert qdx.core.StagedEditBatch.len(b.s.staged) == 1 && b.s.staged.profile_name is .Some(profile) && profile == "local"
+    assert wb_text(w, wb_fields().index(1).child("cell").child("value")) is .Some("grace")
+    // The bar floats over the bottom with the count, where the edits would run, and the preview named for the driver.
+    assert w.rect_of(wb_bar()) is .Some(_)
+    assert wb_text(w, wb_bar().child("count")) is .Some("1 staged edit")
+    assert wb_text(w, wb_bar().child("target")) is .Some("on local")
+    assert wb_text(w, wb_bar().child("preview")) is .Some("Preview SQL")
+
+    // The column of the primary key is never offered an edit.
+    assert w.rect_of(wb_fields().index(0).child("edit")) is .None && w.rect_of(wb_fields().index(2).child("edit")) is .Some(_)
+
+    // Another row makes a second edit, and the same cell twice only changes its one edit.
+    let grid = wb_results().child("rows").child("grid")
+    wb_tap(mut w, mut b, mut sh, grid.child("body").index(2))
+    assert b.s.tabs[1].result.selected is .Some(2)
+    wb_tap(mut w, mut b, mut sh, wb_fields().index(1).child("edit"))
+    wb_paste(mut w, mut b, wb_change(1).child("draft"), 0, "Alan Turing")
+    wb_tap(mut w, mut b, mut sh, wb_change(1).child("actions").child("stage"))
+    assert b.s.staged.edits.len() == 2 && wb_text(w, wb_bar().child("count")) is .Some("2 staged edits")
+    let _ = wb_stage(mut b, browse_id, 1, "name", "Ada King")
+    assert b.s.staged.edits.len() == 2 && qdx.core.DataValue.eq(b.s.staged.edits[0].new_value, .String("Ada King"))
+
+    // A number a column cannot hold is refused with the reason in the cell, and stages nothing.
+    wb_tap(mut w, mut b, mut sh, wb_fields().index(2).child("edit"))
+    wb_paste(mut w, mut b, wb_change(2).child("draft"), 0, "many")
+    wb_tap(mut w, mut b, mut sh, wb_change(2).child("actions").child("stage"))
+    assert b.s.staged.edits.len() == 2 && b.s.editing is .Some(editing) && editing.column == "logins"
+    assert wb_text(w, wb_change(2).child("error")) is .Some("'many' is not a whole number, which is what this column holds")
+    wb_tap(mut w, mut b, mut sh, wb_change(2).child("actions").child("cancel"))
+    assert b.s.editing is .None
+
+    // Preview shows the statements exactly as they would run.
+    wb_tap(mut w, mut b, mut sh, wb_bar().child("preview"))
+    assert b.s.staged_preview_open
+    let sql = "UPDATE \"public\".\"users\" SET \"name\" = 'Ada King' WHERE \"id\" = 2;\nUPDATE \"public\".\"users\" SET \"name\" = 'Alan Turing' WHERE \"id\" = 3;"
+    assert staged_preview(b.s) == sql
+    let .Some(printed) = wb_text(w, wb_root().child("staged").child("float").child("preview").child("sql")) else {
+        assert false
+        return
+    }
+    assert printed == sql
+    wb_tap(mut w, mut b, mut sh, wb_bar().child("preview"))
+    assert !b.s.staged_preview_open && w.rect_of(wb_root().child("staged").child("float").child("preview")) is .None
+
+    // Apply asks first: the first press arms the bar and hands nothing over.
+    let handed = wb_asked(b)
+    wb_tap(mut w, mut b, mut sh, wb_bar().child("apply"))
+    assert b.s.staged_armed && wb_asked(b) == handed && w.rect_of(wb_bar().child("apply")) is .None
+    wb_tap(mut w, mut b, mut sh, wb_bar().child("cancel"))
+    assert !b.s.staged_armed && w.rect_of(wb_bar().child("apply")) is .Some(_)
+
+    // Discard throws every edit away, and the bar goes with them.
+    wb_tap(mut w, mut b, mut sh, wb_bar().child("discard"))
+    assert b.s.staged.edits.is_empty() && b.s.staged.profile_name is .None && !b.s.staged_armed && !b.s.staged_preview_open
+    assert w.rect_of(wb_root().child("staged")) is .None
+
+    // Staged again and confirmed, the edits are handed over where they were staged, and
+    // nothing stays staged that could be applied twice.
+    assert wb_stage(mut b, browse_id, 0, "name", "Augusta Ada King")
+    wb_frame(mut w, b, mut sh)
+    wb_tap(mut w, mut b, mut sh, wb_bar().child("apply"))
+    wb_tap(mut w, mut b, mut sh, wb_bar().child("confirm"))
+    assert wb_asked(b) == handed + 1
+    let .Some(moved) = wb_asked_effect(b, handed) else {
+        assert false
+        return
+    }
+    assert moved is .ApplyStaged { connection: on, database: db, edits: edits } && on == "local" && db is .None && edits.len() == 1
+    assert b.s.staged.edits.is_empty() && w.rect_of(wb_root().child("staged")) is .None
+
+    // An edit from another connection is refused while edits are staged here, with the reason
+    // in the cell: a batch can never be applied to the wrong server.
+    assert wb_stage(mut b, browse_id, 0, "name", "Ada")
+    b.s.selected_connection = .Some("prod-primary")
+    let .Some(other) = UiState.open_container(mut b.s, "public", "orders") else {
+        assert false
+        return
+    }
+    UiState.set_schema(mut b.s, other, wb_orders_schema())
+    UiState.set_rows(mut b.s, other, wb_orders())
+    let _ = workbench_update(mut b.s, Msg.SelectRow(0))
+    let _ = workbench_update(mut b.s, Msg.EditCell("total"))
+    let _ = workbench_update(mut b.s, Msg.CellDraft("12.50"))
+    let _ = workbench_update(mut b.s, Msg.StageCell)
+    assert qdx.core.StagedEditBatch.len(b.s.staged) == 1 && b.s.editing is .Some(editing) && editing.error is .Some(reason) && reason.contains("another connection")
+    // On its own, with nothing staged elsewhere, the same edit stages for its own connection.
+    UiState.discard_staged(mut b.s)
+    let _ = workbench_update(mut b.s, Msg.CellDraft("12.50"))
+    let _ = workbench_update(mut b.s, Msg.StageCell)
+    assert b.s.staged.profile_name is .Some(profile) && profile == "prod-primary" && qdx.core.StagedEditBatch.len(b.s.staged) == 1
+    assert staged_preview(b.s) == "UPDATE \"public\".\"orders\" SET \"total\" = 12.50 WHERE \"id\" = 1;"
+    assert staged_target(b.s) == "prod-primary"
+    UiState.discard_staged(mut b.s)
+
+    // Locking the connection discards what was staged on it, and offers no edit after that.
+    UiState.select_tab(mut b.s, browse_id)
+    let _ = workbench_update(mut b.s, Msg.SelectRow(0))
+    let _ = workbench_update(mut b.s, Msg.ToggleReadonly)
+    assert b.s.staged.edits.is_empty() && !UiState.can_edit(b.s)
+    wb_frame(mut w, b, mut sh)
+    assert w.rect_of(wb_fields().index(1).child("edit")) is .None && w.rect_of(wb_root().child("staged")) is .None
+    // An edit cannot be keyed on a row whose object names no primary key either.
+    let _ = workbench_update(mut b.s, Msg.ToggleReadonly)
+    UiState.set_schema(mut b.s, browse_id, qdx.core.ObjectSchema { r#namespace: "public", name: "users", kind: .Table, fields: [] })
+    assert !UiState.can_edit(b.s) && UiState.edit_blocker(b.s) is .Some(reason) && reason.contains("primary key")
+}
+
+test "the query pane reviews a draft, follows a hint into a query, restores a run, and switches what the results show" {
+    let (b, query_id, browse_id) = wb_populated_pg()
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    wb_frame(mut w, b, mut sh)
+
+    // The sidebar lists the draft. Pressing it opens a tab under its banner, with its query in the editor.
+    let draft_row = wb_sidebar().child("drafts").child("draft").index(0)
+    assert wb_text(w, draft_row.child("text").child("title")) is .Some("Recent users")
+    wb_tap(mut w, mut b, mut sh, draft_row)
+    assert b.s.tabs.len() == 3 && b.s.active_tab is .Some(open) && open == 3 && b.s.tabs[2].title == "Recent users"
+    assert b.s.tabs[2].draft is .Some(draft) && draft.id == "draft-1" && draft.risk == .SafeRead
+    let banner = wb_pane().child("draft")
+    assert wb_text(w, banner.child("mark")) is .Some("??? MCP Draft")
+    assert wb_text(w, banner.child("text").child("title")) is .Some("Recent users")
+    // Keep in editor: the tab becomes a plain query tab that keeps the query, and the banner goes.
+    wb_tap(mut w, mut b, mut sh, banner.child("keep"))
+    assert b.s.tabs[2].kind is .Query(_) && b.s.tabs[2].draft is .None && wb_query(b) == "SELECT *\nFROM users\nORDER BY id DESC\nLIMIT :n"
+    assert w.rect_of(wb_entry(3)) is .Some(_) && w.rect_of(banner) is .None
+
+    // Opened again and dismissed: the tab closes, and the program is asked to mark the draft dismissed.
+    wb_tap(mut w, mut b, mut sh, draft_row)
+    assert b.s.tabs.len() == 4 && b.s.active_tab is .Some(open) && open == 4 && b.s.tabs[3].draft is .Some(_)
+    let asked = b.effects.len()
+    wb_tap(mut w, mut b, mut sh, wb_pane().child("draft").child("dismiss"))
+    assert b.s.tabs.len() == 3 && b.s.active_tab is .Some(open) && open == 3
+    assert b.effects[asked] is .DraftDismissed { draft_id: dismissed } && dismissed == "draft-1"
+
+    // A table with a foreign key offers a hint. Pressing it opens a query with the join in
+    // place over the table, every identifier quoted.
+    let .Some(orders) = UiState.open_container(mut b.s, "public", "orders") else {
+        assert false
+        return
+    }
+    UiState.set_schema(mut b.s, orders, wb_orders_schema())
+    wb_frame(mut w, b, mut sh)
+    let chip = wb_pane().child("hints").child("hint0")
+    assert wb_text(w, chip) is .Some("+ JOIN users.id") && w.rect_of(wb_pane().child("hints").child("hint1")) is .None
+    wb_tap(mut w, mut b, mut sh, chip)
+    assert b.s.tabs.len() == 5 && b.s.active_tab is .Some(open) && open == orders + 1 && b.s.tabs[4].connection == "local"
+    assert wb_query(b) == "SELECT *\nFROM \"public\".\"orders\"\nJOIN \"public\".\"users\" ON \"orders\".\"user_id\" = \"users\".\"id\"\nLIMIT 100;"
+
+    // A snippet goes into the editor of the open tab on a line of its own, in place of a blank
+    // query, and into a query tab of its own when what is open has no editor.
+    assert UiState.insert_snippet(mut b.s, "LIMIT 10", false) is .Some(snippet_tab) && snippet_tab == 6
+    assert wb_query(b) == "SELECT *\nFROM \"public\".\"orders\"\nJOIN \"public\".\"users\" ON \"orders\".\"user_id\" = \"users\".\"id\"\nLIMIT 100;\nLIMIT 10"
+    let _ = ActiveTab.set_query_text(mut b.s.tabs[4].kind, "  ")
+    let _ = UiState.insert_snippet(mut b.s, "SELECT 1", false)
+    assert wb_query(b) == "SELECT 1" && wb_caret(b) == 0
+    UiState.select_tab(mut b.s, browse_id)
+    assert UiState.insert_snippet(mut b.s, "SELECT 2", false) is .Some(fresh) && fresh == 7
+    assert b.s.active_tab is .Some(open) && open == 7 && wb_query(b) == "SELECT 2"
+
+    // The history of the first tab lists its run, and Restore puts the query back into the editor.
+    UiState.select_tab(mut b.s, query_id)
+    wb_frame(mut w, b, mut sh)
+    let head = wb_results().child("head")
+    wb_tap(mut w, mut b, mut sh, head.child("history"))
+    assert b.s.tabs[0].view == .History && wb_text(w, head.child("history")) is .Some("History (1)")
+    let run = wb_results().child("history").child("run").index(0)
+    assert wb_text(w, run.child("text").child("query")) is .Some("SELECT 1") && wb_text(w, run.child("risk")) is .Some("Safe Read")
+    wb_tap(mut w, mut b, mut sh, run.child("restore"))
+    assert b.s.tabs[0].view == .Rows && wb_query(b) == "SELECT 1" && wb_caret(b) == 0
+
+    // A browse tab is offered its object in a query: a query tab with a template for its first rows.
+    UiState.select_tab(mut b.s, browse_id)
+    wb_frame(mut w, b, mut sh)
+    assert wb_text(w, wb_pane().child("browse").child("object")) is .Some("public.users")
+    wb_tap(mut w, mut b, mut sh, wb_pane().child("toolbar").child("open-in-query"))
+    assert b.s.tabs.len() == 7 && b.s.active_tab is .Some(open) && open == 8 && b.s.tabs[6].connection == "local"
+    assert wb_query(b) == "SELECT *\nFROM \"public\".\"users\"\nLIMIT 100;"
+
+    // The switch over the results: the plan of an explain, then the rows as documents or as a grid.
+    UiState.select_tab(mut b.s, browse_id)
+    UiState.set_plan(mut b.s, browse_id, wb_plan())
+    wb_frame(mut w, b, mut sh)
+    let node = wb_results().child("explain").child("node")
+    assert b.s.tabs[1].view == .Explain
+    assert w.rect_of(node.index(0)) is .Some(_) && w.rect_of(node.index(2)) is .Some(_) && w.rect_of(node.index(3)) is .None
+    assert wb_text(w, node.index(1).child("operation")) is .Some("Seq Scan")
+    assert wb_text(w, node.index(1).child("facts").child("facts")) is .Some(" on public.users  ?? cost 12.1  ?? rows 3")
+    wb_tap(mut w, mut b, mut sh, head.child("results"))
+    assert b.s.tabs[1].view == .Rows
+    wb_tap(mut w, mut b, mut sh, head.child("json"))
+    assert b.s.tabs[1].result.as_json
+    let document = wb_results().child("rows").child("documents").child("document")
+    assert w.rect_of(document.index(2)) is .Some(_) && wb_text(w, document.index(0).child("head")) is .Some("Document #1")
+    let .Some(printed) = wb_text(w, document.index(0).child("json")) else {
+        assert false
+        return
+    }
+    assert printed.contains("\n") && wb_compact(printed) == "{\"id\":1,\"name\":\"ada\",\"logins\":7,\"deleted_at\":null}"
+    wb_tap(mut w, mut b, mut sh, head.child("table"))
+    assert !b.s.tabs[1].result.as_json && w.rect_of(wb_results().child("rows").child("grid")) is .Some(_)
+
+    // A run that fails after one that brought back rows says so over them, and alone when there are none.
+    UiState.set_error(mut b.s, browse_id, "relation \"public\".\"users\" does not exist")
+    wb_frame(mut w, b, mut sh)
+    assert w.rect_of(wb_results().child("rows").child("error")) is .Some(_) && w.rect_of(wb_results().child("rows").child("grid")) is .Some(_)
+    b.s.tabs[1].result.rows = .None
+    wb_frame(mut w, b, mut sh)
+    assert wb_text(w, wb_results().child("rows").child("title")) is .Some("Query failed")
+    assert wb_text(w, wb_results().child("rows").child("message")) is .Some("relation \"public\".\"users\" does not exist")
+}
+
+test "the joins a hint offers, the queries it opens, and the cell values the inspector reads" {
+    // A PostgreSQL object offers one hint per foreign key, with every identifier quoted.
+    let sql = build_join_hints(.Postgres, .Some(wb_orders_schema()), .None)
+    assert sql.len() == 1 && sql[0].0 == "+ JOIN users.id"
+    assert sql[0].1 == "JOIN \"public\".\"users\" ON \"orders\".\"user_id\" = \"users\".\"id\""
+    assert build_join_hints(.Postgres, .Some(wb_users_schema()), .Some(wb_pg_tree())).is_empty()
+    assert build_join_hints(.Postgres, .None, .Some(wb_pg_tree())).is_empty()
+    assert join_query_template(.Postgres, "public", "orders", sql[0].1) == "SELECT *\nFROM \"public\".\"orders\"\nJOIN \"public\".\"users\" ON \"orders\".\"user_id\" = \"users\".\"id\"\nLIMIT 100;"
+    // A name with a quote in it cannot end its identifier.
+    assert quote_ident("od\"ds") == "\"od\"\"ds\""
+    assert container_query_template(.Postgres, "od\"ds", "users") == "SELECT *\nFROM \"od\"\"ds\".\"users\"\nLIMIT 100;"
+    assert container_query_template(.Sqlite, "main", "users") == "SELECT *\nFROM \"main\".\"users\"\nLIMIT 100;"
+    assert container_query_template(.Redis, "0", "users") == ""
+
+    // A collection offers a `$lookup` to each other collection of its database, and the query
+    // it opens is an aggregation over the collection with the stage in its pipeline.
+    let users = qdx.core.ObjectSchema { r#namespace: "app", name: "users", kind: .Collection, fields: [] }
+    let lookups = build_join_hints(.Mongo, .Some(users), .Some(wb_mongo_tree()))
+    assert lookups.len() == 2 && lookups[0].0 == "+ $$lookup sessions" && lookups[1].0 == "+ $$lookup orders"
+    assert lookups[0].1.contains("\n") && wb_compact(lookups[0].1) == "{\"$$lookup\":{\"from\":\"sessions\",\"localField\":\"session_id\",\"foreignField\":\"_id\",\"as\":\"sessions\"}}"
+    let aggregate = join_query_template(.Mongo, "app", "users", lookups[1].1)
+    assert aggregate.contains("\n") && wb_compact(aggregate) == "{\"aggregate\":\"users\",\"pipeline\":[{\"$$lookup\":{\"from\":\"orders\",\"localField\":\"order_id\",\"foreignField\":\"_id\",\"as\":\"orders\"}}],\"cursor\":{}}"
+    // A command for a collection is the find a person starts from.
+    let find = container_query_template(.Mongo, "app", "users")
+    assert find.contains("\n") && wb_compact(find) == "{\"find\":\"users\",\"filter\":{},\"limit\":100}"
+
+    // A typed cell value is read as the kind of the old one.
+    assert wb_parses_to(.Int(7), "42", .Int(42)) && wb_parses_to(.Int(7), "NULL", .Null) && wb_parses_to(.Int(7), "", .Null)
+    assert wb_parses_to(.Float(1.5), "2.25", .Float(2.25)) && wb_parses_to(.Bool(false), "true", .Bool(true))
+    assert wb_parses_to(.String("ada"), "  Ada  ", .String("Ada")) && wb_parses_to(.Decimal("1.5"), "2.50", .Decimal("2.50"))
+    assert wb_refused(.Int(7), "many") && wb_refused(.Bool(false), "yes") && wb_refused(.Float(1.5), "x")
+    assert wb_refused(.Int(7), "1.5") && wb_refused(.Int(7), "true")
+
+    // What the bars and the plan say.
+    assert staged_count_label(1) == "1 staged edit" && staged_count_label(3) == "3 staged edits"
+    assert preview_label(.Postgres) == "Preview SQL" && preview_label(.Mongo) == "Preview MQL"
+    assert target_label("local", .None, .Local, false) == "local · local · rw" && target_label("prod", .Some("app"), .Prod, true) == "prod / app · prod · readonly"
+    let plan = wb_plan()
+    let root_cost: f64 = 24.5
+    let scan_cost: f64 = 12.1
+    assert plan_facts(plan.root) == "  · cost $root_cost  · rows 100  · Hash Cond: (orders.user_id = users.id)"
+    assert plan_facts(plan.root.children[0]) == " on public.users  · cost $scan_cost  · rows 3"
+    // A row as a document: an object for a grid, the document whole for the one a store
+    // projects, each printed on more lines than one.
+    let printed = json_pretty(row_document(wb_users(), 1))
+    assert printed.contains("\n") && wb_compact(printed) == "{\"id\":2,\"name\":\"grace\",\"logins\":12,\"deleted_at\":\"2026-01-05 10:00:00+00\"}"
+    let whole = json_pretty(row_document(wb_mongo_users(), 0))
+    assert whole.contains("\n") && wb_compact(whole) == "{\"_id\":1,\"name\":\"ada\",\"status\":\"active\"}"
+    // The rest of the small sayings of the pane.
+    assert first_line("SELECT 1\nFROM t") == "SELECT 1" && first_line("  SELECT 1  ") == "SELECT 1"
+    assert capped("abcdef", 3) == "abc…" && capped("abc", 3) == "abc"
+    assert nullability(qdx.core.FieldInfo { name: "a", data_type: "int4", nullable: true }) == "nullable"
+    assert index_label(wb_orders_schema().indexes[1]) == "orders_user_id_idx (user_id)"
+    assert foreign_key_label(wb_orders_schema().foreign_keys[0]) == "user_id → public.users.id"
+    assert filter_placeholder(.Postgres) == "Filter tables and views…" && filter_placeholder(.Mongo) == "Filter collections…"
+    assert caret_glyph(true) == "▴" && container_glyph(.Collection) == "❖" && namespace_kind_label(.Database) == "database"
+}

@@ -24,3 +24,5 @@ api_keys.yaml
 data-sources.json
 credentials-config.json
 .DS_Store
+mcp_activity.json
+mcp_activity.json.lock
