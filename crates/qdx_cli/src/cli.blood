@@ -485,12 +485,20 @@ pub fn Confirmation.is_confirmed(c: Confirmation) -> bool {
     c is .Confirmed
 }
 
+/// The refusal of an operation that changes data when `qdx` was not started from a terminal.
+/// Nobody can type the confirmation then, so nothing is asked. A command that lets the
+/// confirmation be skipped, as `qdx draft run` does with `--yes`, refuses in words of its
+/// own that say how.
+pub fn no_terminal_refusal() -> qdx.core.QdxError {
+    .PolicyBlocked("this operation changes data and needs a typed confirmation; re-run it in a terminal")
+}
+
 /// The refusal of `c` as the error the CLI exits with (`EXIT_POLICY_BLOCKED`), or `.None`
 /// when the operation may run.
 pub fn Confirmation.refusal(c: Confirmation) -> Option<qdx.core.QdxError> {
     match c {
         .Confirmed => .None
-        .NotInteractive => .Some(.PolicyBlocked("this operation changes data and needs a typed confirmation; re-run it in a terminal, or pass --yes"))
+        .NotInteractive => .Some(no_terminal_refusal())
         .Mismatch => .Some(.PolicyBlocked("the confirmation did not match; nothing was run"))
     }
 }

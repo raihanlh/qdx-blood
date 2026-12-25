@@ -330,6 +330,11 @@ pub fn empty_state<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, title: str, h
 /// is bound, so a stray click or a key never dismisses a destructive run nor makes it. The
 /// workbench looks at `can_confirm` again when `confirm` arrives, so a message sent by
 /// something else is refused there too.
+///
+/// The card is in the middle of the window, where a sheet's card is. As in a sheet, the scrim
+/// is a stack, which places its children where it starts and aligns nothing, so the card sits
+/// in a column called `middle` that fills the scrim and centers it; everything the dialog
+/// draws is under that card.
 pub fn alert_dialog<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, d: PendingConfirmDialog, typed: (move str) -> Msg, move confirm: Msg, move cancel: Msg) {
     let scrim = v.style(Palette.scrim(p))
     let card = v.style(Palette.dialog(p))
@@ -341,33 +346,35 @@ pub fn alert_dialog<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, d: PendingCo
     let field = ui.FieldSpec { h: ui.Sizing.Fixed { pt: 32.0 }, style: v.style(Palette.field(p)) }
     let leave = v.style(Palette.plain_button(p))
     let run_label = if d.explain { "Explain Query" } else { "Run Query" }
-    v.stack(key, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim }) { mut v =>
-        v.col("card", ui.Box { w: ui.Sizing.Fixed { pt: DIALOG_WIDTH }, gap: 12.0, style: card }) { mut v =>
-            v.describe_dialog()
-            v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                v.rect("mark", ui.Box.fixed(10.0, 10.0).with_style(v.style(Palette.dot(p, .Danger))))
-                v.text("title", d.title, title)
-            }
-            v.text("description", d.description, description)
-            for n in 0..d.hazards.len() {
-                v.row_ix(n, ui.Box { gap: 6.0, align: .Start }) { mut v =>
-                    v.rect("mark", ui.Box.fixed(6.0, 6.0).with_style(v.style(Palette.dot(p, .Danger))))
-                    v.text("message", d.hazards[n].message, hazard)
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        v.col("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+            v.col("card", ui.Box { w: ui.Sizing.Fixed { pt: DIALOG_WIDTH }, gap: 12.0, style: card }) { mut v =>
+                v.describe_dialog()
+                v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.rect("mark", ui.Box.fixed(10.0, 10.0).with_style(v.style(Palette.dot(p, .Danger))))
+                    v.text("title", d.title, title)
                 }
-            }
-            v.row("preview", ui.Box { w: .Fill, style: v.style(Palette.well(p)) }) { mut v =>
-                v.text("query", d.preview, preview)
-            }
-            if d.requires_typed_confirmation {
-                v.text("prompt", "Type '${d.connection_name}' below to confirm execution:", prompt)
-                v.field("name", "Connection name", d.typed, field, typed)
-            }
-            v.row("buttons", ui.Box { w: .Fill, gap: 8.0, justify: .End }) { mut v =>
-                v.button_styled("cancel", "Cancel", leave, move cancel)
-                if PendingConfirmDialog.can_confirm(d) {
-                    v.button_styled("run", run_label, v.style(Palette.danger_button(p)), move confirm)
-                } else {
-                    v.text("run", run_label, v.style(Palette.disabled_button(p)))
+                v.text("description", d.description, description)
+                for n in 0..d.hazards.len() {
+                    v.row_ix(n, ui.Box { gap: 6.0, align: .Start }) { mut v =>
+                        v.rect("mark", ui.Box.fixed(6.0, 6.0).with_style(v.style(Palette.dot(p, .Danger))))
+                        v.text("message", d.hazards[n].message, hazard)
+                    }
+                }
+                v.row("preview", ui.Box { w: .Fill, style: v.style(Palette.well(p)) }) { mut v =>
+                    v.text("query", d.preview, preview)
+                }
+                if d.requires_typed_confirmation {
+                    v.text("prompt", "Type '${d.connection_name}' below to confirm execution:", prompt)
+                    v.field("name", "Connection name", d.typed, field, typed)
+                }
+                v.row("buttons", ui.Box { w: .Fill, gap: 8.0, justify: .End }) { mut v =>
+                    v.button_styled("cancel", "Cancel", leave, move cancel)
+                    if PendingConfirmDialog.can_confirm(d) {
+                        v.button_styled("run", run_label, v.style(Palette.danger_button(p)), move confirm)
+                    } else {
+                        v.text("run", run_label, v.style(Palette.disabled_button(p)))
+                    }
                 }
             }
         }

@@ -14,7 +14,9 @@ pub const SECRET_MAX_BYTES: u64 = 65_536
 
 /// What a keychain operation refused. A variant names the cause only; it never carries
 /// the secret.
-@derive(Show)
+///
+/// An `Error` reaches a person only as `display` writes it, and `Show` writes the same
+/// text: a sentence that names the cause, never the syntax of a variant.
 pub enum Error {
     /// No item is stored under the service and account. `keychain_get` reports that as
     /// `.None` and `keychain_delete` as `false`, so only `keychain_set` fails with it, when
@@ -31,6 +33,30 @@ pub enum Error {
     /// The OS refused for any other reason. `message` is its description of `code`, which
     /// names the status and never an item.
     Platform { code: i32, message: str }
+}
+
+/// `e` as a person reads it: what was refused and why. A `Platform` one adds the status
+/// and, when the OS gave one, its description of it. It names no item and no secret.
+pub fn Error.display(e: Error) -> str {
+    match e {
+        .NotFound => "no item is stored under that service and account"
+        .AccessDenied => "access was denied, or the prompt was dismissed"
+        .Unavailable => "no keychain is available to this process"
+        .InvalidInput => "the service, the account or the secret is empty, holds a NUL byte or is too long, or the stored item is not UTF-8 text"
+        .Platform { code, message } => {
+            let said = message.trim()
+            if said.is_empty() {
+                return "the OS refused the request (status $code)"
+            }
+            "the OS refused the request (status $code): $said"
+        }
+    }
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) {
+        out.push(Error.display(e))
+    }
 }
 
 /// Causes the C shim sorts an OS status into.
@@ -78,15 +104,13 @@ priv fn refused(status: i32) -> Error needs { Security } {
     .Platform { code: status, message: platform_message(status) }
 }
 
-/// The OS's description of `status`, or an empty one when it has none that fits.
+/// The OS's description of `status`, or an empty one when it has none that fits. The
+/// bytes are read as text however they are formed, since the description only explains a
+/// status that is kept either way: a byte that is not UTF-8 is replaced, never refused over.
 priv fn platform_message(status: i32) -> str needs { Security } {
     let out = std.Vec.zeroed_u8(MESSAGE_MAX_BYTES)
     let len = std.num.max(Security.error_message(status, mut out.view_of_mut()), 0).to_u64()
-    try {
-        std.text.from_utf8_slice(out.view_of()[0..len])?
-    } catch {
-        std.Malformed { .. } => ""
-    }
+    std.text.from_utf8_lossy(out.view_of()[0..len])
 }
 
 /// Stores `secret` in the keychain under `service` and `account`, replacing the value of an

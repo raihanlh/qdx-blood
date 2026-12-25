@@ -95,6 +95,25 @@ test "a refused operation reports each OS status as its cause, keeping the statu
     }
 }
 
+test "an Error is written out as the cause a person reads, never as the syntax of its variant" {
+    // Each cause is a sentence, and says nothing of any item.
+    assert Error.display(.NotFound) == "no item is stored under that service and account"
+    assert Error.display(.AccessDenied) == "access was denied, or the prompt was dismissed"
+    assert Error.display(.Unavailable) == "no keychain is available to this process"
+    let bad_input = Error.InvalidInput
+    assert Error.display(bad_input) == "the service, the account or the secret is empty, holds a NUL byte or is too long, or the stored item is not UTF-8 text"
+    // A refusal by the OS names its status, and what the OS says of it after it.
+    let duplicate = Error.Platform { code: -25299, message: "The specified item already exists in the keychain." }
+    assert Error.display(duplicate) == "the OS refused the request (status -25299): The specified item already exists in the keychain."
+    // With no description to show, the status alone names the refusal.
+    let bare = Error.Platform { code: -60008, message: "" }
+    assert Error.display(bare) == "the OS refused the request (status -60008)"
+    // Written out anywhere, as a message interpolates it or as `Show` writes it, it is the
+    // same sentence, so the syntax of the variant can reach nobody.
+    assert "$bare" == "the OS refused the request (status -60008)"
+    assert std.text.show(duplicate) == "the OS refused the request (status -25299): The specified item already exists in the keychain."
+}
+
 test "keychain_set, keychain_get and keychain_delete round-trip an ephemeral item" {
     provide { std.sys.Random.Live, Security } {
         // Throwaway accounts, so the user's own `qdx` credentials are never touched.

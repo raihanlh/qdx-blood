@@ -543,7 +543,7 @@ test "the confirmation gives Run no message until the connection is named, and t
     let sh = ui.Window.headless(.Dark)
     bench_frame(mut w, b, mut sh)
 
-    let card = ui.key("confirm").child("card")
+    let card = ui.key("confirm").child("middle").child("card")
     let run = card.child("buttons").child("run")
     let name = card.child("name")
     // Nothing typed: Run is drawn, as a label that carries no message; Cancel is a button.
@@ -596,7 +596,7 @@ test "a mutation that asks for no name can be run at once, and Cancel closes a c
     let sh = ui.Window.headless(.Dark)
     bench_frame(mut w, b, mut sh)
 
-    let card = ui.key("confirm").child("card")
+    let card = ui.key("confirm").child("middle").child("card")
     let run = card.child("buttons").child("run")
     // No name is asked for, and Run is a button at once.
     assert w.rect_of(card.child("name")) is .None && w.control(run) is .Some(_)

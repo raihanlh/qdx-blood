@@ -38,8 +38,6 @@ pub fn export_sheet(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
     let refusal = v.style(ui.Style { text_trim: .Cap, ..Palette.ink_text(p, p.danger.ink, TEXT_SMALL, ui.FACE_REGULAR) })
     let plain = v.style(Palette.plain_button(p))
     let save = v.style(Palette.primary_button(p))
-    let plain = v.style(Palette.plain_button(p))
-    let save = v.style(Palette.primary_button(p))
     let scrim = v.style(Palette.scrim(p))
     let card = v.style(Palette.dialog(p))
     // The sheet is a modal: its scrim covers the window and takes every press on it.

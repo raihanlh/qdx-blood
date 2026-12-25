@@ -48,9 +48,10 @@ priv fn wb_refused(old: qdx.core.DataValue, text: str) -> bool {
 }
 
 /// `text` read back and written on one line, so a document printed for reading can be
-/// compared without depending on how it is indented. Empty when it is not JSON.
+/// compared without depending on how it is indented. Text that is not JSON comes back as it
+/// is, so that a comparison against it fails on what was printed rather than on nothing.
 priv fn wb_compact(text: str) -> str {
-    try { std.json.Value.encode(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => "" }
+    try { std.json.Value.encode(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => text }
 }
 
 // The nodes of the workbench, by where they are drawn.
@@ -794,7 +795,11 @@ test "a destructive run opens its confirmation on the spot, which runs only once
     assert d.tab_id == tab_id && d.risk == .Destructive && d.requires_typed_confirmation && d.connection_name == "prod-primary"
     assert d.query == "DROP TABLE public.users" && !d.explain
     wb_frame(mut w, b, mut sh)
-    let card = wb_root().child("confirm").child("card")
+    // The card is in the middle of the window, as the card of a sheet is, and of its own width.
+    let card = wb_root().child("confirm").child("middle").child("card")
+    let placed = wb_rect(w, card)
+    std.test.assert_msg(wb_near(placed.x + placed.w * 0.5, 700.0) && wb_near(placed.y + placed.h * 0.5, 400.0), "the confirmation card is at x=${placed.x} y=${placed.y} w=${placed.w} h=${placed.h}")
+    assert wb_near(placed.w, DIALOG_WIDTH)
     let run = card.child("buttons").child("run")
     let name = card.child("name")
     assert w.rect_of(card) is .Some(_) && w.control(run) is .None

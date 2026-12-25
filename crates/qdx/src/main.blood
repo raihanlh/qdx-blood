@@ -507,12 +507,21 @@ pub fn App.schema(mut app: App, args: qdx.cli.SchemaArgs) -> () needs { std.sys.
 /// `qdx query <connection> [sql_or_mql]`: the statement runs under the policy of the profile,
 /// and a destructive statement, or a mutation of a production profile, only after the operator
 /// typed the profile's name.
+///
+/// Nothing is asked for a run that cannot go ahead whatever is typed. On a profile locked to
+/// readonly such a statement is refused at once, before a prompt is printed, a line is read or
+/// a connection is opened. With no terminal to type at, it is refused before anything is
+/// printed.
 pub fn App.query(mut app: App, args: qdx.cli.QueryArgs) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
     let profile = app.profile(args.profile.clone())?
     let text = if args.query is .Some(statement) { statement.clone() } else { read_stdin()? }
     let policy = qdx.core.ExecutionPolicy.for_profile(profile, args.allow_write, args.limit, args.timeout_ms)
     let classification = qdx.core.QueryClassifier.classify(profile.driver, text.clone(), profile.env)
     if classification.requires_typed_confirmation {
+        // The profile lets nothing but a safe read run, so the name would be typed for nothing.
+        if profile.readonly {
+            fail .ReadOnlyViolation("connection '${profile.name}' is readonly; unlock it first before running a ${qdx.core.QueryRiskLevel.label(classification.risk)} statement")
+        }
         if !app.interactive {
             fail .PolicyBlocked("this statement is ${qdx.core.QueryRiskLevel.label(classification.risk)} and changes data on '${profile.name}'; run it from a terminal to type the confirmation")
         }
@@ -565,6 +574,10 @@ pub fn App.drafts(mut app: App, command: qdx.cli.DraftCommand) -> () needs { std
 /// `qdx draft run <id>`: the statement is shown as it will run, confirmed when it is not a
 /// read, and run. A read runs in a read-only transaction, exactly as `qdx query` without
 /// `--allow-write` runs it, so a `SELECT` with side effects cannot commit unconfirmed.
+///
+/// A profile locked to readonly runs no draft at all, and says so before anything is shown.
+/// With no terminal to confirm at, nothing is shown or asked either: the draft is refused
+/// unless `--yes` was given.
 pub fn App.run_draft(mut app: App, drafts: qdx.core.DraftStore, args: qdx.cli.DraftRunArgs) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
     let draft = drafts.get(args.id.clone())?
     let profile = app.profile(draft.connection.clone())?
@@ -578,7 +591,7 @@ pub fn App.run_draft(mut app: App, drafts: qdx.core.DraftStore, args: qdx.cli.Dr
     let expected = if classification.requires_typed_confirmation { profile.name.clone() } else { "yes" }
     if !safe && !args.yes {
         if !app.interactive {
-            fail .ReadOnlyViolation("draft '${draft.id}' is classified as ${qdx.core.QueryRiskLevel.label(classification.risk)} and requires interactive confirmation (re-run in a terminal or pass --yes)")
+            fail .PolicyBlocked("draft '${draft.id}' is classified as ${qdx.core.QueryRiskLevel.label(classification.risk)} and requires interactive confirmation (re-run in a terminal or pass --yes)")
         }
         print(draft_preview(draft.clone(), profile.clone(), rendered.clone()))?
         let warning = "Warning: draft '${draft.id}' targets '${profile.name}' (${qdx.core.EnvironmentTag.label(profile.env)}) [${qdx.core.QueryRiskLevel.label(classification.risk)}]\n"
@@ -1259,9 +1272,24 @@ pub fn read_line() -> Option<str> needs { std.sys.Stdio } fails { qdx.core.QdxEr
     }
 }
 
+/// True when `qdx` was started from a terminal, where standard input is one: somebody can
+/// type a confirmation into it, and sees that `qdx` has stopped to wait. A pipe or a file is
+/// not a terminal however long it stays open, so nothing is ever read from one to confirm
+/// anything.
+pub fn at_a_terminal() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(0)
+}
+
 /// Asks the operator to type `expected` before something that changes data runs. Without a
 /// terminal there is nobody to ask, so nothing is confirmed.
+///
+/// The terminal is looked at here, whatever the caller was told: with none, nothing is
+/// printed and nothing is read, and the operation is refused with the status of a blocked
+/// policy instead of waiting on a line that nobody is there to type.
 pub fn confirm(expected: str) -> () needs { std.sys.Stdio } fails { qdx.core.QdxError } {
+    if !at_a_terminal() {
+        fail qdx.cli.no_terminal_refusal()
+    }
     print(qdx.cli.confirmation_prompt(expected.clone()))?
     let typed = read_line()?
     let refusal = qdx.cli.confirm_typed_name(true, expected, typed).refusal()
@@ -1458,7 +1486,7 @@ pub fn dispatch() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
             qdx.cli.EXIT_OK.to_u8()
         },
         .Run(command) => {
-            let app = App.open(std.sys.Stdio.is_tty(0))?
+            let app = App.open(at_a_terminal())?
             app.run(command)?
             qdx.cli.EXIT_OK.to_u8()
         },

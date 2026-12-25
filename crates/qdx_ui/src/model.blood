@@ -1011,7 +1011,7 @@ pub fn UiState.set_drafts(mut s: UiState, move drafts: Vec<qdx.core.QueryDraft>)
 pub fn UiState.record_run(mut s: UiState, tab_id: u64, query: str, risk: qdx.core.QueryRiskLevel, row_count: u64, elapsed_ms: u64) {
     if tab_index(s, tab_id) is .Some(at) {
         let entry = TabHistoryEntry { query: query.trim(), risk: risk, row_count: row_count, elapsed_ms: elapsed_ms }
-        let _ = try { s.tabs[at].history.insert(0, entry)? } catch { std.NotFound { .. } => () }
+        let _ = try { s.tabs[at].history.insert(0, entry)? } catch { std.NotFound { .. } => return }
         if s.tabs[at].history.len() > MAX_TAB_HISTORY {
             s.tabs[at].history.truncate(MAX_TAB_HISTORY)
         }
@@ -1336,21 +1336,21 @@ pub fn parse_cell(old: qdx.core.DataValue, text: str) -> CellParse {
     }
     match old {
         .Int(_) => {
-            let parsed: Option<i64> = try { .Some(std.num.parse_i64(typed)?) } catch { _ => .None }
+            let parsed: Option<i64> = try { .Some(std.num.parse_i64(typed)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
             if parsed is .Some(n) {
                 return .Value(.Int(n))
             }
             .Refused("'$typed' is not a whole number, which is what this column holds")
         }
         .Float(_) => {
-            let parsed: Option<f64> = try { .Some(std.num.parse_f64(typed)?) } catch { _ => .None }
+            let parsed: Option<f64> = try { .Some(std.num.parse_f64(typed)?) } catch { std.Malformed { .. } => .None }
             if parsed is .Some(n) {
                 return .Value(.Float(n))
             }
             .Refused("'$typed' is not a number, which is what this column holds")
         }
         .Bool(_) => {
-            let parsed: Option<bool> = try { .Some(std.num.parse_bool(typed)?) } catch { _ => .None }
+            let parsed: Option<bool> = try { .Some(std.num.parse_bool(typed)?) } catch { std.Malformed { .. } => .None }
             if parsed is .Some(flag) {
                 return .Value(.Bool(flag))
             }
@@ -1845,8 +1845,8 @@ pub fn UiState.save_connection(mut s: UiState) -> Effect {
     }
     // The database the connection is for: the one the URI names, and otherwise the one the
     // connection kept, since a blank URI keeps its credential and all.
-    let parsed: Option<qdx.core.ParsedUriMetadata> = try { .Some(qdx.core.parse_connection_uri(driver, saved.uri.clone())?) } catch { _ => .None }
-    let from_uri: Option<str> = if parsed is .Some(meta) { meta.database.clone() } else { .None }
+    let parsed = try { qdx.core.parse_connection_uri(driver, saved.uri.clone())? }
+    let from_uri: Option<str> = if parsed is .Ok(meta) { meta.database.clone() } else { .None }
     let kept: Option<str> = if editing is .Some(own) {
         if UiState.connection(s, own) is .Some(c) { c.database.clone() } else { .None }
     } else {
@@ -2551,7 +2551,7 @@ pub fn parse_port(text: str) -> Option<u16> {
     if trimmed.is_empty() {
         return .None
     }
-    let parsed: Option<u16> = try { .Some(std.num.parse_u16(trimmed)?) } catch { _ => .None }
+    let parsed: Option<u16> = try { .Some(std.num.parse_u16(trimmed)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
     if parsed is .Some(port) && port >= 1 {
         return .Some(port)
     }
@@ -2564,7 +2564,7 @@ pub fn parse_count(text: str) -> Option<u64> {
     if trimmed.is_empty() {
         return .None
     }
-    let parsed: Option<u64> = try { .Some(std.num.parse_u64(trimmed)?) } catch { _ => .None }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(trimmed)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
     if parsed is .Some(n) && n >= 1 {
         return .Some(n)
     }

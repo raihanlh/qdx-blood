@@ -73,8 +73,6 @@ pub fn dbeaver_import_sheet(mut v: ui.View<Msg>, key: str, p: Palette, s: UiStat
     let scan = v.style(Palette.compact_button(p, p.primary, p.on_accent))
     let plain = v.style(Palette.plain_button(p))
     let save = v.style(Palette.primary_button(p))
-    let plain = v.style(Palette.plain_button(p))
-    let save = v.style(Palette.primary_button(p))
     let scrim = v.style(Palette.scrim(p))
     let card = v.style(Palette.dialog(p))
     // The sheet is a modal: its scrim covers the window and takes every press on it.

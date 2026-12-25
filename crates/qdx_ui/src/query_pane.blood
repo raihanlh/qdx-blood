@@ -120,7 +120,7 @@ pub fn join_query_template(driver: qdx.core.DriverKind, r#namespace: str, contai
             "SELECT *\nFROM $from.$name\n$snippet\nLIMIT 100;"
         }
         .Mongo => {
-            let stage: std.json.Value = try { std.json.Value.parse(snippet)? } catch { _ => .Null }
+            let stage: std.json.Value = try { std.json.Value.parse(snippet)? } catch { std.json.Bad { .. } => .Null }
             let stages: Vec<std.json.Value> = [stage]
             let pipeline = std.buf.new<std.json.Value>()
             for held in stages {

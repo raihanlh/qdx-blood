@@ -415,7 +415,7 @@ test "the desktop loop asks for the focus on the palette's field as the palette 
         assert false
     }
     // Typing into the palette, and closing it, ask for nothing more.
-    desktop_on(mut b.s, Msg.PaletteQuery("us".clone()), mut cmds)
+    desktop_on(mut b.s, Msg.PaletteQuery("us"), mut cmds)
     assert b.s.palette_query == "us" && cmds.len() == 0
     desktop_on(mut b.s, Msg.SheetClosed, mut cmds)
     assert !b.s.palette_open && cmds.len() == 0
@@ -547,11 +547,11 @@ test "the sheet of a connection saves a new connection and changes one, and turn
     // A new connection may not take the name of one that exists, and a name that is no
     // profile name is refused as well.
     let _ = workbench_update(mut b.s, Msg.Action(Action.NewConnection))
-    let _ = workbench_update(mut b.s, Msg.ConnectionName("local-pg".clone()))
-    let _ = workbench_update(mut b.s, Msg.ConnectionUri("mongodb://localhost:27017/app".clone()))
+    let _ = workbench_update(mut b.s, Msg.ConnectionName("local-pg"))
+    let _ = workbench_update(mut b.s, Msg.ConnectionUri("mongodb://localhost:27017/app"))
     let _ = workbench_update(mut b.s, Msg.ConnectionSave)
     assert b.s.connection_sheet_open && b.s.connection.error is .Some(taken) && taken.contains("exists already") && sh_asked(b) == 2
-    let _ = workbench_update(mut b.s, Msg.ConnectionName("Prod App".clone()))
+    let _ = workbench_update(mut b.s, Msg.ConnectionName("Prod App"))
     let _ = workbench_update(mut b.s, Msg.ConnectionSave)
     assert b.s.connection.error is .Some(not_a_name) && not_a_name.contains("is not a profile name")
     // The messages of the sheet do nothing once it is shut.

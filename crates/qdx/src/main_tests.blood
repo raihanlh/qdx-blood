@@ -1,6 +1,8 @@
 /// The root binary's own tests: the status and the text of `run` for the arguments it is
-/// given, the refusal of a driver this build does not speak to, the MCP loop over stdio, and
-/// the text the commands print that `qdx.cli` lays out no other way.
+/// given, the refusal of a driver this build does not speak to, the MCP loop over stdio, the
+/// text the commands print that `qdx.cli` lays out no other way, and the two guards in front
+/// of a statement that changes data: the readonly lock of a profile, and the terminal a
+/// confirmation is typed at.
 namespace qdx
 
 priv const INITIALIZE: str = r#"{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}"#
@@ -17,6 +19,12 @@ priv fn test_app() -> App {
     app.registry.register(.Postgres)
     app.registry.register(.Mongo)
     app
+}
+
+/// A PostgreSQL profile called `name` on the loopback's port 1, where nothing listens: a run
+/// that is allowed to go ahead fails to reach the server instead of reaching a database.
+priv fn unreachable_profile(mut store: qdx.core.ProfileStore, move name: str, env: qdx.core.EnvironmentTag, readonly: bool) -> () needs { qdx.core.SecretStore, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { qdx.core.QdxError } {
+    let _ = store.add_profile(qdx.core.AddProfileRequest { name: move name, driver: .Postgres, uri: qdx.crypto.SecretString.new("postgres://u:pw@127.0.0.1:1/db"), env: env, readonly: .Some(readonly), tls_mode: .Some(.Disable) })?
 }
 
 test "the status of a failure is 0, 1, 2 or 3 by its kind, and it is reported on stderr" {
@@ -395,4 +403,125 @@ test "what a sync found, a minted key and an internal error are laid out in ever
 /// How many times `part` occurs in `text`.
 priv fn occurrences(text: str, part: str) -> u64 {
     text.split(part).len() - 1
+}
+
+test "a readonly profile refuses a statement that changes data before anything is asked of the operator" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        provide { std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
+            let app = test_app()
+            unreachable_profile(mut app.store, "locked", .Local, true)?
+            let drop_users = qdx.cli.QueryArgs { profile: "locked", query: .Some("DROP TABLE public.users") }
+            let refused = "error: operation blocked by readonly policy: connection 'locked' is readonly; unlock it first before running a ${qdx.core.QueryRiskLevel.label(.Destructive)} statement\n"
+
+            // With the very name that would confirm the run already typed. At a terminal or
+            // not, the profile lets nothing but a safe read through, so it refuses first: no
+            // prompt is printed, the line stays on stdin unread, and no connection is opened.
+            // Without a terminal the refusal is the same one, since a terminal would make the
+            // run no more possible.
+            std.sys.Stdio.Capture.feed_text("locked\n")
+            for at_terminal in [true, false] {
+                std.sys.Stdio.Capture.set_tty(at_terminal)
+                app.interactive = at_terminal
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                let status = try { app.query(drop_users)?; 0u8 } catch { e => exit_with_error(e) }
+                assert status == 3
+                assert std.sys.Stdio.Capture.stderr_text()? == refused
+                assert std.sys.Stdio.Capture.stdout_text()? == "" && std.sys.Stdio.Capture.stdin_left() == 7
+            }
+
+            // A draft that changes data is refused the same way, before its statement is shown.
+            let dir = std.test.TempDir.with_prefix("qdx-locked-draft")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let drafts = qdx.core.DraftStore.with_dir(std.test.TempDir.path(dir))
+            let draft = drafts.create(app.profile("locked")?, qdx.core.CreateDraftRequest { title: "Drop users", query: "DROP TABLE public.users" })?
+            let run = qdx.cli.DraftRunArgs { id: draft.id.clone(), format: .Table, yes: false }
+            let refused_draft = "error: operation blocked by readonly policy: connection 'locked' is readonly; unlock it first before running draft '${draft.id}'\n"
+            for at_terminal in [true, false] {
+                std.sys.Stdio.Capture.set_tty(at_terminal)
+                app.interactive = at_terminal
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                let status = try { app.run_draft(drafts, run)?; 0u8 } catch { e => exit_with_error(e) }
+                assert status == 3
+                assert std.sys.Stdio.Capture.stderr_text()? == refused_draft
+                assert std.sys.Stdio.Capture.stdout_text()? == "" && std.sys.Stdio.Capture.stdin_left() == 7
+            }
+        }
+    }
+}
+
+test "a confirmation is asked only at a terminal; without one nothing is printed and nothing is read" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        provide { std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
+            let app = test_app()
+            unreachable_profile(mut app.store, "open", .Local, false)?
+            let drop_users = qdx.cli.QueryArgs { profile: "open", query: .Some("DROP TABLE public.users") }
+            let prompt = "Type 'open' to confirm execution: "
+
+            // Not a terminal: the run is refused with the status of a blocked policy, and the
+            // refusal says where the name could be typed. Nothing is printed.
+            std.sys.Stdio.Capture.set_tty(false)
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let status = try { app.query(drop_users)?; 0u8 } catch { e => exit_with_error(e) }
+            assert status == 3 && !at_a_terminal()
+            assert std.sys.Stdio.Capture.stderr_text()? == "error: operation blocked by policy: this statement is ${qdx.core.QueryRiskLevel.label(.Destructive)} and changes data on 'open'; run it from a terminal to type the confirmation\n"
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+
+            // The name itself waiting on an input that is no terminal and never closes: still
+            // refused at once, and the line is left unread, so nothing waits on it. The
+            // confirmation looks at the terminal itself, so a caller that believes itself at
+            // one changes nothing.
+            std.sys.Stdio.Capture.feed_text("open\n")
+            app.interactive = true
+            std.sys.Stdio.Capture.clear_stderr()
+            let status = try { app.query(drop_users)?; 0u8 } catch { e => exit_with_error(e) }
+            assert status == 3 && std.sys.Stdio.Capture.stdout_text()? == "" && std.sys.Stdio.Capture.stdin_left() == 5
+            std.sys.Stdio.Capture.clear_stderr()
+            let status = try { confirm("open")?; 0u8 } catch { e => exit_with_error(e) }
+            assert status == 3 && std.sys.Stdio.Capture.stdout_text()? == "" && std.sys.Stdio.Capture.stdin_left() == 5
+            assert std.sys.Stdio.Capture.stderr_text()? == "error: operation blocked by policy: this operation changes data and needs a typed confirmation; re-run it in a terminal\n"
+
+            // At a terminal the prompt is printed and the line read. The name typed is the one
+            // that was waiting, so the run goes ahead: as far as the connection, where nothing
+            // answers.
+            std.sys.Stdio.Capture.set_tty(true)
+            assert at_a_terminal()
+            std.sys.Stdio.Capture.clear_stderr()
+            let status = try { app.query(drop_users)?; 0u8 } catch { e => exit_with_error(e) }
+            assert status == 1 && std.sys.Stdio.Capture.stdout_text()? == prompt && std.sys.Stdio.Capture.stdin_left() == 0
+
+            // Another name confirms nothing: the prompt is printed, the line is read, and
+            // nothing runs.
+            std.sys.Stdio.Capture.feed_text("nope\n")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let status = try { app.query(drop_users)?; 0u8 } catch { e => exit_with_error(e) }
+            assert status == 3 && std.sys.Stdio.Capture.stdout_text()? == prompt && std.sys.Stdio.Capture.stdin_left() == 0
+            assert std.sys.Stdio.Capture.stderr_text()? == "error: operation blocked by policy: the confirmation did not match; nothing was run\n"
+
+            // A draft that changes data is refused without a terminal before its statement is
+            // shown, and `--yes` is what lets one run from a script.
+            let dir = std.test.TempDir.with_prefix("qdx-terminal-draft")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let drafts = qdx.core.DraftStore.with_dir(std.test.TempDir.path(dir))
+            let draft = drafts.create(app.profile("open")?, qdx.core.CreateDraftRequest { title: "Drop users", query: "DROP TABLE public.users" })?
+            std.sys.Stdio.Capture.set_tty(false)
+            app.interactive = false
+            std.sys.Stdio.Capture.feed_text("open\n")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let status = try { app.run_draft(drafts, qdx.cli.DraftRunArgs { id: draft.id.clone(), format: .Json, yes: false })?; 0u8 } catch { e => exit_with_error(e) }
+            assert status == 3 && std.sys.Stdio.Capture.stdout_text()? == "" && std.sys.Stdio.Capture.stdin_left() == 5
+            assert std.sys.Stdio.Capture.stderr_text()? == "error: operation blocked by policy: draft '${draft.id}' is classified as ${qdx.core.QueryRiskLevel.label(.Destructive)} and requires interactive confirmation (re-run in a terminal or pass --yes)\n"
+            std.sys.Stdio.Capture.clear_stdout()
+            let status = try { app.run_draft(drafts, qdx.cli.DraftRunArgs { id: draft.id.clone(), format: .Json, yes: true })?; 0u8 } catch { e => exit_with_error(e) }
+            assert status == 1 && std.sys.Stdio.Capture.stdout_text()? == "" && std.sys.Stdio.Capture.stdin_left() == 5
+        }
+    }
 }
