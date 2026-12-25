@@ -17,8 +17,8 @@ A Blood (`0.0.21`) rewrite of [`qdx`](../qdx) — universal database connector f
 | `qdx.cli` | `crates/qdx_cli` | CLI parser, subcommands, `table`/`json`/`jsonl`/`csv` formatters, exit codes (`0`/`1`/`2`/`3`), typed confirmation |
 | `qdx.mcp` | `crates/qdx_mcp` | Safe-tools-only JSON-RPC 2.0 MCP server (15 tools, 3 resources, `stdio` + Streamable HTTP/TLS) and client installer |
 | `qdx.remote` | `crates/qdx_remote` | Remote HTTP/HTTPS API server (pre-verify auth throttling, IPv4/`/64` caps, stale key cache cutoff, TLS SAN checks) and `HttpRemoteConnector` |
-| `qdx.ui` | `crates/qdx_ui` | Desktop workbench on Blood's `ui` packages: palette, model, keyboard actions and primitives, the three-zone views (sidebar, query pane, results grid, inspector, staged-edit bar), and the five modal sheets over them (new/edit connection, DBeaver import, export, `⌘K` command palette, `⌘,` settings) with the `run_desktop` window entry and headless tests |
-| `qdx` | `crates/qdx` | Root executable (`qdx.main`): every CLI subcommand, `mcp` and `serve` on the headless path, and the desktop workbench when started with no arguments |
+| `qdx.ui` | `crates/qdx_ui` | Desktop workbench on Blood's `ui` packages: palette, model, keyboard actions and primitives, the three-zone views (sidebar, query pane, results grid, inspector, staged-edit bar), and the five modal sheets over them (new/edit connection, DBeaver import, export, `⌘K` command palette, `⌘,` settings) with the `run_desktop_with_effects` window entry and headless tests |
+| `qdx` | `crates/qdx` | Root executable (`qdx.main`): every CLI subcommand, `mcp` and `serve` on the headless path, and the desktop workbench when started with no arguments, with what its messages ask for carried out by the desktop host of `desktop.blood` |
 
 ## Build, Test & Run
 
@@ -59,8 +59,18 @@ Every other invocation stays on the headless path: `main` provides the desktop's
 the no-argument branch, so `--help`, any subcommand, `mcp` and `serve` start without touching the
 desktop.
 
+The workbench itself never touches a store or a driver: what a message asks for beyond its state comes
+back as an `Effect`, and bare `qdx` hands each one to `execute_ui_effects` in `crates/qdx/src/desktop.blood`,
+which carries it out live. A connection saved from its sheet is written as a profile with its password in
+the keychain; a query or a plan runs on the connection of its tab, judged again by the policy of `qdx.core`
+once the `:param` values are in place (a value cannot raise the risk past what was confirmed, and nothing
+but a safe read runs on a locked connection); staged edits apply in one batch; an export writes its file;
+the settings, the DBeaver import, a dismissed draft and an MCP client entry all reach their stores. The
+host also serves what the window needs but no message asks for: the schema tree of the connection the
+sidebar shows, and the first page of a browse tab, each asked for once.
+
 ## Notes
 
 - All 7 security audit-round invariants from `qdx/AGENTS.md` are documented in [AGENTS.md](AGENTS.md).
 - Blood `0.0.21` refuses keg-only Homebrew paths; OpenSSL is linked from `/opt/homebrew/include` and `/opt/homebrew/lib` (OpenSSL 4.1.1 on this machine).
-- All 382 workspace tests pass (`blood test`), 29 of them the headless tests of `qdx.ui` that step every zone and every sheet into `ui.Window.headless` and `ui.FakeShell`, and the native binary builds to ~4.6 MB on macOS arm64: the desktop's native UI host is linked in, which is what takes it up from the ~2.7 MB of the headless-only build.
+- All 390 workspace tests pass (`blood test`), 29 of them the headless tests of `qdx.ui` that step every zone and every sheet into `ui.Window.headless` and `ui.FakeShell`, and 5 of them the desktop host's own in `desktop_tests.blood`, over a temporary config directory and an in-memory keychain; the native binary builds to ~4.6 MB on macOS arm64: the desktop's native UI host is linked in, which is what takes it up from the ~2.7 MB of the headless-only build.

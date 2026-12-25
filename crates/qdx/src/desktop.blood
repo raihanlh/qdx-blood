@@ -1,0 +1,801 @@
+/// The desktop host: what the workbench of `qdx.ui` asks for beyond its state, carried out
+/// against the stores of the config directory and the drivers this build links.
+///
+/// The workbench owns nothing and talks to no database: a message does what it does to its
+/// state, and what it asks for beyond that comes back as an `Effect`. Every effect is carried
+/// out by `execute_ui_effects`, which does nothing an effect did not ask for. Two things the
+/// window needs from a driver are asked for by its state alone, since no message asks for
+/// them: the schema tree of the connection the sidebar shows, and the first page of a browse
+/// tab. `UiHost.serve` asks for each once, and `UiHost.carry_out` is what the window loop
+/// calls for a message: the effect carried out, then the state served.
+///
+/// Nothing is decided here that a package decides, and what the workbench already judged is
+/// judged once more before a driver hears of it:
+///
+/// - A statement is classified again by the policy of `qdx.core`, on the profile as it is
+///   saved, after the `:param` values of the tab are put in their place. A value can raise the
+///   risk of a statement no further than the word the person already confirmed, and nothing
+///   but a safe read runs on a connection locked to readonly, wherever it is locked.
+/// - A connection is opened for the one effect that needs it and closed when that effect is
+///   carried out, so a session a timeout left mid-statement never reaches the next effect.
+/// - The URI of a connection sheet holds a credential: it leaves the sheet for a `SecretString`
+///   that is wiped before the effect returns, and a sheet that was saved is wiped with it. One
+///   that could not be saved takes its URI back, for the person to fix it, and wipes it when
+///   it closes.
+/// - An effect that cannot be carried out is said where the person looks: on the tab that
+///   asked, or in the sheet that asked, which opens again to say so.
+namespace qdx
+
+/// What a run on a live connection brought back, as the tab that asked for it shows it.
+pub enum UiRun {
+    /// The rows of a run: those of the first statement that brought some, or a line per
+    /// statement that changed data and brought none.
+    Rows(qdx.core.TabularResult)
+    /// The plan of an explain.
+    Plan(qdx.core.ExplainPlan)
+}
+
+/// What one run on a live connection came back with.
+pub struct RunOutcome {
+    /// What the tab shows.
+    pub shown: UiRun
+    /// How the statement that ran was judged, before anything was sent.
+    pub classification: qdx.core.QueryClassification
+    /// How many rows the tab shows, or how many rows the statements changed.
+    pub row_count: u64
+    /// How long the statements took, in milliseconds.
+    pub elapsed_ms: u64
+    /// How long the first round trip took, in milliseconds.
+    pub latency_ms: u64
+}
+
+/// Carries out `effect`, what one message of the desktop window asked for beyond its state,
+/// over the stores and the drivers of `app`, and writes what it brought back into `s`.
+///
+/// `.None` does nothing. `SaveConnection` writes the profile and its credential, and opens the
+/// sheet again with the reason when it cannot. `Run` runs the query of a tab, or plans it, and
+/// gives the tab its rows, its plan or its error, with the run kept in the tab's history and
+/// in the query history. `ApplyStaged` runs the staged edits in one batch and makes the tabs
+/// of the connection ask for their rows again. `DraftDismissed` marks the draft dismissed.
+/// `ScanDbeaver` and `ImportDbeaver` read a DBeaver workspace and import what was checked.
+/// `ExportRows` writes the file of an export. `SaveSettings` keeps the settings.
+/// `InstallMcpClient` writes the MCP server's entry into a coding agent's configuration, or
+/// takes it out when `remove` is set.
+///
+/// Nothing here fails: what cannot be done is said in the state, and the window draws that.
+pub fn execute_ui_effects(mut app: App, mut s: qdx.ui.UiState, move effect: qdx.ui.Effect) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } {
+    match move effect {
+        .None => ()
+        .Run { tab_id, query, explain } => run_tab_query(mut app, mut s, tab_id, move query, explain),
+        .ApplyStaged { connection, database, edits } => apply_staged_edits(mut app, mut s, connection, database, move edits),
+        .DraftDismissed { draft_id } => dismiss_draft(mut app, mut s, draft_id),
+        .SaveConnection { sheet } => save_connection(mut app, mut s, move sheet),
+        .ScanDbeaver { path } => scan_dbeaver(mut s, path),
+        .ImportDbeaver { discovery, selected, import_passwords, replace } => import_dbeaver(mut app, mut s, discovery, move selected, import_passwords, replace),
+        .ExportRows { tab_id, options, path } => export_rows(mut s, tab_id, options, path),
+        .SaveSettings { settings } => save_settings(mut app, mut s, move settings),
+        .InstallMcpClient { client, remove } => install_mcp_client(mut s, client, remove),
+    }
+}
+
+/// The program behind the desktop window: the stores and the drivers, and what it was last
+/// asked for by the state of the window alone.
+pub struct UiHost {
+    pub app: App
+    /// The connection the sidebar showed when the window was last served.
+    pub shown: Option<str> = .None
+}
+
+/// A host over `app`.
+pub fn UiHost.new(move app: App) -> UiHost {
+    UiHost { app: app }
+}
+
+/// What the window loop calls for a message: `effect` is carried out, and then the state is
+/// served, so that what the message changed is on the screen with what it asked for.
+pub fn UiHost.carry_out(mut host: UiHost, mut s: qdx.ui.UiState, move effect: qdx.ui.Effect) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } {
+    execute_ui_effects(mut host.app, mut s, move effect)
+    UiHost.serve(mut host, mut s)
+}
+
+/// Asks the drivers for what the state of the window needs and no message asks for: the
+/// schema tree of the connection the sidebar shows, and the first page of the browse tab that
+/// is open.
+///
+/// Each is asked for once. A schema that could not be loaded leaves an empty tree, which says
+/// it was asked for; it is asked for again when the connection is picked afresh, or when a run
+/// on it succeeds. A browse tab that came back with nothing holds its error, which says the
+/// same for it; it is asked for again when it is opened anew, or when an edit on its
+/// connection was applied. So a server that cannot be reached holds the window for one attempt
+/// and no longer.
+pub fn UiHost.serve(mut host: UiHost, mut s: qdx.ui.UiState) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } {
+    let shown: Option<str> = if qdx.ui.UiState.selected(s) is .Some(c) { .Some(c.name.clone()) } else { .None }
+    if shown is .Some(name) {
+        let fresh = if host.shown is .Some(last) { last != name } else { true }
+        if fresh {
+            forget_failed_schema(mut s, name.clone())
+        }
+        if qdx.ui.UiState.schema_tree(s, name.clone()) is .None {
+            load_schema(mut host.app, mut s, name.clone())
+        }
+    }
+    host.shown = shown
+    let open = unasked_browse_tab(s)
+    if open is .Some(tab_id) {
+        browse_tab(mut host.app, mut s, tab_id)
+    }
+}
+
+// The run.
+
+/// What the tab that asked for a run holds that the run needs.
+priv struct RunAsked {
+    priv connection: str
+    priv database: Option<str>
+    /// A value per `:param` of the query, in name order.
+    priv params: Vec<(str, str)>
+    /// The draft the tab reviews, while it is one.
+    priv draft: Option<str>
+}
+
+/// The run of the tab `id` as the state holds it, or `.None` when no tab has that id.
+priv fn run_asked(s: qdx.ui.UiState, id: u64) -> Option<RunAsked> {
+    if qdx.ui.UiState.tab(s, id) is .Some(tab) {
+        let params: Vec<(str, str)> = if qdx.ui.ActiveTab.editor(tab.kind) is .Some(q) { q.params.clone() } else { [] }
+        let draft: Option<str> = if tab.draft is .Some(d) { .Some(d.id.clone()) } else { .None }
+        return .Some(RunAsked { connection: tab.connection.clone(), database: tab.database.clone(), params: params, draft: draft })
+    }
+    .None
+}
+
+/// `Run`: `query` runs on the connection of the tab `tab_id`, or is planned when `explain` is
+/// true, and the tab shows what came back: its rows, its plan, or why nothing did.
+///
+/// The run was judged by the workbench on the text of the editor before it was asked for. The
+/// values of the tab's parameters are put in their place first, and what that came to is
+/// judged again by the policy of `qdx.core` before anything is sent, under the bounds the
+/// settings give a query. The run goes into the history of the tab with the text that was
+/// asked for, so `Restore` brings back its `:param` placeholders, and into the query history
+/// of the connection with the statement that ran. A draft that ran is marked run, and the tab
+/// that reviewed it becomes a plain query tab.
+fn run_tab_query(mut app: App, mut s: qdx.ui.UiState, tab_id: u64, move query: str, explain: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } {
+    let asked = run_asked(s, tab_id)
+    let .Some(asked) = asked else { return }
+    let limits = (s.settings.general.default_row_limit, s.settings.general.default_timeout_ms)
+    let locked = connection_locked(s, asked.connection.clone())
+    let outcome = try {
+        let text = render_params(query.clone(), asked.params.clone())?
+        run_on_connection(mut app, asked.connection.clone(), asked.database.clone(), query, text, explain, locked, limits)?
+    }
+    match move outcome {
+        .Err(e) => qdx.ui.UiState.set_error(mut s, tab_id, qdx.core.QdxError.display(e)),
+        .Ok(ran) => show_run(mut app, mut s, tab_id, query, move ran, explain, asked.connection.clone(), asked.draft.clone()),
+    }
+}
+
+/// Runs `text`, which is `asked` with its parameters in place, on the profile `connection`,
+/// for `database` when that is not the profile's own. `locked` is the lock of the connection
+/// as the workbench holds it, which only ever tightens what the profile allows.
+///
+/// Judged twice, on both texts: a value can put nothing into a statement that the person was
+/// not asked about, so a run whose text is riskier than the text the workbench judged, or that
+/// asks for a confirmation the other did not, is refused before a connection is opened.
+fn run_on_connection(mut app: App, connection: str, database: Option<str>, asked: str, text: str, plan_only: bool, locked: bool, limits: (u64, u64)) -> RunOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
+    let profile = app.profile(connection.clone())?
+    let given = qdx.core.classify_query(profile.driver, asked, profile.env)
+    let judged = qdx.core.classify_query(profile.driver, text.clone(), profile.env)
+    if judged.risk > given.risk || (judged.requires_typed_confirmation && !given.requires_typed_confirmation) {
+        fail .PolicyBlocked("the values of the parameters turn this query into a ${qdx.core.QueryRiskLevel.label(judged.risk)} statement, which was not confirmed: put the statement itself in the editor and confirm it there")
+    }
+    let safe = judged.risk == .SafeRead
+    if !safe && (profile.readonly || locked) {
+        fail .ReadOnlyViolation("connection '$connection' is locked to readonly; unlock it first before running a ${qdx.core.QueryRiskLevel.label(judged.risk)} statement")
+    }
+    let policy = qdx.core.ExecutionPolicy.for_profile(profile, !safe, .Some(limits.0), .Some(limits.1))
+    let conn = app.connect(profile.clone(), database.clone())?
+    defer Conn.close(move conn)
+    let started = std.sys.Clock.now()
+    if plan_only {
+        if !app.registry.get(profile.driver)?.capabilities().contains(.EXPLAIN) {
+            fail .InvalidInput("${qdx.core.DriverKind.display_name(profile.driver)} returns no execution plans")
+        }
+        // Planned, never run: `analyze` would execute the statement to time it.
+        let plan = explain(conn, text, false, policy)?
+        let took = elapsed_ms_since(started)
+        return RunOutcome { shown: .Plan(plan), classification: judged, row_count: 0, elapsed_ms: took, latency_ms: took }
+    }
+    let results = query(conn, text.clone(), policy)?
+    // A history that cannot be written is no failure of the query.
+    app.remember(profile, text, results)
+    let shown = shown_rows(results.view_of())
+    let row_count = if all_mutations(results.view_of()) { changed_rows(results.view_of()) } else { shown.rows.len() }
+    RunOutcome {
+        shown: .Rows(shown),
+        classification: judged,
+        row_count: row_count,
+        elapsed_ms: total_elapsed(results.view_of()),
+        latency_ms: first_elapsed(results.view_of()) ?? elapsed_ms_since(started),
+    }
+}
+
+/// Gives the tab what its run brought back, and keeps the run where a run is kept.
+fn show_run(mut app: App, mut s: qdx.ui.UiState, tab_id: u64, query: str, move ran: RunOutcome, explain: bool, connection: str, draft: Option<str>) needs { std.sys.Fs, std.sys.Clock } {
+    let RunOutcome { shown, classification, row_count, elapsed_ms, latency_ms } = move ran
+    match move shown {
+        .Rows(rows) => qdx.ui.UiState.set_rows(mut s, tab_id, move rows),
+        .Plan(plan) => qdx.ui.UiState.set_plan(mut s, tab_id, move plan),
+    }
+    qdx.ui.UiState.record_run(mut s, tab_id, query, classification.risk, row_count, elapsed_ms)
+    // The badge over the results is the judgement of what ran, with everything it found.
+    if tab_at(s, tab_id) is .Some(at) {
+        let _ = qdx.ui.ActiveTab.edit_editor(mut s.tabs[at].kind) { mut q => q.risk = .Some(qdx.ui.RiskBadge.of(classification.clone())) }
+    }
+    note_round_trip(mut s, connection.clone(), latency_ms, .None)
+    // The server answered: a schema that could not be loaded before is asked for again.
+    forget_failed_schema(mut s, connection.clone())
+    // A draft that ran is run; one that was only planned still waits.
+    if !explain && draft is .Some(id) {
+        mark_draft_run(mut app, mut s, id.clone())
+    }
+}
+
+/// A draft that ran: the store marks it run, the sidebar stops listing it among those that
+/// wait, and the tab that reviewed it becomes a plain query tab.
+fn mark_draft_run(mut app: App, mut s: qdx.ui.UiState, id: str) needs { std.sys.Fs, std.sys.Clock } {
+    let drafts = qdx.core.DraftStore.with_dir(app.store.config_dir())
+    let _ = try { qdx.core.DraftStore.update_status(drafts, id.clone(), .Executed)? }
+    refresh_drafts(mut app, mut s)
+    if tab_with_draft(s, id) is .Some(at) {
+        s.tabs[at].draft = .None
+        let held = std.mem.replace(mut s.tabs[at].kind, qdx.ui.ActiveTab.Query(qdx.ui.QueryTabState {}))
+        s.tabs[at].kind = match move held {
+            .Draft(q) => .Query(q),
+            other => other,
+        }
+    }
+}
+
+/// What a run shows: the rows of the first statement that brought some, and otherwise a line
+/// per statement that changed data.
+priv fn shown_rows(results: [qdx.core.QueryResult]) -> qdx.core.TabularResult {
+    for r in results {
+        if qdx.core.QueryResult.as_tabular(r) is .Some(t) {
+            return t
+        }
+    }
+    mutation_rows(results)
+}
+
+/// One row per statement that changed data: which statement, how many rows, and what the
+/// server said of it.
+priv fn mutation_rows(results: [qdx.core.QueryResult]) -> qdx.core.TabularResult {
+    let columns: Vec<qdx.core.ColumnMeta> = []
+    columns.push(qdx.core.ColumnMeta { name: "statement", data_type: "int4", nullable: false, is_primary_key: false })
+    columns.push(qdx.core.ColumnMeta { name: "affected_rows", data_type: "int8", nullable: false, is_primary_key: false })
+    columns.push(qdx.core.ColumnMeta { name: "summary", data_type: "text", nullable: false, is_primary_key: false })
+    let rows: Vec<Vec<qdx.core.DataValue>> = []
+    for r in results {
+        if r.result is .Mutation(m) {
+            rows.push(std.slice.to_vec([.Int(r.statement_index.to_i64() + 1), .Int(m.affected_rows.to_i64()), .String(m.summary.clone())]))
+        }
+    }
+    qdx.core.TabularResult { columns: move columns, rows: move rows }
+}
+
+/// True when every statement of a run changed data and brought no rows.
+priv fn all_mutations(results: [qdx.core.QueryResult]) -> bool {
+    let mutations: u64 = 0
+    for r in results {
+        if r.result is .Mutation(_) {
+            mutations += 1
+        }
+    }
+    mutations > 0 && mutations == results.len()
+}
+
+/// How many rows the statements of a run changed.
+priv fn changed_rows(results: [qdx.core.QueryResult]) -> u64 {
+    let changed: u64 = 0
+    for r in results {
+        if r.result is .Mutation(m) {
+            changed += m.affected_rows
+        }
+    }
+    changed
+}
+
+/// How long every statement of a run took together, in milliseconds.
+priv fn total_elapsed(results: [qdx.core.QueryResult]) -> u64 {
+    let total: u64 = 0
+    for r in results {
+        total += r.elapsed_ms
+    }
+    total
+}
+
+/// How long the first statement of a run took, when there is one.
+priv fn first_elapsed(results: [qdx.core.QueryResult]) -> Option<u64> {
+    if results.len() > 0 {
+        return .Some(results[0].elapsed_ms)
+    }
+    .None
+}
+
+/// How many milliseconds have passed since `started`, as the clock counts them.
+priv fn elapsed_ms_since(started: u64) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - started) / 1_000_000
+}
+
+// The staged edits.
+
+/// `ApplyStaged`: the edits run in one batch on `connection`, for `database`, under the write
+/// policy of the profile, and what they changed goes into the query history. The tabs of the
+/// connection are made to ask for their rows again, since what they show may have changed. An
+/// edit on a connection locked to readonly runs nowhere, and the open tab of the connection
+/// says so.
+fn apply_staged_edits(mut app: App, mut s: qdx.ui.UiState, connection: str, database: Option<str>, move edits: Vec<qdx.core.StagedEdit>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } {
+    let timeout_ms = s.settings.general.default_timeout_ms
+    let locked = connection_locked(s, connection.clone())
+    let driver: Option<qdx.core.DriverKind> = if qdx.ui.UiState.connection(s, connection.clone()) is .Some(c) { .Some(c.driver) } else { .None }
+    // The statements the batch runs, for the history and as a person reads them in the preview.
+    let batch = qdx.core.StagedEditBatch { edits: edits.clone(), profile_name: .Some(connection.clone()), database: database.clone() }
+    let preview = if driver == .Some(.Mongo) { qdx.core.StagedEditBatch.preview_mql(batch) } else { qdx.core.StagedEditBatch.preview_sql(batch) }
+    let applied = try { apply_on_connection(mut app, connection.clone(), database.clone(), edits, timeout_ms, locked)? }
+    match move applied {
+        .Err(e) => say_on_tab_of(mut s, connection, "the staged edits were not applied: ${qdx.core.QdxError.display(e)}"),
+        .Ok((profile, changed)) => {
+            let records: Vec<qdx.core.QueryResult> = [qdx.core.QueryResult { result: .Mutation(changed) }]
+            app.remember(profile, preview, records)
+            stale_browse_tabs(mut s, connection)
+        },
+    }
+}
+
+/// Applies `edits` on the profile `connection`, in one batch under its write policy, and gives
+/// the profile with what the batch changed. `locked` is the lock of the connection as the
+/// workbench holds it: an edit on a connection locked either way runs nowhere, and no
+/// connection is opened for it.
+fn apply_on_connection(mut app: App, connection: str, database: Option<str>, edits: Vec<qdx.core.StagedEdit>, timeout_ms: u64, locked: bool) -> (qdx.core.ConnectionProfile, qdx.core.MutationResult) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let profile = app.profile(connection.clone())?
+    if profile.readonly || locked {
+        fail .ReadOnlyViolation("connection '$connection' is locked to readonly, so the staged edits were not applied")
+    }
+    let policy = qdx.core.ExecutionPolicy.for_profile(profile.clone(), true, .None, .Some(timeout_ms))
+    let conn = app.connect(profile.clone(), database.clone())?
+    defer Conn.close(move conn)
+    let changed = apply_edits(conn, edits, policy)?
+    (profile, changed)
+}
+
+/// Makes every browse tab on `connection` ask for its rows again: what it shows is taken out,
+/// and with it the error of its last attempt.
+fn stale_browse_tabs(mut s: qdx.ui.UiState, connection: str) {
+    for tab in mut s.tabs {
+        if tab.connection == connection && tab.kind is .Browse(_) {
+            tab.result.rows = .None
+            tab.result.selected = .None
+            tab.result.last_error = .None
+            tab.schema = .None
+        }
+    }
+}
+
+// The drafts.
+
+/// `DraftDismissed`: the draft is marked dismissed in the store, and the sidebar lists what
+/// still waits. A draft the store does not have changes nothing there, and the list says so.
+fn dismiss_draft(mut app: App, mut s: qdx.ui.UiState, draft_id: str) needs { std.sys.Fs, std.sys.Clock } {
+    let drafts = qdx.core.DraftStore.with_dir(app.store.config_dir())
+    let _ = try { qdx.core.DraftStore.update_status(drafts, draft_id, .Dismissed)? }
+    refresh_drafts(mut app, mut s)
+}
+
+/// Makes the drafts that wait for review, as the store holds them, the drafts of the sidebar.
+/// A store that cannot be read leaves the list as it was.
+fn refresh_drafts(mut app: App, mut s: qdx.ui.UiState) needs { std.sys.Fs } {
+    let waiting = try { qdx.core.DraftStore.with_dir(app.store.config_dir()).list(true)? }
+    match move waiting {
+        .Ok(list) => qdx.ui.UiState.set_drafts(mut s, move list),
+        .Err(_) => (),
+    }
+}
+
+// The schema tree and a browse tab.
+
+/// Asks the connection `connection` for its schema and gives the tree to the workbench, with
+/// what one round trip said about the server and how long it took. A schema that cannot be
+/// loaded leaves an empty tree, which says it was asked for, and the reason goes to the open
+/// tab when it is on that connection.
+fn load_schema(mut app: App, mut s: qdx.ui.UiState, connection: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } {
+    let loaded = try {
+        let profile = app.profile(connection.clone())?
+        let conn = app.connect(profile, .None)?
+        defer Conn.close(move conn)
+        let round_trip = health(conn)?
+        let tree = schema_tree(conn)?
+        (round_trip, tree)
+    }
+    match move loaded {
+        .Ok((round_trip, tree)) => {
+            note_round_trip(mut s, connection.clone(), round_trip.latency_ms, .Some(round_trip.driver_version.clone()))
+            qdx.ui.UiState.set_schema_tree(mut s, connection, move tree)
+        },
+        .Err(e) => {
+            qdx.ui.UiState.set_schema_tree(mut s, connection.clone(), qdx.core.SchemaTree {})
+            say_on_tab_of(mut s, connection, "the schema of the connection could not be loaded: ${qdx.core.QdxError.display(e)}")
+        },
+    }
+}
+
+/// Asks for the first page of the object the browse tab `tab_id` is open on, and for the
+/// structure of that object, and gives both to the tab. Browsing only reads: the policy is the
+/// profile's own, with the page size of the tab as its row cap.
+fn browse_tab(mut app: App, mut s: qdx.ui.UiState, tab_id: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } {
+    let timeout_ms = s.settings.general.default_timeout_ms
+    let asked: Option<(str, Option<str>, str, str, u64)> = if qdx.ui.UiState.tab(s, tab_id) is .Some(tab) {
+        if tab.kind is .Browse(b) {
+            .Some((tab.connection.clone(), tab.database.clone(), b.namespace.clone(), b.container.clone(), b.page_size))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some((connection, database, r#namespace, container, page_size)) = asked else { return }
+    let loaded = try {
+        let profile = app.profile(connection.clone())?
+        let policy = qdx.core.ExecutionPolicy.for_profile(profile.clone(), false, .Some(page_size), .Some(timeout_ms))
+        let conn = app.connect(profile.clone(), database.clone())?
+        defer Conn.close(move conn)
+        let request = qdx.core.BrowseRequest { r#namespace: r#namespace.clone(), container: container.clone(), limit: page_size }
+        let result = browse(conn, request, policy)?
+        // The structure is what lets a cell be edited: without it the rows are still shown.
+        let described: Option<qdx.core.ObjectSchema> = match try { object_schema(conn, r#namespace.clone(), container.clone())? } {
+            .Ok(schema) => .Some(schema),
+            .Err(_) => .None,
+        }
+        (result, described)
+    }
+    match move loaded {
+        .Err(e) => qdx.ui.UiState.set_error(mut s, tab_id, qdx.core.QdxError.display(e)),
+        .Ok((result, described)) => {
+            match move described {
+                .Some(schema) => qdx.ui.UiState.set_schema(mut s, tab_id, schema),
+                .None => (),
+            }
+            note_round_trip(mut s, connection.clone(), result.elapsed_ms, .None)
+            match qdx.core.QueryResult.as_tabular(result) {
+                .Some(rows) => qdx.ui.UiState.set_rows(mut s, tab_id, rows),
+                .None => qdx.ui.UiState.set_error(mut s, tab_id, "The object brought no rows back."),
+            }
+        },
+    }
+}
+
+/// The open tab, when it is a browse tab that has not been asked for its rows: no structure,
+/// no rows and no error of an earlier attempt.
+priv fn unasked_browse_tab(s: qdx.ui.UiState) -> Option<u64> {
+    if qdx.ui.UiState.active(s) is .Some(tab) {
+        if tab.kind is .Browse(_) && tab.schema is .None && tab.result.rows is .None && tab.result.last_error is .None {
+            return .Some(tab.id)
+        }
+    }
+    .None
+}
+
+/// Takes out the empty tree that says the schema of `connection` was asked for and could not
+/// be loaded, so that it is asked for again.
+fn forget_failed_schema(mut s: qdx.ui.UiState, connection: str) {
+    s.schemas.retain { held => !(held.connection == connection && held.tree.namespaces.is_empty()) }
+}
+
+/// Writes what the last round trip said about `connection` into its line in the sidebar and
+/// the status bar.
+fn note_round_trip(mut s: qdx.ui.UiState, connection: str, latency_ms: u64, driver_version: Option<str>) {
+    for c in mut s.connections {
+        if c.name == connection {
+            c.latency_ms = .Some(latency_ms)
+            if driver_version is .Some(version) {
+                c.driver_version = .Some(version.clone())
+            }
+        }
+    }
+}
+
+// The sheets.
+
+/// `SaveConnection`: the connection the sheet drew up is written as a profile, with its
+/// credential in the secret store, under the name it was saved as. A sheet that edits a
+/// connection and has no URI keeps the credential that is stored for it.
+///
+/// The URI holds a credential. It leaves the sheet for a `SecretString` that is wiped before
+/// this returns. A sheet that was saved is wiped with it; one that could not be saved opens
+/// again on what was typed, with the reason, and takes its URI back for the person to fix it,
+/// which is wiped when the sheet closes. Either way the workbench is brought back to the
+/// connections that are saved.
+fn save_connection(mut app: App, mut s: qdx.ui.UiState, move sheet: qdx.ui.ConnectionSheet) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, qdx.core.SecretStore } {
+    let held = move sheet
+    let editing: Option<str> = if held.editing is .Some(own) { .Some(own.clone()) } else { .None }
+    let saved = try {
+        let request = profile_request(mut app, held, editing.clone())?
+        let outcome = try {
+            if editing is .Some(own) {
+                app.store.update_profile(own.clone(), request)?
+            } else {
+                app.store.add_profile(request)?
+            }
+        }
+        // The credential in the request is spent either way.
+        qdx.crypto.SecretString.wipe(mut request.uri)
+        outcome?
+    }
+    match move saved {
+        .Ok(profile) => {
+            // Saved: the credential was spent, and nothing past here holds it.
+            std.text.zeroize(mut held.uri)
+            let name = profile.name.clone()
+            show_saved(mut s, name.clone(), profile)
+            // The connection may lead somewhere else now, or be called something else: every
+            // schema tree it had is dropped, so it is asked for again.
+            let was = if editing is .Some(own) { own.clone() } else { name.clone() }
+            s.schemas.retain { tree => tree.connection != name && tree.connection != was }
+        },
+        // Not saved: the sheet takes its URI back, for the person to fix it, and wipes it when it closes.
+        .Err(e) => unsaved(mut app, mut s, move editing, move held, qdx.core.QdxError.display(e)),
+    }
+}
+
+/// What the sheet drew up as a request to the store: the URI typed into it, or the credential
+/// already stored for the connection it edits when its own is blank. The TLS mode is the one
+/// the sheet shows, and the lock the one it holds.
+fn profile_request(mut app: App, sheet: qdx.ui.ConnectionSheet, editing: Option<str>) -> qdx.core.AddProfileRequest needs { std.sys.Fs, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let typed = sheet.uri.trim()
+    let uri = if typed.is_empty() {
+        let .Some(own) = editing else { fail .InvalidInput("paste the connection URI") }
+        app.store.resolve_secret(own)?
+    } else {
+        qdx.crypto.SecretString.new(typed)
+    }
+    qdx.core.AddProfileRequest { name: sheet.name.trim().clone(), driver: sheet.driver, uri: uri, env: sheet.env, readonly: .Some(sheet.readonly), tls_mode: .Some(sheet.tls_mode), replace: false }
+}
+
+/// Makes the connection the workbench lists under `under` exactly the profile that was
+/// saved, under the name it was saved as, keeping what the last round trip told about it.
+fn show_saved(mut s: qdx.ui.UiState, under: str, profile: qdx.core.ConnectionProfile) {
+    let saved = qdx.ui.ConnectionSummary.of(profile)
+    for c in mut s.connections {
+        if c.name == under {
+            c.name = saved.name.clone()
+            c.driver = saved.driver
+            c.env = saved.env
+            c.database = saved.database.clone()
+            c.readonly = saved.readonly
+            c.tls_mode = saved.tls_mode
+        }
+    }
+}
+
+/// The workbench shows a connection that was not saved: it is taken back to what is. A
+/// connection that was being renamed is the name it still has, tabs and all, and a new one is
+/// not listed. The sheet opens again on what was typed, with the reason.
+fn unsaved(mut app: App, mut s: qdx.ui.UiState, move editing: Option<str>, move sheet: qdx.ui.ConnectionSheet, move reason: str) needs { std.sys.Fs, qdx.core.SecretStore } {
+    let typed = sheet.name.trim().clone()
+    match move editing {
+        .Some(own) => {
+            if own != typed {
+                for tab in mut s.tabs {
+                    if tab.connection == typed {
+                        tab.connection = own.clone()
+                    }
+                }
+                if s.selected_connection is .Some(shown) && shown == typed {
+                    s.selected_connection = .Some(own.clone())
+                }
+            }
+            let kept = try { app.store.get_profile(own.clone())? }
+            match move kept {
+                .Ok(profile) => show_saved(mut s, typed, profile),
+                .Err(_) => s.connections.retain { c => c.name != typed },
+            }
+        },
+        .None => {
+            s.connections.retain { c => c.name != typed }
+            if s.selected_connection is .Some(shown) && shown == typed {
+                s.selected_connection = .None
+            }
+        },
+    }
+    qdx.ui.UiState.close_sheet(mut s)
+    s.connection = qdx.ui.ConnectionSheet { error: .Some(reason), ..sheet }
+    s.connection_sheet_open = true
+}
+
+/// `ScanDbeaver`: the workspace at `path`, or the first standard location, is read, and what
+/// it holds goes to the sheet of the import, or the reason it could not be read.
+fn scan_dbeaver(mut s: qdx.ui.UiState, path: Option<str>) needs { std.sys.Env, std.sys.Fs, qdx.crypto.Openssl } {
+    let found = try { qdx.core.discover_dbeaver_workspace(path)? }
+    match move found {
+        .Ok(discovery) => qdx.ui.UiState.dbeaver_scanned(mut s, move discovery),
+        .Err(e) => qdx.ui.UiState.dbeaver_scan_failed(mut s, qdx.core.QdxError.display(e)),
+    }
+}
+
+/// `ImportDbeaver`: the checked connections become profiles, with their saved passwords when
+/// `import_passwords` is set, and the sidebar lists the profiles there are then. A connection
+/// that was not imported, or one that was imported with a warning, is said in the sheet of the
+/// import, which opens again to say it.
+fn import_dbeaver(mut app: App, mut s: qdx.ui.UiState, discovery: qdx.core.DbeaverDiscoveryResult, move selected: Vec<str>, import_passwords: bool, replace: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, qdx.crypto.Openssl, qdx.core.SecretStore } {
+    let done = try {
+        let report = qdx.core.import_dbeaver_candidates(mut app.store, discovery, selected, import_passwords, replace)?
+        let profiles = app.store.list_profiles()?
+        (report, profiles)
+    }
+    match move done {
+        .Err(e) => reopen_import(mut s, qdx.core.QdxError.display(e)),
+        .Ok((report, profiles)) => {
+            let summaries: Vec<qdx.ui.ConnectionSummary> = []
+            for profile in profiles {
+                summaries.push(qdx.ui.ConnectionSummary.of(profile))
+            }
+            qdx.ui.UiState.set_connections(mut s, move summaries)
+            let note = import_note(report)
+            if !note.is_empty() {
+                reopen_import(mut s, move note)
+            }
+        },
+    }
+}
+
+/// What an import left to say: nothing when every connection came in quietly, and otherwise
+/// what was skipped and why, and what was warned about.
+fn import_note(report: qdx.core.DbeaverImportReport) -> str {
+    if report.skipped.is_empty() && report.warnings.is_empty() {
+        return ""
+    }
+    let out = "Imported ${report.imported.len()} connection(s); ${report.skipped.len()} skipped."
+    for pair in report.skipped {
+        out.push("\n  - ${pair.0}: ${pair.1}")
+    }
+    for warning in report.warnings {
+        out.push("\n  ! $warning")
+    }
+    out
+}
+
+/// Opens the sheet of the import again with nothing scanned yet, saying `note`.
+fn reopen_import(mut s: qdx.ui.UiState, move note: str) {
+    qdx.ui.UiState.close_sheet(mut s)
+    s.dbeaver = qdx.ui.DbeaverSheet { error: .Some(note) }
+    s.import_sheet_open = true
+}
+
+/// `ExportRows`: what the tab `tab_id` shows is written to the file at `path`, in the layout
+/// `options` names. A file that cannot be written is said on the tab, which keeps its rows.
+fn export_rows(mut s: qdx.ui.UiState, tab_id: u64, options: qdx.core.ExportOptions, path: str) needs { std.sys.Fs } {
+    let rows: Option<qdx.core.TabularResult> = if qdx.ui.UiState.tab(s, tab_id) is .Some(tab) {
+        if tab.result.rows is .Some(t) { .Some(t.clone()) } else { .None }
+    } else {
+        .None
+    }
+    let .Some(rows) = rows else {
+        qdx.ui.UiState.set_error(mut s, tab_id, "The tab shows no rows to export any more.")
+        return
+    }
+    let result = qdx.core.QueryResult { result: .Tabular(rows) }
+    let written = try { qdx.core.write_export_file(path.clone(), result, options)? }
+    match move written {
+        .Err(e) => qdx.ui.UiState.set_error(mut s, tab_id, "could not export to '$path': ${qdx.core.QdxError.display(e)}"),
+        .Ok(_) => (),
+    }
+}
+
+/// `SaveSettings`: the settings are kept where the program reads them. Settings that cannot be
+/// written leave the workbench with what is saved, and the sheet opens again on the settings
+/// as they were typed, with the reason.
+fn save_settings(mut app: App, mut s: qdx.ui.UiState, move settings: qdx.core.AppSettings) needs { std.sys.Fs } {
+    let store = qdx.core.SettingsStore.with_dir(app.store.config_dir())
+    let saved = try { store.save(settings.clone())? }
+    match move saved {
+        .Err(e) => {
+            let kept = try { store.load()? }
+            match move kept {
+                .Ok(kept) => qdx.ui.UiState.set_settings(mut s, move kept),
+                .Err(_) => (),
+            }
+            s.settings_draft = qdx.ui.SettingsDraft { error: .Some(qdx.core.QdxError.display(e)), ..qdx.ui.SettingsDraft.of(settings) }
+            s.settings_open = true
+        },
+        .Ok(_) => (),
+    }
+}
+
+/// `InstallMcpClient`: the MCP server's entry is written into the configuration of `client`,
+/// or taken out of it when `remove` is set.
+///
+/// Only the entry over stdio is ever written from the workbench: `qdx mcp`, started by the
+/// agent, with no token in it and nothing to guard. The sheet of the settings stays open, and
+/// says why it could not be done.
+fn install_mcp_client(mut s: qdx.ui.UiState, client: qdx.ui.McpClient, remove: bool) needs { std.sys.Env, std.sys.Fs } {
+    let done = try { install_mcp_entry(ui_client_target(client), remove)? }
+    if s.settings_open {
+        match move done {
+            .Err(e) => s.settings_draft.error = .Some(qdx.core.QdxError.display(e)),
+            .Ok(_) => s.settings_draft.error = .None,
+        }
+    }
+}
+
+/// The installer's target for the coding agent the workbench names.
+pub fn ui_client_target(client: qdx.ui.McpClient) -> qdx.mcp.McpClientTarget {
+    match client {
+        .ClaudeCode => .ClaudeCode
+        .Codex => .Codex
+        .Cursor => .Cursor
+        .Antigravity => .Antigravity
+    }
+}
+
+/// Writes the stdio entry of the MCP server into the configuration of `target`, or takes it
+/// out when `remove` is set.
+fn install_mcp_entry(target: qdx.mcp.McpClientTarget, remove: bool) -> () needs { std.sys.Env, std.sys.Fs } fails { qdx.core.QdxError } {
+    let path = match qdx.mcp.client_config_path(target) {
+        .None => fail .Config("could not find the home directory of this user"),
+        .Some(path) => path,
+    }
+    if remove {
+        let _ = qdx.mcp.remove_client_at_path(target, path)?
+        return
+    }
+    let endpoint: qdx.mcp.McpClientEndpoint = .Stdio { command: resolve_qdx_command(), args: ["mcp"] }
+    let _ = qdx.mcp.install_client_at_path(target, path, endpoint, qdx.mcp.InstallOptions {})?
+}
+
+// What the handlers read from the state.
+
+/// True when the connection `connection` is locked to readonly as the workbench holds it.
+fn connection_locked(s: qdx.ui.UiState, connection: str) -> bool {
+    if qdx.ui.UiState.connection(s, connection) is .Some(c) {
+        return c.readonly
+    }
+    false
+}
+
+/// Where the tab `id` is among the tabs, or `.None` when no tab has that id.
+fn tab_at(s: qdx.ui.UiState, id: u64) -> Option<u64> {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Where the tab that reviews the draft `id` is among the tabs, when there is one.
+fn tab_with_draft(s: qdx.ui.UiState, id: str) -> Option<u64> {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].draft is .Some(d) {
+            if d.id == id {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// The open tab, when it is on `connection`.
+fn open_tab_on(s: qdx.ui.UiState, connection: str) -> Option<u64> {
+    if qdx.ui.UiState.active(s) is .Some(tab) {
+        if tab.connection == connection {
+            return .Some(tab.id)
+        }
+    }
+    .None
+}
+
+/// `message` on the open tab, when it is on `connection`.
+fn say_on_tab_of(mut s: qdx.ui.UiState, connection: str, message: str) {
+    let open = open_tab_on(s, connection.clone())
+    if open is .Some(tab_id) {
+        qdx.ui.UiState.set_error(mut s, tab_id, message)
+    }
+}

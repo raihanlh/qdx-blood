@@ -10,8 +10,9 @@
 /// and the staged-edit bar. Over all of them sit the five modal sheets: the sheet of a new or
 /// an edited connection, the import from a DBeaver workspace, the export of a result, the
 /// `⌘K` command palette and the `⌘,` settings. `workbench.blood` puts the zones and the sheets
-/// together with the keyboard bindings, the update a window loop calls, and `run_desktop`,
-/// the entry that opens the window. Nothing here talks to a database, a store or a file: a
+/// together with the keyboard bindings, the update a window loop calls, and
+/// `run_desktop_with_effects`, the entry that opens the window over a program's own way of
+/// carrying out what a message asks for. Nothing here talks to a database, a store or a file: a
 /// risk is the one `qdx.core` judged, a row is the model a driver handed back, and what a
 /// sheet asks for beyond the state comes back as an effect for the program to carry out.
 ///

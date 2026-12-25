@@ -1,6 +1,7 @@
 /// `qdx`: the program. It reads the command line through `qdx.cli`, opens the stores of the
 /// config directory, and runs the command that was asked for: a headless command, the MCP
-/// server, or the remote API; and with no argument at all, the desktop workbench of `qdx.ui`.
+/// server, or the remote API; and with no argument at all, the desktop workbench of `qdx.ui`,
+/// with what its messages ask for carried out by the desktop host of `desktop.blood`.
 /// Nothing is decided here that a package decides: a statement is judged by the policy of
 /// `qdx.core` before a driver hears of it, a result is laid out by `qdx.cli`, a request is
 /// answered by `qdx.mcp` or `qdx.remote`, and a window is drawn by `qdx.ui`. The root lends
@@ -71,6 +72,12 @@ priv enum Job {
     Describe(str, str)
     Browse(qdx.core.BrowseRequest, qdx.core.ExecutionPolicy)
     Query(str, qdx.core.ExecutionPolicy)
+    /// The plan of one statement, from running it when the flag is true.
+    Explain(str, bool, qdx.core.ExecutionPolicy)
+    /// Staged cell edits, in one batch under the write policy.
+    Apply(Vec<qdx.core.StagedEdit>, qdx.core.ExecutionPolicy)
+    /// One round trip, to say what the server is and how long it took.
+    Health
     /// An MCP tool that waited for its driver, answered on stdio.
     Tool(qdx.mcp.PendingTool)
     /// An MCP tool that waited for its driver, answered on its HTTP connection.
@@ -89,6 +96,9 @@ priv enum Reply {
     Object(qdx.core.ObjectSchema)
     Rows(qdx.core.QueryResult)
     Results(Vec<qdx.core.QueryResult>)
+    Plan(qdx.core.ExplainPlan)
+    Mutation(qdx.core.MutationResult)
+    Health(qdx.core.ConnectionHealth)
 }
 
 /// Runs `job` on the driver that is provided.
@@ -98,6 +108,9 @@ priv fn perform(move job: Job) -> Reply needs { qdx.core.DatabaseDriver, std.sys
         .Describe(ns, name) => .Object(qdx.core.DatabaseDriver.describe_object(ns, name)?),
         .Browse(request, policy) => .Rows(qdx.core.DatabaseDriver.browse_object(request, policy)?),
         .Query(query, policy) => .Results(qdx.core.DatabaseDriver.execute_query(query, policy)?),
+        .Explain(query, analyze, policy) => .Plan(qdx.core.DatabaseDriver.explain_query(query, analyze, policy)?),
+        .Apply(edits, policy) => .Mutation(qdx.core.DatabaseDriver.apply_staged_edits(edits.view_of(), policy)?),
+        .Health => .Health(qdx.core.DatabaseDriver.health_check()?),
         .Tool(pending) => .Text(qdx.mcp.PendingTool.finish(move pending)),
         .ToolOnHttp(exchange, pending) => {
             qdx.mcp.HttpExchange.finish(move exchange, move pending)
@@ -151,6 +164,33 @@ pub fn query(conn: view Conn, text: str, policy: qdx.core.ExecutionPolicy) -> Ve
     let reply = lend(.Query(text.clone(), policy), conn)?
     match move reply {
         .Results(results) => results,
+        _ => fail .Other("the driver answered another job"),
+    }
+}
+
+/// The execution plan of one statement, from running it when `analyze` is true.
+pub fn explain(conn: view Conn, text: str, analyze: bool, policy: qdx.core.ExecutionPolicy) -> qdx.core.ExplainPlan needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let reply = lend(.Explain(text.clone(), analyze, policy), conn)?
+    match move reply {
+        .Plan(plan) => plan,
+        _ => fail .Other("the driver answered another job"),
+    }
+}
+
+/// Applies the staged cell edits `edits` in one batch under `policy`.
+pub fn apply_edits(conn: view Conn, edits: Vec<qdx.core.StagedEdit>, policy: qdx.core.ExecutionPolicy) -> qdx.core.MutationResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let reply = lend(.Apply(edits.clone(), policy), conn)?
+    match move reply {
+        .Mutation(result) => result,
+        _ => fail .Other("the driver answered another job"),
+    }
+}
+
+/// One round trip to the server of the connection: what it is, and how long that took.
+pub fn health(conn: view Conn) -> qdx.core.ConnectionHealth needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let reply = lend(.Health, conn)?
+    match move reply {
+        .Health(health) => health,
         _ => fail .Other("the driver answered another job"),
     }
 }
@@ -615,11 +655,21 @@ pub fn App.run_draft(mut app: App, drafts: qdx.core.DraftStore, args: qdx.cli.Dr
 /// The query of `draft` with its parameters put in their place, within the bounds the policy
 /// puts on a rendered statement.
 pub fn render_draft(draft: qdx.core.QueryDraft) -> str fails { qdx.core.QdxError } {
-    let params = Map.new<str, str>()
-    for pair in draft.params {
-        params.insert(pair.0.clone(), pair.1.clone())
+    render_params(draft.query, draft.params)?
+}
+
+/// `query` with every `:param` that `params` holds a value for replaced by it, within the
+/// bounds the policy puts on a rendered statement: at most `MAX_PARAMS` bindings, none over
+/// `MAX_PARAMS_TOTAL_BYTES`, and a result under `MAX_SQL_INPUT_BYTES`.
+///
+/// Substituting is text replacement and no quoting: a value is written exactly as it was
+/// given, so whatever is done with the result judges it again, as text of its own.
+pub fn render_params(query: str, params: Vec<(str, str)>) -> str fails { qdx.core.QdxError } {
+    let values = Map.new<str, str>()
+    for pair in params {
+        values.insert(pair.0.clone(), pair.1.clone())
     }
-    qdx.core.substitute_named_params_bounded(draft.query, params, qdx.core.MAX_PARAMS, qdx.core.MAX_PARAMS_TOTAL_BYTES, qdx.core.MAX_SQL_INPUT_BYTES)?
+    qdx.core.substitute_named_params_bounded(query, values, qdx.core.MAX_PARAMS, qdx.core.MAX_PARAMS_TOTAL_BYTES, qdx.core.MAX_SQL_INPUT_BYTES)?
 }
 
 /// The statement a draft will run, with its parameters, so the confirmation that follows is an
@@ -1418,15 +1468,22 @@ pub fn desktop_launch_state(mut app: App) -> qdx.ui.UiState needs { std.sys.Fs, 
 /// `qdx` with no argument: the desktop workbench, one window over the local profiles, the
 /// settings and the drafts an agent left, until the person closes it.
 ///
+/// What a message asks for beyond the state of the window is carried out by the desktop host
+/// of `desktop.blood`, against the stores and the drivers: the schema of the connection the
+/// sidebar opens on is asked for before the first frame, so that the tree is there when the
+/// window is.
+///
 /// The status is the one the window gives: `0` once it was closed, and the usage status when
 /// none could be opened, with a line on stderr saying so. The window host this needs is
 /// provided by `main` on the no-argument branch alone, so a headless command, the MCP server
 /// and the remote API never hold it: they start as fast as before and touch nothing of the
 /// desktop.
-pub fn launch_desktop() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, qdx.core.SecretStore, ui.WindowHost } fails { qdx.core.QdxError } {
+pub fn launch_desktop() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier, ui.WindowHost } fails { qdx.core.QdxError } {
     let app = App.open(false)?
     let state = desktop_launch_state(mut app)?
-    let status = qdx.ui.run_desktop(move state)
+    let host = UiHost.new(move app)
+    UiHost.serve(mut host, mut state)
+    let status = qdx.ui.run_desktop_with_effects(move state, { mut s, move effect => UiHost.carry_out(mut host, mut s, move effect) })
     if status == qdx.ui.WINDOW_OPEN_FAILED {
         std.sys.Stdio.eprintln("error: could not open the desktop window; `qdx --help` lists the commands")
     }
@@ -1435,7 +1492,7 @@ pub fn launch_desktop() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, qd
 
 /// The desktop, as `main` runs it. A failure before the window opens is reported the way the
 /// CLI reports one and becomes the status `qdx.cli.exit_code_for_error` gives.
-pub fn desktop() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, qdx.core.SecretStore, ui.WindowHost } {
+pub fn desktop() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier, ui.WindowHost } {
     try {
         launch_desktop()?
     } catch {

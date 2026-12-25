@@ -1,0 +1,392 @@
+/// The desktop host's own tests: what a message of the window asks for beyond its state,
+/// carried out against the stores of a temporary config directory and an in-memory keychain.
+/// The one server behind a connection here is the loopback's port 1, where nothing listens,
+/// so a run, a plan, a browse and a schema all come back with the error of a server that
+/// cannot be reached.
+namespace qdx
+
+/// An app over the stores of `config_dir`, with both drivers registered.
+priv fn desktop_app(config_dir: str) -> App {
+    let app = App {
+        store: qdx.core.ProfileStore.with_path(std.path.join(config_dir, "connections.toml")),
+        remotes: qdx.core.RemoteHostStore.with_path(std.path.join(config_dir, "remotes.yaml")),
+        registry: qdx.core.DriverRegistry.new<Factory>(),
+    }
+    app.registry.register(.Postgres)
+    app.registry.register(.Mongo)
+    app
+}
+
+/// Two users: an `id` and a name.
+priv fn desktop_users() -> qdx.core.TabularResult {
+    let columns: Vec<qdx.core.ColumnMeta> = []
+    columns.push(qdx.core.ColumnMeta { name: "id", data_type: "int8", nullable: false, is_primary_key: true })
+    columns.push(qdx.core.ColumnMeta { name: "name", data_type: "text", nullable: false, is_primary_key: false })
+    let rows: Vec<Vec<qdx.core.DataValue>> = []
+    rows.push(std.slice.to_vec([.Int(1), .String("ada")]))
+    rows.push(std.slice.to_vec([.Int(2), .String("grace")]))
+    qdx.core.TabularResult { columns: move columns, rows: move rows }
+}
+
+/// A `data-sources.json` with one PostgreSQL connection and no SSL setting.
+priv fn desktop_data_sources() -> str {
+    r#"{"connections": {"pg-1": {"provider": "postgresql", "driver": "postgres-jdbc", "name": "app-stg", "configuration": {"type": "dev", "host": "localhost", "port": "5432", "database": "app"}}}}"#
+}
+
+/// A profile on the loopback's port 1, where nothing listens, with TLS off so that the
+/// refusal is the server's and not the channel's.
+priv fn desktop_unreachable(mut app: App, move name: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let profile = app.store.add_profile(qdx.core.AddProfileRequest { name: move name, driver: .Postgres, uri: qdx.crypto.SecretString.new("postgres://u:pw@127.0.0.1:1/db"), env: .Local, readonly: .Some(false), tls_mode: .Some(.Disable) })?
+    let _ = profile
+}
+
+test "SaveConnection writes the profile and its credential, keeps the credential of an edit that has no URI, and opens the sheet again when nothing can be saved" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        let dir = std.test.TempDir.with_prefix("qdx-desktop-save")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
+            let config_dir = std.test.TempDir.path(dir)
+            let app = desktop_app(config_dir)
+            let s = qdx.ui.UiState {}
+            let cmds = ui.Cmds.new<qdx.ui.Msg>()
+            let uri = "postgres://ada:secret@localhost:5432/app?sslmode=require"
+
+            // A new connection, typed into its sheet the way a person does. The workbench
+            // shows it already, and the sheet is closed; the effect carries the sheet.
+            let _ = qdx.ui.desktop_update(mut s, qdx.ui.Msg.Action(qdx.ui.Action.NewConnection), mut cmds)
+            let _ = qdx.ui.desktop_update(mut s, qdx.ui.Msg.ConnectionName("local-pg"), mut cmds)
+            let _ = qdx.ui.desktop_update(mut s, qdx.ui.Msg.ConnectionUri(uri.clone()), mut cmds)
+            let effect = qdx.ui.desktop_update(mut s, qdx.ui.Msg.ConnectionSave, mut cmds)
+            assert effect is .SaveConnection { sheet: sheet } && sheet.name == "local-pg" && sheet.uri.contains("ada:secret") && sheet.editing is .None
+            assert !s.connection_sheet_open && s.connections.len() == 1 && s.connections[0].name == "local-pg"
+            qdx.execute_ui_effects(mut app, mut s, move effect)
+
+            // The profile is in the store, with the TLS mode its sheet showed; the password is
+            // in the secret store, under the profile's own key, and nowhere else.
+            let profile = app.store.get_profile("local-pg")?
+            assert profile.driver == .Postgres && profile.env is .Local && profile.host == "localhost" && profile.port == .Some(5432)
+            assert profile.database is .Some(db) && db == "app" && profile.username is .Some(user) && user == "ada"
+            assert !profile.readonly && profile.tls_mode == .Require && profile.secret_key.starts_with("profile:local-pg:")
+            let credential = app.store.resolve_secret("local-pg")?
+            assert qdx.crypto.SecretString.expose(credential) == uri
+            qdx.crypto.SecretString.wipe(mut credential)
+            let in_keychain = qdx.core.MemorySecretStore.get(mem, profile.secret_key.clone())?
+            assert in_keychain is .Some(stored) && qdx.crypto.SecretString.expose(stored) == uri
+            let manifest = std.sys.Fs.read_text(std.path.join(config_dir, "connections.toml"))?
+            assert !manifest.contains(":secret@") && manifest.contains("name = \"local-pg\"")
+            // What the workbench lists is what was saved.
+            assert s.connections[0].database is .Some(shown) && shown == "app" && !s.connections[0].readonly
+            assert s.selected_connection is .Some(picked) && picked == "local-pg" && s.connections[0].tls_mode == .Require
+
+            // The sheet of the connection opens on it as it is, its URI blank. Saved with only
+            // the environment changed, it keeps the credential that was stored for it.
+            assert qdx.ui.UiState.open_edit_connection(mut s, "local-pg")
+            assert s.connection.uri == "" && s.connection.editing is .Some(own) && own == "local-pg"
+            let _ = qdx.ui.desktop_update(mut s, qdx.ui.Msg.ConnectionEnv(.Staging), mut cmds)
+            let effect = qdx.ui.desktop_update(mut s, qdx.ui.Msg.ConnectionSave, mut cmds)
+            qdx.execute_ui_effects(mut app, mut s, move effect)
+            let edited = app.store.get_profile("local-pg")?
+            assert edited.env is .Staging && edited.secret_key == profile.secret_key && !edited.readonly
+            let kept = app.store.resolve_secret("local-pg")?
+            assert qdx.crypto.SecretString.expose(kept) == uri
+            qdx.crypto.SecretString.wipe(mut kept)
+            assert s.connections[0].env is .Staging && !s.connection_sheet_open
+
+            // Renamed, the connection is saved under its new name alone, and the tab that was
+            // on it follows the name it already got.
+            assert qdx.ui.UiState.open_edit_connection(mut s, "local-pg")
+            let .Some(tab_id) = qdx.ui.UiState.new_query_tab(mut s) else {
+                assert false
+                return
+            }
+            assert tab_id == 1 && s.tabs[0].connection == "local-pg"
+            let _ = qdx.ui.desktop_update(mut s, qdx.ui.Msg.ConnectionName("staging-pg"), mut cmds)
+            let effect = qdx.ui.desktop_update(mut s, qdx.ui.Msg.ConnectionSave, mut cmds)
+            assert s.tabs[0].connection == "staging-pg" && s.connections[0].name == "staging-pg"
+            qdx.execute_ui_effects(mut app, mut s, move effect)
+            let renamed = app.store.get_profile("staging-pg")?
+            assert renamed.env is .Staging && renamed.secret_key == profile.secret_key
+            let gone = try { let _ = app.store.get_profile("local-pg")?; "" } catch { e => qdx.core.QdxError.display(e) }
+            assert gone == "not found: profile 'local-pg'" && app.store.list_profiles()?.len() == 1
+            let still = app.store.resolve_secret("staging-pg")?
+            assert qdx.crypto.SecretString.expose(still) == uri
+            qdx.crypto.SecretString.wipe(mut still)
+
+            // A store that cannot be written keeps nothing: the sheet opens again on what was
+            // typed, with the reason, and the sidebar does not list the connection.
+            let blocked = std.path.join(config_dir, "blocked")
+            make_dirs(std.path.join(blocked, "connections.toml"))?
+            let broken = desktop_app(blocked)
+            let t = qdx.ui.UiState {}
+            let _ = qdx.ui.desktop_update(mut t, qdx.ui.Msg.Action(qdx.ui.Action.NewConnection), mut cmds)
+            let _ = qdx.ui.desktop_update(mut t, qdx.ui.Msg.ConnectionName("gone-pg"), mut cmds)
+            let _ = qdx.ui.desktop_update(mut t, qdx.ui.Msg.ConnectionUri(uri.clone()), mut cmds)
+            let effect = qdx.ui.desktop_update(mut t, qdx.ui.Msg.ConnectionSave, mut cmds)
+            assert t.connections.len() == 1 && !t.connection_sheet_open
+            qdx.execute_ui_effects(mut broken, mut t, move effect)
+            assert t.connection_sheet_open && t.connections.is_empty() && t.selected_connection is .None
+            assert t.connection.name == "gone-pg" && t.connection.uri == uri && t.connection.error is .Some(reason) && reason.contains("I/O error")
+            let unreadable = try { let _ = broken.store.list_profiles()?; "read" } catch { e => qdx.core.QdxError.display(e) }
+            assert unreadable != "read"
+            // Closing the sheet wipes the URI it took back.
+            let _ = qdx.ui.desktop_update(mut t, qdx.ui.Msg.SheetClosed, mut cmds)
+            assert !t.connection_sheet_open && t.connection.uri == ""
+        }
+    }
+}
+
+test "ExportRows writes what the tab shows in the layout asked for, and a file that cannot be written is said on the tab" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        let dir = std.test.TempDir.with_prefix("qdx-desktop-export")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
+            let config_dir = std.test.TempDir.path(dir)
+            let app = desktop_app(config_dir)
+            let s = qdx.ui.UiState {}
+            s.connections.push(qdx.ui.ConnectionSummary { name: "local-pg", driver: .Postgres, env: .Local })
+            let .Some(tab_id) = qdx.ui.UiState.new_query_tab(mut s) else {
+                assert false
+                return
+            }
+            qdx.ui.UiState.set_rows(mut s, tab_id, desktop_users())
+
+            // The default layout: a CSV with its headers.
+            let csv = std.path.join(config_dir, "users.csv")
+            qdx.execute_ui_effects(mut app, mut s, .ExportRows { tab_id: tab_id, options: qdx.core.ExportOptions {}, path: csv.clone() })
+            assert std.sys.Fs.read_text(csv)? == "id,name\n1,ada\n2,grace\n"
+            // Another layout, and a NULL written out: the file is whatever the sheet asked for.
+            let json = std.path.join(config_dir, "users.json")
+            qdx.execute_ui_effects(mut app, mut s, .ExportRows { tab_id: tab_id, options: qdx.core.ExportOptions { format: .Json }, path: json.clone() })
+            let written = std.sys.Fs.read_text(json)?
+            assert written.contains("ada") && written.contains("grace") && written.contains("\"id\"")
+            assert s.tabs[0].result.last_error is .None && s.tabs[0].result.rows is .Some(rows) && rows.rows.len() == 2
+
+            // A path no write can reach: said on the tab, which keeps its rows.
+            let nowhere = std.path.join(csv, "nested.csv")
+            qdx.execute_ui_effects(mut app, mut s, .ExportRows { tab_id: tab_id, options: qdx.core.ExportOptions {}, path: nowhere.clone() })
+            assert s.tabs[0].result.last_error is .Some(reason) && reason.contains("could not export to '$nowhere'")
+            assert s.tabs[0].result.rows is .Some(rows) && rows.rows.len() == 2
+
+            // A tab that shows no rows writes nothing, and says so.
+            let .Some(empty_id) = qdx.ui.UiState.new_query_tab(mut s) else {
+                assert false
+                return
+            }
+            let nothing = std.path.join(config_dir, "empty.csv")
+            qdx.execute_ui_effects(mut app, mut s, .ExportRows { tab_id: empty_id, options: qdx.core.ExportOptions {}, path: nothing.clone() })
+            assert !exists(nothing.clone())? && s.tabs.len() == 2
+            if qdx.ui.UiState.tab(s, empty_id) is .Some(tab) {
+                assert tab.result.last_error is .Some(said) && said.contains("no rows")
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "SaveSettings keeps the settings where the program reads them, and settings that cannot be written leave the sheet open on the reason" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        let dir = std.test.TempDir.with_prefix("qdx-desktop-settings")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
+            let config_dir = std.test.TempDir.path(dir)
+            let app = desktop_app(config_dir)
+            let s = qdx.ui.UiState {}
+            let cmds = ui.Cmds.new<qdx.ui.Msg>()
+
+            // Two changes in the sheet of the settings, saved: the effect carries them, and
+            // the workbench already shows them.
+            let _ = qdx.ui.desktop_update(mut s, qdx.ui.Msg.Action(qdx.ui.Action.OpenSettings), mut cmds)
+            let _ = qdx.ui.desktop_update(mut s, qdx.ui.Msg.SettingNumber { which: .RowLimit, text: "500" }, mut cmds)
+            let _ = qdx.ui.desktop_update(mut s, qdx.ui.Msg.SettingPressed(.CompactDensity), mut cmds)
+            let effect = qdx.ui.desktop_update(mut s, qdx.ui.Msg.SettingsSave, mut cmds)
+            assert effect is .SaveSettings { settings: asked } && asked.general.default_row_limit == 500 && !asked.table.compact_density
+            assert !s.settings_open && s.settings.general.default_row_limit == 500
+            qdx.execute_ui_effects(mut app, mut s, move effect)
+            let saved = qdx.core.SettingsStore.with_dir(config_dir).load()?
+            assert saved == qdx.core.AppSettings { general: qdx.core.GeneralSettings { default_row_limit: 500 }, table: qdx.core.TableSettings { compact_density: false } }
+            assert s.settings == saved
+
+            // A settings file that cannot be written: the workbench goes back to what is
+            // saved, and the sheet opens again on the settings as they were typed, with the reason.
+            let blocked = std.path.join(config_dir, "blocked")
+            make_dirs(std.path.join(blocked, "settings.toml"))?
+            let broken = desktop_app(blocked)
+            let t = qdx.ui.UiState {}
+            let _ = qdx.ui.desktop_update(mut t, qdx.ui.Msg.Action(qdx.ui.Action.OpenSettings), mut cmds)
+            let _ = qdx.ui.desktop_update(mut t, qdx.ui.Msg.SettingNumber { which: .RowLimit, text: "250" }, mut cmds)
+            let effect = qdx.ui.desktop_update(mut t, qdx.ui.Msg.SettingsSave, mut cmds)
+            assert !t.settings_open && t.settings.general.default_row_limit == 250
+            qdx.execute_ui_effects(mut broken, mut t, move effect)
+            assert t.settings_open && t.settings_draft.error is .Some(reason) && reason.contains("I/O error")
+            assert t.settings_draft.row_limit == "250" && qdx.ui.UiState.sheet_open(t)
+        }
+    }
+}
+
+test "DraftDismissed marks the draft dismissed in the store, and the sidebar lists only what still waits" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        let dir = std.test.TempDir.with_prefix("qdx-desktop-drafts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
+            let config_dir = std.test.TempDir.path(dir)
+            let app = desktop_app(config_dir)
+            let profile = app.store.add_profile(qdx.core.AddProfileRequest { name: "local-pg", driver: .Postgres, uri: qdx.crypto.SecretString.new("postgres://u:pw@127.0.0.1:1/db"), env: .Local, readonly: .Some(false), tls_mode: .Some(.Disable) })?
+            let drafts = qdx.core.DraftStore.with_dir(config_dir)
+            let waiting = drafts.create(profile, qdx.core.CreateDraftRequest { title: "Recent users", query: "SELECT *\nFROM users\nORDER BY id DESC\nLIMIT :n" })?
+            let run_already = drafts.create(profile, qdx.core.CreateDraftRequest { title: "Old one", query: "SELECT 1" })?
+            let _ = qdx.core.DraftStore.update_status(drafts, run_already.id, .Executed)?
+            let profiles: Vec<qdx.core.ConnectionProfile> = [profile]
+            let s = desktop_state(profiles, qdx.core.AppSettings {}, drafts.list(true)?)
+            let cmds = ui.Cmds.new<qdx.ui.Msg>()
+            assert s.drafts.len() == 1 && s.drafts[0].id == waiting.id
+
+            // The draft opens for review, and `Dismiss` on its banner closes the tab and puts
+            // the draft away: the store marks it, and the sidebar no longer lists it.
+            let _ = qdx.ui.UiState.open_draft(mut s, 0)
+            let effect = qdx.ui.desktop_update(mut s, qdx.ui.Msg.DismissDraft, mut cmds)
+            assert effect is .DraftDismissed { draft_id: id } && id == waiting.id && s.tabs.is_empty()
+            qdx.execute_ui_effects(mut app, mut s, move effect)
+            assert drafts.get(waiting.id.clone())?.status == .Dismissed && s.drafts.is_empty()
+            let every = drafts.list(false)?
+            assert every.len() == 2 && every[0].id == waiting.id && every[0].status == .Dismissed && every[1].status == .Executed
+            // Dismissing what no tab reviews asks for nothing.
+            let effect = qdx.ui.desktop_update(mut s, qdx.ui.Msg.DismissDraft, mut cmds)
+            assert effect is .None
+            // A draft the store does not have changes nothing there, and the list is read again all the same.
+            qdx.execute_ui_effects(mut app, mut s, .DraftDismissed { draft_id: "draft-00000000" })
+            assert s.drafts.is_empty() && drafts.list(false)?.len() == 2
+        }
+    }
+}
+
+test "a schema, a browse, a run and a plan reach the driver of the connection, what cannot be reached is said once, and a value that would raise the risk is refused" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        let dir = std.test.TempDir.with_prefix("qdx-desktop-driver")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
+            let config_dir = std.test.TempDir.path(dir)
+            let app = desktop_app(config_dir)
+            desktop_unreachable(mut app, "ghost-pg")?
+            let profiles: Vec<qdx.core.ConnectionProfile> = [app.store.get_profile("ghost-pg")?]
+            let none: Vec<qdx.core.QueryDraft> = []
+            let state = desktop_state(profiles, qdx.core.AppSettings {}, none)
+            let cmds = ui.Cmds.new<qdx.ui.Msg>()
+            let host = UiHost.new(move app)
+
+            // Serving the state asks for the schema of the connection the sidebar opens on.
+            // Nothing answers: an empty tree says it was asked for, and nothing says the
+            // connection answered.
+            UiHost.serve(mut host, mut state)
+            assert qdx.ui.UiState.schema_tree(state, "ghost-pg") is .Some(tree) && tree.namespaces.is_empty()
+            assert state.connections[0].latency_ms is .None && state.connections[0].driver_version is .None
+
+            // A browse tab is asked for its page once: its error stays, and serving the state
+            // again asks for nothing more.
+            let .Some(browse_id) = qdx.ui.UiState.open_container(mut state, "public", "users") else {
+                assert false
+                return
+            }
+            assert browse_id == 1 && qdx.ui.UiState.active(state) is .Some(open) && open.kind is .Browse(_)
+            UiHost.serve(mut host, mut state)
+            let first = if state.tabs[0].result.last_error is .Some(m) { m.clone() } else { "" }
+            assert !first.is_empty() && !first.contains("policy") && state.tabs[0].result.rows is .None && state.tabs[0].schema is .None
+            UiHost.serve(mut host, mut state)
+            assert state.tabs[0].result.last_error is .Some(m) && m == first
+
+            // A query on the connection: the workbench judges the text of the editor and asks
+            // for the run; the host puts the parameters in place and reaches for the server.
+            let .Some(query_id) = qdx.ui.UiState.new_query_tab(mut state) else {
+                assert false
+                return
+            }
+            assert query_id == 2
+            let _ = qdx.ui.ActiveTab.set_query_text(mut state.tabs[1].kind, "SELECT *\nFROM users\nWHERE id = :id")
+            qdx.ui.UiState.set_param(mut state, "id", "7")
+            let effect = qdx.ui.desktop_update(mut state, qdx.ui.Msg.Action(qdx.ui.Action.RunQuery), mut cmds)
+            assert effect is .Run { tab_id: on, query: asked, explain: false } && on == query_id && asked == "SELECT *\nFROM users\nWHERE id = :id"
+            UiHost.carry_out(mut host, mut state, move effect)
+            assert state.tabs[1].result.last_error is .Some(said) && !said.is_empty() && !said.contains("policy")
+            assert state.tabs[1].result.rows is .None && state.tabs[1].history.is_empty() && state.tabs[1].view == .Rows
+
+            // A value that turns the statement into something riskier than the text the
+            // workbench judged is refused before a connection is opened for it.
+            qdx.ui.UiState.set_param(mut state, "id", "7; DROP TABLE users")
+            let effect = qdx.ui.desktop_update(mut state, qdx.ui.Msg.Action(qdx.ui.Action.RunQuery), mut cmds)
+            assert effect is .Run { tab_id: _, query: _, explain: false }
+            UiHost.carry_out(mut host, mut state, move effect)
+            assert state.tabs[1].result.last_error is .Some(said) && said.contains("operation blocked by policy") && said.contains("not confirmed")
+            assert state.tabs[1].history.is_empty()
+
+            // A plan is asked for the same way and comes back the same way: nothing ran.
+            qdx.ui.UiState.set_param(mut state, "id", "7")
+            let effect = qdx.ui.desktop_update(mut state, qdx.ui.Msg.Action(qdx.ui.Action.ExplainQuery), mut cmds)
+            assert effect is .Run { tab_id: on, query: _, explain: true } && on == query_id
+            UiHost.carry_out(mut host, mut state, move effect)
+            assert state.tabs[1].plan is .None && state.tabs[1].result.last_error is .Some(said) && !said.contains("policy")
+
+            // The lock of the sidebar holds for a run that reaches the host without passing
+            // the workbench's gate, and for a batch of staged edits; neither opens a connection.
+            let _ = qdx.ui.desktop_update(mut state, qdx.ui.Msg.ToggleReadonly, mut cmds)
+            assert qdx.ui.UiState.connection(state, "ghost-pg") is .Some(locked) && locked.readonly
+            qdx.execute_ui_effects(mut host.app, mut state, .Run { tab_id: query_id, query: "DELETE FROM users", explain: false })
+            assert state.tabs[1].result.last_error is .Some(said) && said == "operation blocked by readonly policy: connection 'ghost-pg' is locked to readonly; unlock it first before running a ${qdx.core.QueryRiskLevel.label(.Destructive)} statement"
+            qdx.execute_ui_effects(mut host.app, mut state, .ApplyStaged { connection: "ghost-pg", database: .None, edits: [] })
+            assert state.tabs[1].result.last_error is .Some(said) && said.contains("the staged edits were not applied") && said.contains("operation blocked by readonly policy")
+
+            // A DBeaver workspace is scanned: the sheet gets what it holds, with every
+            // connection this build can open checked. One that is not there is refused in it.
+            let workspace = std.path.join(config_dir, "dbeaver")
+            make_dirs(workspace.clone())?
+            write_file(std.path.join(workspace.clone(), "data-sources.json"), desktop_data_sources())?
+            qdx.ui.UiState.open_dbeaver_import(mut state)
+            let _ = qdx.ui.desktop_update(mut state, qdx.ui.Msg.ImportPath(workspace.clone()), mut cmds)
+            let effect = qdx.ui.desktop_update(mut state, qdx.ui.Msg.ImportScan, mut cmds)
+            assert state.dbeaver.scanning && effect is .ScanDbeaver { path: .Some(path) } && path == workspace
+            qdx.execute_ui_effects(mut host.app, mut state, move effect)
+            assert !state.dbeaver.scanning && state.dbeaver.error is .None && state.import_sheet_open
+            assert state.dbeaver.discovery is .Some(found) && found.candidates.len() == 1 && found.candidates[0].suggested_profile_name == "app-stg"
+            assert state.dbeaver.selected.len() == 1 && state.dbeaver.selected[0] == "pg-1"
+            let _ = qdx.ui.desktop_update(mut state, qdx.ui.Msg.ImportPath(std.path.join(config_dir, "nowhere")), mut cmds)
+            let effect = qdx.ui.desktop_update(mut state, qdx.ui.Msg.ImportScan, mut cmds)
+            qdx.execute_ui_effects(mut host.app, mut state, move effect)
+            assert !state.dbeaver.scanning && state.dbeaver.error is .Some(reason) && reason.contains("data-sources.json not found")
+
+            // Imported without its passwords, the connection is a profile, the sidebar lists
+            // it, and the sheet opens again to say it came in with a TLS setting DBeaver never made.
+            let _ = qdx.ui.desktop_update(mut state, qdx.ui.Msg.ImportPath(workspace.clone()), mut cmds)
+            let effect = qdx.ui.desktop_update(mut state, qdx.ui.Msg.ImportScan, mut cmds)
+            qdx.execute_ui_effects(mut host.app, mut state, move effect)
+            let effect = qdx.ui.desktop_update(mut state, qdx.ui.Msg.ImportConfirm, mut cmds)
+            assert effect is .ImportDbeaver { selected: ids, import_passwords: false, replace: false } && ids.len() == 1 && ids[0] == "pg-1"
+            assert !state.import_sheet_open
+            qdx.execute_ui_effects(mut host.app, mut state, move effect)
+            let imported = host.app.store.get_profile("app-stg")?
+            assert imported.driver == .Postgres && imported.tls_mode == .Require && !imported.readonly
+            assert host.app.store.list_profiles()?.len() == 2 && state.connections.len() == 2
+            assert qdx.ui.UiState.connection(state, "app-stg") is .Some(listed) && listed.database is .Some(db) && db == "app"
+            assert state.import_sheet_open && state.dbeaver.error is .Some(note) && note.contains("Imported 1 connection(s)") && note.contains("no TLS setting")
+            qdx.ui.UiState.close_sheet(mut state)
+            assert state.connection.uri == "" && !qdx.ui.UiState.sheet_open(state)
+
+            // The entry of a coding agent is taken out of its configuration; one that was never
+            // written is nothing to say in the sheet of the settings.
+            std.sys.Env.Test.set("HOME", config_dir)
+            let settings = qdx.ui.UiState {}
+            let _ = qdx.ui.desktop_update(mut settings, qdx.ui.Msg.Action(qdx.ui.Action.OpenSettings), mut cmds)
+            qdx.execute_ui_effects(mut host.app, mut settings, .InstallMcpClient { client: .ClaudeCode, remove: true })
+            assert settings.settings_open && settings.settings_draft.error is .None
+            assert ui_client_target(.Codex) == .Codex && ui_client_target(.Antigravity) == .Antigravity && ui_client_target(.Cursor) == .Cursor
+        }
+    }
+}

@@ -1,6 +1,6 @@
 /// The workbench: the three zones of the desktop window put together, the sheets over them,
 /// and the functions a window loop needs, `workbench_draw`, `workbench_update` and the
-/// desktop entry `run_desktop`.
+/// desktop entry `run_desktop_with_effects`.
 ///
 /// The zones are the sidebar on the left, the query pane in the middle with its tab strip,
 /// editor and results, and the inspector on the right, with the status bar under all three.
@@ -144,33 +144,55 @@ pub fn workbench_on(mut s: UiState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> u
     cmds
 }
 
-/// The `on` of the desktop window: the workbench's own, and the focus asked for the field of
-/// the palette as the palette opens, so that `⌘K` is typed into at once.
+/// The update of the desktop window: what a message does to the state through
+/// `workbench_update`, and the focus asked for the field of the palette as the palette opens,
+/// so that `⌘K` is typed into at once.
 ///
-/// What a message asks for beyond the state is let go here, since this window has no program
-/// behind it to save a connection or run a query: the workbench shows the change, and nothing
-/// is written anywhere.
-priv fn desktop_on(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+/// What the message asks for beyond the state comes back with it, for the program behind the
+/// window to carry out.
+pub fn desktop_update(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Effect {
     let palette_was_open = s.palette_open
     let effect = workbench_update(mut s, move msg)
-    let_go(move effect)
     if !palette_was_open && s.palette_open {
         cmds.focus(palette_field_id())
     }
+    effect
+}
+
+/// The `on` of the desktop window for a window loop that carries no effect out, as a test's
+/// does: the message goes through `desktop_update`, and what it asks for beyond the state is
+/// let go.
+///
+/// Nothing is written anywhere in such a loop: the workbench shows the connection its sheet
+/// saved, and the profile behind it is not. The window of the program itself is
+/// `run_desktop_with_effects`.
+pub fn desktop_on(mut s: UiState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let effect = desktop_update(mut s, move msg, mut cmds)
+    let_go(move effect)
 }
 
 /// The desktop workbench: one window, called `qdx`, drawn from `state` until the person
-/// closes it.
+/// closes it, with `carry_out` behind it to carry out what a message asks for beyond the
+/// state.
 ///
 /// The window is the workbench of `workbench_draw`, and a message does to `state` what
-/// `workbench_update` says. What a message asks for beyond the state is let go, as it is in a
-/// test's loop: nothing here reaches a database, a store or a file, so a connection saved from
-/// its sheet is shown but not written, and a query asked for is judged but not run. A program
-/// that saves what the sheets draw up or runs what the editor asks for writes its own loop
-/// around `workbench_draw` and `workbench_update`.
+/// `desktop_update` says. What the message asks for beyond that comes to `carry_out` with the
+/// state as the message left it: every effect, `.None` included, so that a program can act on
+/// the change of the state alone as well as on what was asked for. A program saves there what
+/// the sheet of a connection drew up, runs what the editor asked for, writes the file of an
+/// export, and so on, and whatever it writes into the state is what the window draws next.
+///
+/// `carry_out` is given an effect once: one it does not carry out is gone, and the workbench
+/// keeps showing the connection it already added or the sheet it already closed. The URI of a
+/// `SaveConnection` holds a credential, and nothing wipes it but the program: a loop that
+/// saves nothing of it wipes it there, as `desktop_on` does. It runs inside the window loop,
+/// so a run that waits for a server holds the window until the server answers.
 ///
 /// The status is `0` once the window was closed, and `WINDOW_OPEN_FAILED` when none could be
 /// opened.
-pub fn run_desktop(move state: UiState) -> u8 needs { ui.WindowHost } {
-    ui.app.run<UiState, Msg>(DESKTOP_TITLE, DESKTOP_WIDTH, DESKTOP_HEIGHT, move state, workbench_draw, desktop_on)
+pub fn run_desktop_with_effects(move state: UiState, carry_out: (mut UiState, move Effect) -> ()) -> u8 needs { ui.WindowHost } {
+    ui.app.run<UiState, Msg>(DESKTOP_TITLE, DESKTOP_WIDTH, DESKTOP_HEIGHT, move state, workbench_draw, { mut s, move msg, mut cmds =>
+        let effect = desktop_update(mut s, move msg, mut cmds)
+        carry_out(mut s, move effect)
+    })
 }
