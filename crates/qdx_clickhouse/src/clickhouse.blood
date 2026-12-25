@@ -1,0 +1,177 @@
+/// The ClickHouse driver: the endpoint its calls share, and the layer that makes a live driver
+/// a `qdx.core.DatabaseDriver`.
+///
+/// A ClickHouse server holds many databases: each is a namespace of the schema tree, and its
+/// tables, views and materialized views are the containers. A name in a statement resolves in
+/// the database the profile connects to unless it is qualified.
+///
+/// Nothing a caller types reaches the server before the policy has parsed it: only the
+/// statement the policy hands back runs, exactly as rendered. Readonly is enforced three times
+/// over. The policy refuses every statement but a verified read under a readonly policy, every
+/// such call is sent with `readonly=1` so that the server refuses a change itself, and the
+/// functions that reach outside the query (`file`, `url`, `s3`, `remote`, ...) are refused
+/// under every policy, before anything is sent (`query.blood`).
+///
+/// Tables of an OLAP store are rewritten in bulk, never row by row, so the driver offers no
+/// staged cell edits. HTTP keeps no state between requests, so the driver holds none either:
+/// every call starts from the configuration alone, and there is nothing to close.
+namespace qdx.clickhouse
+
+/// A live ClickHouse driver: the HTTP endpoint of the profile.
+pub struct ClickhouseDriver {
+    priv config: ClickhouseConfig
+    /// The profile may never change data, whatever policy a call carries.
+    priv profile_readonly: bool
+    /// Whether the profile opted into seeing databases other than its own.
+    priv show_all_databases: bool
+    /// The URI as stored, which is never sent again: it is kept only so that the password in
+    /// it can be kept out of every error message.
+    priv secret: qdx.crypto.SecretString
+}
+
+/// Builds the driver for `config`, reaching the server `secret_uri` names. The URI is kept
+/// only for redaction; an unreachable server is reported by the first call.
+pub fn ClickhouseDriver.connect(move config: ClickhouseConfig, move secret_uri: qdx.crypto.SecretString) -> ClickhouseDriver {
+    let show_all_databases = config.show_all_databases
+    ClickhouseDriver { config, profile_readonly: false, show_all_databases, secret: secret_uri }
+}
+
+/// Builds the driver for `profile` from its stored URI: the URI is read and the profile's TLS
+/// mode enforced here, exactly as a profile saves them. The database is the profile's own when
+/// it names one that is not blank, else the one the URI names, else ClickHouse's default.
+pub fn ClickhouseDriver.open(profile: qdx.core.ConnectionProfile, move secret_uri: qdx.crypto.SecretString) -> ClickhouseDriver fails { qdx.core.QdxError } {
+    let config = ClickhouseConfig.from_uri(profile.tls_mode, secret_uri)?
+    if profile.database is .Some(named) {
+        if !named.trim().is_empty() {
+            config.database = named.trim()
+        }
+    }
+    config.show_all_databases = profile.show_all_databases
+    ClickhouseDriver { config, profile_readonly: profile.readonly, show_all_databases: profile.show_all_databases, secret: secret_uri }
+}
+
+/// The same driver asking the server for its rows in `format`: `JSONCompact` by default;
+/// `JSONEachRow` and `TabSeparated` are decoded the same way (`decode.blood`).
+pub fn ClickhouseDriver.with_row_format(move d: ClickhouseDriver, format: RowFormat) -> ClickhouseDriver {
+    d.config.row_format = format
+    d
+}
+
+/// The database unqualified names resolve in for this connection, and the one a profile that
+/// may not see other databases is confined to.
+pub fn ClickhouseDriver.database(d: ClickhouseDriver) -> str {
+    d.config.database.clone()
+}
+
+/// True when the profile opted into seeing databases other than its own.
+pub fn ClickhouseDriver.show_all_databases(d: ClickhouseDriver) -> bool {
+    d.show_all_databases
+}
+
+/// True when the profile may never change data, whatever policy a call carries.
+pub fn ClickhouseDriver.profile_readonly(d: ClickhouseDriver) -> bool {
+    d.profile_readonly
+}
+
+/// True when the connection to the server runs over TLS.
+pub fn ClickhouseDriver.on_tls(d: ClickhouseDriver) -> bool {
+    d.config.tls is .Tls { .. }
+}
+
+/// The endpoint as a log line may show it: the scheme, the host and the port, and the
+/// database. Neither the credentials nor the URI are printed.
+pub fn ClickhouseDriver.describe(d: ClickhouseDriver) -> str {
+    let scheme = if ClickhouseDriver.on_tls(d) { "https" } else { "http" }
+    let own = if d.show_all_databases { "" } else { " (confined to its own database)" }
+    "$scheme://${authority(d.config.host, d.config.port)}/ database=${d.config.database}$own"
+}
+
+/// The text every server message is scrubbed of before a caller sees it.
+pub fn secret_of(d: ClickhouseDriver) -> str {
+    qdx.crypto.SecretString.expose(d.secret).clone()
+}
+
+/// What the ClickHouse driver can do: it speaks SQL, returns execution plans and has a fixed
+/// schema. No transactions to offer across HTTP, and no foreign keys in an OLAP store.
+pub fn clickhouse_capabilities() -> qdx.core.DriverCapabilities {
+    qdx.core.DriverCapabilities.of(.SQL).with(.EXPLAIN).with(.SCHEMA_STRICT)
+}
+
+/// What the ClickHouse driver package offers before any connection is open.
+@derive(Copy, Eq, Show)
+pub struct ClickhouseDriverFactory {}
+
+impl qdx.core.DriverFactory for ClickhouseDriverFactory {
+    fn kind(f: ClickhouseDriverFactory) -> qdx.core.DriverKind {
+        .Clickhouse
+    }
+
+    fn capabilities(f: ClickhouseDriverFactory) -> qdx.core.DriverCapabilities {
+        clickhouse_capabilities()
+    }
+}
+
+/// `qdx.core.DatabaseDriver` over a live `ClickhouseDriver`.
+///
+/// A root provides it with the host services its connections need and the TLS transport they
+/// are put on with, as in
+/// `provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, DatabaseDriver.Clickhouse(driver) }`.
+pub layer qdx.core.DatabaseDriver.Clickhouse(driver: ClickhouseDriver): qdx.core.DatabaseDriver needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } {
+    fn kind() -> qdx.core.DriverKind {
+        .Clickhouse
+    }
+
+    fn capabilities() -> qdx.core.DriverCapabilities {
+        clickhouse_capabilities()
+    }
+
+    fn health_check() -> qdx.core.ConnectionHealth fails { qdx.core.QdxError } {
+        health_check(driver.config, secret_of(driver))?
+    }
+
+    fn list_databases() -> Vec<str> fails { qdx.core.QdxError } {
+        list_databases(driver.config, driver.show_all_databases, secret_of(driver))?
+    }
+
+    fn introspect_schema() -> qdx.core.SchemaTree fails { qdx.core.QdxError } {
+        introspect_schema(driver.config, driver.show_all_databases, secret_of(driver))?
+    }
+
+    fn describe_object(r#namespace: str, name: str) -> qdx.core.ObjectSchema fails { qdx.core.QdxError } {
+        ensure_named(name)?
+        let r#namespace = scoped_namespace(r#namespace, driver.config.database, driver.show_all_databases)?
+        describe_object(driver.config, r#namespace, name, secret_of(driver))?
+    }
+
+    fn object_stats(r#namespace: str, name: str) -> qdx.core.ObjectStats fails { qdx.core.QdxError } {
+        ensure_named(name)?
+        let r#namespace = scoped_namespace(r#namespace, driver.config.database, driver.show_all_databases)?
+        object_stats(driver.config, r#namespace, name, secret_of(driver))?
+    }
+
+    fn count_rows(r#namespace: str, name: str, filter: Option<str>, policy: qdx.core.ExecutionPolicy) -> u64 fails { qdx.core.QdxError } {
+        ensure_named(name)?
+        count_rows(driver.config, r#namespace, name, filter, policy, driver.show_all_databases, secret_of(driver))?
+    }
+
+    fn suggest_joins(r#namespace: Option<str>, object: Option<str>) -> Vec<qdx.core.JoinSuggestion> fails { qdx.core.QdxError } {
+        // Nothing in a ClickHouse table refers to another table.
+        []
+    }
+
+    fn execute_query(query: str, policy: qdx.core.ExecutionPolicy) -> Vec<qdx.core.QueryResult> fails { qdx.core.QdxError } {
+        execute_query(driver.config, driver.profile_readonly, driver.show_all_databases, query, policy, secret_of(driver))?
+    }
+
+    fn browse_object(request: qdx.core.BrowseRequest, policy: qdx.core.ExecutionPolicy) -> qdx.core.QueryResult fails { qdx.core.QdxError } {
+        browse_object(driver.config, request, policy, driver.show_all_databases, secret_of(driver))?
+    }
+
+    fn explain_query(query: str, analyze: bool, policy: qdx.core.ExecutionPolicy) -> qdx.core.ExplainPlan fails { qdx.core.QdxError } {
+        explain_query(driver.config, query, analyze, policy, driver.show_all_databases, secret_of(driver))?
+    }
+
+    fn apply_staged_edits(edits: [qdx.core.StagedEdit], policy: qdx.core.ExecutionPolicy) -> qdx.core.MutationResult fails { qdx.core.QdxError } {
+        apply_staged_edits(policy, edits)?
+    }
+}

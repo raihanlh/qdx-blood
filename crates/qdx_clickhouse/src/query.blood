@@ -1,0 +1,546 @@
+/// The calls that run caller-supplied SQL: ad-hoc statement batches, the browse and count
+/// queries, and query plans.
+///
+/// Nothing a caller types reaches the server before the policy has parsed it: the statements
+/// `qdx.core.validate_sql_statements_for_driver` hands back for the ClickHouse dialect are the
+/// only ones that run, each exactly as rendered, one request per statement. Under a readonly
+/// policy that refuses every write, and under every policy it refuses what reaches outside the
+/// database: the functions that read files and URLs, talk to other servers or run code, the
+/// external table engines, `CREATE DICTIONARY ... SOURCE(...)`, `INTO OUTFILE` / `FROM INFILE`,
+/// a `FORMAT` clause and a table "name" that is a path. A profile that may not see other
+/// databases has every statement confined to its own as well, whatever the policy of the call.
+namespace qdx.clickhouse
+
+/// Most plan lines an `EXPLAIN` may list before the server stops at the cap.
+pub const MAX_PLAN_ROWS: u64 = 10_000
+
+/// Deepest a plan is read, counted in steps nested one under another; what is deeper is left
+/// out rather than walked.
+const MAX_PLAN_DEPTH: u64 = 256
+
+/// Refuses an object that is not named.
+pub fn ensure_named(name: str) fails { qdx.core.QdxError } {
+    if name.trim().is_empty() {
+        fail .Query("object name must not be empty")
+    }
+}
+
+/// The database a request names: the namespace itself, or the connection's own database when
+/// the request left it empty. A profile that may not see other databases is refused a request
+/// that names another, compared the way ClickHouse compares names: case-sensitively.
+pub fn scoped_namespace(r#namespace: str, database: str, show_all_databases: bool) -> str fails { qdx.core.QdxError } {
+    let named = r#namespace.trim()
+    if named.is_empty() {
+        return database.clone()
+    }
+    if !show_all_databases && named != database {
+        fail .ReadOnlyViolation("query references database '${echoed(named)}' outside the profile's allowed database '${echoed(database)}'")
+    }
+    named.clone()
+}
+
+/// Whether a call may change the database: only when both the policy and the profile say so.
+pub fn allows_writes(policy: qdx.core.ExecutionPolicy, profile_readonly: bool) -> bool fails { qdx.core.QdxError } {
+    if policy.readonly {
+        return false
+    }
+    if profile_readonly {
+        fail .ReadOnlyViolation("cannot run a write on a readonly connection profile")
+    }
+    true
+}
+
+/// Validates a caller's batch before anything is sent, so a rejected batch never reaches the
+/// server. A readonly profile is held to the readonly rules whatever policy the caller carries,
+/// and a profile that may not see other databases has every statement confined to its own.
+pub fn validated(sql: str, policy: qdx.core.ExecutionPolicy, may_write: bool, database: str, show_all_databases: bool) -> Vec<str> fails { qdx.core.QdxError } {
+    let statements = qdx.core.validate_sql_statements_for_driver(.Clickhouse, sql, qdx.core.ExecutionPolicy { readonly: !may_write, ..policy })?
+    if !show_all_databases {
+        for statement in statements.view_of() {
+            qdx.core.ensure_sql_confined_for_driver(.Clickhouse, statement.clone(), database.clone())?
+        }
+    }
+    statements
+}
+
+/// Quotes an SQL identifier with double quotes, doubling any embedded quote.
+pub fn quote_ident(ident: str) -> str {
+    "\"${ident.replace("\"", "\"\"")}\""
+}
+
+/// Decodes a body that has to hold a result set.
+fn result_set(body: [u8], max_rows: u64, what: str) -> Decoded fails { qdx.core.QdxError } {
+    let decoded = decode(body, max_rows)?
+    match move decoded {
+        .Some(decoded) => decoded,
+        .None => fail .Query("ClickHouse sent no $what: a statement that returns rows came back without a result set"),
+    }
+}
+
+/// The first cell of the first row of a result, or `.Null` when there is none.
+fn first_cell(move d: Decoded) -> qdx.core.DataValue {
+    if d.rows.get_view(0) is .Some(row) {
+        if row.get_view(0) is .Some(cell) {
+            return cell.to_owned()
+        }
+    }
+    .Null
+}
+
+/// What the server answered to one statement: a result set when it sent one, and otherwise a
+/// statement that changed something, counted by the rows it reports having written.
+fn outcome(body: [u8], max_rows: u64, written_rows: Option<u64>) -> (qdx.core.QueryResultKind, Vec<str>) fails { qdx.core.QdxError } {
+    let decoded = decode(body, max_rows)?
+    match move decoded {
+        .Some(decoded) => {
+            let (tabular, warnings) = Decoded.into_result(decoded, max_rows)
+            (.Tabular(tabular), warnings)
+        },
+        .None => {
+            let affected_rows = written_rows ?? 0
+            let summary = if written_rows is .Some(count) { "$count row(s) written" } else { "Statement completed" }
+            let warnings: Vec<str> = []
+            (.Mutation(qdx.core.MutationResult { affected_rows, summary }), warnings)
+        },
+    }
+}
+
+/// The nanoseconds `start` ago, in milliseconds.
+fn elapsed_ms(start: u64) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start) / 1_000_000
+}
+
+/// Runs a caller's statement batch. Nothing but the statements the policy hands back run, each
+/// exactly as rendered, one request per statement. A read is sent with `readonly=1`, so the
+/// server refuses a change itself, and every request with `max_execution_time`.
+pub fn execute_query(config: ClickhouseConfig, profile_readonly: bool, show_all_databases: bool, sql: str, policy: qdx.core.ExecutionPolicy, secret: str) -> Vec<qdx.core.QueryResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let may_write = allows_writes(policy, profile_readonly)?
+    let statements = validated(sql, policy, may_write, config.database, show_all_databases)?
+    // One wall-clock deadline for the whole batch: a statement gets what the earlier ones left.
+    let deadline = Deadline.after(std.sys.Clock.now(), policy.timeout_ms)
+    let results: Vec<qdx.core.QueryResult> = []
+    let index: u64 = 0
+    while index < statements.len() {
+        let start = std.sys.Clock.now()
+        // Rounded up: a statement never gets less time than what is left of the deadline.
+        let left = Deadline.remaining_ms(deadline, start)
+        if left == 0 {
+            fail .Timeout(policy.timeout_ms)
+        }
+        let request = Request.new(statements[index].clone(), config.database, left, policy.max_rows)
+        let request = if may_write { request } else { Request.readonly(move request) }
+        let reply = send(config, request, secret, deadline)?
+        let (result, warnings) = outcome(reply.body.view_of(), policy.max_rows, reply.written_rows)?
+        results.push(qdx.core.QueryResult {
+            statement_index: index,
+            elapsed_ms: elapsed_ms(start),
+            result,
+            warnings,
+        })
+        index += 1
+    }
+    results
+}
+
+/// Counts the rows of `namespace.name`, narrowed by `filter`. The filter is spliced into the
+/// statement and the whole statement is validated under a readonly policy, whatever policy
+/// the caller carries: a count never needs to change anything.
+pub fn count_rows(config: ClickhouseConfig, r#namespace: str, name: str, filter: Option<str>, policy: qdx.core.ExecutionPolicy, show_all_databases: bool, secret: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    ensure_named(name)?
+    let r#namespace = scoped_namespace(r#namespace, config.database, show_all_databases)?
+    let sql = "SELECT count(*) FROM ${quote_ident(r#namespace)}.${quote_ident(name)}"
+    if filter is .Some(clause) {
+        let predicate = qdx.core.normalize_sql_where_clause_for_driver(.Clickhouse, clause)?
+        if !predicate.is_empty() {
+            sql.push(" WHERE ")
+            sql.push(predicate)
+        }
+    }
+    let statements = validated(sql, policy, false, config.database, show_all_databases)?
+    if statements.len() != 1 {
+        fail .Query("row count must stay a single statement, got ${statements.len()}")
+    }
+    let deadline = Deadline.after(std.sys.Clock.now(), policy.timeout_ms)
+    let request = Request.new(statements[0].clone(), r#namespace, policy.timeout_ms, 1)
+    let reply = send(config, Request.readonly(move request), secret, deadline)?
+    let decoded = result_set(reply.body.view_of(), 1, "a row count")?
+    match first_cell(move decoded) {
+        .Int(count) => {
+            if count > 0 {
+                return count.to_u64()
+            }
+            0
+        },
+        .Decimal(count) => {
+            let parsed: Option<u64> = try std.num.parse_u64(count.trim())
+            parsed ?? 0
+        },
+        .Float(count) => {
+            if count > 0.0 {
+                return count.to_u64()
+            }
+            0
+        },
+        _ => fail .Query("the row count came back in a form qdx cannot read"),
+    }
+}
+
+/// Browses one object with the query the policy builds and verifies, read-only whatever the
+/// policy of the call. One row more than the limit is asked for: finding it proves the object
+/// has more rows.
+pub fn browse_object(config: ClickhouseConfig, request: qdx.core.BrowseRequest, policy: qdx.core.ExecutionPolicy, show_all_databases: bool, secret: str) -> qdx.core.QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    ensure_named(request.container)?
+    let r#namespace = scoped_namespace(request.r#namespace, config.database, show_all_databases)?
+    let scoped = qdx.core.BrowseRequest {
+        r#namespace: r#namespace.clone(),
+        container: request.container.clone(),
+        filter: request.filter.clone(),
+        order_by: request.order_by.clone(),
+        limit: request.limit,
+        offset: request.offset,
+    }
+    let built = qdx.core.build_sql_browse_query_for_driver(.Clickhouse, scoped, policy)?
+    if !show_all_databases {
+        qdx.core.ensure_sql_confined_for_driver(.Clickhouse, built.sql.clone(), config.database.clone())?
+    }
+    let limit = std.num.min(request.limit, policy.max_rows)
+    let start = std.sys.Clock.now()
+    let deadline = Deadline.after(start, policy.timeout_ms)
+    let fetch = if limit == std.u64.MAX { limit } else { limit + 1 }
+    let sent = Request.new(built.sql, r#namespace, policy.timeout_ms, fetch)
+    let reply = send(config, Request.readonly(move sent), secret, deadline)?
+    let decoded = result_set(reply.body.view_of(), fetch, "a browse result")?
+    let (tabular, warnings) = Decoded.into_browse_result(decoded, limit)
+    qdx.core.QueryResult {
+        statement_index: 0,
+        elapsed_ms: elapsed_ms(start),
+        result: .Tabular(tabular),
+        warnings,
+    }
+}
+
+/// Runs one `EXPLAIN` form and returns the lines of its plan: the first column of each row of
+/// the response.
+fn plan_of(config: ClickhouseConfig, sql: str, policy: qdx.core.ExecutionPolicy, deadline: Deadline, secret: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let request = Request.new(sql, config.database, policy.timeout_ms, MAX_PLAN_ROWS)
+    let reply = send(config, Request.readonly(move request), secret, deadline)?
+    let decoded = result_set(reply.body.view_of(), MAX_PLAN_ROWS, "a query plan")?
+    let lines: Vec<str> = []
+    for row in decoded.rows.view_of() {
+        if row.get_view(0) is .Some(line) {
+            lines.push(qdx.core.DataValue.to_display_string(line.clone()))
+        }
+    }
+    lines
+}
+
+/// Whether an error says the server did not understand `json = 1`: it names the setting.
+fn names_json(err: qdx.core.QdxError) -> bool {
+    std.text.ascii_lower_str(qdx.core.QdxError.display(err)).contains("json")
+}
+
+/// Plans a statement with `EXPLAIN json = 1`, which ClickHouse answers with a JSON plan spread
+/// over its rows; a server too old to know that setting gets a plain `EXPLAIN`.
+pub fn explain_query(config: ClickhouseConfig, sql: str, analyze: bool, policy: qdx.core.ExecutionPolicy, show_all_databases: bool, secret: str) -> qdx.core.ExplainPlan needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    // `EXPLAIN ANALYZE` runs the statement it explains, and both forms run under the readonly
+    // guards, so the statement must be a read whatever policy the caller carries.
+    let statements = validated(sql, policy, false, config.database, show_all_databases)?
+    if statements.is_empty() {
+        fail .Query("nothing to explain")
+    }
+    let target = statements[0].clone()
+    let prefix = if analyze { "EXPLAIN ANALYZE" } else { "EXPLAIN" }
+    let deadline = Deadline.after(std.sys.Clock.now(), policy.timeout_ms)
+    let planned = try plan_of(config, "$prefix json = 1 $target", policy, deadline, secret)
+    match move planned {
+        .Ok(lines) => plan_from(lines),
+        .Err(err) => {
+            if names_json(err) {
+                let plain = plan_of(config, "$prefix $target", policy, deadline, secret)?
+                return plan_from(plain)
+            }
+            fail err
+        },
+    }
+}
+
+/// ClickHouse offers no staged cell edits: tables of an OLAP store are rewritten in bulk, never
+/// row by row. A readonly policy is told so first, as everywhere else.
+pub fn apply_staged_edits(policy: qdx.core.ExecutionPolicy, edits: [qdx.core.StagedEdit]) -> qdx.core.MutationResult fails { qdx.core.QdxError } {
+    if policy.readonly {
+        fail .ReadOnlyViolation("cannot apply staged edits while connection is readonly")
+    }
+    let _ = edits.len()
+    fail .InvalidInput("ClickHouse OLAP tables do not support inline row edits")
+}
+
+/// A plan step with a name and nothing else known about it.
+fn empty_node(operation: str) -> qdx.core.ExplainNode {
+    qdx.core.ExplainNode {
+        operation: operation.clone(),
+        relation: .None,
+        startup_cost: .None,
+        total_cost: .None,
+        estimated_rows: .None,
+        actual_time_ms: .None,
+        actual_rows: .None,
+        detail: .None,
+        children: [],
+    }
+}
+
+/// The text of a plan field, when the step carries it as a string.
+fn plan_text(node: std.json.Value, key: str) -> Option<str> {
+    let found = field(node, key)
+    if found is .Str { value: text } {
+        return .Some(text.clone())
+    }
+    .None
+}
+
+/// One step of an `EXPLAIN json = 1` response: `Node Type` the step's name, `Table Name` the
+/// table it reads, `Plans` its children, and the rest its description.
+fn json_node(node: std.json.Value, depth: u64) -> qdx.core.ExplainNode {
+    let described = std.json.object()
+    let kept: u64 = 0
+    if node is .Object { keys, values } {
+        let i: u64 = 0
+        while i < std.buf.len(keys) {
+            let key = std.buf.get(keys, i)
+            if key != "Plans" && key != "Node Type" && key != "Table Name" {
+                described.push(key.clone(), std.buf.get(values, i).clone())
+                kept += 1
+            }
+            i += 1
+        }
+    }
+    let description = described.finish()
+    // The description without its step name, table and children, however the server spells it.
+    let detail: Option<str> = if kept > 0 { .Some(std.json.Value.encode(description)) } else { .None }
+    let children: Vec<qdx.core.ExplainNode> = []
+    if depth < MAX_PLAN_DEPTH {
+        if node.get_view("Plans") is .Some(plans) {
+            if plans is .List { items } {
+                let i: u64 = 0
+                while i < std.buf.len(items) {
+                    children.push(json_node(std.buf.get(items, i).clone(), depth + 1))
+                    i += 1
+                }
+            }
+        }
+    }
+    let operation = if plan_text(node, "Node Type") is .Some(name) { name } else { "PLAN" }
+    qdx.core.ExplainNode {
+        relation: plan_text(node, "Table Name"),
+        detail,
+        children,
+        ..empty_node(operation)
+    }
+}
+
+/// The tree of an `EXPLAIN json = 1` response: `query_plan` is the root step.
+fn json_plan(move plan: std.json.Value) -> qdx.core.ExplainPlan {
+    let root = if plan.get_view("query_plan") is .Some(root) { root.to_owned() } else { plan.clone() }
+    qdx.core.ExplainPlan {
+        root: json_node(root, 0),
+        total_cost: .None,
+        execution_time_ms: .None,
+        raw_json: plan,
+    }
+}
+
+/// The steps of a plain `EXPLAIN` outline: how deep each line is indented, and its text.
+priv struct OutlineStep {
+    indent: u64
+    text: str
+}
+
+/// The lines of a plain `EXPLAIN` as steps, blank lines left out.
+fn outline_steps(lines: Vec<str>) -> Vec<OutlineStep> {
+    let steps: Vec<OutlineStep> = []
+    for line in lines.view_of() {
+        let text = line.trim()
+        if !text.is_empty() {
+            steps.push(OutlineStep { indent: line.len() - line.trim_start().len(), text: text.clone() })
+        }
+    }
+    steps
+}
+
+/// The shallowest indentation of `steps`, or `0` for none.
+fn shallowest(steps: Vec<OutlineStep>) -> u64 {
+    let shallow: u64 = 0
+    let any = false
+    for step in steps.view_of() {
+        if !any || step.indent < shallow {
+            shallow = step.indent
+            any = true
+        }
+    }
+    shallow
+}
+
+/// Indices of the steps that sit at the shallowest indentation.
+fn top_level(steps: Vec<OutlineStep>) -> Vec<u64> {
+    let shallow = shallowest(steps)
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < steps.len() {
+        if steps[i].indent == shallow {
+            out.push(i)
+        }
+        i += 1
+    }
+    out
+}
+
+/// The step at `index` with the steps indented under it, up to the next line that is not
+/// indented more deeply. Only the shallowest of the deeper steps belong to this one; the rest
+/// belong to those.
+fn text_node(steps: Vec<OutlineStep>, index: u64, depth: u64) -> qdx.core.ExplainNode {
+    let indent = steps[index].indent
+    let end = index + 1
+    while end < steps.len() && steps[end].indent > indent {
+        end += 1
+    }
+    let child_indent: Option<u64> = .None
+    let i = index + 1
+    while i < end {
+        let known = if child_indent is .Some(known) { known } else { 0 }
+        if child_indent is .None || steps[i].indent < known {
+            child_indent = .Some(steps[i].indent)
+        }
+        i += 1
+    }
+    let children: Vec<qdx.core.ExplainNode> = []
+    if depth < MAX_PLAN_DEPTH {
+        if child_indent is .Some(child_indent) {
+            let i = index + 1
+            while i < end {
+                if steps[i].indent == child_indent {
+                    children.push(text_node(steps, i, depth + 1))
+                }
+                i += 1
+            }
+        }
+    }
+    let (operation, relation, detail) = split_step(steps[index].text.clone())
+    qdx.core.ExplainNode {
+        relation,
+        detail,
+        children,
+        ..empty_node(operation)
+    }
+}
+
+/// The plan as an outline, each step with its depth: how many distinct indentations are
+/// shallower than its own.
+fn outline(steps: Vec<OutlineStep>) -> std.json.Value {
+    let levels: Vec<u64> = []
+    for step in steps.view_of() {
+        if !levels.contains(step.indent) {
+            levels.push(step.indent)
+        }
+    }
+    let items = std.buf.new<std.json.Value>()
+    for step in steps.view_of() {
+        let depth: u64 = 0
+        for level in levels.view_of() {
+            if level < step.indent {
+                depth += 1
+            }
+        }
+        let record = std.json.object()
+        record.push("depth", std.json.Value.from_u64(depth))
+        record.push("text", .Str { value: step.text.clone() })
+        std.buf.push(mut items, record.finish())
+    }
+    .List { items }
+}
+
+/// The tree of a plain `EXPLAIN`: one line per step, each indented under the step it belongs
+/// to. `Expression ((a + 1))` reads as the step `Expression` doing `(a + 1)`, and
+/// `ReadFromMergeTree (db.table)` as reading `db.table`.
+fn text_plan(lines: Vec<str>) -> qdx.core.ExplainPlan {
+    let steps = outline_steps(lines)
+    let roots = top_level(steps)
+    let root: qdx.core.ExplainNode = if roots.len() == 1 {
+        if roots.get_view(0) is .Some(index) {
+            text_node(steps, index, 0)
+        } else {
+            empty_node("QUERY PLAN")
+        }
+    } else {
+        // Several steps at the top level hang off one root standing for the plan as a whole.
+        let children: Vec<qdx.core.ExplainNode> = []
+        let i: u64 = 0
+        while i < roots.len() {
+            if roots.get_view(i) is .Some(index) {
+                children.push(text_node(steps, index, 1))
+            }
+            i += 1
+        }
+        qdx.core.ExplainNode { children, ..empty_node("QUERY PLAN") }
+    }
+    qdx.core.ExplainPlan {
+        root,
+        // ClickHouse's plan is an outline of what it would do: it costs nothing out and measures
+        // nothing.
+        total_cost: .None,
+        execution_time_ms: .None,
+        raw_json: outline(steps),
+    }
+}
+
+/// Splits `Name (what)` into its name and what it does; a `db.table` in the parentheses names
+/// a relation rather than a computation.
+fn split_step(text: str) -> (str, Option<str>, Option<str>) {
+    let cut = try text.find(" (")
+    match move cut {
+        .Err(_) => (text.clone(), .None, .None),
+        .Ok(at) => {
+            let name = text[..at].clone()
+            let rest = text[at + 2..]
+            if !rest.ends_with(")") {
+                return (text.clone(), .None, .None)
+            }
+            let inside = rest[..rest.len() - 1]
+            // `Expression ((a + 1))` wraps what the step does in parentheses of its own.
+            if inside.starts_with("(") && inside.ends_with(")") && inside.len() >= 2 {
+                inside = inside[1..inside.len() - 1]
+            }
+            let names_a_relation = !inside.is_empty() && identifier_chars(inside)
+            if names_a_relation {
+                (name, .Some(inside.clone()), .None)
+            } else {
+                (name, .None, .Some(inside.clone()))
+            }
+        },
+    }
+}
+
+/// True when every byte of `text` is a letter, a digit, `_` or `.`: a relation's name.
+fn identifier_chars(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '.') {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// The plan in the lines of an `EXPLAIN` response: a JSON plan when the server sent
+/// `EXPLAIN json = 1`, otherwise the indented outline of a plain `EXPLAIN`.
+pub fn plan_from(lines: Vec<str>) -> qdx.core.ExplainPlan {
+    let text = std.text.join(lines, "\n")
+    let parsed = try std.json.Value.parse(text.trim())
+    if parsed is .Ok(plan) {
+        if plan is .Object { .. } {
+            return json_plan(plan.clone())
+        }
+    }
+    text_plan(lines)
+}

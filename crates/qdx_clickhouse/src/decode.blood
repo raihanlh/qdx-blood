@@ -1,0 +1,864 @@
+/// Decoding of the row formats the driver asks the server for: `JSONCompact`, `JSONEachRow`
+/// and `TabSeparated`, into columns and typed cells.
+///
+/// A body is never longer than `MAX_RESULT_BYTES` when it gets here (`conn.blood`), and what
+/// it holds is bounded once more as it is decoded: a `String` or `Json` cell longer than
+/// `MAX_CELL_BYTES` is cut on a character boundary, or replaced by a note of its size, and the
+/// result says how many were; and at most `max_rows` rows are kept. Nothing a cell may hold is
+/// trusted for size or content: a structure becomes JSON only while it fits, and a row may not
+/// carry more values than the server described columns.
+namespace qdx.clickhouse
+
+/// A response decoded from a row format.
+pub struct Decoded {
+    pub columns: Vec<qdx.core.ColumnMeta>
+    /// The rows kept: at most the row cap the call asked for.
+    pub rows: Vec<Vec<qdx.core.DataValue>>
+    /// Rows the server sent, before the cap was applied.
+    pub received: u64
+    /// At least this many rows the statement had to offer before its `LIMIT`, when the server
+    /// says so.
+    pub before_limit: Option<u64>
+    pub warnings: Vec<str>
+}
+
+/// The result of a call that asked the server for at most `max_rows` rows. The result is
+/// marked truncated whenever the server may have had more: a query stopped at the cap looks
+/// exactly like one that ended on it.
+pub fn Decoded.into_result(move d: Decoded, max_rows: u64) -> (qdx.core.TabularResult, Vec<str>) {
+    d.rows.truncate(max_rows)
+    let truncated = d.received >= max_rows
+    let warnings = d.warnings
+    if truncated {
+        warnings.push("Result truncated at $max_rows row limit")
+    }
+    let total_rows: Option<u64> = if truncated { .None } else { .Some(d.rows.len()) }
+    (
+        qdx.core.TabularResult {
+            columns: d.columns,
+            rows: d.rows,
+            total_rows,
+            truncated,
+        },
+        warnings,
+    )
+}
+
+/// The result of a browse, which asked the server for one row more than `limit`: only a row
+/// found beyond the limit proves that rows were left behind.
+pub fn Decoded.into_browse_result(move d: Decoded, limit: u64) -> (qdx.core.TabularResult, Vec<str>) {
+    let truncated = d.received > limit
+    d.rows.truncate(limit)
+    let warnings = d.warnings
+    let at_least = d.before_limit
+    if truncated && at_least is .Some(count) {
+        warnings.push("Result truncated at $limit row limit: at least $count rows match")
+    } else if truncated {
+        warnings.push("Result truncated at $limit row limit")
+    }
+    let total_rows: Option<u64> = if truncated { .None } else { .Some(d.rows.len()) }
+    (
+        qdx.core.TabularResult {
+            columns: d.columns,
+            rows: d.rows,
+            total_rows,
+            truncated,
+        },
+        warnings,
+    )
+}
+
+/// The byte that ends the head of a JSON document, and where every `inf`, `-inf` and `nan`
+/// the server writes as a bare word may end.
+fn json_token_end(b: u8) -> bool {
+    std.text.is_ascii_space(b) || b == ',' || b == ']' || b == '}'
+}
+
+/// True when `bytes` starts with `text` at `at`.
+fn matches_text(bytes: [u8], at: u64, text: str) -> bool {
+    if at + text.len() > bytes.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        if bytes[at + i] != text.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// `body` with the bare `inf`, `-inf` and `nan` words outside string literals quoted, or
+/// `.None` when it has none. ClickHouse writes them as bare words, which JSON has no way to
+/// write: quoted, they are read as strings and typed by their column.
+fn quote_bare_float_tokens(body: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(body.len())
+    let in_string = false
+    let quoted = false
+    let i: u64 = 0
+    while i < body.len() {
+        let b = body[i]
+        if in_string {
+            out.push_byte(b)
+            if b == '\\' && i + 1 < body.len() {
+                out.push_byte(body[i + 1])
+                i += 2
+            } else {
+                in_string = b != '"'
+                i += 1
+            }
+            continue
+        }
+        if b == '"' {
+            in_string = true
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let token: u64 = 0
+        if matches_text(body, i, "-inf") {
+            token = 4
+        } else if matches_text(body, i, "inf") {
+            token = 3
+        } else if matches_text(body, i, "nan") {
+            token = 3
+        }
+        if token > 0 {
+            let after = i + token
+            if after >= body.len() || json_token_end(body[after]) {
+                out.push_byte('"')
+                out.push_bytes(body[i..after])
+                out.push_byte('"')
+                i = after
+                quoted = true
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    if quoted { .Some(out) } else { .None }
+}
+
+/// `bytes` as one JSON document. A document the parser refuses is read once more with the
+/// bare float words quoted; the refusal of that second reading is the one reported.
+fn parse_json(bytes: [u8]) -> Result<std.json.Value, std.json.Bad> {
+    let direct = try std.json.Value.parse_bytes(bytes)
+    match move direct {
+        .Ok(value) => .Ok(value),
+        .Err(e) => {
+            let repaired = quote_bare_float_tokens(bytes)
+            match move repaired {
+                .None => .Err(e),
+                .Some(fixed) => try std.json.Value.parse_bytes(fixed.view_of()),
+            }
+        },
+    }
+}
+
+/// The text of a refusal of the JSON parser, cut to a length a message may hold.
+fn bad_json(e: std.json.Bad, what: str) -> qdx.core.QdxError {
+    .Query("ClickHouse returned $what that is not valid JSON: ${truncate_utf8(std.json.Bad.format(e), 200)}")
+}
+
+/// The field `key` of the object `value`, or `.Null` when there is none or `value` is no
+/// object.
+fn field(value: std.json.Value, key: str) -> std.json.Value {
+    let got = try value.get(key)
+    match move got {
+        .Ok(found) => found,
+        .Err(_) => .Null,
+    }
+}
+
+/// The cell `i` of a row, or `.Null` when the server sent fewer values than it described
+/// columns.
+fn cell_at(row: std.json.Value, i: u64) -> std.json.Value {
+    let got = try row.at(i)
+    match move got {
+        .Ok(found) => found,
+        .Err(_) => .Null,
+    }
+}
+
+/// The whole number in a JSON value that holds one, sent as a number or quoted like a wide
+/// integer.
+fn whole_number(move value: std.json.Value) -> Option<u64> {
+    match value {
+        .Number { value: n } => {
+            let parsed: Option<u64> = try std.num.parse_u64(n.text.trim())
+            match move parsed {
+                .Some(count) => .Some(count),
+                .None => .None,
+            }
+        },
+        .Str { value: s } => {
+            let parsed: Option<u64> = try std.num.parse_u64(s.trim())
+            match move parsed {
+                .Some(count) => .Some(count),
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// The text of a scalar JSON value: a string as it is, a number or a boolean as it was
+/// written, nothing for `null`, and JSON for anything nested.
+fn text_of(move value: std.json.Value) -> str {
+    match value {
+        .Str { value: s } => s.clone(),
+        .Number { value: n } => n.text.clone(),
+        .Bool { value: b } => if b { "true" } else { "false" },
+        .Null => "",
+        other => std.json.Value.encode(other),
+    }
+}
+
+/// What a ClickHouse type holds, named by its outermost type once `Nullable(...)` and
+/// `LowCardinality(...)` are taken off.
+@derive(Copy, Eq, Show)
+pub enum Family {
+    Bool
+    Integer
+    Float
+    Decimal
+    DateTime
+    Uuid
+    Text
+    Json
+}
+
+/// `data_type` without the `Nullable(...)` and `LowCardinality(...)` wrappers around it.
+fn unwrap(data_type: str) -> str {
+    let inner = data_type.trim()
+    let again = true
+    while again {
+        again = false
+        if inner.starts_with("Nullable(") && inner.ends_with(")") && inner.len() >= 11 {
+            inner = inner[9..inner.len() - 1].trim()
+            again = true
+        } else if inner.starts_with("LowCardinality(") && inner.ends_with(")") && inner.len() >= 16 {
+            inner = inner[15..inner.len() - 1].trim()
+            again = true
+        }
+    }
+    inner.clone()
+}
+
+/// The family of `data_type`: how a cell of a column of that type is typed.
+pub fn family(data_type: str) -> Family {
+    let lower = std.text.ascii_lower_str(unwrap(data_type))
+    if lower.starts_with("bool") {
+        return .Bool
+    }
+    if lower.starts_with("date") || lower.starts_with("time") {
+        return .DateTime
+    }
+    if lower.starts_with("uuid") {
+        return .Uuid
+    }
+    if lower.starts_with("decimal") || lower.starts_with("bigint") {
+        return .Decimal
+    }
+    if starts_with_sized(lower, "uint") || starts_with_sized(lower, "int") {
+        return .Integer
+    }
+    if lower.starts_with("float") {
+        return .Float
+    }
+    if lower.starts_with("array") || lower.starts_with("map") || lower.starts_with("tuple") || lower.starts_with("object") || lower.starts_with("json") || lower.starts_with("nested") || lower.starts_with("variant") || lower.starts_with("dynamic") {
+        return .Json
+    }
+    .Text
+}
+
+/// True when `lower` starts with `prefix` and a digit follows: `UInt8`, `Int64`, `Int256`.
+fn starts_with_sized(lower: str, prefix: str) -> bool {
+    if !lower.starts_with(prefix) {
+        return false
+    }
+    let rest = lower[prefix.len()..]
+    !rest.is_empty() && std.text.is_ascii_digit(rest.byte(0))
+}
+
+/// Whether a column may hold `NULL`: its type is `Nullable(...)`, possibly behind a
+/// `LowCardinality(...)`.
+pub fn is_nullable(data_type: str) -> bool {
+    let inner = data_type.trim()
+    let again = true
+    while again {
+        again = false
+        if inner.starts_with("LowCardinality(") && inner.ends_with(")") && inner.len() >= 16 {
+            inner = inner[15..inner.len() - 1].trim()
+            again = true
+        }
+    }
+    inner.starts_with("Nullable(")
+}
+
+/// A float as ClickHouse writes it: a number, or one of the three it writes as a word.
+fn float_of(text: str) -> f64 {
+    let trimmed = text.trim()
+    if trimmed == "inf" || trimmed == "+inf" {
+        return std.f64.INFINITY
+    }
+    if trimmed == "-inf" {
+        return -std.f64.INFINITY
+    }
+    if trimmed == "nan" || trimmed == "-nan" {
+        return std.f64.NAN
+    }
+    let parsed = try std.num.parse_f64(trimmed)
+    match move parsed {
+        .Ok(f) => f,
+        .Err(_) => std.f64.NAN,
+    }
+}
+
+/// A whole number as ClickHouse sends it: a JSON number, or a 64-bit and wider integer quoted.
+/// What does not fit an `Int` keeps the digits the server sent.
+fn integer_cell(move value: std.json.Value) -> qdx.core.DataValue {
+    match value {
+        .Number { value: n } => {
+            let parsed: Option<i64> = try std.num.parse_i64(n.text.trim())
+            match move parsed {
+                .Some(i) => .Int(i),
+                .None => .Decimal(n.text.clone()),
+            }
+        },
+        .Str { value: s } => {
+            let parsed: Option<i64> = try std.num.parse_i64(s.trim())
+            match move parsed {
+                .Some(i) => .Int(i),
+                .None => .Decimal(s),
+            }
+        },
+        other => .Json(other),
+    }
+}
+
+/// A boolean as ClickHouse sends it: a boolean, `0` / `1`, or `"true"` / `"false"`.
+fn bool_cell(move value: std.json.Value) -> qdx.core.DataValue {
+    match value {
+        .Bool { value: b } => .Bool(b),
+        .Number { value: n } => {
+            let parsed: Option<i64> = try std.num.parse_i64(n.text.trim())
+            let on = if parsed is .Some(i) { i != 0 } else { false }
+            .Bool(on)
+        },
+        .Str { value: s } => .Bool(std.text.eq_ignore_ascii_case(s, "true") || s == "1"),
+        other => .Json(other),
+    }
+}
+
+/// A float as ClickHouse sends it: a JSON number, or a 64-bit float quoted, or one of the
+/// three the server writes as a word.
+fn float_cell(move value: std.json.Value) -> qdx.core.DataValue {
+    match value {
+        .Number { value: n } => .Float(float_of(n.text)),
+        .Str { value: s } => .Float(float_of(s)),
+        other => .Json(other),
+    }
+}
+
+/// An exact decimal as ClickHouse sends it: a JSON number or a quoted one, kept as the server
+/// wrote it so it is never rounded through a double.
+fn decimal_cell(move value: std.json.Value) -> qdx.core.DataValue {
+    match value {
+        .Number { value: n } => .Decimal(n.text.clone()),
+        .Str { value: s } => .Decimal(s),
+        other => .Json(other),
+    }
+}
+
+/// A point in time as ClickHouse sends it: text, or a number, kept as the server wrote it.
+fn datetime_cell(move value: std.json.Value) -> qdx.core.DataValue {
+    match value {
+        .Str { value: s } => .Timestamp(s),
+        .Number { value: n } => .Timestamp(n.text.clone()),
+        other => .Json(other),
+    }
+}
+
+/// A UUID as ClickHouse sends it: text.
+fn uuid_cell(move value: std.json.Value) -> qdx.core.DataValue {
+    match value {
+        .Str { value: s } => .Uuid(s),
+        other => .Json(other),
+    }
+}
+
+/// A string cell, cut to `MAX_CELL_BYTES` when it is longer. A value that is not a string is
+/// rendered as one, unless it is a structure, which is kept as JSON.
+fn text_cell(move value: std.json.Value) -> (qdx.core.DataValue, bool) {
+    let rendered = match value {
+        .Str { value: s } => s.clone(),
+        .Number { value: n } => n.text.clone(),
+        .Bool { value: b } => if b { "true" } else { "false" },
+        other => return json_cell(move other),
+    }
+    let capped = rendered.len() > MAX_CELL_BYTES
+    (.String(truncate_utf8(rendered, MAX_CELL_BYTES)), capped)
+}
+
+/// A structure cell kept as JSON, unless it is too large: one that would take more than
+/// `MAX_CELL_BYTES` is replaced by a note of its size.
+fn json_cell(move value: std.json.Value) -> (qdx.core.DataValue, bool) {
+    let nested = value is .List { .. } || value is .Object { .. }
+    if !nested {
+        return text_cell(move value)
+    }
+    let size = std.json.Value.encode(value.clone()).len()
+    if size <= MAX_CELL_BYTES {
+        return (.Json(value), false)
+    }
+    (.String("<json of $size bytes>$TRUNCATED_SUFFIX"), true)
+}
+
+/// One cell of a row, typed by the column the server says it is in. The second of the pair is
+/// true when the cell was cut down to the per-cell limit.
+pub fn cell(move value: std.json.Value, data_type: str) -> (qdx.core.DataValue, bool) {
+    if value is .Null {
+        return (.Null, false)
+    }
+    match family(data_type) {
+        .Bool => (bool_cell(value), false),
+        .Integer => (integer_cell(value), false),
+        .Float => (float_cell(value), false),
+        .Decimal => (decimal_cell(value), false),
+        .DateTime => (datetime_cell(value), false),
+        .Uuid => (uuid_cell(value), false),
+        .Text => text_cell(value),
+        .Json => json_cell(value),
+    }
+}
+
+/// The type a `JSONEachRow` column is given from the first value it holds, since that format
+/// names no types: the kind of the value, as ClickHouse spells it. An all-`null` column is
+/// `Nullable(Nothing)`, as ClickHouse names it.
+fn inferred_type(move value: std.json.Value) -> str {
+    match value {
+        .Null => "Nullable(Nothing)"
+        .Bool { .. } => "Bool"
+        .Number { value: n } => {
+            let parsed: Option<i64> = try std.num.parse_i64(n.text.trim())
+            match move parsed {
+                .Some(_) => "Int64",
+                .None => "Float64",
+            }
+        },
+        .Str { .. } => "String"
+        .List { .. } => "Array(Nullable(String))"
+        .Object { .. } => "Map(String, Nullable(String))"
+    }
+}
+
+/// The name ClickHouse gives the column the server left unnamed, for a format that names
+/// none: `c1`, `c2`, ...
+fn unnamed_column(index: u64) -> str {
+    "c${index + 1}"
+}
+
+/// The blank-line-free JSON lines of `body`, as the spans `(from, to)` of each.
+fn json_lines(body: [u8]) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= body.len() {
+        if i == body.len() || body[i] == '\n' {
+            let from = start
+            let to = i
+            let text = std.text.from_utf8_lossy(body[from..to])
+            if !text.trim().is_empty() {
+                spans.push((from, to))
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    spans
+}
+
+/// How many values a row of a `JSONCompact` response carries; a row that is no array carries
+/// none.
+fn row_width(row: std.json.Value) -> u64 {
+    if row is .List { items } {
+        return std.buf.len(items)
+    }
+    0
+}
+
+/// Decodes a `JSONCompact` document: `meta` names and types the columns, `data` holds the rows.
+fn decode_json_compact(value: std.json.Value, max_rows: u64) -> Decoded fails { qdx.core.QdxError } {
+    let columns: Vec<qdx.core.ColumnMeta> = []
+    let types: Vec<str> = []
+    let meta = field(value, "meta")
+    if meta is .List { items } {
+        for item in std.buf.view_of(items) {
+            let data_type = text_of(field(item, "type"))
+            columns.push(qdx.core.ColumnMeta { name: text_of(field(item, "name")), data_type: data_type.clone(), nullable: is_nullable(data_type), is_primary_key: false })
+            types.push(data_type)
+        }
+    }
+    let rows: Vec<Vec<qdx.core.DataValue>> = []
+    let received: u64 = 0
+    let capped: u64 = 0
+    let data = field(value, "data")
+    if data is .List { items } {
+        for row in std.buf.view_of(items) {
+            received += 1
+            if rows.len() >= max_rows {
+                continue
+            }
+            if row_width(row) > columns.len() {
+                fail .Query("ClickHouse returned a row with more values than it described columns")
+            }
+            let kept: Vec<qdx.core.DataValue> = []
+            let i: u64 = 0
+            while i < columns.len() {
+                let (typed, was_capped) = cell(cell_at(row, i), types[i].clone())
+                if was_capped {
+                    capped += 1
+                }
+                kept.push(typed)
+                i += 1
+            }
+            rows.push(kept)
+        }
+    }
+    let warnings: Vec<str> = []
+    if capped > 0 {
+        warnings.push("$capped cell(s) exceeded the ${MAX_CELL_BYTES / (1024 * 1024)} MiB per-cell limit and were truncated")
+    }
+    Decoded { columns, rows, received, before_limit: whole_number(field(value, "rows_before_limit_at_least")), warnings }
+}
+
+/// The keys of the object `value`, in its order; a value that is no object names none.
+fn keys_of(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if value is .Object { keys, .. } {
+        for i in 0..std.buf.len(keys) {
+            out.push(std.buf.get(keys, i).clone())
+        }
+    }
+    out
+}
+
+/// Decodes a `JSONEachRow` body: one JSON object per line, the columns read off the keys of
+/// the first row and typed from the first value each holds.
+fn decode_json_each_row(body: [u8], spans: Vec<(u64, u64)>, max_rows: u64) -> Decoded fails { qdx.core.QdxError } {
+    let docs: Vec<std.json.Value> = []
+    for span in spans {
+        if docs.len() >= max_rows {
+            break
+        }
+        let parsed = parse_json(body[span.0..span.1])
+        match move parsed {
+            .Ok(doc) => {
+                if !(doc is .Object { .. }) {
+                    fail .Query("ClickHouse returned a JSONEachRow line that is not a JSON object")
+                }
+                docs.push(doc)
+            },
+            .Err(e) => fail bad_json(e, "a JSONEachRow line"),
+        }
+    }
+    let names: Vec<str> = []
+    if docs.get_view(0) is .Some(first) {
+        names = keys_of(first.clone())
+    }
+    // The type of each column, from the first value in it that is not null.
+    let types: Vec<str> = []
+    let i: u64 = 0
+    while i < names.len() {
+        types.push("")
+        i += 1
+    }
+    for doc in docs.view_of() {
+        let i: u64 = 0
+        while i < names.len() {
+            if types[i].is_empty() {
+                let found = field(doc, names[i].clone())
+                if !(found is .Null) {
+                    types[i] = inferred_type(move found)
+                }
+            }
+            i += 1
+        }
+    }
+    let columns: Vec<qdx.core.ColumnMeta> = []
+    let i: u64 = 0
+    while i < names.len() {
+        // The format names no types, so nothing says a column can never be null.
+        let data_type = if types[i].is_empty() { "Nullable(Nothing)" } else { types[i].clone() }
+        columns.push(qdx.core.ColumnMeta { name: names[i].clone(), data_type, nullable: true, is_primary_key: false })
+        i += 1
+    }
+    let rows: Vec<Vec<qdx.core.DataValue>> = []
+    let capped: u64 = 0
+    for doc in docs {
+        let kept: Vec<qdx.core.DataValue> = []
+        let i: u64 = 0
+        while i < columns.len() {
+            let (typed, was_capped) = cell(field(doc, names[i].clone()), columns[i].data_type.clone())
+            if was_capped {
+                capped += 1
+            }
+            kept.push(typed)
+            i += 1
+        }
+        rows.push(kept)
+    }
+    let warnings: Vec<str> = []
+    if capped > 0 {
+        warnings.push("$capped cell(s) exceeded the ${MAX_CELL_BYTES / (1024 * 1024)} MiB per-cell limit and were truncated")
+    }
+    Decoded { columns, rows, received: spans.len(), before_limit: .None, warnings }
+}
+
+/// The bytes of a TabSeparated cell as its text: `\t`, `\n`, `\r`, `\b`, `\f`, `\0`, `\'`,
+/// `\"` and `\\` are the escapes ClickHouse writes, and a backslash before anything else is a
+/// backslash.
+fn tsv_unescape(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if b == '\\' && i + 1 < raw.len() {
+            let escaped = raw[i + 1]
+            if escaped == 't' {
+                out.push_byte(9)
+            } else if escaped == 'n' {
+                out.push_byte(10)
+            } else if escaped == 'r' {
+                out.push_byte(13)
+            } else if escaped == 'b' {
+                out.push_byte(8)
+            } else if escaped == 'f' {
+                out.push_byte(12)
+            } else if escaped == '0' {
+                out.push_byte(0)
+            } else if escaped == '\'' || escaped == '"' || escaped == '\\' {
+                out.push_byte(escaped)
+            } else {
+                out.push_byte(92)
+                out.push_byte(escaped)
+            }
+            i += 2
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out
+}
+
+/// The spans of the cells of one TabSeparated line, cut at its tabs.
+fn tsv_cells(line: [u8]) -> Vec<(u64, u64)> {
+    let cells: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= line.len() {
+        if i == line.len() || line[i] == '\t' {
+            cells.push((start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    cells
+}
+
+/// True when `text` is a decimal integer: an optional minus and digits, nothing else.
+fn integer_text(text: str) -> bool {
+    let digits = if text.starts_with("-") { text[1..] } else { text }
+    if digits.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// True when `text` is a decimal number with a fraction or an exponent: digits, one `.` or
+/// `e`, a sign, and nothing else. The words `inf`, `-inf` and `nan` count as well.
+fn float_text(text: str) -> bool {
+    if text == "inf" || text == "-inf" || text == "nan" || text == "-nan" {
+        return true
+    }
+    let digits = if text.starts_with("-") { text[1..] } else { text }
+    if digits.is_empty() {
+        return false
+    }
+    let saw_digit = false
+    let saw_mark = false
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        if std.text.is_ascii_digit(b) {
+            saw_digit = true
+        } else if b == '.' || b == 'e' || b == 'E' || b == '+' || b == '-' {
+            saw_mark = true
+        } else {
+            return false
+        }
+        i += 1
+    }
+    saw_digit && saw_mark
+}
+
+/// One TabSeparated cell as the text of a row: `\N` is NULL, a number is a number, and the
+/// rest is text, cut at the per-cell limit. The second of the pair is true when it was cut.
+fn tsv_cell(raw: [u8]) -> (qdx.core.DataValue, bool) {
+    if raw.len() == 2 && raw[0] == '\\' && raw[1] == 'N' {
+        return (.Null, false)
+    }
+    let text = std.text.from_utf8_lossy(tsv_unescape(raw).view_of())
+    if integer_text(text) {
+        let parsed: Option<i64> = try std.num.parse_i64(text.trim())
+        if parsed is .Some(i) {
+            return (.Int(i), false)
+        }
+        return (.Decimal(text), false)
+    }
+    if float_text(text) {
+        return (.Float(float_of(text)), false)
+    }
+    let capped = text.len() > MAX_CELL_BYTES
+    (.String(truncate_utf8(text, MAX_CELL_BYTES)), capped)
+}
+
+/// The type a TabSeparated column is labelled with, from its first cell that is not NULL.
+fn tsv_type(cell_value: qdx.core.DataValue) -> str {
+    match cell_value {
+        .Int(_) => "Int64"
+        .Float(_) => "Float64"
+        .Decimal(_) => "Decimal"
+        _ => "String",
+    }
+}
+
+/// The TabSeparated lines of `body`, as the spans `(from, to)` of each line that is not
+/// blank; the `\r` of a CRLF ending is left off.
+fn tsv_lines(body: [u8]) -> Vec<(u64, u64)> {
+    let lines: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= body.len() {
+        if i == body.len() || body[i] == '\n' {
+            let to = if i > start && body[i - 1] == '\r' { i - 1 } else { i }
+            if to != start {
+                lines.push((start, to))
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    lines
+}
+
+/// Decodes a `TabSeparated` body: one row per line, one cell per tab. The format names neither
+/// columns nor types, so columns are `c1`, `c2`, ... typed from their first cell, and every
+/// cell is typed by what it holds.
+fn decode_tab_separated(body: [u8], max_rows: u64) -> Decoded fails { qdx.core.QdxError } {
+    let rows: Vec<Vec<qdx.core.DataValue>> = []
+    let types: Vec<str> = []
+    let widest: u64 = 0
+    let capped: u64 = 0
+    let received: u64 = 0
+    for span in tsv_lines(body) {
+        received += 1
+        if rows.len() >= max_rows {
+            continue
+        }
+        let kept: Vec<qdx.core.DataValue> = []
+        for cell_span in tsv_cells(body[span.0..span.1]) {
+            let (typed, was_capped) = tsv_cell(body[span.0 + cell_span.0..span.0 + cell_span.1])
+            if was_capped {
+                capped += 1
+            }
+            let index = kept.len()
+            if types.len() <= index {
+                types.push("")
+            }
+            if types[index].is_empty() && !(typed is .Null) {
+                types[index] = tsv_type(typed)
+            }
+            kept.push(typed)
+        }
+        widest = std.num.max(widest, kept.len())
+        rows.push(kept)
+    }
+    let columns: Vec<qdx.core.ColumnMeta> = []
+    let i: u64 = 0
+    while i < widest {
+        let data_type = if i < types.len() && !types[i].is_empty() { types[i].clone() } else { "Nullable(Nothing)" }
+        columns.push(qdx.core.ColumnMeta { name: unnamed_column(i), data_type: data_type.clone(), nullable: true, is_primary_key: false })
+        i += 1
+    }
+    // A row narrower than the widest one has NULL where a cell is missing.
+    let r: u64 = 0
+    while r < rows.len() {
+        while rows[r].len() < columns.len() {
+            rows[r].push(.Null)
+        }
+        r += 1
+    }
+    let warnings: Vec<str> = []
+    if capped > 0 {
+        warnings.push("$capped cell(s) exceeded the ${MAX_CELL_BYTES / (1024 * 1024)} MiB per-cell limit and were truncated")
+    }
+    Decoded { columns, rows, received, before_limit: .None, warnings }
+}
+
+/// The first byte of `body` that is not whitespace, or `.None` for a blank body.
+fn first_byte(body: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i < body.len() {
+        if !std.text.is_ascii_space(body[i]) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Decodes a response body, keeping at most `max_rows` rows, in whichever row format it is
+/// in: a JSON document that names its columns is `JSONCompact`; JSON objects one to a line
+/// are `JSONEachRow`; anything else is `TabSeparated`.
+///
+/// `.None` means the body is no result set: a statement that changes something answers `Ok.`
+/// in plain text, whatever row format was asked for, and an empty body is nothing.
+pub fn decode(body: [u8], max_rows: u64) -> Option<Decoded> fails { qdx.core.QdxError } {
+    if first_byte(body) is .Some(at) {
+        if body[at] == '{' {
+            let spans = json_lines(body)
+            if spans.len() > 1 {
+                return .Some(decode_json_each_row(body, spans, max_rows)?)
+            }
+            if spans.get_view(0) is .Some(span) {
+                let parsed = parse_json(body[span.0..span.1])
+                let value = match move parsed {
+                    .Ok(value) => value,
+                    .Err(e) => fail bad_json(e, "a response"),
+                }
+                let names_columns = value.get_view("meta") is .Some(_) && value.get_view("data") is .Some(_)
+                if names_columns {
+                    return .Some(decode_json_compact(value, max_rows)?)
+                }
+                return .Some(decode_json_each_row(body, spans, max_rows)?)
+            }
+        }
+        if std.text.from_utf8_lossy(body).trim() == "Ok." {
+            return .None
+        }
+        return .Some(decode_tab_separated(body, max_rows)?)
+    }
+    .None
+}

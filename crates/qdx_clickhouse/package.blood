@@ -1,0 +1,36 @@
+/// `qdx.clickhouse`: the ClickHouse driver `qdx` speaks with, in pure Blood over the server's
+/// HTTP interface.
+///
+/// The HTTP/1.1 client lives here (`conn.blood`): one TCP connection per request, with every
+/// read and write bounded by a deadline, a response head bounded in size, and a body read
+/// chunk by chunk and cut off at `MAX_RESULT_BYTES` before any of it is parsed. A connection
+/// that needs TLS makes it with `qdx.tls` over the same socket before anything, a credential
+/// included, is sent, and releases it when the connection is let go. Redirects are never
+/// followed: the `X-ClickHouse-User` and `X-ClickHouse-Key` headers carry the credentials, and
+/// a redirect would hand them to whatever host answers next.
+///
+/// Nothing a caller types reaches the server before the policy has parsed it: a batch is
+/// validated by `qdx.core.validate_sql_statements_for_driver` for the ClickHouse dialect, under
+/// a readonly policy unless both the call and the profile may write, so the functions that
+/// reach outside the query (`file`, `url`, `s3`, `remote`, ...), the external table engines,
+/// `CREATE DICTIONARY ... SOURCE(...)` and `INTO OUTFILE` / `FROM INFILE` are refused under
+/// every policy. A profile that may not see other databases has every statement confined to
+/// its own by `qdx.core.ensure_sql_confined_for_driver`, and its catalog reads filtered by
+/// database (`query.blood`, `schema.blood`). Every request carries `readonly=1` when it may not
+/// change anything, and `max_execution_time` always, so the server itself stops a call that
+/// outlives what the policy allows.
+///
+/// `qdx.core` reaches `qdx.crypto` and `qdx.keychain` through their C shims, and `qdx.tls`
+/// links libssl, so every edge is opted in with `allow_ffi: true`, and both capabilities are
+/// declared here because the `DatabaseDriver.Clickhouse` layer names the TLS transport in its
+/// `needs`. A root provides them beside the layer, as in
+/// `provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, DatabaseDriver.Clickhouse(driver) }`.
+Package {
+    name: "qdx.clickhouse"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "qdx.core", source: .Path { path: "../qdx_core" }, allow_ffi: true }
+        Dep { name: "qdx.crypto", source: .Path { path: "../../deps/crypto" }, allow_ffi: true }
+        Dep { name: "qdx.tls", source: .Path { path: "../../deps/tls" }, allow_ffi: true }
+    ]
+}

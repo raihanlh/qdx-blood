@@ -1,0 +1,459 @@
+/// The client half of the driver: how a stored URI is read, how the profile's TLS mode is
+/// enforced over it, the bounds every call runs under, and the errors a caller sees.
+///
+/// ClickHouse is spoken to over its HTTP interface only. Credentials travel in the
+/// `X-ClickHouse-User` and `X-ClickHouse-Key` headers of each request and never in the URL,
+/// where a log line or a proxy could show them to someone else. The URI alone is never trusted
+/// to carry the profile's TLS mode, exactly as for the other drivers: `Require` and `VerifyFull`
+/// turn TLS on even when the URI omitted it, `Disable` is plaintext and refuses a URI that asks
+/// for TLS rather than quietly downgrading it, and `Prefer` keeps whatever the URI specified.
+/// Every query pair of the URI is dropped on the way: the pairs an HTTP request accepts are
+/// settings (`readonly`, `max_execution_time`, even `query` itself) that would ride along with,
+/// and possibly against, the ones the driver sets for every call.
+///
+/// A refusal of a URI says what is wrong with it and never repeats it, since it carries the
+/// password. A message from the server is bounded on a character boundary and redacted of the
+/// stored URI before a caller sees it.
+namespace qdx.clickhouse
+
+/// Largest response body kept, before any of it is parsed. It bounds what qdx allocates for a
+/// statement, however large a result the server would send: a body that reaches this size is
+/// cut off and refused rather than buffered whole.
+pub const MAX_RESULT_BYTES: u64 = 16 * 1024 * 1024
+
+/// Longest `String` or `Json` cell kept; anything larger is cut down to this size.
+pub const MAX_CELL_BYTES: u64 = 1024 * 1024
+
+/// Deadline, in milliseconds, of the calls that take no policy (`health_check`, schema
+/// introspection, ...).
+pub const METADATA_TIMEOUT_MS: u64 = 5_000
+
+/// Longest one attempt to open a connection, the TLS handshake included, may take.
+pub const CONNECT_TIMEOUT_MS: u64 = 10_000
+
+/// Most rows a listing of the `system` catalog, or a query plan, asks the server for.
+pub const MAX_CATALOG_ROWS: u64 = 100_000
+
+/// Longest error body read from the server before it is cut.
+pub const MAX_ERROR_BODY_BYTES: u64 = 64 * 1024
+
+/// Longest error text handed back, so a small statement cannot make qdx allocate a huge
+/// message.
+pub const MAX_ERROR_BYTES: u64 = 1024
+
+/// The ports ClickHouse listens on when the URI names none: plain HTTP, and HTTPS for a URI
+/// that encrypts.
+pub const HTTP_PORT: u16 = 8123
+pub const HTTPS_PORT: u16 = 8443
+
+/// The database unqualified names resolve in when neither the profile nor its URI names one:
+/// ClickHouse's own default.
+pub const DEFAULT_DATABASE: str = "default"
+
+/// What ends a text that was cut, so a caller can tell it is not whole.
+pub const TRUNCATED_SUFFIX: str = "… [truncated]"
+
+/// The URL setting that decides the row format of every response, in the URL so that it holds
+/// for any statement.
+pub const FORMAT_SETTING: str = "default_format"
+
+/// The headers the credentials travel in.
+pub const USER_HEADER: str = "x-clickhouse-user"
+pub const KEY_HEADER: str = "x-clickhouse-key"
+
+/// The row format a response is asked for. The driver chooses it: a `FORMAT` clause of a
+/// caller's statement is refused under every policy, since it would change the form of what
+/// qdx decodes.
+@derive(Copy, Eq, Show)
+pub enum RowFormat {
+    /// Column names and types, then the rows as arrays: what the driver asks for by default.
+    JsonCompact
+    /// One JSON object per row; the columns are read off the keys of the first row.
+    JsonEachRow
+    /// Plain tab-separated rows; a `\N` cell is NULL.
+    TabSeparated
+}
+
+/// The name of `f` as the `default_format` setting spells it.
+pub fn RowFormat.label(f: RowFormat) -> str {
+    match f {
+        .JsonCompact => "JSONCompact"
+        .JsonEachRow => "JSONEachRow"
+        .TabSeparated => "TabSeparated"
+    }
+}
+
+/// How the connection is encrypted.
+@derive(Copy, Eq, Show)
+pub enum Transport {
+    Plaintext
+    /// TLS; with `insecure` set the server certificate is not verified.
+    Tls { insecure: bool }
+}
+
+/// The transport `tls_mode` mandates for a profile stored with a URI whose scheme encrypts
+/// when `encrypted` is set.
+///
+/// - `Require` and `VerifyFull` turn TLS on even when the URI omitted it. `Require` does not
+///   authenticate the server (the self-signed deployment); `VerifyFull` always verifies the
+///   certificate chain and host name.
+/// - `Disable` is plaintext, and a URI that asks for TLS is refused rather than quietly
+///   downgraded: the two disagree, and resolving that is the user's call to make.
+/// - `Prefer` keeps whatever the URI specified, and TLS under it verifies the peer.
+pub fn Transport.enforced(tls_mode: qdx.core.TlsMode, encrypted: bool) -> Transport fails { qdx.core.QdxError } {
+    if tls_mode == .Require {
+        return .Tls { insecure: true }
+    }
+    if tls_mode == .VerifyFull {
+        return .Tls { insecure: false }
+    }
+    if tls_mode == .Disable {
+        if encrypted {
+            fail bad_uri("asks for TLS (clickhouses:// or https://) but the profile's TLS mode is 'disable'; choose a matching TLS mode")
+        }
+        return .Plaintext
+    }
+    if encrypted {
+        return .Tls { insecure: false }
+    }
+    .Plaintext
+}
+
+/// The TLS session a transport of `server_name` makes: one that verifies the peer's chain and
+/// host name exactly when it is not `insecure`, and trusts `ca_pem` beside the system roots.
+pub fn Transport.client_config(t: Transport, server_name: str, ca_pem: Option<str>) -> qdx.tls.TlsClientConfig {
+    let verify = if t is .Tls { insecure } { !insecure } else { false }
+    qdx.tls.TlsClientConfig { server_name: server_name.clone(), verify_peer: verify, verify_hostname: verify, ca_pem: ca_pem.clone() }
+}
+
+/// The refusal of a connection URI. It says what is wrong and never repeats the URI: the URI
+/// carries the password.
+pub fn bad_uri(detail: str) -> qdx.core.QdxError {
+    .Config("invalid ClickHouse URI: $detail")
+}
+
+/// A ClickHouse URI once read: where it points, and the credentials it carries.
+pub struct ReadUri {
+    pub host: str
+    pub port: u16
+    /// The database the path names, when it names one.
+    pub database: Option<str>
+    pub username: Option<str> = .None
+    /// The password as the URI carried it, decoded; empty when none.
+    pub password: str = ""
+    /// `clickhouses://` or `https://`.
+    pub encrypted: bool
+}
+
+/// The value of a hex digit, or 255 for a byte that is not one.
+priv fn hex_value(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        return b - '0'
+    }
+    if b >= 'a' && b <= 'f' {
+        return b - 'a' + 10
+    }
+    if b >= 'A' && b <= 'F' {
+        return b - 'A' + 10
+    }
+    255
+}
+
+priv const HEX_DIGITS: str = "0123456789ABCDEF"
+
+/// The `%XX` escapes of `value` as bytes. A `%` that starts no escape is kept as written.
+fn percent_decode_bytes(value: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(value.len())
+    let i: u64 = 0
+    while i < value.len() {
+        if value.byte(i) == '%' && i + 2 < value.len() {
+            let hi = hex_value(value.byte(i + 1))
+            let lo = hex_value(value.byte(i + 2))
+            if hi != 255 && lo != 255 {
+                out.push_byte(hi * 16 + lo)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(value.byte(i))
+        i += 1
+    }
+    out
+}
+
+/// Percent-decodes the userinfo part `value`, exactly once, to the bytes the server will see.
+/// A `%` that starts no escape is kept as written; bytes that do not decode to valid UTF-8 are
+/// refused by `label`, never by their own text.
+fn percent_decode(value: str, label: str) -> str fails { qdx.core.QdxError } {
+    if !value.contains("%") {
+        return value.clone()
+    }
+    let decoded = try std.text.from_utf8(percent_decode_bytes(value))
+    match move decoded {
+        .Ok(text) => text,
+        .Err(_) => fail bad_uri("carries a $label that is not valid UTF-8 once decoded"),
+    }
+}
+
+/// Percent-decodes a query field, exactly once, to the bytes the server will see. A `%` that
+/// starts no escape is kept as written; bytes that do not decode to valid UTF-8 are refused
+/// by `label`, never by their own text.
+fn percent_decode_lenient(value: str, label: str) -> str fails { qdx.core.QdxError } {
+    percent_decode(value, label)?
+}
+
+/// `text` the way a URL query spells a value: letters, digits and `-._~` stay, and every
+/// other byte is `%XX`.
+pub fn percent_encode(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let plain = std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~'
+        if plain {
+            out.push_byte(b)
+        } else {
+            out.push("%")
+            out.push("${HEX_DIGITS[(b >> 4)..(b >> 4) + 1]}${HEX_DIGITS[(b & 0x0f)..(b & 0x0f) + 1]}")
+        }
+        i += 1
+    }
+    out
+}
+
+/// `text` cut at its first `separator`, and what follows it, or `.None` when there is none.
+priv fn cut_first(text: str, separator: u8) -> (str, Option<str>) {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == separator {
+            return (text[..i].clone(), .Some(text[i + 1..].clone()))
+        }
+        i += 1
+    }
+    (text.clone(), .None)
+}
+
+/// The query of a URI as decoded `(name, value)` pairs.
+fn query_pairs(query: Option<str>) -> Vec<(str, str)> fails { qdx.core.QdxError } {
+    let out: Vec<(str, str)> = []
+    if query is .Some(text) {
+        if !text.is_empty() {
+            for pair in text.split("&") {
+                if !pair.is_empty() {
+                    let (name, value) = cut_first(pair, '=')
+                    out.push((percent_decode_lenient(name, "query field")?, percent_decode_lenient(value ?? "", "query field")?))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The first path segment of `path`, when it names one.
+fn first_path_segment(path: str) -> Option<str> {
+    let start: u64 = 0
+    while start < path.len() && path.byte(start) == '/' {
+        start += 1
+    }
+    let end = std.text.find_byte_in(path, start, path.len(), '/')
+    let segment = path[start..end]
+    if segment.is_empty() {
+        return .None
+    }
+    .Some(segment.clone())
+}
+
+/// The host without the brackets an IPv6 address is written between.
+fn strip_brackets(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") && host.len() >= 2 {
+        return host[1..host.len() - 1].clone()
+    }
+    host.clone()
+}
+
+/// Reads a ClickHouse connection URI with the same rules that accept it for a profile:
+/// `clickhouse://` and `http://` are plaintext, `clickhouses://` and `https://` encrypt, the
+/// first path segment is the database, and the user information is percent-decoded exactly
+/// once. The credentials are also read from the query pairs the HTTP interface accepts
+/// (`user` / `username` / `x-clickhouse-user`, `password` / `x-clickhouse-key`), which are sent
+/// as headers instead; a pair names a later decision than the user information, so it wins.
+/// Every other pair is a setting and is dropped, never passed through.
+pub fn read_uri(raw: str) -> ReadUri fails { qdx.core.QdxError } {
+    let text = raw.trim()
+    let lower = std.text.ascii_lower_str(text)
+    let encrypted = if lower.starts_with("clickhouses://") || lower.starts_with("https://") {
+        true
+    } else if lower.starts_with("clickhouse://") || lower.starts_with("http://") {
+        false
+    } else {
+        fail bad_uri("must start with clickhouse://, clickhouses://, http:// or https://")
+    }
+    let parsed = try { std.url.parse(text)? } catch { std.Malformed { .. } => fail bad_uri("is malformed") }
+    if parsed.host.is_empty() {
+        fail bad_uri("is missing a host")
+    }
+    let host = strip_brackets(parsed.host)
+    if host.is_empty() {
+        fail bad_uri("is missing a host")
+    }
+    let port = if parsed.port is .Some(port) { port } else if encrypted { HTTPS_PORT } else { HTTP_PORT }
+    let (user_part, pass_part) = cut_first(parsed.userinfo, ':')
+    let username: Option<str> = if user_part.is_empty() { .None } else { .Some(percent_decode(user_part, "user name")?) }
+    let password = if pass_part is .Some(encoded) { percent_decode(encoded, "password")? } else { "" }
+    let pairs = query_pairs(parsed.query)?
+    for pair in pairs {
+        if !pair.1.is_empty() {
+            let key = std.text.ascii_lower_str(pair.0)
+            if key == "user" || key == "username" || key == USER_HEADER {
+                username = .Some(pair.1.clone())
+            } else if key == "password" || key == KEY_HEADER {
+                password = pair.1.clone()
+            }
+        }
+    }
+    ReadUri { host, port, database: first_path_segment(parsed.path), username, password, encrypted }
+}
+
+/// Where the ClickHouse URI `raw` points, without its password.
+pub fn parse_clickhouse_uri(raw: str) -> ReadUri fails { qdx.core.QdxError } {
+    let read = read_uri(raw)?
+    // The decoded password is not needed here: wiped, not dropped.
+    std.text.zeroize(mut read.password)
+    read
+}
+
+/// How one request is made: what it connects to, as whom, with which TLS, and how long opening
+/// the connection may take.
+pub struct ClickhouseConfig {
+    pub host: str
+    pub port: u16 = HTTP_PORT
+    /// The database unqualified names resolve in, and the one a profile that may not see other
+    /// databases is confined to.
+    pub database: str = DEFAULT_DATABASE
+    pub username: Option<str> = .None
+    /// The password as the connection URI carried it, decoded.
+    pub password: qdx.crypto.SecretString
+    /// How the connection is encrypted, always what the profile's TLS mode maps to.
+    pub tls: Transport = .Plaintext
+    /// PEM `CERTIFICATE`s to trust beside the system roots when TLS verifies the peer, such as
+    /// the self-signed certificate of a host that has no other.
+    pub ca_pem: Option<str> = .None
+    /// The row format every response is asked for.
+    pub row_format: RowFormat = .JsonCompact
+    pub connect_timeout_ms: u64 = CONNECT_TIMEOUT_MS
+    /// Whether the profile opted into seeing databases other than its own.
+    pub show_all_databases: bool = false
+}
+
+/// True when `value` can travel in an HTTP header: no control character and no DEL in it.
+fn header_safe(value: str) -> bool {
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// The configuration of the endpoint `secret_uri` names, for a profile of `tls_mode`. A URI
+/// that cannot be read is refused without one byte of its password in the refusal, and so is
+/// a credential an HTTP header cannot carry.
+pub fn ClickhouseConfig.from_uri(tls_mode: qdx.core.TlsMode, secret_uri: qdx.crypto.SecretString) -> ClickhouseConfig fails { qdx.core.QdxError } {
+    let read = read_uri(qdx.crypto.SecretString.expose(secret_uri))?
+    let tls = Transport.enforced(tls_mode, read.encrypted)?
+    let user_named = if read.username is .Some(user) { user.clone() } else { "" }
+    if !user_named.is_empty() && !header_safe(user_named) {
+        fail .Config("the ClickHouse user name contains a character an HTTP header cannot carry")
+    }
+    if !header_safe(read.password) {
+        fail .Config("the ClickHouse password contains a character an HTTP header cannot carry")
+    }
+    let database = if read.database is .Some(named) { named.clone() } else { DEFAULT_DATABASE }
+    let password = qdx.crypto.SecretString.new(if read.password.is_empty() { "" } else { read.password.clone() })
+    // The decoded copy the reader kept has done its work.
+    std.text.zeroize(mut read.password)
+    ClickhouseConfig {
+        host: read.host.clone(),
+        port: read.port,
+        database,
+        username: read.username.clone(),
+        password,
+        tls,
+        ca_pem: .None,
+        row_format: .JsonCompact,
+        connect_timeout_ms: CONNECT_TIMEOUT_MS,
+        show_all_databases: false,
+    }
+}
+
+/// `host:port` as a `Host` header writes it: an IPv6 address between brackets.
+pub fn authority(host: str, port: u16) -> str {
+    let named = if host.contains(":") && !host.starts_with("[") { "[$host]" } else { host }
+    "$named:$port"
+}
+
+/// `text` cut to at most `max_bytes`, on a UTF-8 character boundary, and marked when something
+/// was cut. A text that already fits is returned untouched.
+pub fn truncate_utf8(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let kept = if max_bytes > TRUNCATED_SUFFIX.len() { max_bytes - TRUNCATED_SUFFIX.len() } else { 0 }
+    "${text[..std.text.floor_char_boundary(text, kept)]}$TRUNCATED_SUFFIX"
+}
+
+/// `message` with the stored URI and its password removed. A server message is not qdx's to
+/// trust for content: it is scrubbed of every form of the credential before a caller sees it.
+pub fn redacted(message: str, secret: str) -> str {
+    qdx.core.redact_secrets(message, [secret.clone()])
+}
+
+/// A name from untrusted text as a refusal may repeat it: at most 64 bytes of printable ASCII,
+/// and `<name>` for anything else, which could carry terminal control sequences.
+pub fn echoed(name: str) -> str {
+    if name.is_empty() || name.len() > 64 {
+        return "<name>"
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if b < 0x20 || b > 0x7e {
+            return "<name>"
+        }
+        i += 1
+    }
+    name.clone()
+}
+
+/// The error for a response with `status`: its body redacted of the credentials and of the URI
+/// they came from, then cut to a bounded length on a character boundary.
+pub fn status_error(status: u64, code: Option<u64>, body: [u8], secret: str) -> qdx.core.QdxError {
+    let text = redacted(std.text.from_utf8_lossy(body).trim(), secret)
+    let text = truncate_utf8(text, MAX_ERROR_BYTES)
+    let with_code = if code is .Some(c) { " (exception code $c)" } else { "" }
+    if status == 401 {
+        return .Auth("ClickHouse rejected the credentials$with_code: $text")
+    }
+    if status >= 300 && status < 400 {
+        return .Query("ClickHouse returned HTTP $status$with_code, and redirects are never followed: $text")
+    }
+    .Query("ClickHouse returned HTTP $status$with_code: $text")
+}
+
+/// What a TLS refusal says, by its cause alone: `qdx.tls.Error` carries no key, certificate
+/// or peer material, and neither does this.
+pub fn tls_failure_text(e: qdx.tls.Error) -> str {
+    match e {
+        .InvalidArg => "the server name cannot be used for TLS",
+        .Config => "the TLS trust configuration was refused",
+        .TrustStore => "the system CA store could not be loaded",
+        .VerifyFailed => "the server's certificate chain or host name did not verify",
+        .HandshakeFailed => "the TLS handshake was refused or broke down",
+        .Io => "the TLS connection broke",
+        .Timeout => "the TLS session ran out of time",
+        .Closed => "the TLS session is closed",
+    }
+}

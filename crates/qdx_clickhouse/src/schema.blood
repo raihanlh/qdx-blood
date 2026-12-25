@@ -1,0 +1,283 @@
+/// The reads of the server's `system` catalog: its version, its databases, and the tables and
+/// columns of each.
+///
+/// Every read is one fixed statement, and every name a caller gave, a database or a table, is
+/// sent as a ClickHouse query parameter (`param_database`, `param_table`): nothing is ever
+/// spliced into the statement text. A profile that may not see other databases has each read
+/// ask for its own database only, and the rows that come back are filtered by it once more,
+/// so a server that answered more than it was asked shows nothing it should not.
+namespace qdx.clickhouse
+
+/// The databases that hold the server's own catalog. They are left out of the schema tree
+/// unless the profile asks for every database.
+pub const HIDDEN_DATABASES: [str; 3] = ["system", "INFORMATION_SCHEMA", "information_schema"]
+
+/// Ends the statements of this module, so that each answers in `JSONCompact` on its own.
+const FORMAT: str = "FORMAT JSONCompact"
+
+/// Runs one of the fixed statements the catalog is read with, and returns its rows. `params`
+/// are sent as ClickHouse query parameters: no name is ever spliced into the statement text.
+/// A catalog read is a read: it goes out with `readonly=1` under the metadata deadline.
+fn catalog(config: ClickhouseConfig, sql: str, params: Vec<(str, str)>, max_rows: u64, secret: str) -> Decoded needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let deadline = Deadline.after(std.sys.Clock.now(), METADATA_TIMEOUT_MS)
+    let request = Request.new(sql, config.database, METADATA_TIMEOUT_MS, max_rows)
+    let request = Request.with_params(move request, params.clone())
+    let reply = send(config, Request.readonly(move request), secret, deadline)?
+    let decoded = decode(reply.body.view_of(), max_rows)?
+    match move decoded {
+        .Some(decoded) => decoded,
+        .None => fail .Query("ClickHouse sent no result set for a read of its catalog"),
+    }
+}
+
+/// The parameters every catalog read that names an object sends: the database and the table.
+fn object_params(r#namespace: str, name: str) -> Vec<(str, str)> {
+    [("database", r#namespace.clone()), ("table", name.clone())]
+}
+
+/// Asks the server for its version.
+pub fn health_check(config: ClickhouseConfig, secret: str) -> qdx.core.ConnectionHealth needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let started = std.sys.Clock.now()
+    let decoded = catalog(config, "SELECT version() $FORMAT", [], 1, secret)?
+    let version = if decoded.rows.get_view(0) is .Some(row) {
+        if row.get_view(0) is .Some(cell) {
+            qdx.core.DataValue.to_display_string(cell.clone())
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+    qdx.core.ConnectionHealth {
+        driver_version: version,
+        latency_ms: (std.sys.Clock.now() - started) / 1_000_000,
+    }
+}
+
+/// Lists the databases a profile is shown: every one but the server's own, unless the profile
+/// asks for all of them; and for a profile that may not see other databases, its own alone.
+pub fn list_databases(config: ClickhouseConfig, show_all_databases: bool, secret: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let decoded = catalog(config, "SELECT name FROM system.databases ORDER BY name $FORMAT", [], MAX_CATALOG_ROWS, secret)?
+    let own = config.database.trim()
+    let out: Vec<str> = []
+    for row in decoded.rows.view_of() {
+        if row.get_view(0) is .Some(cell) {
+            if cell is .String(name) {
+                if show_all_databases || (!is_hidden(name) && (own.is_empty() || name == own)) {
+                    out.push(name.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The kind of object an engine builds: a view or a materialized view by its engine, and a
+/// table for anything else.
+fn container_kind(engine: Option<str>) -> qdx.core.ContainerKind {
+    if engine is .Some(name) {
+        if name == "View" || name == "LiveView" || name == "WindowView" {
+            return .View
+        }
+        if name == "MaterializedView" {
+            return .MaterializedView
+        }
+    }
+    .Table
+}
+
+/// True when `database` is one the server keeps for itself.
+fn is_hidden(database: str) -> bool {
+    for hidden in HIDDEN_DATABASES {
+        if std.text.eq_ignore_ascii_case(database, hidden) {
+            return true
+        }
+    }
+    false
+}
+
+/// The text of cell `i` of `row` when it holds one that is not empty: the catalog leaves a
+/// column's default and comment as empty strings when it has none.
+fn text_at(row: Vec<qdx.core.DataValue>, i: u64) -> Option<str> {
+    if row.get_view(i) is .Some(.String(text)) {
+        if !text.is_empty() {
+            return .Some(text.clone())
+        }
+    }
+    .None
+}
+
+/// The whole number in cell `i` of `row`, or `.None` for a cell the server left empty or
+/// holds something else. A wide integer arrives quoted, and a count as a float.
+fn number_at(row: Vec<qdx.core.DataValue>, i: u64) -> Option<u64> {
+    if row.get_view(i) is .Some(.Int(n)) {
+        if n >= 0 {
+            return .Some(n.to_u64())
+        }
+        return .None
+    }
+    if row.get_view(i) is .Some(.Decimal(digits)) {
+        let parsed: Option<u64> = try std.num.parse_u64(digits.trim())
+        return parsed
+    }
+    if row.get_view(i) is .Some(.Float(f)) {
+        if f >= 0.0 {
+            return .Some(f.to_u64())
+        }
+    }
+    .None
+}
+
+/// True when cell `i` of `row` holds a flag that is set.
+fn flag_at(row: Vec<qdx.core.DataValue>, i: u64) -> bool {
+    if row.get_view(i) is .Some(.Bool(on)) {
+        return on
+    }
+    if row.get_view(i) is .Some(.Int(n)) {
+        return n != 0
+    }
+    false
+}
+
+/// Where `name` goes in `names` to keep it in order, and whether it is already there.
+fn sorted_position(names: Vec<str>, name: str) -> (u64, bool) {
+    let at: u64 = 0
+    while at < names.len() {
+        if names[at] == name {
+            return (at, true)
+        }
+        if names[at] > name {
+            break
+        }
+        at += 1
+    }
+    (at, false)
+}
+
+/// The databases with their tables and views, in name order. A profile that may not see other
+/// databases is shown its own alone: the server is asked for that database only, and what it
+/// answers is filtered by it once more.
+pub fn introspect_schema(config: ClickhouseConfig, show_all_databases: bool, secret: str) -> qdx.core.SchemaTree needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let own = config.database.trim()
+    let sql = "SELECT database, name, engine, total_rows FROM system.tables ORDER BY database, name $FORMAT"
+    let params: Vec<(str, str)> = []
+    if !show_all_databases && !own.is_empty() {
+        sql = "SELECT database, name, engine, total_rows FROM system.tables WHERE database = {database:String} ORDER BY database, name $FORMAT"
+        params.push(("database", own.clone()))
+    }
+    let decoded = catalog(config, sql, params, MAX_CATALOG_ROWS, secret)?
+    let namespaces: Vec<qdx.core.NamespaceNode> = []
+    let names: Vec<str> = []
+    for row in decoded.rows.view_of() {
+        if text_at(row, 0) is .Some(database) {
+            if text_at(row, 1) is .Some(name) {
+                if show_all_databases || (!is_hidden(database) && (own.is_empty() || database == own)) {
+                    let (at, known) = sorted_position(names, database.clone())
+                    if !known {
+                        let inserted: Option<()> = try names.insert(at, database.clone())
+                        let added: Option<()> = try namespaces.insert(at, qdx.core.NamespaceNode { name: database.clone(), kind: .Database, containers: [] })
+                    }
+                    let container_names: Vec<str> = []
+                    for container in namespaces[at].containers.view_of() {
+                        container_names.push(container.name.clone())
+                    }
+                    let (slot, listed) = sorted_position(container_names, name.clone())
+                    if !listed {
+                        let added: Option<()> = try namespaces[at].containers.insert(slot, qdx.core.ContainerNode {
+                            name,
+                            kind: container_kind(text_at(row, 2)),
+                            estimated_rows: number_at(row, 3),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    qdx.core.SchemaTree { namespaces }
+}
+
+/// The columns of one table or view, with the key columns it is sorted by. Nothing found is an
+/// error, never an empty description.
+pub fn describe_object(config: ClickhouseConfig, r#namespace: str, name: str, secret: str) -> qdx.core.ObjectSchema needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let params = object_params(r#namespace.clone(), name.clone())
+    let columns = catalog(
+        config,
+        "SELECT name, type, default_expression, comment, is_in_primary_key FROM system.columns WHERE database = {database:String} AND table = {table:String} ORDER BY position $FORMAT",
+        params.clone(),
+        MAX_CATALOG_ROWS,
+        secret,
+    )?
+    if columns.received == 0 {
+        fail .Query("object '${echoed(r#namespace)}.${echoed(name)}' has no columns: it does not exist, or this profile may not read it")
+    }
+    let table = catalog(
+        config,
+        "SELECT engine, total_rows FROM system.tables WHERE database = {database:String} AND name = {table:String} $FORMAT",
+        params,
+        1,
+        secret,
+    )?
+    let kind: qdx.core.ContainerKind = .Table
+    let estimated_rows: Option<u64> = .None
+    if table.rows.get_view(0) is .Some(row) {
+        kind = container_kind(text_at(row, 0))
+        estimated_rows = number_at(row, 1)
+    }
+    let fields: Vec<qdx.core.FieldInfo> = []
+    let primary_key: Vec<str> = []
+    for row in columns.rows.view_of() {
+        if text_at(row, 0) is .Some(column) {
+            if text_at(row, 1) is .Some(data_type) {
+                let is_primary_key = flag_at(row, 4)
+                let nullable = is_nullable(data_type.clone())
+                let default_value = text_at(row, 2)
+                let comment = text_at(row, 3)
+                if is_primary_key {
+                    primary_key.push(column.clone())
+                }
+                fields.push(qdx.core.FieldInfo {
+                    name: column,
+                    data_type,
+                    nullable,
+                    default_value,
+                    is_primary_key,
+                    comment,
+                })
+            }
+        }
+    }
+    qdx.core.ObjectSchema {
+        r#namespace: r#namespace.clone(),
+        name: name.clone(),
+        kind,
+        fields,
+        primary_key,
+        foreign_keys: [],
+        indexes: [],
+        estimated_rows,
+        sampled_docs: .None,
+    }
+}
+
+/// How many rows `namespace.name` holds and how much space they take.
+pub fn object_stats(config: ClickhouseConfig, r#namespace: str, name: str, secret: str) -> qdx.core.ObjectStats needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let decoded = catalog(
+        config,
+        "SELECT total_rows, total_bytes FROM system.tables WHERE database = {database:String} AND name = {table:String} $FORMAT",
+        object_params(r#namespace.clone(), name.clone()),
+        1,
+        secret,
+    )?
+    if decoded.rows.get_view(0) is .Some(row) {
+        let bytes = number_at(row, 1)
+        return qdx.core.ObjectStats {
+            r#namespace: r#namespace.clone(),
+            name: name.clone(),
+            estimated_rows: number_at(row, 0),
+            table_size_bytes: bytes,
+            index_size_bytes: .None,
+            total_size_bytes: bytes,
+        }
+    }
+    fail .Query("object '${echoed(r#namespace)}.${echoed(name)}' was not found")
+}

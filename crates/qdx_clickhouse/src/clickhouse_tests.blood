@@ -1,0 +1,1582 @@
+/// Tests for the ClickHouse driver: the row-format decoders and their bounds, the URI and its
+/// TLS modes, the request as it goes on the wire, and what a mock HTTP server, plain and over
+/// `qdx.tls`, makes the driver send and never send.
+///
+/// The loopback tests fork a small HTTP stand-in on an ephemeral port and speak to it for real,
+/// over TCP and over TLS, wiring `provide { std.sys.Host, qdx.crypto.Openssl,
+/// qdx.tls.OpensslTls }` as a program root does. The stand-in answers each request with the
+/// next canned response of the test and hands back every request it read, so a test proves
+/// which settings and credentials reached the wire, and that a refused statement never did.
+namespace qdx.clickhouse
+
+/// How long the stand-in waits for its first connection, and for a step of any connection.
+/// They finish in milliseconds, so running out of this is a stall, never a slow machine.
+const T_WAIT_MS: u64 = 10_000
+
+/// How long the stand-in waits for a further connection once the last one closed.
+const T_IDLE_MS: u64 = 500
+
+/// What the stand-in writes between the requests it recorded.
+const T_MARKER: str = "<<qdx-request-end>>"
+
+/// The bytes of `text`.
+fn t_bytes(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+/// An execution policy for a test.
+fn t_policy(readonly: bool, max_rows: u64, timeout_ms: u64) -> qdx.core.ExecutionPolicy {
+    qdx.core.ExecutionPolicy { readonly, max_rows, timeout_ms }
+}
+
+/// `text` repeated `count` times.
+fn t_run_of(text: str, count: u64) -> str {
+    std.text.repeat(text, count)
+}
+
+/// A local ClickHouse profile.
+fn t_profile(readonly: bool, show_all_databases: bool, tls_mode: qdx.core.TlsMode, database: Option<str>) -> qdx.core.ConnectionProfile {
+    qdx.core.ConnectionProfile {
+        name: "ch",
+        driver: .Clickhouse,
+        env: .Local,
+        readonly,
+        show_all_databases,
+        host: "127.0.0.1",
+        port: .None,
+        database: database.clone(),
+        username: .None,
+        tls_mode,
+        secret_key: "",
+        remote: .None,
+        created_at: "",
+        updated_at: "",
+    }
+}
+
+/// A `JSONCompact` body: columns of `(name, type)` and rows given as JSON text.
+fn t_compact(meta: Vec<(str, str)>, rows: Vec<str>) -> Vec<u8> {
+    let columns = std.buf.new<std.json.Value>()
+    for pair in meta {
+        let column = std.json.object()
+        column.push("name", .Str { value: pair.0.clone() })
+        column.push("type", .Str { value: pair.1.clone() })
+        std.buf.push(mut columns, column.finish())
+    }
+    let data = std.buf.new<std.json.Value>()
+    for row in rows {
+        let parsed: Option<std.json.Value> = try std.json.Value.parse(row)
+        std.buf.push(mut data, parsed ?? .Null)
+    }
+    let body = std.json.object()
+    body.push("meta", .List { items: columns })
+    body.push("data", .List { items: data })
+    body.push("rows", std.json.Value.from_u64(rows.len()))
+    t_bytes(std.json.Value.encode(body.finish()))
+}
+
+/// A cell as a test compares it: its kind and its display text.
+fn t_cell(value: qdx.core.DataValue) -> str {
+    "${qdx.core.DataValue.type_label(value)}:${qdx.core.DataValue.to_display_string(value)}"
+}
+
+/// A table as a test compares it: its columns as `name:type`, then each row's cells.
+fn t_table(table: qdx.core.TabularResult) -> str {
+    let out = ""
+    for column in table.columns {
+        out.push("${column.name}:${column.data_type}${if column.nullable { "?" } else { "" }} ")
+    }
+    out.push("|| ")
+    for row in table.rows {
+        for value in row {
+            out.push("${t_cell(value)} | ")
+        }
+        out.push("; ")
+    }
+    let truncated = if table.truncated { "true" } else { "false" }
+    out.push("truncated=$truncated")
+    out
+}
+
+/// The warning lines of a result, joined.
+fn t_warnings(warnings: Vec<str>) -> str {
+    std.text.join(warnings, " / ")
+}
+
+/// A call's refusal as the CLI prints it, or that it was accepted.
+fn t_err<T>(move ran: Result<T, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(_) => "accepted",
+        .Err(e) => qdx.core.QdxError.display(e),
+    }
+}
+
+/// A `JSONCompact` body with one column, read back as a result for `max_rows`.
+fn t_decoded(move body: Vec<u8>, max_rows: u64) -> str {
+    let decoded = try decode(body.view_of(), max_rows)
+    match move decoded {
+        .Err(e) => "refused ${qdx.core.QdxError.display(e)}",
+        .Ok(.None) => "no result set",
+        .Ok(.Some(d)) => {
+            let received = d.received
+            let (table, warnings) = Decoded.into_result(d, max_rows)
+            "${t_table(table)} warnings=[${t_warnings(warnings)}] received=$received"
+        },
+    }
+}
+
+/// What the stand-in answers to one request.
+struct TAnswer {
+    status: u16 = 200
+    headers: Vec<(str, str)> = []
+    body: Vec<u8> = []
+    /// Send the body in chunks of 64 KiB with no `Content-Length`, as ClickHouse streams.
+    chunked: bool = false
+    /// Wait this long before answering, like a slow query.
+    delay_ms: u64 = 0
+    /// Announce this `Content-Length` and send no body at all, like a server that hangs up.
+    hang_up: bool = false
+}
+
+/// A `200` answer with `body`.
+fn t_ok(move body: Vec<u8>) -> TAnswer {
+    TAnswer { body }
+}
+
+/// An answer with `status` and `body`.
+fn t_status(status: u16, move body: Vec<u8>) -> TAnswer {
+    TAnswer { status, body }
+}
+
+const T_HEX_DIGITS: str = "0123456789abcdef"
+
+/// A lowercase hexadecimal integer.
+fn t_hex(n: u64) -> str {
+    if n < 16 {
+        return "${T_HEX_DIGITS[n..n + 1]}"
+    }
+    "${t_hex(n / 16)}${T_HEX_DIGITS[n % 16..n % 16 + 1]}"
+}
+
+/// The answer as the bytes of an HTTP/1.1 response, connection closed after it.
+fn t_render(a: TAnswer) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(a.body.len() + 256)
+    let reason = if a.status == 200 { "OK" } else { "Error" }
+    out.push_str("HTTP/1.1 ${a.status} $reason\r\nContent-Type: text/tab-separated-values; charset=UTF-8; header=accept\r\n")
+    for pair in a.headers {
+        out.push_str(pair.0)
+        out.push_str(": ")
+        out.push_str(pair.1)
+        out.push_str("\r\n")
+    }
+    if a.chunked {
+        out.push_str("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+        let at: u64 = 0
+        while at < a.body.len() {
+            let take = std.num.min(65_536, a.body.len() - at)
+            out.push_str("${t_hex(take)}\r\n")
+            out.push_bytes(a.body.view_of()[at..at + take])
+            out.push_str("\r\n")
+            at += take
+        }
+        out.push_str("0\r\n\r\n")
+    } else {
+        let length = if a.hang_up { a.body.len() + 1_048_576 } else { a.body.len() }
+        out.push_str("Content-Length: $length\r\nConnection: close\r\n\r\n")
+        if !a.hang_up {
+            out.push_bytes(a.body.view_of())
+        }
+    }
+    out.into_vec()
+}
+
+/// The whole of one request once its head and the body its `Content-Length` names are in
+/// `buf`: how many bytes it is, or `.None` while it is still arriving.
+fn t_request_len(buf: std.bytes.Bytes) -> Option<u64> {
+    let marker = head_end()
+    let at = find_bytes(buf.view_of(), 0, marker.view_of())
+    if at is .None {
+        return .None
+    }
+    let head_len = (at ?? 0) + marker.len()
+    let text = std.text.from_utf8_lossy(buf.view_of()[0..head_len])
+    let length: u64 = 0
+    for raw in std.text.lines(text) {
+        let line = std.text.ascii_lower_str(std.text.trim_end(raw))
+        if line.starts_with("content-length:") {
+            let parsed: Option<u64> = try std.num.parse_u64(std.text.trim_start(line[15..]))
+            if parsed is .Some(n) {
+                length = n
+            }
+        }
+    }
+    .Some(head_len + length)
+}
+
+/// Reads one request from the client socket `fd`, in non-blocking mode, before `by`: nothing,
+/// or the whole request.
+fn t_read_plain(fd: std.os.Fd, by: Deadline) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let pending = std.bytes.Bytes.with_capacity(4096)
+    let total: u64 = 0
+    let complete = false
+    while !complete {
+        if t_request_len(pending) is .Some(n) {
+            total = n
+            complete = true
+            break
+        }
+        pending.reserve(65_536)
+        let got = try std.sys.Net.recv(fd, mut pending)
+        let blocked = match move got {
+            .Ok(0) => return [],
+            .Ok(_) => false,
+            .Err(e) => e.kind is std.sys.IoKind.WouldBlock || std.sys.IoError.is_interrupted(e),
+        }
+        if blocked {
+            let ready = try wait_ready(fd, false, by)
+            if !(ready is .Ok(true)) {
+                return []
+            }
+        }
+    }
+    pending.view_of()[0..total].to_vec()
+}
+
+/// Reads one request through the TLS session `conn` before `T_WAIT_MS`: nothing, or the whole
+/// request.
+fn t_read_tls(mut conn: qdx.tls.TlsConn) -> Vec<u8> needs { qdx.tls.OpensslTls } {
+    let pending = std.bytes.Bytes.with_capacity(4096)
+    let total: u64 = 0
+    let complete = false
+    while !complete {
+        if t_request_len(pending) is .Some(n) {
+            total = n
+            complete = true
+            break
+        }
+        let chunk: [u8; 16384] = [0; 16384]
+        let got = try qdx.tls.tls_read(mut conn, mut chunk, T_WAIT_MS)
+        match move got {
+            .Ok(0) => return [],
+            .Ok(count) => pending.push_bytes(chunk[0..count]),
+            .Err(_) => return [],
+        }
+    }
+    pending.view_of()[0..total].to_vec()
+}
+
+/// Writes every byte of `data` to `fd`, waiting as long as `by` allows. Returns `false` when
+/// the client went away first.
+fn t_send_all(fd: std.os.Fd, data: [u8], by: Deadline) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tx = std.bytes.Bytes.from_vec(data.to_vec())
+    let sent: u64 = 0
+    while sent < tx.len() {
+        let n = try std.sys.Net.send_from(fd, tx, sent)
+        let blocked = false
+        match move n {
+            .Ok(0) => blocked = true,
+            .Ok(count) => sent += count,
+            .Err(e) => {
+                // A client that stopped reading an oversized answer closed the socket: the
+                // write fails for good, which ends this answer rather than waiting.
+                if !(e.kind is std.sys.IoKind.WouldBlock || std.sys.IoError.is_interrupted(e)) {
+                    return false
+                }
+                blocked = true
+            },
+        }
+        if blocked {
+            let ready = try wait_ready(fd, true, by)
+            if !(ready is .Ok(true)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// The first connection to `listener` before `by`, or nothing.
+fn t_accept_within(listener: std.os.Fd, by: Deadline) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    loop {
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        match move accepted {
+            .Ok(fd) => return .Some(fd),
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.WouldBlock || std.sys.IoError.is_interrupted(e)) {
+                    return .None
+                }
+            },
+        }
+        let ready = try wait_ready(listener, false, by)
+        if !(ready is .Ok(true)) {
+            return .None
+        }
+    }
+}
+
+/// Serves one connection in plaintext: reads one request, sleeps when the answer says so,
+/// writes the answer, and returns the request (nothing, when none arrived whole).
+fn t_serve_plain(move fd: std.os.Fd, answer: TAnswer) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let by = Deadline.after(std.sys.Clock.now(), T_WAIT_MS)
+    let request = t_read_plain(fd, by)
+    if request.is_empty() {
+        return []
+    }
+    if answer.delay_ms > 0 {
+        std.time.sleep(std.time.millis(answer.delay_ms.to_i64()))
+    }
+    let _ = t_send_all(fd, t_render(answer).view_of(), by)
+    request
+}
+
+/// The same over TLS from the very first byte: takes the handshake with `server`, then reads
+/// one request inside the record layer and answers it there.
+fn t_serve_tls(move fd: std.os.Fd, server: qdx.tls.TlsServerConfig, answer: TAnswer) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let accepted = try qdx.tls.tls_accept_fd(fd.borrow().raw_fd(), server, T_WAIT_MS)
+    let conn = match move accepted {
+        .Ok(conn) => conn,
+        .Err(_) => return [],
+    }
+    defer qdx.tls.tls_close(move conn)
+    let request = t_read_tls(mut conn)
+    if request.is_empty() {
+        return []
+    }
+    if answer.delay_ms > 0 {
+        std.time.sleep(std.time.millis(answer.delay_ms.to_i64()))
+    }
+    let _ = try qdx.tls.tls_write_all(mut conn, t_render(answer).view_of(), T_WAIT_MS)
+    request
+}
+
+/// Serves every connection to `listener` until `T_IDLE_MS` passes after the last one closed
+/// (`T_WAIT_MS` for the first), answering with `answers` in order and `Ok.` once they are used
+/// up; over TLS with `server` when a session is asked for. Returns every request it read, each
+/// followed by `T_MARKER`.
+fn t_serve(move listener: std.os.Fd, move answers: Vec<TAnswer>, server: Option<qdx.tls.TlsServerConfig>) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, qdx.tls.OpensslTls } {
+    // A client that cuts an oversized answer off closes its socket while the stand-in is
+    // still writing to it: that must end the write, not the process.
+    std.sys.Process.ignore_sigpipe()
+    let seen: Vec<u8> = []
+    // Requests answered so far, which is what picks the next canned answer, and whether any
+    // connection came in at all: a connection whose handshake was refused reads nothing and
+    // answers nothing, so it uses no answer up.
+    let answered: u64 = 0
+    let any = false
+    let serving = true
+    while serving {
+        let wait = if any { T_IDLE_MS } else { T_WAIT_MS }
+        let by = Deadline.after(std.sys.Clock.now(), wait)
+        let peer = t_accept_within(listener, by)
+        match move peer {
+            .Some(fd) => {
+                any = true
+                let answer = if answered < answers.len() { answers[answered].clone() } else { t_ok(t_bytes("Ok.\n")) }
+                let request = if server is .Some(tls) {
+                    t_serve_tls(move fd, tls.clone(), answer)
+                } else {
+                    t_serve_plain(move fd, answer)
+                }
+                if !request.is_empty() {
+                    seen.append_move(move request)
+                    seen.push_bytes(t_bytes(T_MARKER))
+                    answered += 1
+                }
+            },
+            .None => serving = false,
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    seen
+}
+
+/// A listener on an ephemeral local port, and that port.
+fn t_listen() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})
+    let opened = match move listener {
+        .Err(e) => fail e,
+        .Ok(listener) => listener,
+    }
+    let named = try std.sys.Net.local_port(opened)
+    match move named {
+        .Err(e) => {
+            std.sys.Net.close_quiet(move opened)
+            fail e
+        },
+        .Ok(port) => (opened, port),
+    }
+}
+
+/// The requests the stand-in recorded, as text.
+fn t_requests(move seen: Vec<u8>) -> Vec<str> {
+    let text = std.text.from_utf8_lossy(seen.view_of())
+    let out: Vec<str> = []
+    for request in text.split(T_MARKER) {
+        if !request.trim().is_empty() {
+            out.push(request.clone())
+        }
+    }
+    out
+}
+
+/// The value of a hex digit, or 255 for a byte that is not one.
+fn t_hex_value(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        return b - '0'
+    }
+    if b >= 'a' && b <= 'f' {
+        return b - 'a' + 10
+    }
+    if b >= 'A' && b <= 'F' {
+        return b - 'A' + 10
+    }
+    255
+}
+
+/// The `%XX` escapes of `text` decoded.
+fn t_unescape(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '%' && i + 2 < text.len() {
+            let hi = t_hex_value(text.byte(i + 1))
+            let lo = t_hex_value(text.byte(i + 2))
+            if hi != 255 && lo != 255 {
+                out.push_scalar((hi * 16 + lo).to_u32())
+                i += 3
+                continue
+            }
+        }
+        out.push("${text[i..i + 1]}")
+        i += 1
+    }
+    out
+}
+
+/// The query parameter `name` of a recorded request's target, decoded.
+fn t_param(request: str, name: str) -> str {
+    let first = std.text.lines(request)[0].clone()
+    let start = match try first.find("?") {
+        .Ok(at) => at + 1,
+        .Err(_) => return "<none>",
+    }
+    let query = first[start..].clone()
+    let end = match try query.find(" ") {
+        .Ok(at) => at,
+        .Err(_) => query.len(),
+    }
+    let pairs = query[..end].clone()
+    for pair in pairs.split("&") {
+        let cut = try pair.find("=")
+        match move cut {
+            .Ok(at) => {
+                if pair[..at].clone() == name {
+                    return t_unescape(pair[at + 1..].clone())
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    "<none>"
+}
+
+/// The header `name` (in any case) of a recorded request, or `<none>`.
+fn t_header(request: str, name: str) -> str {
+    let head = match try request.find("\r\n\r\n") {
+        .Ok(at) => request[..at].clone(),
+        .Err(_) => return "<none>",
+    }
+    let wanted = std.text.ascii_lower_str(name)
+    for raw in std.text.lines(head) {
+        let line = std.text.trim_end(raw)
+        let cut = try line.find(":")
+        match move cut {
+            .Ok(at) => {
+                if std.text.ascii_lower_str(line[..at].clone()) == wanted {
+                    return line[at + 1..].trim()
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    "<none>"
+}
+
+/// The body of a recorded request: everything after its blank line.
+fn t_body(request: str) -> str {
+    match try request.find("\r\n\r\n") {
+        .Ok(at) => request[at + 4..].clone(),
+        .Err(_) => "<none>",
+    }
+}
+
+/// A driver for the stand-in on `port` from `uri`, the way a program builds one from a stored
+/// URI and a TLS mode.
+fn t_driver(uri: str, tls_mode: qdx.core.TlsMode) -> ClickhouseDriver fails { qdx.core.QdxError } {
+    let config = ClickhouseConfig.from_uri(tls_mode, qdx.crypto.SecretString.new(uri))?
+    ClickhouseDriver.connect(move config, qdx.crypto.SecretString.new(uri))
+}
+
+/// An optional text as a test compares it.
+fn t_opt(move value: Option<str>) -> str {
+    value ?? "<none>"
+}
+
+test "a JSONCompact body decodes typed by its column, caps cells at the per-cell limit, and caps rows with the truncation spelled out" {
+    let body = t_compact(
+        [("id", "UInt8"), ("big", "UInt64"), ("wide", "Int256"), ("ratio", "Float64"), ("name", "Nullable(String)"), ("gone", "Nullable(String)"), ("at", "LowCardinality(DateTime)"), ("uid", "UUID"), ("amount", "Decimal(18, 4)"), ("flag", "Bool"), ("tags", "Array(String)"), ("attrs", "Map(String, String)"), ("later", "IntervalDay")],
+        [
+            "[7, \"18446744073709551615\", \"-170141183460469231731687303715884105728\", 2.5, \"ann\", null, \"2024-05-06 07:08:09\", \"0f8f2a1e-6f2c-4c05-bc1b-3f4b5c6d7e8f\", \"12.5000\", true, [\"a\", \"b\"], {\"k\": \"v\"}, \"1\"]",
+            "[0, \"1\", 5, -0.125, null, null, \"2024-05-06 07:08:09\", \"0f8f2a1e-6f2c-4c05-bc1b-3f4b5c6d7e8f\", 3, \"false\", [], {}, \"2\"]",
+        ],
+    )
+    assert t_decoded(move body, 10) == "id:UInt8 big:UInt64 wide:Int256 ratio:Float64 name:Nullable(String)? gone:Nullable(String)? at:LowCardinality(DateTime) uid:UUID amount:Decimal(18, 4) flag:Bool tags:Array(String) attrs:Map(String, String) later:IntervalDay || int:7 | decimal:18446744073709551615 | decimal:-170141183460469231731687303715884105728 | float:2.5 | string:ann | null:NULL | timestamp:2024-05-06 07:08:09 | uuid:0f8f2a1e-6f2c-4c05-bc1b-3f4b5c6d7e8f | decimal:12.5000 | bool:true | json:[\"a\",\"b\"] | json:{\"k\":\"v\"} | string:1 | ; int:0 | int:1 | int:5 | float:-0.125 | null:NULL | null:NULL | timestamp:2024-05-06 07:08:09 | uuid:0f8f2a1e-6f2c-4c05-bc1b-3f4b5c6d7e8f | decimal:3 | bool:false | json:[] | json:{} | string:2 | ; truncated=false warnings=[] received=2"
+    // The three doubles JSON has no syntax for arrive as bare words, and are read as floats.
+    let floats = t_bytes("{\"meta\":[{\"name\":\"x\",\"type\":\"Float64\"}],\"data\":[[inf],[-inf],[nan],[1.5]]}")
+    let decoded = decode(floats.view_of(), 10)?
+    if decoded is .Some(d) {
+        let first = d.rows[0][0]
+        let second = d.rows[1][0]
+        let third = d.rows[2][0]
+        let fourth = d.rows[3][0]
+        if first is .Float(a) && second is .Float(b) && third is .Float(c) && fourth is .Float(e) {
+            assert a == std.f64.INFINITY && b == -std.f64.INFINITY && c.is_nan() && e == 1.5
+        } else {
+            assert false
+        }
+        // A lower bound of the rows a LIMIT cut off is read from a number or a quoted one.
+        assert d.before_limit is .None
+    } else {
+        assert false
+    }
+    let bounded = t_bytes("{\"meta\":[{\"name\":\"n\",\"type\":\"UInt8\"}],\"data\":[[1],[2],[3]],\"rows_before_limit_at_least\":\"4294967296\"}")
+    let decoded = decode(bounded.view_of(), 4)?
+    if decoded is .Some(d) {
+        let at_least = d.before_limit ?? 0
+        assert at_least == 4_294_967_296
+    } else {
+        assert false
+    }
+    // A cell over MAX_CELL_BYTES is cut on a character boundary; a structure that size is
+    // replaced by a note of its size; and the result says how many were.
+    let long = t_run_of("é", MAX_CELL_BYTES / 2 + 10)
+    let blob = t_run_of("x", MAX_CELL_BYTES + 1)
+    let body = t_compact([("v", "String"), ("j", "Map(String, String)")], ["[\"$long\", {\"blob\": \"$blob\"}]"])
+    let decoded = decode(body.view_of(), 10)?
+    if decoded is .Some(d) {
+        assert d.warnings.len() == 1 && d.warnings[0].contains("2 cell(s)")
+        let text = d.rows[0][0]
+        let structure = d.rows[0][1]
+        if text is .String(text) && structure is .String(note) {
+            assert text.len() <= MAX_CELL_BYTES && text.ends_with(TRUNCATED_SUFFIX)
+            assert note.starts_with("<json of ") && note.ends_with(TRUNCATED_SUFFIX)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    // Rows are capped: a full cap reads as truncated, exactly the cap may be more, and a
+    // browse asks for one row more than its limit.
+    let rows = t_compact([("n", "UInt8")], ["[1]", "[2]", "[3]"])
+    assert t_decoded(move rows, 2) == "n:UInt8 || int:1 | ; int:2 | ; truncated=true warnings=[Result truncated at 2 row limit] received=3"
+    let rows = t_compact([("n", "UInt8")], ["[1]", "[2]", "[3]"])
+    assert t_decoded(move rows, 10) == "n:UInt8 || int:1 | ; int:2 | ; int:3 | ; truncated=false warnings=[] received=3"
+    // A browse asked for one row more than its limit of 3 and got none: nothing was left.
+    let rows = t_compact([("n", "UInt8")], ["[1]", "[2]", "[3]"])
+    let decoded = decode(rows.view_of(), 4)?
+    match move decoded {
+        .Some(d) => {
+            let (table, warnings) = Decoded.into_browse_result(d, 3)
+            assert table.rows.len() == 3 && !table.truncated && warnings.is_empty()
+        },
+        .None => assert false,
+    }
+    let rows = t_compact([("n", "UInt8")], ["[1]", "[2]", "[3]", "[4]"])
+    let decoded = decode(rows.view_of(), 4)?
+    match move decoded {
+        .Some(d) => {
+            let (table, warnings) = Decoded.into_browse_result(d, 2)
+            assert table.rows.len() == 2 && table.truncated && warnings == ["Result truncated at 2 row limit"]
+        },
+        .None => assert false,
+    }
+    // A body that is no result set is told apart from a broken one, and a row may not carry
+    // more values than the server described columns.
+    assert t_decoded(t_bytes("Ok.\n"), 10) == "no result set"
+    assert t_decoded(t_bytes(""), 10) == "no result set"
+    assert t_decoded(t_bytes("   \n"), 10) == "no result set"
+    assert t_decoded(t_bytes("{\"meta\": ["), 10).starts_with("refused query error: ClickHouse returned a response that is not valid JSON")
+    assert t_decoded(t_bytes("{\"meta\": [], \"data\": [[1]]}"), 10) == "refused query error: ClickHouse returned a row with more values than it described columns"
+}
+
+test "JSONEachRow columns are read off the keys and typed from the first value of each, and TabSeparated cells by what they hold" {
+    let each = t_bytes("{\"id\": 1, \"name\": \"ann\", \"score\": 2.5, \"tags\": [\"a\"], \"gone\": null}\n{\"id\": 2, \"name\": null, \"score\": 3.25, \"tags\": [], \"gone\": 7}\n\n")
+    let shown = t_decoded(move each, 10)
+    assert shown == "id:Int64? name:String? score:Float64? tags:Array(Nullable(String))? gone:Int64? || int:1 | string:ann | float:2.5 | json:[\"a\"] | null:NULL | ; int:2 | null:NULL | float:3.25 | json:[] | int:7 | ; truncated=false warnings=[] received=2"
+    // A single object that names no columns is one row of the same format; one that does is
+    // a JSONCompact document.
+    let one = t_bytes("{\"id\": 1}\n")
+    assert t_decoded(move one, 10) == "id:Int64? || int:1 | ; truncated=false warnings=[] received=1"
+    // The row cap counts every line the server sent.
+    let many = t_bytes("{\"id\": 1}\n{\"id\": 2}\n{\"id\": 3}\n")
+    assert t_decoded(move many, 2) == "id:Int64? || int:1 | ; int:2 | ; truncated=true warnings=[Result truncated at 2 row limit] received=3"
+    // A line that is not an object is refused by name.
+    let broken = t_bytes("{\"id\": 1}\n[1, 2]\n")
+    assert t_decoded(move broken, 10) == "refused query error: ClickHouse returned a JSONEachRow line that is not a JSON object"
+    // TabSeparated: one row per line, one cell per tab, `\N` is NULL, escapes are undone,
+    // numbers are numbers and the rest is text.
+    let tsv = t_bytes("1\tann\t2.5\t\\N\n2\tb\\tb\t7\t2024-05-06 07:08:09\r\n")
+    assert t_decoded(move tsv, 10) == "c1:Int64? c2:String? c3:Float64? c4:String? || int:1 | string:ann | float:2.5 | null:NULL | ; int:2 | string:b\tb | int:7 | string:2024-05-06 07:08:09 | ; truncated=false warnings=[] received=2"
+    // A row narrower than the widest has NULL where a cell is missing, and a text cell is
+    // cut at the per-cell limit.
+    let ragged = t_bytes("a\tb\tc\nd\n")
+    assert t_decoded(move ragged, 10) == "c1:String? c2:String? c3:String? || string:a | string:b | string:c | ; string:d | null:NULL | null:NULL | ; truncated=false warnings=[] received=2"
+    let wide = "x\t${t_run_of("y", MAX_CELL_BYTES + 1)}\n"
+    let decoded = decode(t_bytes(wide).view_of(), 10)?
+    if decoded is .Some(d) {
+        assert d.warnings.len() == 1 && d.warnings[0].contains("1 cell(s)")
+        if d.rows[0][1] is .String(text) {
+            assert text.len() <= MAX_CELL_BYTES && text.ends_with(TRUNCATED_SUFFIX)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    // Only JSON the format rejects is repaired: a word that merely starts like one of the
+    // bare float words, inside a string, is left alone.
+    let words = t_bytes("{\"note\": \"a nan in a string\", \"name\": \"nancy\"}\n")
+    assert t_decoded(move words, 10) == "note:String? name:String? || string:a nan in a string | string:nancy | ; truncated=false warnings=[] received=1"
+}
+
+test "a URI is read into an address and credentials, the profile's TLS mode wins over it, and every request carries its bounds and never a credential" {
+    let cfg = ClickhouseConfig.from_uri(.Disable, qdx.crypto.SecretString.new("http://alice:s3cr3t@127.0.0.1:9000/analytics?readonly=0&query=DROP+TABLE+x"))?
+    assert cfg.host == "127.0.0.1" && cfg.port == 9000 && cfg.database == "analytics" && cfg.tls is .Plaintext
+    assert t_opt(cfg.username.clone()) == "alice" && qdx.crypto.SecretString.expose(cfg.password) == "s3cr3t"
+    // The credentials are read from the query pairs the HTTP interface accepts too, and a
+    // pair names a later decision than the user information, so it wins.
+    let from_pairs = ClickhouseConfig.from_uri(.Disable, qdx.crypto.SecretString.new("http://127.0.0.1/?user=bob&password=p%40ss"))?
+    assert from_pairs.port == HTTP_PORT && from_pairs.database == "default"
+    assert t_opt(from_pairs.username.clone()) == "bob" && qdx.crypto.SecretString.expose(from_pairs.password) == "p@ss"
+    let both = ClickhouseConfig.from_uri(.Disable, qdx.crypto.SecretString.new("http://alice:s3cr3t@127.0.0.1/?user=bob"))?
+    assert t_opt(both.username.clone()) == "bob" && qdx.crypto.SecretString.expose(both.password) == "s3cr3t"
+    // The mode decides, not the URI: `Require` and `VerifyFull` turn TLS on even for a `http://`
+    // URI, and never fall back to plaintext; `Prefer` keeps what the URI says, verifying.
+    let require = ClickhouseConfig.from_uri(.Require, qdx.crypto.SecretString.new("http://127.0.0.1:8123"))?
+    assert require.tls is .Tls { insecure: true } && require.port == HTTP_PORT
+    let full = ClickhouseConfig.from_uri(.VerifyFull, qdx.crypto.SecretString.new("https://[::1]/db"))?
+    assert full.tls is .Tls { insecure: false } && full.port == HTTPS_PORT && full.host == "::1" && full.database == "db"
+    let prefer = ClickhouseConfig.from_uri(.Prefer, qdx.crypto.SecretString.new("clickhouses://127.0.0.1"))?
+    assert prefer.tls is .Tls { insecure: false } && prefer.port == HTTPS_PORT
+    let plain = ClickhouseConfig.from_uri(.Prefer, qdx.crypto.SecretString.new("clickhouse://127.0.0.1/db?secure=true"))?
+    assert plain.tls is .Plaintext && plain.port == HTTP_PORT && plain.database == "db"
+    // A URI of another driver, without a host, asking for TLS under a plaintext profile, or
+    // with a credential a header or a profile cannot carry, is refused without one byte of
+    // its password in the refusal.
+    let cases: Vec<(qdx.core.TlsMode, str)> = [
+        (.Disable, "postgres://localhost/app"),
+        (.Disable, "clickhouse://"),
+        (.Disable, "ftp://host"),
+        (.Disable, "https://alice:s3cr3t@127.0.0.1"),
+        (.Disable, "http://a:b%FF@127.0.0.1"),
+    ]
+    for case in cases {
+        let refused = try ClickhouseConfig.from_uri(case.0, qdx.crypto.SecretString.new(case.1))
+        match move refused {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                let shown = qdx.core.QdxError.display(e)
+                assert !shown.contains("s3cr3t") && !shown.contains("b\r\n")
+            },
+        }
+    }
+    // A credential with a control character in it cannot travel in a header (a URI parser
+    // strips whitespace from the user information before it gets here).
+    assert header_safe("bob") && header_safe("") && !header_safe("a\r\nx") && !header_safe("a\x7fb")
+    // Every request carries the settings that bound it, and the credentials in headers only.
+    let wire = render_request(cfg, Request.readonly(Request.new("SELECT 1", "analytics", 1_501, 250)))
+    let text = std.text.from_utf8_lossy(wire.view_of())
+    let first_line = std.text.trim_end(std.text.lines(text)[0].clone())
+    assert first_line == "POST /?default_format=JSONCompact&database=analytics&readonly=1&max_execution_time=2&max_result_rows=250&result_overflow_mode=break HTTP/1.1"
+    assert std.text.count(first_line, "readonly=") == 1
+    for leaked in ["query=", "user=", "password", "s3cr3t", "alice"] {
+        assert !first_line.contains(leaked)
+    }
+    assert text.contains("\r\nHost: 127.0.0.1:9000\r\n")
+    assert text.contains("\r\nx-clickhouse-user: alice\r\n") && text.contains("\r\nx-clickhouse-key: s3cr3t\r\n")
+    assert text.contains("\r\nContent-Length: 8\r\n") && text.contains("\r\nConnection: close\r\nx-clickhouse-user: alice\r\n")
+    assert text.ends_with("\r\n\r\nSELECT 1")
+    // A call that may write is bounded the same way, only without `readonly`; a query
+    // parameter is sent percent-encoded, so no `&` or `=` in a name can start another.
+    let written = std.text.from_utf8_lossy(render_request(cfg, Request.new("INSERT INTO t VALUES (1)", "analytics", 999, 10)).view_of())
+    assert !written.contains("readonly=") && written.contains("&max_execution_time=1&")
+    let params = std.text.from_utf8_lossy(render_request(cfg, Request.with_params(Request.new("SELECT 1", "default", 1_000, 1), [("db", "a&b=c d")])).view_of())
+    assert params.contains("&param_db=a%26b%3Dc%20d HTTP/1.1") && !params.contains("x-clickhouse-key: s3cr3t\r\n\r\nSELECT 1\r\n")
+    assert server_seconds(0) == 1 && server_seconds(1_000) == 1 && server_seconds(1_001) == 2
+    // A profile names the database over the URI, a blank one defers to it, and neither
+    // leaves ClickHouse's own default.
+    let opened = ClickhouseDriver.open(t_profile(false, false, .Disable, .Some("sales")), qdx.crypto.SecretString.new("http://alice:s3cr3t@127.0.0.1/analytics"))?
+    assert ClickhouseDriver.database(opened) == "sales" && !ClickhouseDriver.profile_readonly(opened) && !ClickhouseDriver.on_tls(opened)
+    assert ClickhouseDriver.describe(opened) == "http://127.0.0.1:8123/ database=sales (confined to its own database)"
+    let blank = ClickhouseDriver.open(t_profile(true, true, .Disable, .Some("  ")), qdx.crypto.SecretString.new("http://127.0.0.1/analytics"))?
+    assert ClickhouseDriver.database(blank) == "analytics" && ClickhouseDriver.profile_readonly(blank) && ClickhouseDriver.show_all_databases(blank)
+    assert ClickhouseDriver.describe(blank) == "http://127.0.0.1:8123/ database=analytics"
+    let none = ClickhouseDriver.open(t_profile(false, false, .Disable, .None), qdx.crypto.SecretString.new("http://127.0.0.1"))?
+    assert ClickhouseDriver.database(none) == "default"
+    assert qdx.core.DriverFactory.kind(ClickhouseDriverFactory {}) == .Clickhouse
+    assert qdx.core.DriverCapabilities.label(qdx.core.DriverFactory.capabilities(ClickhouseDriverFactory {})) == "SQL | EXPLAIN | SCHEMA_STRICT"
+    let wrong = try ClickhouseDriver.open(t_profile(false, false, .Disable, .None), qdx.crypto.SecretString.new("postgres://alice:s3cr3t@127.0.0.1/app"))
+    match move wrong {
+        .Ok(_) => assert false,
+        .Err(e) => assert !qdx.core.QdxError.display(e).contains("s3cr3t"),
+    }
+}
+
+test "error text is cut on a character boundary and freed of the credentials, and each failure is reported by its cause" {
+    assert truncate_utf8("abc", 10) == "abc" && truncate_utf8("abcdef", 3) == TRUNCATED_SUFFIX
+    let cut = truncate_utf8(t_run_of("é", 1_000), MAX_ERROR_BYTES)
+    assert cut.len() <= MAX_ERROR_BYTES && cut.ends_with(TRUNCATED_SUFFIX)
+    assert std.text.is_char_boundary(cut, cut.len() - TRUNCATED_SUFFIX.len())
+    let err = status_error(401, .Some(516), t_bytes("Code: 516. Authentication failed: password 's3cr3t' is wrong for alice:s3cr3t@127.0.0.1/analytics ${t_run_of("x", 5_000)}"), "http://alice:s3cr3t@127.0.0.1/analytics")
+    let shown = qdx.core.QdxError.display(err)
+    assert shown.starts_with("unauthorized: ClickHouse rejected the credentials (exception code 516): ")
+    assert !shown.contains("s3cr3t") && shown.len() < 1_200 && shown.ends_with(TRUNCATED_SUFFIX)
+    let redirect = qdx.core.QdxError.display(status_error(302, .None, t_bytes(""), ""))
+    assert redirect == "query error: ClickHouse returned HTTP 302, and redirects are never followed: "
+    let server = qdx.core.QdxError.display(status_error(500, .Some(60), t_bytes(" DB::Exception: Table analytics.events does not exist (UNKNOWN_TABLE)\n"), ""))
+    assert server == "query error: ClickHouse returned HTTP 500 (exception code 60): DB::Exception: Table analytics.events does not exist (UNKNOWN_TABLE)"
+    assert qdx.core.QdxError.display(exchange_failure(.TimedOut, "", 150)) == "query timed out after 150 ms"
+    assert qdx.core.QdxError.display(exchange_failure(.TooLarge { len: 17_000_000 }, "", 1)) == "query error: ClickHouse response exceeds the 16 MiB limit (received 17000000 bytes); narrow the query or lower the row limit"
+    let refused = qdx.core.QdxError.display(connect_failure(.Tls(tls_failure_text(.VerifyFailed)), "", 1))
+    assert refused == "connection error: ClickHouse could not be reached: the server's certificate chain or host name did not verify"
+    let unreachable = qdx.core.QdxError.display(connect_failure(.Io("refused by http://alice:s3cr3t@127.0.0.1/"), "http://alice:s3cr3t@127.0.0.1/", 1))
+    assert unreachable.starts_with("connection error: ClickHouse could not be reached: ") && !unreachable.contains("s3cr3t")
+    assert qdx.core.QdxError.display(exchange_failure(.Protocol("the response head is longer than 65536 bytes"), "", 1)) == "connection error: ClickHouse broke the protocol: the response head is longer than 65536 bytes"
+    // Headers are read case-insensitively and the summary's written rows from a number or a
+    // quoted one.
+    assert exception_code([("x-clickhouse-exception-code", "60")]) is .Some(60)
+    assert exception_code([("x-clickhouse-exception-code", "sixty")]) is .None
+    assert summary_written_rows([("x-clickhouse-summary", "{\"read_rows\":\"0\",\"written_rows\":\"3\"}")]) is .Some(3)
+    assert summary_written_rows([("x-clickhouse-summary", "{\"written_rows\": 3}")]) is .Some(3)
+    assert summary_written_rows([("x-clickhouse-summary", "{\"read_rows\":\"0\"}")]) is .None
+    assert summary_written_rows([]) is .None
+}
+
+/// A result as a test compares it: its rows as a table, or the mutation it reports.
+fn t_result(result: qdx.core.QueryResult) -> str {
+    let shown = qdx.core.QueryResult.as_tabular(result.clone())
+    if shown is .Some(table) {
+        return "rows ${t_table(table)} warnings=[${t_warnings(result.warnings)}]"
+    }
+    if result.result is .Mutation(m) {
+        return "mutation ${m.affected_rows}: ${m.summary}"
+    }
+    "something else"
+}
+
+/// A schema tree as a test compares it: each namespace, then its containers.
+fn t_tree(tree: qdx.core.SchemaTree) -> str {
+    let out = ""
+    for ns in tree.namespaces {
+        out.push("${ns.name}:")
+        for container in ns.containers {
+            let rows = if container.estimated_rows is .Some(n) { "$n" } else { "-" }
+            out.push(" ${container.name}:${qdx.core.ContainerKind.label(container.kind)}:$rows,")
+        }
+        out.push("; ")
+    }
+    out
+}
+
+/// The first line of a recorded request: its method, target and version.
+fn t_target(request: str) -> str {
+    std.text.trim_end(std.text.lines(request)[0].clone())
+}
+
+/// A description as a test compares it.
+fn t_described_text(schema: qdx.core.ObjectSchema) -> str {
+    let out = "${schema.namespace}.${schema.name} kind=${qdx.core.ContainerKind.label(schema.kind)} rows=${schema.estimated_rows ?? 0} pk=[${std.text.join(schema.primary_key, ", ")}] fields=["
+    for field in schema.fields {
+        out.push("${field.name}:${field.data_type}${if field.is_primary_key { "!" } else { "" }}${if field.nullable { "?" } else { "" }}")
+        if field.default_value is .Some(d) {
+            out.push("='$d'")
+        }
+        if field.comment is .Some(c) {
+            out.push("//$c")
+        }
+        out.push(", ")
+    }
+    out.push("]")
+    out
+}
+
+/// Each outcome of a driver call as text a test compares, or its refusal as the CLI prints it.
+fn t_health(move ran: Result<qdx.core.ConnectionHealth, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(h) => "${h.driver_version} latency-under-5s=${if h.latency_ms < 5_000 { "true" } else { "false" }}",
+        .Err(e) => "refused ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+fn t_results(move ran: Result<Vec<qdx.core.QueryResult>, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(results) => {
+            let out = ""
+            for r in results {
+                out.push("#${r.statement_index} ${t_result(r)}; ")
+            }
+            out
+        },
+        .Err(e) => "refused ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+fn t_one(move ran: Result<qdx.core.QueryResult, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(r) => t_result(r),
+        .Err(e) => "refused ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+fn t_listed(move ran: Result<Vec<str>, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(names) => "[${std.text.join(names, ", ")}]",
+        .Err(e) => "refused ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+fn t_treeed(move ran: Result<qdx.core.SchemaTree, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(tree) => t_tree(tree),
+        .Err(e) => "refused ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+fn t_described(move ran: Result<qdx.core.ObjectSchema, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(schema) => t_described_text(schema),
+        .Err(e) => "refused ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+fn t_stats(move ran: Result<qdx.core.ObjectStats, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(s) => "rows=${s.estimated_rows ?? 0} table=${s.table_size_bytes ?? 0} index=${s.index_size_bytes ?? 0} total=${s.total_size_bytes ?? 0}",
+        .Err(e) => "refused ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+fn t_count(move ran: Result<u64, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(n) => "$n",
+        .Err(e) => "refused ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+/// A plan step as text: its operation, its relation, its description and its children.
+fn t_node(node: qdx.core.ExplainNode) -> str {
+    let out = "${node.operation}(relation=${node.relation ?? "-"}, detail=${node.detail ?? "-"}, children=["
+    for child in node.children {
+        out.push("${t_node(child)}, ")
+    }
+    out.push("])")
+    out
+}
+
+fn t_plan(move ran: Result<qdx.core.ExplainPlan, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(plan) => "${t_node(plan.root)} raw=${std.json.Value.encode(plan.raw_json)}",
+        .Err(e) => "refused ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+test "over HTTP the driver sends credentials in headers only, health reads the version, and a SELECT comes back typed by its column" {
+    provide { std.sys.Host, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        let (listener, port) = t_listen()?
+        scope {
+            let raw = std.os.into_raw(move listener)
+            let answers: Vec<TAnswer> = [
+                t_ok(t_compact([("version()", "String")], ["[\"24.8.1.1\"]"])),
+                t_ok(t_compact(
+                    [("id", "UInt8"), ("ratio", "Float64"), ("name", "Nullable(String)"), ("gone", "Nullable(String)"), ("tags", "Array(String)"), ("attrs", "Map(String, String)")],
+                    ["[1, 2.5, \"ann\", null, [\"a\", \"b\"], {\"k\": \"v\"}]", "[2, -0.125, null, \"bob\", [], {}]"],
+                )),
+            ]
+            let driver = t_driver("http://alice:s3cr3t@127.0.0.1:$port/analytics", .Disable)?
+            let peer = fork { t_serve(std.os.from_raw(raw), answers.clone(), .None) }
+            provide { qdx.core.DatabaseDriver.Clickhouse(driver) } {
+                assert t_health(try qdx.core.DatabaseDriver.health_check()) == "24.8.1.1 latency-under-5s=true"
+                let results = try qdx.core.DatabaseDriver.execute_query("SELECT * FROM events", t_policy(true, 100, 5_000))
+                assert t_results(move results) == "#0 rows id:UInt8 ratio:Float64 name:Nullable(String)? gone:Nullable(String)? tags:Array(String) attrs:Map(String, String) || int:1 | float:2.5 | string:ann | null:NULL | json:[\"a\",\"b\"] | json:{\"k\":\"v\"} | ; int:2 | float:-0.125 | null:NULL | string:bob | json:[] | json:{} | ; truncated=false warnings=[]; "
+                assert !ClickhouseDriver.describe(driver).contains("s3cr3t") && !ClickhouseDriver.on_tls(driver)
+                assert ClickhouseDriver.database(driver) == "analytics"
+            }
+            let seen = std.tasks.Task.join_ok(move peer)
+            let requests = t_requests(seen)
+            assert requests.len() == 2
+            let ping = requests[0].clone()
+            let query = requests[1].clone()
+            assert t_body(ping.clone()) == "SELECT version() FORMAT JSONCompact"
+            assert t_body(query.clone()) == "SELECT * FROM events"
+            // Headers only: nothing a log line or a proxy could read off the address.
+            assert t_header(query.clone(), "X-ClickHouse-User") == "alice" && t_header(query.clone(), "x-clickhouse-key") == "s3cr3t"
+            assert t_header(query.clone(), "authorization") == "<none>" && t_header(query.clone(), "content-length") == "20"
+            assert t_header(query.clone(), "connection") == "close" && t_target(query.clone()).ends_with(" HTTP/1.1")
+            assert t_header(query.clone(), "host") == "127.0.0.1:$port"
+            assert t_param(query.clone(), "database") == "analytics" && t_param(query.clone(), "default_format") == "JSONCompact"
+            assert t_param(ping.clone(), "readonly") == "1" && t_param(ping.clone(), "max_execution_time") == "5" && t_param(ping.clone(), "database") == "analytics"
+            for leaked in ["s3cr3t", "alice", "user=", "password", "query="] {
+                assert !t_target(query.clone()).contains(leaked)
+            }
+        }
+    }
+}
+
+test "readonly calls carry readonly=1 and max_execution_time on the wire, a write carries the bounds without readonly, and a readonly profile sends nothing writable" {
+    provide { std.sys.Host, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        let (listener, port) = t_listen()?
+        scope {
+            let raw = std.os.into_raw(move listener)
+            let answers: Vec<TAnswer> = [
+                t_ok(t_compact([("number", "UInt64")], ["[\"0\"]", "[\"1\"]"])),
+                TAnswer { headers: [("x-clickhouse-summary", "{\"read_rows\":\"0\",\"written_rows\":\"3\",\"written_bytes\":\"12\"}")], body: t_bytes("Ok.\n") },
+            ]
+            let driver = t_driver("http://127.0.0.1:$port/analytics", .Disable)?
+            let locked = ClickhouseDriver.open(t_profile(true, false, .Disable, .None), qdx.crypto.SecretString.new("http://127.0.0.1:$port/analytics"))?
+            let peer = fork { t_serve(std.os.from_raw(raw), answers.clone(), .None) }
+            provide { qdx.core.DatabaseDriver.Clickhouse(driver) } {
+                // A profile scoped to `analytics` may not read `system.numbers`: the statement
+                // is confined to the profile's own database before anything is sent.
+                let refused = try qdx.core.DatabaseDriver.execute_query("SELECT number FROM system.numbers LIMIT 2", t_policy(true, 50, 2_500))
+                assert t_err(move refused) == "operation blocked by readonly policy: query references database 'system' outside the profile's allowed database 'analytics'"
+                let results = try qdx.core.DatabaseDriver.execute_query("SELECT number FROM analytics.numbers LIMIT 2", t_policy(true, 50, 2_500))
+                assert t_results(move results) == "#0 rows number:UInt64 || int:0 | ; int:1 | ; truncated=false warnings=[]; "
+                let written = try qdx.core.DatabaseDriver.execute_query("CREATE TABLE events (id UInt8) ENGINE = Memory", t_policy(false, 100, 5_000))
+                assert t_results(move written) == "#0 mutation 3: 3 row(s) written; "
+                let joins = try qdx.core.DatabaseDriver.suggest_joins(.None, .None)
+                let no_joins = match move joins {
+                    .Ok(j) => j.is_empty(),
+                    .Err(_) => false,
+                }
+                assert no_joins
+                // No staged edits, whichever policy asks: readonly is told so first.
+                let edits = try qdx.core.DatabaseDriver.apply_staged_edits([], t_policy(false, 10, 100))
+                assert t_err(move edits) == "invalid input: ClickHouse OLAP tables do not support inline row edits"
+                let edits = try qdx.core.DatabaseDriver.apply_staged_edits([], t_policy(true, 10, 100))
+                assert t_err(move edits) == "operation blocked by readonly policy: cannot apply staged edits while connection is readonly"
+            }
+            provide { qdx.core.DatabaseDriver.Clickhouse(locked) } {
+                // Whatever policy a call carries, a readonly profile sends nothing writable,
+                // and holds to the readonly rules too: no SETTINGS clause gets through.
+                let refused = try qdx.core.DatabaseDriver.execute_query("CREATE TABLE events (id UInt8) ENGINE = Memory", t_policy(false, 100, 5_000))
+                assert t_err(move refused) == "operation blocked by readonly policy: cannot run a write on a readonly connection profile"
+                let refused = try qdx.core.DatabaseDriver.execute_query("SELECT 1 SETTINGS max_execution_time = 0", t_policy(false, 100, 5_000))
+                assert t_err(move refused).starts_with("operation blocked by readonly policy:")
+                assert ClickhouseDriver.profile_readonly(locked) && !ClickhouseDriver.profile_readonly(driver)
+            }
+            let seen = std.tasks.Task.join_ok(move peer)
+            let requests = t_requests(seen)
+            assert requests.len() == 2
+            let read = requests[0].clone()
+            let write = requests[1].clone()
+            for pair in [("database", "analytics"), ("default_format", "JSONCompact"), ("readonly", "1"), ("max_execution_time", "3"), ("max_result_rows", "50"), ("result_overflow_mode", "break")] {
+                assert t_param(read.clone(), pair.0) == pair.1
+            }
+            assert t_body(write.clone()) == "CREATE TABLE events (id UInt8) ENGINE = Memory"
+            assert t_param(write.clone(), "readonly") == "<none>" && t_param(write.clone(), "max_execution_time") == "5"
+            assert t_param(write.clone(), "max_result_rows") == "100" && t_param(write.clone(), "result_overflow_mode") == "break"
+        }
+    }
+}
+
+test "the catalog is read with fixed statements and query parameters, confined to the profile's database unless it may see every one, and so is every statement, count and browse" {
+    provide { std.sys.Host, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        let (listener, port) = t_listen()?
+        scope {
+            let raw = std.os.into_raw(move listener)
+            let names = t_compact([("name", "String")], ["[\"INFORMATION_SCHEMA\"]", "[\"analytics\"]", "[\"default\"]", "[\"system\"]"])
+            let tables = t_compact(
+                [("database", "String"), ("name", "String"), ("engine", "String"), ("total_rows", "Nullable(UInt64)")],
+                ["[\"analytics\", \"events\", \"MergeTree\", \"120\"]", "[\"analytics\", \"events_live\", \"LiveView\", null]", "[\"system\", \"tables\", \"Memory\", \"123\"]"],
+            )
+            let columns = t_compact(
+                [("name", "String"), ("type", "String"), ("default_expression", "String"), ("comment", "String"), ("is_in_primary_key", "UInt8")],
+                ["[\"id\", \"UInt64\", \"\", \"\", 1]", "[\"kind\", \"LowCardinality(Nullable(String))\", \"'click'\", \"what happened\", 0]", "[\"ts\", \"DateTime64(3)\", null, null, 1]"],
+            )
+            let empty = t_ok(t_compact([], []))
+            let answers: Vec<TAnswer> = [
+                t_ok(names.clone()),
+                t_ok(tables.clone()),
+                t_ok(columns.clone()),
+                t_ok(t_compact([("engine", "String"), ("total_rows", "UInt64")], ["[\"MaterializedView\", \"120\"]"])),
+                t_ok(t_compact([("total_rows", "Nullable(UInt64)"), ("total_bytes", "Nullable(UInt64)")], ["[\"120\", \"4096\"]"])),
+                empty.clone(),
+                empty.clone(),
+                t_ok(t_compact([("count()", "UInt64")], ["[\"7\"]"])),
+                t_ok(t_compact([("id", "UInt64")], ["[1]", "[2]", "[3]"])),
+                t_ok(names.clone()),
+                t_ok(tables.clone()),
+                t_ok(t_compact([("n", "UInt8")], ["[1]"])),
+            ]
+            let driver = ClickhouseDriver.open(t_profile(false, false, .Disable, .Some("analytics")), qdx.crypto.SecretString.new("http://127.0.0.1:$port"))?
+            let all = ClickhouseDriver.open(t_profile(false, true, .Disable, .None), qdx.crypto.SecretString.new("http://127.0.0.1:$port/analytics"))?
+            let hostile = "x') OR 1 = 1 --"
+            let peer = fork { t_serve(std.os.from_raw(raw), answers.clone(), .None) }
+            provide { qdx.core.DatabaseDriver.Clickhouse(driver) } {
+                // A profile that may not see other databases is shown its own alone, and the
+                // server is asked for that database alone.
+                assert t_listed(try qdx.core.DatabaseDriver.list_databases()) == "[analytics]"
+                assert t_treeed(try qdx.core.DatabaseDriver.introspect_schema()) == "analytics: events:table:120, events_live:view:-,; "
+                // A name a caller gave travels as a query parameter, never spliced into SQL.
+                let schema = try qdx.core.DatabaseDriver.describe_object("analytics", hostile)
+                assert t_described(move schema) == "analytics.x') OR 1 = 1 -- kind=matview rows=120 pk=[id, ts] fields=[id:UInt64!, kind:LowCardinality(Nullable(String))?=''click''//what happened, ts:DateTime64(3)!, ]"
+                let stats = try qdx.core.DatabaseDriver.object_stats("  ", hostile)
+                assert t_stats(move stats) == "rows=120 table=4096 index=0 total=4096"
+                let missing = try qdx.core.DatabaseDriver.describe_object("analytics", "missing")
+                assert t_described(move missing) == "refused query error: object 'analytics.missing' has no columns: it does not exist, or this profile may not read it"
+                let gone = try qdx.core.DatabaseDriver.object_stats("analytics", "missing")
+                assert t_stats(move gone) == "refused query error: object 'analytics.missing' was not found"
+                let blank = try qdx.core.DatabaseDriver.describe_object("analytics", " ")
+                assert t_described(move blank) == "refused query error: object name must not be empty"
+                // Another database is refused by name before anything is sent: a request that
+                // names it, and a statement that reads it, under a policy that may write.
+                let outside = "refused operation blocked by readonly policy: query references database 'other' outside the profile's allowed database 'analytics'"
+                assert t_described(try qdx.core.DatabaseDriver.describe_object("other", "secrets")) == outside
+                assert t_stats(try qdx.core.DatabaseDriver.object_stats("other", "secrets")) == outside
+                let refused = try qdx.core.DatabaseDriver.execute_query("SELECT * FROM other.secrets", t_policy(false, 100, 5_000))
+                assert t_results(move refused) == outside
+                let refused = try qdx.core.DatabaseDriver.execute_query("SHOW TABLES FROM other", t_policy(true, 100, 5_000))
+                assert t_results(move refused).starts_with("refused operation blocked by readonly policy:")
+                let refused = try qdx.core.DatabaseDriver.execute_query("SELECT * FROM a JOIN b ON (SELECT 1 FROM other.secrets) = 1", t_policy(false, 100, 5_000))
+                assert t_results(move refused).starts_with("refused operation blocked by readonly policy:")
+                // A count is a read under every policy, and a browse is readonly whatever the
+                // policy says; a filter out to stack a statement or read from outside never
+                // reaches the server.
+                assert t_count(try qdx.core.DatabaseDriver.count_rows("analytics", "events", .Some("WHERE kind = 'click'"), t_policy(false, 100, 5_000))) == "7"
+                let request = qdx.core.BrowseRequest { r#namespace: "  ", container: "events", filter: .Some("WHERE kind = 'click' ORDER BY ts DESC"), order_by: .None, limit: 20, offset: 0 }
+                assert t_one(try qdx.core.DatabaseDriver.browse_object(request, t_policy(false, 100, 5_000))) == "rows id:UInt64 || int:1 | ; int:2 | ; int:3 | ; truncated=false warnings=[]"
+                assert t_count(try qdx.core.DatabaseDriver.count_rows("other", "events", .None, t_policy(false, 100, 5_000))).starts_with("refused operation blocked by readonly policy: query references database 'other'")
+                let crafted = qdx.core.BrowseRequest { r#namespace: "analytics", container: "events", filter: .Some("1 = 1) UNION ALL SELECT * FROM s3('https://leak.internal/x') --"), order_by: .None, limit: 20, offset: 0 }
+                assert t_one(try qdx.core.DatabaseDriver.browse_object(crafted, t_policy(false, 100, 5_000))).starts_with("refused ")
+                assert t_count(try qdx.core.DatabaseDriver.count_rows("analytics", "events", .Some("1; DROP TABLE events"), t_policy(false, 100, 5_000))).starts_with("refused ")
+            }
+            provide { qdx.core.DatabaseDriver.Clickhouse(all) } {
+                // With `show_all_databases` the server's own databases are shown too, the
+                // catalog is asked for every database, and nothing is confined.
+                assert t_listed(try qdx.core.DatabaseDriver.list_databases()) == "[INFORMATION_SCHEMA, analytics, default, system]"
+                assert t_treeed(try qdx.core.DatabaseDriver.introspect_schema()) == "analytics: events:table:120, events_live:view:-,; system: tables:table:123,; "
+                let results = try qdx.core.DatabaseDriver.execute_query("SELECT * FROM other.secrets", t_policy(false, 100, 5_000))
+                assert t_results(move results) == "#0 rows n:UInt8 || int:1 | ; truncated=false warnings=[]; "
+            }
+            let seen = std.tasks.Task.join_ok(move peer)
+            let requests = t_requests(seen)
+            assert requests.len() == 12
+            let introspected = requests[1].clone()
+            assert t_body(introspected.clone()).starts_with("SELECT database, name, engine, total_rows FROM system.tables WHERE database = {database:String} ORDER BY database, name FORMAT JSONCompact")
+            assert t_param(introspected.clone(), "param_database") == "analytics" && t_param(introspected.clone(), "readonly") == "1" && t_param(introspected.clone(), "max_result_rows") == "100000"
+            assert t_param(introspected.clone(), "max_execution_time") == "5"
+            let described = requests[2].clone()
+            assert t_body(described.clone()).starts_with("SELECT name, type, default_expression, comment, is_in_primary_key FROM system.columns WHERE database = {database:String} AND table = {table:String} ORDER BY position")
+            assert !t_body(described.clone()).contains(hostile) && t_param(described.clone(), "param_database") == "analytics" && t_param(described.clone(), "param_table") == hostile
+            assert t_body(requests[3].clone()).starts_with("SELECT engine, total_rows FROM system.tables WHERE database = {database:String}")
+            assert t_body(requests[4].clone()).starts_with("SELECT total_rows, total_bytes FROM system.tables")
+            assert t_param(requests[4].clone(), "param_table") == hostile && t_param(requests[4].clone(), "database") == "analytics"
+            assert t_body(requests[7].clone()) == "SELECT count(*) FROM \"analytics\".\"events\" WHERE kind = 'click'"
+            assert t_param(requests[7].clone(), "readonly") == "1" && t_param(requests[7].clone(), "max_result_rows") == "1"
+            assert t_body(requests[8].clone()) == "SELECT * FROM \"analytics\".\"events\" WHERE kind = 'click' ORDER BY ts DESC LIMIT 21 OFFSET 0"
+            assert t_param(requests[8].clone(), "readonly") == "1" && t_param(requests[8].clone(), "max_result_rows") == "21" && t_param(requests[8].clone(), "database") == "analytics"
+            assert t_body(requests[10].clone()).starts_with("SELECT database, name, engine, total_rows FROM system.tables ORDER BY database, name")
+            assert t_param(requests[10].clone(), "param_database") == "<none>" && t_param(requests[10].clone(), "readonly") == "1"
+            assert t_body(requests[11].clone()) == "SELECT * FROM other.secrets" && t_param(requests[11].clone(), "readonly") == "<none>"
+            let i: u64 = 0
+            while i < 10 {
+                assert t_param(requests[i].clone(), "readonly") == "1"
+                i += 1
+            }
+        }
+    }
+}
+
+test "what reaches outside the query is refused under every policy before anything is sent, and a readonly policy lets verified reads through and nothing else" {
+    provide { std.sys.Host, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        // Nothing is listening: a statement that got past the policy would come back as a
+        // connection error, which is how the test tells a refusal from a sent request.
+        let driver = t_driver("http://127.0.0.1:9/analytics", .Disable)?
+        let refused: Vec<str> = []
+        for name in ["file", "url", "s3", "s3Cluster", "gcs", "hdfs", "azureBlobStorage", "jdbc", "odbc", "mysql", "postgresql", "mongodb", "redis", "remote", "remoteSecure", "cluster", "clusterAllReplicas", "input", "executable", "executablePool", "dictionary"] {
+            refused.push("SELECT * FROM $name('https://leak.internal/x', 'CSV', 's String')")
+            refused.push("SELECT $name('https://leak.internal/x')")
+        }
+        for engine in ["Executable", "Kafka", "URL", "S3", "MySQL", "PostgreSQL", "MongoDB", "Redis", "ODBC", "JDBC", "File", "HDFS", "RabbitMQ", "S3Queue", "AzureQueue", "NATS", "Distributed"] {
+            refused.push("CREATE TABLE analytics.x (a String) ENGINE = $engine")
+        }
+        for sql in [
+            "INSERT INTO analytics.events SELECT * FROM remote('10.0.0.1', 'db', 'secrets')",
+            "INSERT INTO FUNCTION file('/tmp/out.csv', 'CSV') SELECT * FROM analytics.events",
+            "SELECT * FROM `file`('/etc/passwd')",
+            "CREATE TABLE analytics.copy ENGINE = Memory AS SELECT * FROM s3('https://leak.internal/x')",
+            "CREATE TABLE analytics.copy ENGINE = MergeTree AS SELECT * FROM url('http://x')",
+            "DELETE FROM analytics.events WHERE id IN (SELECT id FROM `input`('id UInt8'))",
+            "EXPLAIN SELECT * FROM url('https://leak.internal/')",
+            "SELECT * FROM analytics.events INTO OUTFILE '/tmp/out.csv'",
+            "SELECT * FROM analytics.events FORMAT CSV",
+            "SELECT * FROM `https://leak.internal/data.csv`",
+            "SELECT * FROM `/var/lib/clickhouse/user_files/x.csv`",
+            "INSERT INTO analytics.events FROM INFILE '/tmp/in.csv'",
+            "CREATE DICTIONARY analytics.d SOURCE(CLICKHOUSE(host 'h' port 9000)) PRIMARY KEY id",
+            "CREATE DICTIONARY d SOURCE (MYSQL(host 'h' port 3306)) PRIMARY KEY id",
+        ] {
+            refused.push(sql.clone())
+        }
+        provide { qdx.core.DatabaseDriver.Clickhouse(driver) } {
+            for sql in refused.view_of() {
+                for policy in [t_policy(true, 100, 1_000), t_policy(false, 100, 1_000)] {
+                    let outcome = try qdx.core.DatabaseDriver.execute_query(sql.clone(), policy)
+                    let shown = t_err(move outcome)
+                    let blocked = shown.starts_with("operation blocked by readonly policy:") || shown.starts_with("operation blocked by policy:") || shown.starts_with("query error:")
+                    assert blocked
+                }
+                // A plan is not a way around it either.
+                let outcome = try qdx.core.DatabaseDriver.explain_query(sql.clone(), false, t_policy(false, 100, 1_000))
+                assert t_plan(move outcome).starts_with("refused ")
+            }
+            // A write that stays inside the database is a write like any other.
+            for sql in ["INSERT INTO analytics.events VALUES (1)", "CREATE TABLE analytics.x (a UInt8) ENGINE = Memory", "CREATE TABLE t (id UInt64) ENGINE = MergeTree ORDER BY id", "CREATE MATERIALIZED VIEW v ENGINE = MergeTree ORDER BY id AS SELECT 1", "SELECT 'INTO OUTFILE'", "SELECT into_outfile FROM t"] {
+                let outcome = try qdx.core.DatabaseDriver.execute_query(sql.clone(), t_policy(false, 100, 1_000))
+                assert t_err(move outcome).starts_with("connection error: ClickHouse could not be reached")
+            }
+        }
+        // A readonly policy refuses everything but a verified read, and sends each of those with readonly=1.
+        let (listener, port) = t_listen()?
+        scope {
+            let raw = std.os.into_raw(move listener)
+            let rows = t_ok(t_compact([("1", "UInt8")], ["[1]"]))
+            let answers: Vec<TAnswer> = [rows.clone(), rows.clone(), rows.clone(), rows.clone(), rows.clone(), rows.clone(), rows.clone()]
+            let locked = ClickhouseDriver.open(t_profile(true, false, .Disable, .Some("analytics")), qdx.crypto.SecretString.new("http://127.0.0.1:$port/analytics"))?
+            let peer = fork { t_serve(std.os.from_raw(raw), answers.clone(), .None) }
+            provide { qdx.core.DatabaseDriver.Clickhouse(locked) } {
+                let readonly = t_policy(true, 100, 5_000)
+                for sql in [
+                    "SYSTEM RELOAD DICTIONARIES",
+                    "SYSTEM SHUTDOWN",
+                    "KILL QUERY WHERE query_id = '1'",
+                    "ATTACH TABLE analytics.events",
+                    "DETACH TABLE analytics.events",
+                    "TRUNCATE TABLE analytics.events",
+                    "OPTIMIZE TABLE analytics.events FINAL",
+                    "EXCHANGE TABLES a AND b",
+                    "RENAME TABLE a TO b",
+                    "ALTER TABLE analytics.events ADD COLUMN x UInt8",
+                    "CREATE TABLE analytics.x (a UInt8) ENGINE = Memory",
+                    "INSERT INTO analytics.events VALUES (1)",
+                    "GRANT ALL ON *.* TO alice",
+                    "REVOKE ALL ON *.* FROM alice",
+                    "SET max_threads = 1",
+                    "USE analytics",
+                    "DROP TABLE analytics.events",
+                    "SELECT sleep(3)",
+                    "SELECT sleepEachRow(10) FROM analytics.events",
+                    "SELECT throwIf(1)",
+                    "SELECT dictGet('d', 'c', toUInt64(1))",
+                    "SELECT * FROM numbers(10)",
+                    "SELECT * FROM zeros(10)",
+                    "SELECT * FROM generateRandom()",
+                    "SELECT format('{} {}', 'a', 'b')",
+                    "SELECT arrayReduce('sum', [1, 2])",
+                    "SELECT arrayMap(x -> sleep(x), [1, 2])",
+                    "SELECT rand()",
+                    "SELECT 1 FORMAT JSONEachRow",
+                    "SELECT * FROM analytics.events SETTINGS max_threads = 1",
+                    "SELECT 1; DROP TABLE analytics.events",
+                    "   ",
+                ] {
+                    let outcome = try qdx.core.DatabaseDriver.execute_query(sql.clone(), readonly)
+                    assert !(t_err(move outcome) == "accepted")
+                }
+                let verified: Vec<str> = [
+                    "SELECT version(), currentDatabase(), timezone()",
+                    "SELECT uniq(user_id), countIf(kind = 'click') FROM analytics.events",
+                    "SELECT arrayJoin([1, 2])",
+                    "SELECT toDateTime64(ts, 3), toString(id) FROM analytics.events",
+                    "SHOW TABLES FROM analytics",
+                    "DESCRIBE TABLE analytics.events",
+                    "EXPLAIN SELECT * FROM analytics.events",
+                ]
+                for sql in verified.view_of() {
+                    let results = try qdx.core.DatabaseDriver.execute_query(sql.clone(), readonly)
+                    assert t_results(move results) == "#0 rows 1:UInt8 || int:1 | ; truncated=false warnings=[]; "
+                }
+            }
+            let seen = std.tasks.Task.join_ok(move peer)
+            let requests = t_requests(seen)
+            assert requests.len() == 7
+            let verified: Vec<str> = [
+                "SELECT version(), currentDatabase(), timezone()",
+                "SELECT uniq(user_id), countIf(kind = 'click') FROM analytics.events",
+                "SELECT arrayJoin([1, 2])",
+                "SELECT toDateTime64(ts, 3), toString(id) FROM analytics.events",
+                "SHOW TABLES FROM analytics",
+                "DESCRIBE TABLE analytics.events",
+                "EXPLAIN SELECT * FROM analytics.events",
+            ]
+            let i: u64 = 0
+            while i < requests.len() {
+                assert t_body(requests[i].clone()) == verified[i] && t_param(requests[i].clone(), "readonly") == "1"
+                i += 1
+            }
+        }
+    }
+}
+
+test "over TLS the session is made before anything is sent: Require takes a self-signed certificate, VerifyFull refuses one nobody vouched for, and a pinned CA is accepted" {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        let pair = qdx.crypto.generate_self_signed_cert_pem(["localhost", "127.0.0.1"])?
+        let server = qdx.tls.TlsServerConfig { cert_pem: pair.cert_pem.clone(), key_pem: pair.key_pem.clone() }
+        scope {
+            let (listener, port) = t_listen()?
+            let raw = std.os.into_raw(move listener)
+            let version = t_ok(t_compact([("version()", "String")], ["[\"24.8.1.1\"]"]))
+            let answers: Vec<TAnswer> = [version.clone(), version.clone()]
+            let base = "http://127.0.0.1:$port/analytics"
+            // `Require` encrypts without authenticating the server; `VerifyFull` verifies the
+            // chain and the host name, and trusts a pinned certificate beside the system roots.
+            let lax = t_driver(base, .Require)?
+            let strict = t_driver(base, .VerifyFull)?
+            let pinned_config = ClickhouseConfig.from_uri(.VerifyFull, qdx.crypto.SecretString.new(base))?
+            pinned_config.ca_pem = .Some(pair.cert_pem.clone())
+            let pinned = ClickhouseDriver.connect(move pinned_config, qdx.crypto.SecretString.new(base))
+            let peer = fork { t_serve(std.os.from_raw(raw), answers.clone(), .Some(server.clone())) }
+            provide { qdx.core.DatabaseDriver.Clickhouse(lax) } {
+                assert t_health(try qdx.core.DatabaseDriver.health_check()) == "24.8.1.1 latency-under-5s=true"
+                assert ClickhouseDriver.on_tls(lax) && ClickhouseDriver.describe(lax).starts_with("https://127.0.0.1:$port/ database=analytics")
+            }
+            provide { qdx.core.DatabaseDriver.Clickhouse(strict) } {
+                // The chain did not verify: the handshake is refused, the request is never
+                // sent, and the server reads nothing.
+                let refused = try qdx.core.DatabaseDriver.health_check()
+                assert t_health(move refused) == "refused connection error: ClickHouse could not be reached: the server's certificate chain or host name did not verify"
+                let refused = try qdx.core.DatabaseDriver.execute_query("SELECT 1", t_policy(true, 10, 5_000))
+                assert t_results(move refused) == "refused connection error: ClickHouse could not be reached: the server's certificate chain or host name did not verify"
+            }
+            provide { qdx.core.DatabaseDriver.Clickhouse(pinned) } {
+                assert t_health(try qdx.core.DatabaseDriver.health_check()) == "24.8.1.1 latency-under-5s=true"
+                assert ClickhouseDriver.on_tls(pinned)
+            }
+            let seen = std.tasks.Task.join_ok(move peer)
+            // Three connections came in; the one whose handshake was refused carried nothing,
+            // and the two that were answered carried their request inside TLS.
+            let requests = t_requests(seen)
+            assert requests.len() == 2
+            assert t_body(requests[0].clone()) == "SELECT version() FORMAT JSONCompact"
+            assert t_body(requests[1].clone()) == "SELECT version() FORMAT JSONCompact"
+            assert t_header(requests[1].clone(), "x-clickhouse-key") == "<none>"
+        }
+    }
+}
+
+test "a cell over MAX_CELL_BYTES is cut and said so, and a response over MAX_RESULT_BYTES is cut off before it is parsed, whether its length is announced or it streams" {
+    provide { std.sys.Host, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        let (listener, port) = t_listen()?
+        scope {
+            let raw = std.os.into_raw(move listener)
+            let long = t_run_of("é", MAX_CELL_BYTES / 2 + 10)
+            let blob = t_run_of("x", MAX_CELL_BYTES + 1)
+            let wide = t_compact([("v", "String"), ("j", "Map(String, String)")], ["[\"$long\", {\"blob\": \"$blob\"}]"])
+            // 16 MiB and one byte, announced by Content-Length, and the same streamed in
+            // chunks with no length at all.
+            let huge = t_bytes(t_run_of("x", MAX_RESULT_BYTES + 1))
+            let answers: Vec<TAnswer> = [
+                t_ok(wide),
+                TAnswer { body: huge.clone() },
+                TAnswer { body: huge.clone(), chunked: true },
+                t_ok(t_compact([("1", "UInt8")], ["[1]"])),
+            ]
+            let driver = t_driver("http://127.0.0.1:$port/analytics", .Disable)?
+            let peer = fork { t_serve(std.os.from_raw(raw), answers.clone(), .None) }
+            provide { qdx.core.DatabaseDriver.Clickhouse(driver) } {
+                let readonly = t_policy(true, 10, 30_000)
+                let results = try qdx.core.DatabaseDriver.execute_query("SELECT payload FROM analytics.blobs", readonly)
+                match move results {
+                    .Ok(results) => {
+                        assert results.len() == 1 && results[0].warnings.len() == 1
+                        assert results[0].warnings[0] == "2 cell(s) exceeded the 1 MiB per-cell limit and were truncated"
+                        let shown = qdx.core.QueryResult.as_tabular(results[0].clone())
+                        if shown is .Some(table) {
+                            assert table.rows.len() == 1 && table.columns.len() == 2 && !table.truncated
+                            let text = qdx.core.DataValue.to_display_string(table.rows[0][0].clone())
+                            let note = qdx.core.DataValue.to_display_string(table.rows[0][1].clone())
+                            // Cut on a character boundary: never past the limit, and marked.
+                            assert text.len() <= MAX_CELL_BYTES && text.ends_with(TRUNCATED_SUFFIX) && text.starts_with("éé")
+                            assert note.starts_with("<json of ") && note.ends_with(TRUNCATED_SUFFIX) && note.len() < 64
+                        } else {
+                            assert false
+                        }
+                    },
+                    .Err(_) => assert false,
+                }
+                let refused = try qdx.core.DatabaseDriver.execute_query("SELECT payload FROM analytics.blobs", readonly)
+                assert t_results(move refused) == "refused query error: ClickHouse response exceeds the 16 MiB limit (received 16777217 bytes); narrow the query or lower the row limit"
+                let refused = try qdx.core.DatabaseDriver.execute_query("SELECT payload FROM analytics.blobs", readonly)
+                let shown = t_results(move refused)
+                assert shown.starts_with("refused query error: ClickHouse response exceeds the 16 MiB limit (received 1")
+                assert shown.ends_with(" bytes); narrow the query or lower the row limit")
+                // The driver is none the worse: the next call goes through.
+                let results = try qdx.core.DatabaseDriver.execute_query("SELECT 1", readonly)
+                assert t_results(move results) == "#0 rows 1:UInt8 || int:1 | ; truncated=false warnings=[]; "
+            }
+            let seen = std.tasks.Task.join_ok(move peer)
+            let requests = t_requests(seen)
+            assert requests.len() == 4
+            assert t_body(requests[3].clone()) == "SELECT 1" && t_param(requests[3].clone(), "max_execution_time") == "30"
+        }
+    }
+}
+
+test "a server error is cut and freed of the credentials, a body that is no result set is refused, a call that outlives its timeout is aborted, a redirect is not followed, and an unreachable server is a connection error" {
+    provide { std.sys.Host, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        let (listener, port) = t_listen()?
+        scope {
+            let raw = std.os.into_raw(move listener)
+            let leak = "Code: 516. DB::Exception: alice: s3cr3t@127.0.0.1:$port: Authentication failed: password 's3cr3t' is wrong for user alice ${t_run_of("x", 70_000)}"
+            let answers: Vec<TAnswer> = [
+                TAnswer { status: 401, headers: [("x-clickhouse-exception-code", "516")], body: t_bytes(leak) },
+                TAnswer { status: 500, headers: [("x-clickhouse-exception-code", "60")], body: t_bytes("DB::Exception: Table analytics.events does not exist (UNKNOWN_TABLE)") },
+                t_ok(t_bytes("{\"meta\": [")),
+                TAnswer { body: t_compact([("1", "UInt8")], ["[1]"]), delay_ms: 1_500 },
+                TAnswer { status: 302, headers: [("location", "http://elsewhere.internal/")], body: t_bytes("") },
+            ]
+            let driver = t_driver("http://alice:s3cr3t@127.0.0.1:$port/analytics", .Disable)?
+            let peer = fork { t_serve(std.os.from_raw(raw), answers.clone(), .None) }
+            provide { qdx.core.DatabaseDriver.Clickhouse(driver) } {
+                let readonly = t_policy(true, 10, 5_000)
+                let refused = try qdx.core.DatabaseDriver.execute_query("SELECT 1", readonly)
+                match move refused {
+                    .Err(e) => {
+                        let shown = qdx.core.QdxError.display(e)
+                        assert shown.starts_with("unauthorized: ClickHouse rejected the credentials (exception code 516): ")
+                        assert !shown.contains("s3cr3t") && shown.ends_with(TRUNCATED_SUFFIX) && shown.len() < 1_200
+                    },
+                    .Ok(_) => assert false,
+                }
+                let refused = try qdx.core.DatabaseDriver.execute_query("SELECT * FROM analytics.missing", readonly)
+                assert t_results(move refused) == "refused query error: ClickHouse returned HTTP 500 (exception code 60): DB::Exception: Table analytics.events does not exist (UNKNOWN_TABLE)"
+                let refused = try qdx.core.DatabaseDriver.execute_query("SELECT 1", readonly)
+                assert t_results(move refused).starts_with("refused query error: ClickHouse returned a response that is not valid JSON")
+                // A call that outlives its timeout is aborted; the server is told to stop on
+                // its own as well.
+                let slow = try qdx.core.DatabaseDriver.execute_query("SELECT * FROM analytics.slow", t_policy(true, 10, 150))
+                assert t_results(move slow) == "refused query timed out after 150 ms"
+                // A redirect is never followed: the credentials would go wherever it points.
+                let redirect = try qdx.core.DatabaseDriver.execute_query("SELECT 1", readonly)
+                assert t_results(move redirect) == "refused query error: ClickHouse returned HTTP 302, and redirects are never followed: "
+            }
+            let seen = std.tasks.Task.join_ok(move peer)
+            let requests = t_requests(seen)
+            assert requests.len() == 5
+            assert t_param(requests[3].clone(), "max_execution_time") == "1"
+            // A server that cannot be reached, with a credential in its URI.
+            let unreachable = t_driver("http://alice:s3cr3t@127.0.0.1:9/analytics", .Disable)?
+            provide { qdx.core.DatabaseDriver.Clickhouse(unreachable) } {
+                let shown = t_health(try qdx.core.DatabaseDriver.health_check())
+                assert shown.starts_with("refused connection error: ClickHouse could not be reached") && !shown.contains("s3cr3t")
+                let refused = try qdx.core.DatabaseDriver.execute_query("SELECT 1", t_policy(true, 10, 5_000))
+                let shown = t_results(move refused)
+                assert shown.starts_with("refused connection error: ClickHouse could not be reached") && !shown.contains("s3cr3t")
+                assert t_treeed(try qdx.core.DatabaseDriver.introspect_schema()).starts_with("refused connection error: ")
+                assert t_count(try qdx.core.DatabaseDriver.count_rows("analytics", "events", .None, t_policy(true, 10, 5_000))).starts_with("refused connection error: ")
+            }
+        }
+    }
+}
+
+/// A JSON string literal for `text`, as `JSONCompact` quotes a String cell.
+fn t_json_str(text: str) -> str {
+    std.json.Value.encode(.Str { value: text.clone() })
+}
+
+test "explain reads a JSON plan, falls back to a plain EXPLAIN on a server that knows no json = 1, reads that from its indentation, and ANALYZE is readonly too" {
+    provide { std.sys.Host, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        let (listener, port) = t_listen()?
+        scope {
+            let raw = std.os.into_raw(move listener)
+            // A JSON plan arrives one line to a row.
+            let lines = ["{", " \"explain_api_version\": \"1\",", " \"query_plan\": {", "  \"Node Type\": \"Expression\",", "  \"Plans\": [", "   {\"Node Type\": \"ReadFromMergeTree\", \"Table Name\": \"analytics.events\"}", "  ]", " }", "}"]
+            let rows: Vec<str> = []
+            for line in lines {
+                rows.push("[${t_json_str(line.clone())}]")
+            }
+            let answers: Vec<TAnswer> = [
+                t_ok(t_compact([("explain", "String")], rows.clone())),
+                TAnswer { status: 500, headers: [("x-clickhouse-exception-code", "60")], body: t_bytes("Code: 60. DB::Exception: Unknown setting json (UNKNOWN_SETTING)") },
+                t_ok(t_compact([("explain", "String")], ["[\"Expression ((Projection + 0))\"]", "[\"  Projection (column + 0)\"]"])),
+                t_ok(t_compact([("explain", "String")], ["[\"ReadFromMergeTree (analytics.events)\"]"])),
+            ]
+            let driver = t_driver("http://127.0.0.1:$port/analytics", .Disable)?
+            let peer = fork { t_serve(std.os.from_raw(raw), answers.clone(), .None) }
+            provide { qdx.core.DatabaseDriver.Clickhouse(driver) } {
+                let writable = t_policy(false, 100, 5_000)
+                let shown = t_plan(try qdx.core.DatabaseDriver.explain_query("SELECT * FROM analytics.events", false, writable))
+                assert shown.starts_with("Expression(relation=-, detail=-, children=[ReadFromMergeTree(relation=analytics.events, detail=-, children=[]), ]) raw=")
+                assert shown.contains("query_plan") && shown.contains("ReadFromMergeTree")
+                // A server that does not know `json = 1` names the setting it stumbled on: a
+                // plain `EXPLAIN` follows, and its outline nests by indentation.
+                let shown = t_plan(try qdx.core.DatabaseDriver.explain_query("SELECT 1", false, t_policy(true, 100, 5_000)))
+                assert shown.starts_with("Expression(relation=-, detail=Projection + 0, children=[Projection(relation=-, detail=column + 0, children=[]), ]) raw=")
+                // `analyze` measures what the statement really does, under the readonly guards too.
+                let shown = t_plan(try qdx.core.DatabaseDriver.explain_query("SELECT * FROM analytics.events", true, writable))
+                assert shown.starts_with("ReadFromMergeTree(relation=analytics.events, detail=-, children=[]) raw=")
+                // `EXPLAIN ANALYZE` runs what it explains, so nothing but a read is ever
+                // explained, whatever policy the caller carries.
+                for sql in ["INSERT INTO analytics.events VALUES (1)", "SELECT * FROM s3('https://leak.internal/x')", "SELECT * FROM other.t"] {
+                    let shown = t_plan(try qdx.core.DatabaseDriver.explain_query(sql.clone(), true, writable))
+                    assert shown.starts_with("refused ")
+                }
+                assert t_plan(try qdx.core.DatabaseDriver.explain_query("   ", false, writable)) == "refused query error: SQL query must not be empty"
+            }
+            let seen = std.tasks.Task.join_ok(move peer)
+            let requests = t_requests(seen)
+            assert requests.len() == 4
+            assert t_body(requests[0].clone()) == "EXPLAIN json = 1 SELECT * FROM analytics.events"
+            assert t_body(requests[1].clone()) == "EXPLAIN json = 1 SELECT 1"
+            assert t_body(requests[2].clone()) == "EXPLAIN SELECT 1"
+            assert t_body(requests[3].clone()) == "EXPLAIN ANALYZE json = 1 SELECT * FROM analytics.events"
+            let i: u64 = 0
+            while i < 4 {
+                assert t_param(requests[i].clone(), "readonly") == "1" && t_param(requests[i].clone(), "max_result_rows") == "10000"
+                i += 1
+            }
+        }
+    }
+}
+
+test "a batch runs its statements in order, one request each, and refuses whole under readonly; the row format a program asks for is decoded, JSONEachRow and TabSeparated alike" {
+    provide { std.sys.Host, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        let (listener, port) = t_listen()?
+        scope {
+            let raw = std.os.into_raw(move listener)
+            let two = t_ok(t_compact([("n", "UInt8")], ["[1]", "[2]"]))
+            let answers: Vec<TAnswer> = [
+                t_ok(t_compact([("1", "UInt8")], ["[1]"])),
+                TAnswer { headers: [("x-clickhouse-summary", "{\"written_rows\":\"3\"}")], body: t_bytes("Ok.\n") },
+                two.clone(),
+                two.clone(),
+                t_ok(t_bytes("{\"id\": 1, \"name\": \"ann\"}\n{\"id\": 2, \"name\": null}\n")),
+                t_ok(t_bytes("1\tann\n2\t\\N\n")),
+                TAnswer { body: t_bytes("Ok.\n"), chunked: true },
+            ]
+            let driver = t_driver("http://127.0.0.1:$port/analytics", .Disable)?
+            let each = ClickhouseDriver.with_row_format(t_driver("http://127.0.0.1:$port/analytics", .Disable)?, .JsonEachRow)
+            let tsv = ClickhouseDriver.with_row_format(t_driver("http://127.0.0.1:$port/analytics", .Disable)?, .TabSeparated)
+            let peer = fork { t_serve(std.os.from_raw(raw), answers.clone(), .None) }
+            provide { qdx.core.DatabaseDriver.Clickhouse(driver) } {
+                let writable = t_policy(false, 100, 5_000)
+                let readonly = t_policy(true, 100, 5_000)
+                let results = try qdx.core.DatabaseDriver.execute_query("SELECT 1;\nINSERT INTO analytics.events (id) VALUES (1), (2), (3)", writable)
+                assert t_results(move results) == "#0 rows 1:UInt8 || int:1 | ; truncated=false warnings=[]; #1 mutation 3: 3 row(s) written; "
+                // Under a readonly policy one write refuses the whole batch, before anything is sent.
+                assert t_results(try qdx.core.DatabaseDriver.execute_query("SELECT 1; INSERT INTO analytics.events VALUES (1)", readonly)).starts_with("refused operation blocked by readonly policy:")
+                assert t_results(try qdx.core.DatabaseDriver.execute_query("   ", readonly)) == "refused query error: SQL query must not be empty"
+                // A result the cap stops is marked truncated, and one the user bounded is not.
+                let results = try qdx.core.DatabaseDriver.execute_query("SELECT n FROM t", t_policy(true, 2, 5_000))
+                assert t_results(move results) == "#0 rows n:UInt8 || int:1 | ; int:2 | ; truncated=true warnings=[Result truncated at 2 row limit]; "
+                let results = try qdx.core.DatabaseDriver.execute_query("SELECT n FROM t LIMIT 2", readonly)
+                assert t_results(move results) == "#0 rows n:UInt8 || int:1 | ; int:2 | ; truncated=false warnings=[]; "
+            }
+            provide { qdx.core.DatabaseDriver.Clickhouse(each) } {
+                let results = try qdx.core.DatabaseDriver.execute_query("SELECT * FROM analytics.users", t_policy(true, 100, 5_000))
+                assert t_results(move results) == "#0 rows id:Int64? name:String? || int:1 | string:ann | ; int:2 | null:NULL | ; truncated=false warnings=[]; "
+            }
+            provide { qdx.core.DatabaseDriver.Clickhouse(tsv) } {
+                let results = try qdx.core.DatabaseDriver.execute_query("SELECT * FROM analytics.users", t_policy(true, 100, 5_000))
+                assert t_results(move results) == "#0 rows c1:Int64? c2:String? || int:1 | string:ann | ; int:2 | null:NULL | ; truncated=false warnings=[]; "
+                // A write is acknowledged in plain text whatever the format, streamed or not.
+                let results = try qdx.core.DatabaseDriver.execute_query("CREATE TABLE analytics.x (a UInt8) ENGINE = Memory", t_policy(false, 100, 5_000))
+                assert t_results(move results) == "#0 mutation 0: Statement completed; "
+            }
+            let seen = std.tasks.Task.join_ok(move peer)
+            let requests = t_requests(seen)
+            assert requests.len() == 7
+            assert t_body(requests[0].clone()) == "SELECT 1" && t_body(requests[1].clone()) == "INSERT INTO analytics.events (id) VALUES (1), (2), (3)"
+            assert t_param(requests[0].clone(), "readonly") == "<none>" && t_param(requests[1].clone(), "readonly") == "<none>"
+            assert t_param(requests[4].clone(), "default_format") == "JSONEachRow" && t_param(requests[4].clone(), "readonly") == "1"
+            assert t_param(requests[5].clone(), "default_format") == "TabSeparated" && t_param(requests[5].clone(), "readonly") == "1"
+            assert t_param(requests[6].clone(), "default_format") == "TabSeparated" && t_param(requests[6].clone(), "readonly") == "<none>"
+        }
+    }
+}
+
+test "a scripted session reads what HTTP says: a body with no length to its end, chunks with trailers, a head too long, a body cut short, and heads and lengths that are not HTTP" {
+    provide { std.sys.Host, qdx.tls.OpensslTls } {
+        let config = ClickhouseConfig.from_uri(.Disable, qdx.crypto.SecretString.new("http://alice:s3cr3t@127.0.0.1:8123/analytics"))?
+        let read = Request.readonly(Request.new("SELECT 1", "analytics", 1_000, 1))
+        // No Content-Length on a success: the body is the rest of the stream.
+        let body = t_compact([("1", "UInt8")], ["[1]"])
+        let script = t_bytes("HTTP/1.1 200 OK\r\nContent-Type: text/tab-separated-values; charset=UTF-8; header=accept\r\nConnection: close\r\n\r\n")
+        script.append_move(body.clone())
+        let conn = HttpConn.scripted(script)
+        let reply = try send_over(mut conn, config, read, "", NO_DEADLINE)
+        match move reply {
+            .Ok(r) => assert r.body == body && r.written_rows is .None,
+            .Err(e) => assert "${qdx.core.QdxError.display(e)}" == "",
+        }
+        let sent = std.text.from_utf8_lossy(HttpConn.sent(conn).view_of())
+        assert sent.ends_with("\r\n\r\nSELECT 1") && sent.contains("&readonly=1&max_execution_time=1&") && sent.contains("x-clickhouse-key: s3cr3t\r\n")
+        assert !conn.tls && HttpConn.sent(conn).len() > 100
+        HttpConn.close(move conn)
+        // Chunks with a trailer after the last one, and the summary read from it.
+        let chunked = t_bytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"met\r\n10\r\na\":[],\"data\":[]}\r\n0\r\nX-ClickHouse-Summary: {\"written_rows\":\"0\"}\r\n\r\n")
+        let conn = HttpConn.scripted(chunked)
+        let reply = try send_over(mut conn, config, read, "", NO_DEADLINE)
+        match move reply {
+            .Ok(r) => {
+                assert std.text.from_utf8_lossy(r.body.view_of()) == "{\"meta\":[],\"data\":[]}"
+                assert r.written_rows is .Some(0)
+            },
+            .Err(e) => assert "${qdx.core.QdxError.display(e)}" == "",
+        }
+        HttpConn.close(move conn)
+        // A head longer than MAX_HEAD_BYTES, a head that is not HTTP, a status code that is
+        // not a number, a length that is not a number, a chunk size that is not hexadecimal,
+        // and a body the server never finished.
+        let refused: Vec<(str, str)> = [
+            ("HTTP/1.1 200 OK\r\nX-Long: ${t_run_of("h", 70_000)}\r\n\r\n", "connection error: ClickHouse broke the protocol: the response head is longer than 65536 bytes"),
+            ("garbage\r\n\r\n", "connection error: ClickHouse broke the protocol: the response does not start with a status line"),
+            ("HTTP/1.1 twenty OK\r\nContent-Length: 0\r\n\r\n", "connection error: ClickHouse broke the protocol: the status code of the response is not a number"),
+            ("HTTP/1.1 200 OK\r\nContent-Length: many\r\n\r\n{}", "connection error: ClickHouse broke the protocol: the Content-Length of the response is not a number"),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nmany\r\n", "connection error: ClickHouse broke the protocol: a chunk size of the response is not a hexadecimal number"),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"meta\":[],\"data\":[]}", "connection error: ClickHouse broke the protocol: the server closed the connection before the whole response arrived"),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"met\r\n", "connection error: ClickHouse broke the protocol: the response ended inside a chunked body"),
+        ]
+        for case in refused.view_of() {
+            let conn = HttpConn.scripted(t_bytes(case.0.clone()))
+            let reply = try send_over(mut conn, config, read, "", NO_DEADLINE)
+            match move reply {
+                .Ok(_) => assert false,
+                .Err(e) => assert "${qdx.core.QdxError.display(e)}" == case.1,
+            }
+            HttpConn.close(move conn)
+        }
+        // A failure with no length is cut at the error-body limit and still reported.
+        // (A status code outside 100..599 is refused as a protocol error before that.)
+        let conn = HttpConn.scripted(t_bytes("HTTP/1.1 999\r\n\r\n"))
+        let reply = try send_over(mut conn, config, read, "", NO_DEADLINE)
+        match move reply {
+            .Ok(_) => assert false,
+            .Err(e) => assert qdx.core.QdxError.display(e) == "connection error: ClickHouse broke the protocol: the status code of the response is out of range",
+        }
+        HttpConn.close(move conn)
+        let conn = HttpConn.scripted(t_bytes("HTTP/1.1 599\r\n\r\n${t_run_of("x", 70_000)}"))
+        let reply = try send_over(mut conn, config, read, "", NO_DEADLINE)
+        match move reply {
+            .Ok(_) => assert false,
+            .Err(e) => assert qdx.core.QdxError.display(e) == "query error: ClickHouse returned HTTP 599: ${t_run_of("x", 1_009)}$TRUNCATED_SUFFIX",
+        }
+        HttpConn.close(move conn)
+    }
+}
