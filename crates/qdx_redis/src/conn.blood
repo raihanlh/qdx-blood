@@ -1,0 +1,579 @@
+/// The session that carries RESP between the driver and one server.
+///
+/// A session speaks to a transport: a TCP socket in non-blocking mode, or the in-memory pipe
+/// a test scripts a server through. Every read and write is bounded by a deadline, a reply is
+/// never longer than `MAX_RESULT_BYTES` nor nested deeper than `MAX_REPLY_DEPTH` (that is
+/// `decode.blood`), and nothing here decides what a caller may run (that is `query.blood`).
+/// Where the profile asks for TLS the handshake is made from the very first byte, before
+/// anything of a login is sent, and the session is released with the connection.
+///
+/// A connection is linear in spirit: call `close` on it once, or `discard` when it timed out
+/// or broke. Either releases the TLS session the socket may carry, so no OpenSSL session
+/// outlives the connection.
+namespace qdx.redis
+
+/// A wall-clock instant on the monotonic clock of `std.sys.Clock`, which counts nanoseconds.
+/// A session never waits on its socket past a deadline.
+@derive(Copy, Eq, Show)
+pub struct Deadline {
+    pub at_ns: u64
+}
+
+/// A deadline that never passes, for a session that is driven by a script and never waits.
+pub const NO_DEADLINE: Deadline = Deadline { at_ns: 18_446_744_073_709_551_615 }
+
+/// The deadline `ms` milliseconds after `now_ns`, or the end of time were that to overflow.
+pub fn Deadline.after(now_ns: u64, ms: u64) -> Deadline {
+    let budget = ms * 1_000_000
+    if budget > 18_446_744_073_709_551_615 - now_ns {
+        return NO_DEADLINE
+    }
+    Deadline { at_ns: now_ns + budget }
+}
+
+/// True when the clock has reached or passed `d`.
+pub fn Deadline.passed(d: Deadline, now_ns: u64) -> bool {
+    now_ns >= d.at_ns
+}
+
+/// The nanoseconds until `d`, and `0` once it has passed.
+pub fn Deadline.remaining_ns(d: Deadline, now_ns: u64) -> u64 {
+    if now_ns >= d.at_ns {
+        return 0
+    }
+    d.at_ns - now_ns
+}
+
+/// The milliseconds until `d`, rounded up so a deadline that has not passed always leaves
+/// at least one.
+pub fn Deadline.remaining_ms(d: Deadline, now_ns: u64) -> u64 {
+    let left = Deadline.remaining_ns(d, now_ns)
+    (left + 999_999) / 1_000_000
+}
+
+/// An I/O failure of the host, as the session reports it.
+priv fn wire_io(e: std.sys.IoError) -> WireError {
+    .Io(std.text.show(e))
+}
+
+/// True when the host reported that the operation would block on a non-blocking socket.
+priv fn would_block(e: std.sys.IoError) -> bool {
+    e.kind is std.sys.IoKind.WouldBlock
+}
+
+/// The addresses of `target`: the host itself when it is an address, and what DNS says
+/// otherwise.
+pub fn resolve_target(target: RedisTarget) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { WireError } {
+    let literal = try std.sys.SocketAddr.parse_ip(target.host, target.port)
+    if literal is .Ok(addr) {
+        return [addr.clone()]
+    }
+    let resolved = try std.sys.Dns.resolve(target.host)
+    let hosts = match move resolved {
+        .Ok(hosts) => hosts,
+        .Err(_) => fail .Io("could not resolve '${target.host}'"),
+    }
+    let addresses = try std.sys.SocketAddr.from_dns(hosts, target.port)
+    match move addresses {
+        .Ok(list) => list,
+        .Err(_) => fail .Io("could not resolve '${target.host}'"),
+    }
+}
+
+/// Opens a TCP connection to `target` before `deadline`, from the first address that takes
+/// one, and leaves the socket in non-blocking mode.
+pub fn tcp_connect(target: RedisTarget, deadline: Deadline) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { WireError } {
+    let addresses = resolve_target(target)?
+    for addr in addresses {
+        let left = Deadline.remaining_ns(deadline, std.sys.Clock.now())
+        let timeout = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+        let opened = try std.sys.Net.connect(addr, .Some(timeout))
+        match move opened {
+            .Ok(fd) => {
+                let _ = try std.sys.Net.set_nonblocking(fd, true)
+                return fd
+            },
+            .Err(_) => (),
+        }
+    }
+    fail .Io("could not connect to '${target.host}':${target.port}")
+}
+
+/// Waits until `fd` can be written to or read from, or `d` passes. Returns `false` at the
+/// deadline. A socket the peer hung up on is reported ready: the read or the write that
+/// follows is what says so.
+pub fn wait_ready(fd: std.os.Fd, write: bool, d: Deadline) -> bool needs { std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let opened = try std.sys.Poll.open()
+    let poller = match move opened {
+        .Err(e) => fail wire_io(e),
+        .Ok(poller) => poller,
+    }
+    let interest = if write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let registered = try std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, interest)
+    match move registered {
+        .Err(e) => {
+            let _ = try std.sys.Poll.close(mut poller)
+            fail wire_io(e)
+        },
+        .Ok(_) => (),
+    }
+    let ready = false
+    loop {
+        let now = std.sys.Clock.now()
+        if Deadline.passed(d, now) {
+            break
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let waited = try std.sys.Poll.wait(mut poller, mut events, .Some(Deadline.remaining_ns(d, now)))
+        match move waited {
+            .Err(e) => {
+                if std.sys.IoError.is_interrupted(e) {
+                    continue
+                }
+                let _ = try std.sys.Poll.close(mut poller)
+                fail wire_io(e)
+            },
+            .Ok(_) => (),
+        }
+        for event in events {
+            if event.error || event.hangup {
+                ready = true
+            }
+            if event.writable && write {
+                ready = true
+            }
+            if event.readable && !write {
+                ready = true
+            }
+        }
+        if ready {
+            break
+        }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    ready
+}
+
+/// One connection to a Redis server: what it reaches the server through, and the bytes
+/// received and not yet parsed.
+pub struct RedisConn {
+    /// The socket of a session over TCP, in non-blocking mode.
+    priv fd: Option<std.os.Fd> = .None
+    /// The TLS session over that socket once it was made, which every read and write then
+    /// goes through; `.None` on a plain or a scripted session.
+    priv tls_conn: Option<qdx.tls.TlsConn> = .None
+    /// What the "server" of a scripted session sends, read up to `read`.
+    priv inbound: Vec<u8> = []
+    priv read: u64 = 0
+    /// What a scripted session wrote, for its test to read.
+    priv outbound: Vec<u8> = []
+    /// True when a scripted session, once its script is used up, waits like a server that
+    /// stopped answering instead of closing the connection.
+    priv stall_at_end: bool = false
+    priv rx: std.bytes.Bytes
+    priv rx_pos: u64 = 0
+    /// The revision the server answers in, which decides what is skipped on the way.
+    pub protocol: Protocol = .RESP2
+    pub closed: bool = false
+    /// True once the session was put on TLS: everything after goes through the record layer.
+    pub tls: bool = false
+}
+
+/// A session over the connected socket `fd`, which must be in non-blocking mode.
+pub fn RedisConn.over_socket(move fd: std.os.Fd) -> RedisConn {
+    RedisConn { fd: .Some(fd), rx: std.bytes.Bytes.with_capacity(8192) }
+}
+
+/// A session a test drives: the "server" answers with `script`, in the order it is written,
+/// and the end of `script` is the end of the stream.
+pub fn RedisConn.scripted(move script: Vec<u8>) -> RedisConn {
+    RedisConn { inbound: script, rx: std.bytes.Bytes.with_capacity(8192) }
+}
+
+/// A scripted session whose "server" stops answering once `script` is used up: the next
+/// read waits for its deadline, like a read on a socket nobody writes to, and then times out.
+pub fn RedisConn.stalling(move script: Vec<u8>) -> RedisConn {
+    RedisConn { inbound: script, rx: std.bytes.Bytes.with_capacity(8192), stall_at_end: true }
+}
+
+/// Everything a scripted session wrote so far.
+pub fn RedisConn.sent(conn: RedisConn) -> Vec<u8> {
+    conn.outbound.clone()
+}
+
+/// True when a scripted session has no more bytes to give.
+pub fn RedisConn.script_exhausted(conn: RedisConn) -> bool {
+    conn.read >= conn.inbound.len()
+}
+
+/// Moves the bytes not yet parsed to the front of the buffer.
+priv fn compact(mut conn: RedisConn) {
+    if conn.rx_pos == 0 {
+        return
+    }
+    let left = conn.rx.len() - conn.rx_pos
+    if left == 0 {
+        conn.rx.clear()
+    } else {
+        conn.rx.copy_within(0, conn.rx_pos, left)
+        conn.rx.truncate(left)
+    }
+    conn.rx_pos = 0
+}
+
+/// The milliseconds a TLS call may wait before `d`. The record layer has to be given a finite
+/// wait, so a deadline at the end of time becomes `TLS_NO_DEADLINE_WAIT_MS`.
+fn tls_wait_ms(d: Deadline, now_ns: u64) -> u64 {
+    if d == NO_DEADLINE {
+        return 2_000
+    }
+    Deadline.remaining_ms(d, now_ns)
+}
+
+/// Ends a TLS session a connection is letting go of: `close_notify` goes out without waiting
+/// for the peer's, then the OpenSSL session and its context are released, the one release a
+/// session has. The socket stays the caller's to close.
+pub fn release_tls(move held: Option<qdx.tls.TlsConn>) needs { qdx.tls.OpensslTls } {
+    match move held {
+        .None => (),
+        .Some(conn) => {
+            qdx.tls.tls_shutdown(mut conn)
+            qdx.tls.tls_close(move conn)
+        },
+    }
+}
+
+/// Puts `session`, the TLS session taken out of `conn` for one call, back where it was. A
+/// `TlsConn` is `linear`: it leaves a connection only by `take` and returns only through this
+/// swap, and whatever the swap turns out is released on the spot. The slot is empty by then,
+/// so that is nothing; a session parked there by mistake would be let go of rather than leaked.
+fn park_tls(mut conn: RedisConn, move session: qdx.tls.TlsConn) needs { qdx.tls.OpensslTls } {
+    release_tls(move std.mem.replace(mut conn.tls_conn, .Some(session)))
+}
+
+/// Writes every byte of `data` through the TLS session of `conn`, waiting as long as `d`
+/// allows. The session is `linear`, so each call moves it out whole and parks it back before
+/// anything can fail.
+fn tls_send(mut conn: RedisConn, data: [u8], d: Deadline) needs { std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    let held = std.mem.take(mut conn.tls_conn)
+    match move held {
+        .None => (),
+        .Some(session) => {
+            let sent = try qdx.tls.tls_write_all(mut session, data, tls_wait_ms(d, std.sys.Clock.now()))
+            park_tls(mut conn, move session)
+            match move sent {
+                .Ok(_) => (),
+                .Err(e) => fail tls_wire_error(e),
+            }
+        },
+    }
+}
+
+/// Reads more of what the server sent through the TLS session of `conn` into the buffer,
+/// waiting for data as long as `d` allows. Returns `false` once the peer sent `close_notify`.
+/// One read asks the record layer for 16 KiB at most.
+fn tls_fill(mut conn: RedisConn, d: Deadline) -> bool needs { std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    let held = std.mem.take(mut conn.tls_conn)
+    match move held {
+        .None => false,
+        .Some(session) => {
+            let chunk: [u8; 16384] = [0; 16384]
+            let got = try qdx.tls.tls_read(mut session, mut chunk, tls_wait_ms(d, std.sys.Clock.now()))
+            park_tls(mut conn, move session)
+            match move got {
+                .Ok(count) => {
+                    conn.rx.push_bytes(chunk[0..count])
+                    count > 0
+                },
+                .Err(e) => fail tls_wire_error(e),
+            }
+        },
+    }
+}
+
+/// Writes every byte of `data`, waiting on the socket as long as the deadline allows. A TLS
+/// session writes through the record layer, which waits on the socket itself.
+fn session_write(mut conn: RedisConn, data: [u8], d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    if conn.fd is .None {
+        conn.outbound.append_move(data.to_vec())
+        return
+    }
+    if conn.tls_conn is .Some(_) {
+        tls_send(mut conn, data, d)?
+        return
+    }
+    if conn.fd is .Some(fd) {
+        let tx = std.bytes.Bytes.from_vec(data.to_vec())
+        let sent: u64 = 0
+        while sent < tx.len() {
+            let n = try std.sys.Net.send_from(fd, tx, sent)
+            match move n {
+                .Ok(count) => sent += count,
+                .Err(e) => {
+                    if !(would_block(e) || std.sys.IoError.is_interrupted(e)) {
+                        fail wire_io(e)
+                    }
+                },
+            }
+            if sent < tx.len() && !wait_ready(fd, true, d)? {
+                fail .TimedOut
+            }
+        }
+    }
+}
+
+/// Reads more of what the server sent into the buffer. Returns `false` at the end of the
+/// stream. A TLS session reads through the record layer, which waits on the socket itself.
+fn session_fill(mut conn: RedisConn, d: Deadline) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    if conn.fd is .None {
+        let left = conn.inbound.len() - conn.read
+        if left == 0 {
+            if conn.stall_at_end {
+                stall_until(d)?
+            }
+            return false
+        }
+        let take = std.num.min(left, 65_536)
+        conn.rx.push_bytes(conn.inbound.view_of()[conn.read..conn.read + take])
+        conn.read += take
+        return true
+    }
+    if conn.tls_conn is .Some(_) {
+        return tls_fill(mut conn, d)?
+    }
+    if conn.fd is .Some(fd) {
+        loop {
+            conn.rx.reserve(65_536)
+            let n = try std.sys.Net.recv(fd, mut conn.rx)
+            match move n {
+                .Ok(count) => return count > 0,
+                .Err(e) => {
+                    if !(would_block(e) || std.sys.IoError.is_interrupted(e)) {
+                        fail wire_io(e)
+                    }
+                },
+            }
+            if !wait_ready(fd, false, d)? {
+                fail .TimedOut
+            }
+        }
+    }
+    false
+}
+
+/// Lets the clock run to `d` for a scripted session that stalls, then reports the timeout a
+/// socket read would report at the same point.
+fn stall_until(d: Deadline) needs { std.sys.Clock } fails { WireError } {
+    let now = std.sys.Clock.now()
+    if Deadline.passed(d, now) {
+        fail .TimedOut
+    }
+    std.sys.Clock.sleep(std.time.Duration { ns: (Deadline.remaining_ns(d, now) + 1_000_000).to_i64() })
+    fail .TimedOut
+}
+
+/// The next reply of the server, read until it is whole. A reply is never longer than
+/// `MAX_RESULT_BYTES` nor nested deeper than `MAX_REPLY_DEPTH`, and a read never waits on the
+/// socket past `d`. A reply past either bound is refused whole, and the connection is unusable
+/// after it: the bytes that follow it cannot be found again. In RESP3 a push message is not
+/// an answer to anything, so it is skipped.
+pub fn RedisConn.next_reply(mut conn: RedisConn, d: Deadline) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    if conn.closed {
+        fail .Closed
+    }
+    let waiting = true
+    while waiting {
+        compact(mut conn)
+        let decoded = decode_reply(conn.rx.view_range(conn.rx_pos, conn.rx.len()))
+        match move decoded {
+            .Ok(.Whole { reply, used }) => {
+                conn.rx_pos += used
+                if !(reply is .Push(_)) || conn.protocol == .RESP2 {
+                    return reply
+                }
+            },
+            .Ok(.Incomplete) => (),
+            .Err(e) => fail decode_wire_error(e),
+        }
+        if !session_fill(mut conn, d)? {
+            fail .Io("the server closed the connection")
+        }
+    }
+    fail .Closed
+}
+
+/// Sends one command, as the bytes of its arguments, and reads its reply, refusals included.
+/// Nothing is rendered in between: what reaches the server is what the policy checked.
+pub fn RedisConn.ask_wire(mut conn: RedisConn, args: [Vec<u8>], d: Deadline) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    let wire = encode_command(args)
+    session_write(mut conn, wire.view_of(), d)?
+    RedisConn.next_reply(mut conn, d)?
+}
+
+/// `ask_wire` with a failure put into the one type the driver reports, scrubbed of `secret`.
+pub fn RedisConn.ask(mut conn: RedisConn, args: [Vec<u8>], d: Deadline, secret: str) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { CallFailure } {
+    let asked = try RedisConn.ask_wire(mut conn, args, d)
+    match move asked {
+        .Ok(reply) => reply,
+        .Err(e) => fail call_failure(e, secret),
+    }
+}
+
+/// Runs one command and hands back its reply. A reply the server rejected comes back as a
+/// failure here, so that nothing downstream mistakes a refusal for data.
+pub fn RedisConn.send(mut conn: RedisConn, args: [Vec<u8>], d: Deadline, secret: str) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { CallFailure } {
+    let reply = RedisConn.ask(mut conn, args, d, secret)?
+    if reply is .Error { code, detail } {
+        fail .Failed(redis_error(code.clone(), detail.clone(), secret))
+    }
+    reply
+}
+
+/// Sends several commands in one round trip and reads exactly one reply per command, exactly
+/// as the server sent them, a refusal included. Only a failure of the round trip itself is an
+/// error here, so a pipeline may be built from reads whose refusals the caller expects.
+pub fn RedisConn.pipeline(mut conn: RedisConn, commands: [Vec<Vec<u8>>], d: Deadline, secret: str) -> Vec<Reply> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { CallFailure } {
+    let wire = encode_pipeline(commands)
+    let written = try session_write(mut conn, wire.view_of(), d)
+    match move written {
+        .Ok(_) => (),
+        .Err(e) => fail call_failure(e, secret),
+    }
+    let replies: Vec<Reply> = []
+    let i: u64 = 0
+    while i < commands.len() {
+        let next = try RedisConn.next_reply(mut conn, d)
+        match move next {
+            .Ok(reply) => replies.push(reply),
+            .Err(e) => fail call_failure(e, secret),
+        }
+        i += 1
+    }
+    replies
+}
+
+/// Puts the session on TLS with `cfg`. The handshake runs over the session's own socket and
+/// has until `d` to finish; the peer is checked exactly as `cfg` asks, and one that does not
+/// check out is refused rather than continued with. A handshake that fails leaves no session
+/// behind, and nothing of a login has been sent to be exposed by it.
+pub fn RedisConn.start_tls(mut conn: RedisConn, cfg: qdx.tls.TlsClientConfig, d: Deadline) needs { std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    if conn.fd is .None {
+        fail .Protocol("a scripted session cannot take TLS")
+    }
+    if conn.tls_conn is .Some(_) {
+        fail .Protocol("the session already runs TLS")
+    }
+    let raw = if conn.fd is .Some(fd) { fd.borrow().raw_fd() } else { -1 }
+    let handshake = try qdx.tls.tls_connect_fd(raw, cfg, tls_wait_ms(d, std.sys.Clock.now()))
+    match move handshake {
+        .Ok(session) => {
+            park_tls(mut conn, move session)
+            conn.tls = true
+        },
+        .Err(.Timeout) => fail .TimedOut,
+        .Err(e) => fail .Tls(tls_failure_text(e)),
+    }
+}
+
+/// Closes the session and lets it go. This is what consumes a connection a caller is done
+/// with; one that timed out or broke gets `discard` instead. A TLS session is ended before
+/// its socket: `close_notify`, then the release.
+pub fn RedisConn.close(move conn: RedisConn) needs { std.sys.Net, qdx.tls.OpensslTls } {
+    release_tls(move conn.tls_conn)
+    match move conn.fd {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+/// Drops the connection without a word, which is what a connection that timed out, broke, or
+/// was changed by a write gets: nothing of what it was in the middle of is waited for, and it
+/// is never handed to anyone again. The TLS session it ran, if any, is released all the same.
+pub fn RedisConn.discard(move conn: RedisConn) needs { std.sys.Net, qdx.tls.OpensslTls } {
+    release_tls(move conn.tls_conn)
+    match move conn.fd {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+/// Opens a connection to `target` before `d`: a TCP socket, and TLS from the very first byte
+/// when the configuration asks for it. Nothing of a login is sent here.
+pub fn RedisConn.connect(target: RedisTarget, cfg: RedisConfig, d: Deadline) -> RedisConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { WireError } {
+    let fd = tcp_connect(target, d)?
+    let conn = RedisConn.over_socket(move fd)
+    conn.protocol = cfg.protocol
+    if cfg.tls is .Tls { .. } {
+        let tls_cfg = Transport.client_config(cfg.tls, cfg.host.clone())
+        let secured = try RedisConn.start_tls(mut conn, tls_cfg, d)
+        match move secured {
+            .Ok(_) => (),
+            // A handshake that failed leaves no connection behind.
+            .Err(e) => {
+                RedisConn.discard(move conn)
+                fail e
+            },
+        }
+    }
+    conn
+}
+
+/// Logs in on a fresh connection and binds it to its database: `AUTH` (RESP2) or `HELLO 3`
+/// with the credentials (RESP3), then `SELECT` when the database is not 0. A refused login is
+/// reported in the server's own words, scrubbed of the credential.
+pub fn RedisConn.startup(mut conn: RedisConn, cfg: RedisConfig, secret: str, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { CallFailure } {
+    conn.protocol = cfg.protocol
+    let password = qdx.crypto.SecretString.expose(cfg.password).to_owned()
+    defer std.text.zeroize(mut password)
+    let has_password = !password.is_empty()
+    if cfg.protocol == .RESP3 {
+        let args: Vec<Vec<u8>> = [str_bytes("HELLO"), str_bytes("3")]
+        if has_password {
+            args.push(str_bytes("AUTH"))
+            if cfg.username is .Some(user) {
+                args.push(str_bytes(user.clone()))
+            }
+            args.push(str_bytes(password.clone()))
+        }
+        let reply = RedisConn.ask(mut conn, args.view_of(), d, secret)?
+        if reply is .Error { code, detail } {
+            // `HELLO` can be refused for a reason that is not the credential, such as a
+            // protocol the server does not speak: only an authentication refusal is one.
+            if code == "WRONGPASS" || code == "NOAUTH" {
+                fail .Failed(redis_auth_error(code.clone(), detail.clone(), secret))
+            }
+            fail .Failed(redis_error(code.clone(), detail.clone(), secret))
+        }
+        if !(reply is .Map(_) || reply is .Array(_)) {
+            fail .Broken(.Connection("unexpected reply to HELLO"))
+        }
+    } else if has_password {
+        let args: Vec<Vec<u8>> = [str_bytes("AUTH")]
+        if cfg.username is .Some(user) {
+            args.push(str_bytes(user.clone()))
+        }
+        args.push(str_bytes(password.clone()))
+        let reply = RedisConn.ask(mut conn, args.view_of(), d, secret)?
+        if reply is .Error { code, detail } {
+            fail .Failed(redis_auth_error(code.clone(), detail.clone(), secret))
+        }
+        if !is_ok(reply) {
+            fail .Broken(.Connection("unexpected reply to AUTH"))
+        }
+    }
+    if cfg.db != 0 {
+        let args: Vec<Vec<u8>> = [str_bytes("SELECT"), str_bytes("${cfg.db}")]
+        let reply = RedisConn.send(mut conn, args.view_of(), d, secret)?
+        if !is_ok(reply) {
+            fail .Broken(.Connection("unexpected reply to SELECT"))
+        }
+    }
+}
+
+/// True when `reply` is the simple string `OK`, which `AUTH` and `SELECT` answer with.
+fn is_ok(reply: Reply) -> bool {
+    if reply is .Simple(text) {
+        return text == "OK"
+    }
+    false
+}

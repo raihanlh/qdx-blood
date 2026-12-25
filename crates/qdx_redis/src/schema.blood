@@ -1,0 +1,189 @@
+/// Server metadata: the health and version of a server, its databases, and the keyspace of
+/// the connected database as qdx shows it in the schema tree.
+namespace qdx.redis
+
+/// `a + b`, stopping at the largest `u64` rather than trapping: a server's figures are not
+/// qdx's to trust for size.
+pub fn add_saturating(a: u64, b: u64) -> u64 {
+    if a > NO_LIMIT - b {
+        return NO_LIMIT
+    }
+    a + b
+}
+
+/// `PING`s the server and reads what it calls itself (`Redis 7.2.6`, `Valkey 8.0.1`), from an
+/// `INFO server` reply. A Valkey server reports itself as such.
+pub fn server_label(mut inner: DriverInner, d: Deadline) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { CallFailure } {
+    let pong = driver_cmd(mut inner, ["PING"], d)?
+    if !(pong is .Simple(_)) {
+        fail .Failed(.Connection("Redis server did not answer PING"))
+    }
+    let info = driver_cmd(mut inner, ["INFO", "server"], d)?
+    if info is .Bulk(bytes) {
+        return server_version_label(std.text.from_utf8_lossy(bytes.view_of()))
+    }
+    "Redis".clone()
+}
+
+/// The databases of the server that hold keys, plus the connected one even when it is empty,
+/// as bare indices (`"0"`, `"2"`), in numeric order.
+pub fn list_databases(mut inner: DriverInner, d: Deadline) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { CallFailure } {
+    let info = driver_cmd(mut inner, ["INFO", "keyspace"], d)?
+    let indices: Vec<u64> = if info is .Bulk(bytes) { parse_keyspace(std.text.from_utf8_lossy(bytes.view_of())) } else { [] }
+    let connected = inner.config.db
+    if !indices.contains(connected) {
+        indices.push(connected)
+    }
+    indices.sort()
+    let out: Vec<str> = []
+    for index in indices {
+        out.push("$index")
+    }
+    out
+}
+
+/// Number of keys in the connected database, when the server reports one.
+pub fn db_size(mut inner: DriverInner, d: Deadline) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { CallFailure } {
+    let reply = driver_cmd(mut inner, ["DBSIZE"], d)?
+    if reply is .Int(count) && count >= 0 {
+        return .Some(count.to_u64())
+    }
+    .None
+}
+
+/// Samples the keyspace and groups what it found into prefix containers. `SCAN` returns keys
+/// in no particular order, so on a database with more than a few hundred keys the prefixes are
+/// the ones a sample happened to hold, and their counts are the sample's, not the database's.
+pub fn introspect_schema(mut inner: DriverInner, d: Deadline) -> qdx.core.SchemaTree needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { CallFailure } {
+    let total = db_size(mut inner, d)?
+    let scanned = scan_keys(mut inner, ALL_KEYS, .None, NO_LIMIT, SCHEMA_SAMPLE_KEYS, d)?
+    // A key that is not UTF-8 cannot be named in a container, so it is not grouped.
+    let keys: Vec<str> = []
+    for key in scanned.keys {
+        let text = try std.text.from_utf8_slice(key.view_of())
+        if text is .Ok(named) {
+            keys.push(named.clone())
+        }
+    }
+    let containers = containers_from_sample(keys.view_of(), total)
+    qdx.core.SchemaTree {
+        namespaces: [qdx.core.NamespaceNode { name: RedisConfig.db_label(inner.config), kind: .Database, containers }],
+    }
+}
+
+/// Names and types of the four columns every keyspace browse and description carries. The
+/// inspector only stages an edit when every column of a row is a field of the loaded schema,
+/// so the browse grid and this schema agree on them exactly.
+fn key_fields(observed: [str]) -> Vec<qdx.core.FieldInfo> {
+    let specs: Vec<(str, str, str)> = [
+        ("key", "string", "Redis key name"),
+        ("type", "string", "Redis data type: string, hash, list, set, zset, stream, a module type, or none"),
+        ("ttl", "int64", "Seconds until the key expires; -1 = no expiry, -2 = the key no longer exists"),
+        ("value", "string", "Bounded preview of the value; composite types are shown as JSON"),
+    ]
+    let fields: Vec<qdx.core.FieldInfo> = []
+    let position: u64 = 0
+    for spec in specs {
+        let comment = if spec.0 == "type" && !observed.is_empty() {
+            "${spec.2}; observed here: ${std.text.join(observed.to_vec(), ", ")}"
+        } else {
+            spec.2.clone()
+        }
+        fields.push(qdx.core.FieldInfo {
+            name: spec.0.clone(),
+            data_type: spec.1.clone(),
+            nullable: position != 0,
+            default_value: .None,
+            is_primary_key: position == 0,
+            comment: .Some(comment),
+        })
+        position += 1
+    }
+    fields
+}
+
+/// The container a request names: `*`, or a key prefix. It is handed on trimmed.
+pub fn container_of(raw: str) -> str fails { CallFailure } {
+    let container = raw.trim()
+    if container.is_empty() {
+        fail .Failed(.Query("a Redis container is a key prefix, or '*' for every key"))
+    }
+    container.clone()
+}
+
+/// Describes a container from a sample of its keys: the columns every key is shown with, the
+/// key name as its primary key, and the Redis types the sample actually holds.
+pub fn describe_object(mut inner: DriverInner, name: str, d: Deadline) -> qdx.core.ObjectSchema needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { CallFailure } {
+    let container = container_of(name)?
+    let scanned = scan_keys(mut inner, container.clone(), .None, NO_LIMIT, SAMPLE_KEYS, d)?
+    let rows = describe_keys(mut inner, scanned.keys.view_of(), d)?
+    // `*` is the whole database, whose size the server knows; a prefix would need a full walk
+    // of the keyspace to count, which a description does not do.
+    let estimated_rows: Option<u64> = if container == ALL_KEYS { db_size(mut inner, d)? } else { .None }
+    let observed: Vec<str> = []
+    for row in rows {
+        if row.kind != "none" && !observed.contains(row.kind.clone()) {
+            observed.push(row.kind.clone())
+        }
+    }
+    observed.sort()
+    qdx.core.ObjectSchema {
+        r#namespace: RedisConfig.db_label(inner.config),
+        name: container,
+        kind: .KeyPrefix,
+        fields: key_fields(observed.view_of()),
+        primary_key: ["key".clone()],
+        foreign_keys: [],
+        indexes: [],
+        estimated_rows,
+        sampled_docs: .Some(rows.len()),
+    }
+}
+
+/// Sums `MEMORY USAGE` over the sampled keys. The command samples itself, so the figure is an
+/// estimate for each key; on a server without the command, or where nothing answered, it is
+/// `.None`.
+fn sampled_memory(mut inner: DriverInner, keys: [Vec<u8>], d: Deadline) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { CallFailure } {
+    if keys.is_empty() {
+        return .None
+    }
+    let probes: Vec<Vec<Vec<u8>>> = []
+    for key in keys {
+        probes.push([str_bytes("MEMORY"), str_bytes("USAGE"), key.clone()])
+    }
+    let replies = driver_pipeline(mut inner, probes.view_of(), d)?
+    let total: u64 = 0
+    let answered = false
+    for reply in replies {
+        if reply is .Int(bytes) && bytes >= 0 {
+            answered = true
+            total = add_saturating(total, bytes.to_u64())
+        }
+    }
+    if answered {
+        return .Some(total)
+    }
+    .None
+}
+
+/// Keys of a container, and the memory a sample of them occupies.
+pub fn object_stats(mut inner: DriverInner, name: str, d: Deadline) -> qdx.core.ObjectStats needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { CallFailure } {
+    let container = container_of(name)?
+    // `*` is the whole database, whose size the server knows.
+    let estimated_rows: Option<u64> = if container == ALL_KEYS {
+        db_size(mut inner, d)?
+    } else {
+        .Some(count_keys(mut inner, container.clone(), .None, d)?)
+    }
+    let sample = scan_keys(mut inner, container.clone(), .None, NO_LIMIT, SAMPLE_KEYS, d)?
+    let table_size_bytes = sampled_memory(mut inner, sample.keys.view_of(), d)?
+    qdx.core.ObjectStats {
+        r#namespace: RedisConfig.db_label(inner.config),
+        name: container,
+        estimated_rows,
+        table_size_bytes,
+        // A keyspace has no indexes separate from its keys.
+        index_size_bytes: .None,
+        total_size_bytes: table_size_bytes,
+    }
+}

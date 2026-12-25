@@ -1,0 +1,951 @@
+/// The RESP codec: what a Redis server replies with, as RESP2 or RESP3 says it, read from
+/// bytes and written back, and turned into the cells of `qdx.core` under byte budgets.
+///
+/// Nothing here talks to a socket. This is the first and only parser the server's bytes
+/// reach, so its bounds are the wire's bounds: a reply is never nested deeper than
+/// `MAX_REPLY_DEPTH`, a bulk string is never longer than `MAX_RESULT_BYTES`, a sequence never
+/// declares more elements than the budget could hold, and a reply is never longer in total
+/// than `MAX_RESULT_BYTES`. Past any of them the reply is refused whole (`DecodeError`) and the
+/// connection it came on is unusable, rather than decoded first and cut down afterwards.
+///
+/// What is decoded is charged again as it becomes cells: a cell is cut at `MAX_CELL_BYTES`, a
+/// row is kept only while it fits in the operation's `ByteBudget`, and a batch of commands
+/// keeps at most `MAX_RESULT_BYTES` between them.
+namespace qdx.redis
+
+/// Total decoded bytes one operation may keep before the rest of its rows are dropped. For a
+/// command batch the budget covers every command, so they keep at most this much between them
+/// rather than this much each.
+pub const MAX_RESULT_BYTES: u64 = 16 * 1024 * 1024
+
+/// Longest `String`, `Bytes` or `Json` cell kept; anything larger is cut down to this size.
+pub const MAX_CELL_BYTES: u64 = 1024 * 1024
+
+/// Deepest a reply may nest. A composite reply this many levels down is refused, so no walk of
+/// a reply tree goes further than this, however deeply the server nested it.
+pub const MAX_REPLY_DEPTH: u64 = 64
+
+/// Heap bytes charged for each node of a reply as it is decoded, standing in for the `Reply`
+/// it becomes.
+const NODE_BYTES: u64 = 48
+
+/// Heap bytes charged for a cell besides its content, when a row is measured.
+const CELL_BYTES: u64 = 48
+
+/// Most elements an array, set, map or push may declare: what the result budget holds of bare
+/// nodes, so a declared length can never make the decoder trust a count it could not keep.
+pub const MAX_REPLY_ELEMENTS: u64 = MAX_RESULT_BYTES / NODE_BYTES
+
+/// Longest a line of a reply may be: a simple string, an error, a number or a length prefix.
+/// No reply Redis sends has a longer one.
+pub const MAX_LINE_BYTES: u64 = 64 * 1024
+
+/// One reply of the server, as RESP2 or RESP3 says it.
+pub enum Reply {
+    /// `$-1` (RESP2) or `_` (RESP3): no value.
+    Nil
+    /// `:42`
+    Int(i64)
+    /// `,3.5` (RESP3)
+    Double(f64)
+    /// `#t` or `#f` (RESP3)
+    Bool(bool)
+    /// `+OK`: a simple string.
+    Simple(str)
+    /// `$5\r\nhello\r\n`: a bulk string, which need not be UTF-8.
+    Bulk(Vec<u8>)
+    /// `=15\r\ntxt:Some string\r\n` (RESP3): the text after its three-letter prefix.
+    Verbatim(str)
+    /// `(3492890328409238509324850943850943825024385` (RESP3): an integer beyond 64 bits, as
+    /// the digits the server sent.
+    BigNumber(str)
+    /// `*n`: an array.
+    Array(Vec<Reply>)
+    /// `~n` (RESP3): a set.
+    Set(Vec<Reply>)
+    /// `%n` (RESP3): a map, as its pairs.
+    Map(Vec<(Reply, Reply)>)
+    /// `|n` (RESP3): the attributes of the reply, and the reply they describe (one element).
+    Attribute { attributes: Vec<(Reply, Reply)>, data: Vec<Reply> }
+    /// `>n` (RESP3): a push message.
+    Push(Vec<Reply>)
+    /// `-ERR ...`, or a RESP3 blob error `!...`: a refusal from the server.
+    Error { code: str, detail: str }
+}
+
+/// Why bytes are not a reply this driver reads.
+@derive(Eq, Show)
+pub enum DecodeError {
+    /// An unknown type marker, a line that is not a number where one must be, or a bulk
+    /// string that does not end where it says.
+    Protocol(str)
+    /// A bulk string, or a reply in total, longer than `MAX_RESULT_BYTES`, or a sequence that
+    /// declares more elements than the budget holds.
+    TooLarge { len: u64 }
+    /// A composite reply nested `depth` composites down, at `MAX_REPLY_DEPTH` or past it.
+    TooDeep { depth: u64 }
+}
+
+/// What reading one reply from a buffer came to.
+pub enum Decoded {
+    /// The reply is whole, and it took `used` bytes of the buffer.
+    Whole { reply: Reply, used: u64 }
+    /// The buffer holds only the start of the reply: nothing is wrong, more bytes are needed.
+    Incomplete
+}
+
+/// What the decoder stopped for, before it is sorted into a caller's answer.
+priv enum Stop {
+    Incomplete
+    Bad(DecodeError)
+}
+
+/// A cursor over the bytes received: it reads one reply and refuses whatever runs past the
+/// end or past a bound.
+priv struct Reader {
+    priv src: [u8]
+    priv at: u64
+    /// Composite replies open around the one being read.
+    priv depth: u64
+    /// Bytes charged so far for the whole reply.
+    priv charged: u64
+}
+
+/// The bytes not read yet.
+priv fn Reader.left(r: Reader) -> u64 {
+    r.src.len() - r.at
+}
+
+/// Charges `bytes` against the reply budget, or refuses the reply once it is over.
+priv fn Reader.charge(mut r: Reader, bytes: u64) fails { Stop } {
+    r.charged += bytes
+    if r.charged > MAX_RESULT_BYTES {
+        fail .Bad(.TooLarge { len: r.charged })
+    }
+}
+
+/// Says so when `count` more bytes are in the buffer, and `.Incomplete` when they are not.
+priv fn Reader.need(mut r: Reader, count: u64) fails { Stop } {
+    if Reader.left(r) < count {
+        fail .Incomplete
+    }
+}
+
+/// The line that starts at the cursor, without its CRLF, which is skipped. A line that is
+/// not complete yet is `.Incomplete`; one longer than `MAX_LINE_BYTES` is refused.
+priv fn Reader.line(mut r: Reader) -> str fails { Stop } {
+    let i = r.at
+    while i + 1 < r.src.len() {
+        if r.src[i] == '\r' && r.src[i + 1] == '\n' {
+            let text = std.text.from_utf8_lossy(r.src[r.at..i])
+            r.at = i + 2
+            return text
+        }
+        if i - r.at >= MAX_LINE_BYTES {
+            fail .Bad(.Protocol("a line longer than $MAX_LINE_BYTES bytes"))
+        }
+        i += 1
+    }
+    if r.src.len() - r.at > MAX_LINE_BYTES {
+        fail .Bad(.Protocol("a line longer than $MAX_LINE_BYTES bytes"))
+    }
+    fail .Incomplete
+}
+
+/// `line` as the 64-bit integer a length or a `:` reply must be.
+priv fn Reader.number(line: str, what: str) -> i64 fails { Stop } {
+    let parsed: Option<i64> = try std.num.parse_i64(line.trim())
+    if parsed is .Some(n) {
+        return n
+    }
+    fail .Bad(.Protocol("$what is not a 64-bit integer"))
+}
+
+/// `text` cut at its first space: what stands before it, and what follows the space when
+/// there is one.
+priv fn cut_space(text: str) -> (str, Option<str>) {
+    let at = try text.find(" ")
+    if at is .Ok(i) {
+        return (text[..i].clone(), .Some(text[i + 1..].clone()))
+    }
+    (text.clone(), .None)
+}
+
+/// A double as RESP3 writes it: a decimal number, or `inf`, `-inf` and `nan`.
+fn parse_double(line: str) -> f64 fails { Stop } {
+    let text = line.trim()
+    if text == "inf" {
+        return std.f64.INFINITY
+    }
+    if text == "-inf" {
+        return std.f64.NEG_INFINITY
+    }
+    if text == "nan" {
+        return std.f64.NAN
+    }
+    let parsed: Option<f64> = try std.num.parse_f64(text)
+    if parsed is .Some(f) {
+        return f
+    }
+    fail .Bad(.Protocol("a double reply is not a number"))
+}
+
+/// True when every byte of `text` is a decimal digit.
+fn all_digits(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// A sequence of `count` elements (or of `count` pairs, when each takes `per` replies) is
+/// within what a reply may hold, and this reply is not nested past `MAX_REPLY_DEPTH`. Opens
+/// one level of nesting, which the caller closes.
+priv fn Reader.open_sequence(mut r: Reader, count: i64, per: u64, what: str) fails { Stop } {
+    if count < -1 {
+        fail .Bad(.Protocol("$what with a negative length"))
+    }
+    // Checked in that order, so the multiplication cannot overflow.
+    if count > 1_000_000_000 || count.to_u64() * per > MAX_REPLY_ELEMENTS {
+        fail .Bad(.TooLarge { len: count.to_u64() })
+    }
+    if r.depth >= MAX_REPLY_DEPTH {
+        fail .Bad(.TooDeep { depth: r.depth })
+    }
+    r.depth += 1
+}
+
+/// `count` replies, in order.
+priv fn Reader.items(mut r: Reader, count: u64) -> Vec<Reply> fails { Stop } {
+    let items: Vec<Reply> = []
+    let i: u64 = 0
+    while i < count {
+        items.push(Reader.value(mut r)?)
+        i += 1
+    }
+    items
+}
+
+/// The payload of a bulk string, a verbatim string or a blob error whose header line is
+/// `header`: the bytes up to their CRLF.
+priv fn Reader.payload(mut r: Reader, header: str, what: str) -> Vec<u8> fails { Stop } {
+    let len = Reader.number(header, "the length of $what")?
+    if len < 0 {
+        fail .Bad(.Protocol("$what with a negative length"))
+    }
+    let len = len.to_u64()
+    if len > MAX_RESULT_BYTES {
+        fail .Bad(.TooLarge { len })
+    }
+    Reader.charge(mut r, len)?
+    Reader.need(mut r, len + 2)?
+    let start = r.at
+    if r.src[start + len] != '\r' || r.src[start + len + 1] != '\n' {
+        fail .Bad(.Protocol("$what does not end with CRLF"))
+    }
+    r.at = start + len + 2
+    r.src[start..start + len].to_vec()
+}
+
+/// One reply at the cursor.
+priv fn Reader.value(mut r: Reader) -> Reply fails { Stop } {
+    Reader.need(mut r, 1)?
+    Reader.charge(mut r, NODE_BYTES)?
+    let marker = r.src[r.at]
+    // The marker is not part of the line that follows it.
+    r.at += 1
+    let line = Reader.line(mut r)?
+    if marker == '+' {
+        return .Simple(line)
+    }
+    if marker == '-' {
+        let (code, detail) = cut_space(line)
+        return .Error { code, detail: detail ?? "" }
+    }
+    if marker == ':' {
+        return .Int(Reader.number(line, "an integer reply")?)
+    }
+    if marker == '_' {
+        return .Nil
+    }
+    if marker == '$' {
+        if line == "-1" {
+            return .Nil
+        }
+        return .Bulk(Reader.payload(mut r, line, "a bulk string")?)
+    }
+    if marker == '!' {
+        let blob = Reader.payload(mut r, line, "a blob error")?
+        let (code, detail) = cut_space(std.text.from_utf8_lossy(blob.view_of()))
+        return .Error { code, detail: detail ?? "" }
+    }
+    if marker == '=' {
+        let text = Reader.payload(mut r, line, "a verbatim string")?
+        // `txt:` and the other three-letter prefixes say how to read the text, not what it is.
+        if text.len() < 4 || text[3] != ':' {
+            fail .Bad(.Protocol("a verbatim string without its prefix"))
+        }
+        return .Verbatim(std.text.from_utf8_lossy(text.view_of()[4..]))
+    }
+    if marker == '(' {
+        let digits = if line.starts_with("-") { line[1..].clone() } else { line.clone() }
+        if !all_digits(digits) {
+            fail .Bad(.Protocol("a big number that is not made of digits"))
+        }
+        return .BigNumber(line)
+    }
+    if marker == ',' {
+        return .Double(parse_double(line)?)
+    }
+    if marker == '#' {
+        if line == "t" {
+            return .Bool(true)
+        }
+        if line == "f" {
+            return .Bool(false)
+        }
+        fail .Bad(.Protocol("a boolean reply that is neither t nor f"))
+    }
+    if marker == '*' || marker == '~' || marker == '>' {
+        let count = Reader.number(line, "the length of an array")?
+        if count == -1 {
+            return .Nil
+        }
+        Reader.open_sequence(mut r, count, 1, "an array")?
+        let items = Reader.items(mut r, count.to_u64())?
+        r.depth -= 1
+        if marker == '~' {
+            return .Set(items)
+        }
+        if marker == '>' {
+            return .Push(items)
+        }
+        return .Array(items)
+    }
+    if marker == '%' || marker == '|' {
+        let count = Reader.number(line, "the length of a map")?
+        if count == -1 && marker == '%' {
+            return .Nil
+        }
+        Reader.open_sequence(mut r, count, 2, "a map")?
+        let pairs: Vec<(Reply, Reply)> = []
+        let i: u64 = 0
+        while i < count.to_u64() {
+            let key = Reader.value(mut r)?
+            let value = Reader.value(mut r)?
+            pairs.push((key, value))
+            i += 1
+        }
+        if marker == '%' {
+            r.depth -= 1
+            return .Map(pairs)
+        }
+        // An attribute is its pairs, then the one reply they describe.
+        let data: Vec<Reply> = [Reader.value(mut r)?]
+        r.depth -= 1
+        return .Attribute { attributes: pairs, data }
+    }
+    fail .Bad(.Protocol("a reply of a type RESP does not have (byte $marker)"))
+}
+
+/// Reads one reply from the start of `buf`.
+///
+/// `.Ok(.Incomplete)` when `buf` holds only the start of a reply and nothing is wrong. A
+/// reply past a bound (`.Err`) is refused whole: the bytes after it cannot be found again, so
+/// the connection it came on must be let go of.
+pub fn decode_reply(buf: [u8]) -> Result<Decoded, DecodeError> {
+    let r = Reader { src: buf, at: 0, depth: 0, charged: 0 }
+    let value = try Reader.value(mut r)
+    match move value {
+        .Err(.Incomplete) => .Ok(.Incomplete),
+        .Err(.Bad(e)) => .Err(e),
+        .Ok(reply) => .Ok(.Whole { reply, used: r.at }),
+    }
+}
+
+/// The bytes of `text`.
+pub fn str_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out
+}
+
+/// The arguments of a command written as text, as the bytes the server will see.
+pub fn command_bytes(args: [str]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for arg in args {
+        let bytes = str_bytes(arg.clone())
+        out.push(move bytes)
+    }
+    out
+}
+
+/// Appends one command to `out`: a RESP array of bulk strings, argument by argument.
+priv fn append_command(mut out: std.bytes.Bytes, args: [Vec<u8>]) {
+    out.push_str("*${args.len()}\r\n")
+    for arg in args {
+        push_dollar_length(mut out, arg.len())
+        out.push_bytes(arg.view_of())
+        out.push_str("\r\n")
+    }
+}
+
+/// The `$<length>\r\n` header of a bulk string. The dollar is written on its own, since `$$`
+/// in an interpolated string is the dollar itself and nothing after it is interpolated.
+priv fn push_dollar_length(mut out: std.bytes.Bytes, len: u64) {
+    out.push_str("$$")
+    out.push_str("$len\r\n")
+}
+
+/// One command as the client sends it: a RESP array of bulk strings, one per argument.
+/// Nothing is rendered in between, so what reaches the server is what the policy checked.
+pub fn encode_command(args: [Vec<u8>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    append_command(mut out, args)
+    out.into_vec()
+}
+
+/// Several commands in one round trip, each as `encode_command` writes it.
+pub fn encode_pipeline(commands: [Vec<Vec<u8>>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for command in commands {
+        append_command(mut out, command.view_of())
+    }
+    out.into_vec()
+}
+
+/// A line of a reply appended to `out`: the marker, `text`, and CRLF.
+priv fn push_line(mut out: std.bytes.Bytes, marker: u8, text: str) {
+    out.push_byte(marker)
+    out.push_str(text)
+    out.push_str("\r\n")
+}
+
+/// `reply` on the wire, as a server of RESP3 (or of RESP2) would send it: what a scripted
+/// server answers with, and what the tests read back.
+pub fn encode_reply(reply: Reply, resp3: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    append_reply(mut out, reply, resp3)
+    out.into_vec()
+}
+
+priv fn append_bulk(mut out: std.bytes.Bytes, move bytes: Vec<u8>) {
+    push_dollar_length(mut out, bytes.len())
+    out.push_bytes(bytes.view_of())
+    out.push_str("\r\n")
+}
+
+priv fn append_pairs(mut out: std.bytes.Bytes, move pairs: Vec<(Reply, Reply)>, resp3: bool) {
+    // RESP2 has no map and no attribute type: a flat array of `key, value` pairs.
+    if resp3 {
+        out.push_str("%${pairs.len()}\r\n")
+    } else {
+        out.push_str("*${pairs.len() * 2}\r\n")
+    }
+    for pair in move pairs {
+        let (key, value) = pair
+        append_reply(mut out, key, resp3)
+        append_reply(mut out, value, resp3)
+    }
+}
+
+priv fn append_items(mut out: std.bytes.Bytes, move items: Vec<Reply>, marker: u8, resp3: bool) {
+    out.push_byte(marker)
+    out.push_str("${items.len()}\r\n")
+    for item in move items {
+        append_reply(mut out, item, resp3)
+    }
+}
+
+priv fn append_reply(mut out: std.bytes.Bytes, reply: Reply, resp3: bool) {
+    match reply {
+        .Nil => if resp3 { out.push_str("_\r\n") } else { out.push_str("$-1\r\n") },
+        .Int(n) => push_line(mut out, ':', "$n"),
+        .Double(f) => {
+            let text = if f == std.f64.INFINITY {
+                "inf"
+            } else if f == std.f64.NEG_INFINITY {
+                "-inf"
+            } else if f.is_nan() {
+                "nan"
+            } else {
+                "$f"
+            }
+            push_line(mut out, ',', text)
+        },
+        .Bool(b) => if b { out.push_str("#t\r\n") } else { out.push_str("#f\r\n") },
+        .Simple(text) => push_line(mut out, '+', text),
+        .Bulk(bytes) => append_bulk(mut out, move bytes.clone()),
+        .Verbatim(text) => {
+            out.push_str("=${text.len() + 4}\r\ntxt:$text\r\n")
+        },
+        .BigNumber(digits) => push_line(mut out, '(', digits),
+        .Error { code, detail } => {
+            let joined = if detail.is_empty() { code.clone() } else { "$code $detail" }
+            push_line(mut out, '-', joined)
+        },
+        .Array(items) => append_items(mut out, move items.clone(), '*', resp3),
+        .Set(items) => append_items(mut out, move items.clone(), '~', resp3),
+        .Push(items) => append_items(mut out, move items.clone(), '>', resp3),
+        .Map(pairs) => append_pairs(mut out, move pairs.clone(), resp3),
+        .Attribute { attributes, data } => {
+            // RESP2 has no attributes: only the reply they describe is sent.
+            if resp3 {
+                out.push_str("|${attributes.len()}\r\n")
+                for pair in attributes {
+                    append_reply(mut out, pair.0.clone(), resp3)
+                    append_reply(mut out, pair.1.clone(), resp3)
+                }
+            }
+            for value in data {
+                append_reply(mut out, value.clone(), resp3)
+            }
+        },
+    }
+}
+
+/// Length of the longest prefix of `raw` that is at most `max_bytes` long and does not end in
+/// the middle of a multi-byte character.
+pub fn utf8_prefix_len(raw: [u8], max_bytes: u64) -> u64 {
+    let keep = std.num.min(max_bytes, raw.len())
+    while keep > 0 && keep < raw.len() && (raw[keep] & 0xC0) == 0x80 {
+        keep -= 1
+    }
+    keep
+}
+
+/// `text` cut after its first `max_bytes` bytes, on a character boundary, ending with `marker`
+/// whenever anything was cut (so the result is up to `marker` longer than `max_bytes`). A text
+/// that already fits is returned untouched.
+pub fn truncate_utf8(text: str, max_bytes: u64, marker: str) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let keep = std.num.min(max_bytes, text.len())
+    while keep > 0 && keep < text.len() && (text.byte(keep) & 0xC0) == 0x80 {
+        keep -= 1
+    }
+    let out = text[..keep].clone()
+    out.push(marker)
+    out
+}
+
+/// Whether text can be shown as a string: no control characters other than tab and line
+/// breaks.
+pub fn is_displayable_text(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if (b < 0x20 && b != '\n' && b != '\t' && b != '\r') || b == 0x7f {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Content bytes a decoded cell keeps: the payload of every text-bearing variant plus `Bytes`
+/// and the approximate footprint of `Json`, and nothing for the fixed-size variants.
+pub fn cell_bytes(value: qdx.core.DataValue) -> u64 {
+    match value {
+        .String(s) => s.len(),
+        .Decimal(s) => s.len(),
+        .Timestamp(s) => s.len(),
+        .Uuid(s) => s.len(),
+        .ObjectId(s) => s.len(),
+        .Bytes(bytes) => bytes.len(),
+        .Json(v) => json_value_bytes(v),
+        .Null => 0,
+        .Bool(_) => 0,
+        .Int(_) => 0,
+        .Float(_) => 0,
+    }
+}
+
+/// Approximate heap footprint of a JSON value: the bytes of every string and key it holds
+/// plus `NODE_BYTES` per node, walked without allocating.
+pub fn json_value_bytes(value: std.json.Value) -> u64 {
+    match value {
+        .Null => NODE_BYTES,
+        .Bool { .. } => NODE_BYTES,
+        .Number { .. } => NODE_BYTES,
+        .Str { value: s } => NODE_BYTES + s.len(),
+        .List { items } => {
+            let total = NODE_BYTES
+            for item in std.buf.view_of(items) {
+                total += json_value_bytes(item)
+            }
+            total
+        },
+        .Object { keys, values } => {
+            let total = NODE_BYTES
+            for i in 0..std.buf.len(keys) {
+                total += std.buf.get(keys, i).len() + json_value_bytes(std.buf.get(values, i))
+            }
+            total
+        },
+    }
+}
+
+/// Memory budget shared by every command of one operation.
+pub struct ByteBudget {
+    priv remaining: u64
+}
+
+/// A budget of `limit` bytes.
+pub fn ByteBudget.new(limit: u64) -> ByteBudget {
+    ByteBudget { remaining: limit }
+}
+
+/// Bytes still available to this operation.
+pub fn ByteBudget.remaining(b: ByteBudget) -> u64 {
+    b.remaining
+}
+
+/// Charges `bytes`, or returns `false` when that would not fit in what is left; the caller
+/// then stops without keeping the row, and nothing is charged.
+pub fn ByteBudget.charge(mut b: ByteBudget, bytes: u64) -> bool {
+    if bytes > b.remaining {
+        return false
+    }
+    b.remaining -= bytes
+    true
+}
+
+/// Rows decoded from one reply, measured as they were built and before the row cap is applied.
+///
+/// The collector holds the operation's `ByteBudget` while it works and hands it back in
+/// `into_result`, so a batch of commands keeps at most one budget between them.
+pub struct Rows {
+    priv columns: Vec<qdx.core.ColumnMeta>
+    priv rows: Vec<Vec<qdx.core.DataValue>>
+    /// Rows this reply keeps before the row cap is proven to be hit: `max_rows + 1`.
+    priv cap: u64
+    priv budget: ByteBudget
+    /// A row was dropped because the operation's byte budget could not fit it.
+    priv exhausted: bool
+    /// Cells cut down to `MAX_CELL_BYTES`.
+    priv capped_cells: u64
+}
+
+/// An empty collector for a reply allowed to keep `max_rows` rows, drawing on `budget`.
+pub fn Rows.new(move columns: Vec<qdx.core.ColumnMeta>, max_rows: u64, move budget: ByteBudget) -> Rows {
+    Rows { columns, rows: [], cap: max_rows + 1, budget, exhausted: false, capped_cells: 0 }
+}
+
+/// Replaces the column labels, for a reply whose column types only become known from its
+/// first decoded cell.
+pub fn Rows.set_columns(mut rows: Rows, move columns: Vec<qdx.core.ColumnMeta>) {
+    rows.columns = columns
+}
+
+/// Decodes one reply value into a single cell, charging what it keeps.
+pub fn Rows.cell(mut rows: Rows, move value: Reply) -> qdx.core.DataValue {
+    let (cell, cut) = decode_cell(move value, mut rows.budget)
+    if cut {
+        rows.capped_cells += 1
+    }
+    cell
+}
+
+/// Marks the reply as cut short at the result-size limit.
+pub fn Rows.mark_exhausted(mut rows: Rows) {
+    rows.exhausted = true
+}
+
+/// Rows kept so far.
+pub fn Rows.len(rows: Rows) -> u64 {
+    rows.rows.len()
+}
+
+/// Charges one decoded row against the budget and keeps it. Returns `false` when the row
+/// would not fit: it is dropped, the reply is marked truncated at the result-size limit,
+/// and the caller stops building rows.
+pub fn Rows.keep(mut rows: Rows, move cells: Vec<qdx.core.DataValue>) -> bool {
+    let bytes: u64 = 0
+    for cell in cells {
+        bytes += CELL_BYTES + cell_bytes(cell)
+    }
+    if !ByteBudget.charge(mut rows.budget, bytes) {
+        rows.exhausted = true
+        return false
+    }
+    rows.rows.push(move cells)
+    true
+}
+
+/// True once enough rows were kept to prove the row cap was hit; the caller then records
+/// that the rest of the reply went undecoded.
+pub fn Rows.is_full(rows: Rows) -> bool {
+    rows.rows.len() >= rows.cap
+}
+
+/// Applies the row cap, spells out every reason the result is incomplete, and hands the
+/// remaining budget back for the next command of the batch.
+pub fn Rows.into_result(move rows: Rows, max_rows: u64) -> (qdx.core.TabularResult, Vec<str>, ByteBudget) {
+    let Rows { columns, rows: kept, cap: _, budget, exhausted, capped_cells } = move rows
+    let warnings: Vec<str> = []
+    if capped_cells > 0 {
+        warnings.push("$capped_cells cell(s) exceeded the ${MAX_CELL_BYTES / (1024 * 1024)} MiB per-cell limit and were truncated")
+    }
+    if exhausted {
+        warnings.push("Result truncated at the ${MAX_RESULT_BYTES / (1024 * 1024)} MiB result-size limit; narrow the query")
+    }
+    let row_truncated = kept.len() > max_rows
+    if row_truncated {
+        warnings.push("Result truncated at $max_rows row limit")
+    }
+    // The exact count is only known when the whole reply was decoded and kept.
+    let complete = !(exhausted || row_truncated)
+    let total: Option<u64> = if complete { .Some(std.num.min(kept.len(), max_rows)) } else { .None }
+    kept.truncate(std.num.min(kept.len(), max_rows))
+    (qdx.core.TabularResult { columns, rows: kept, total_rows: total, truncated: !complete }, warnings, budget)
+}
+
+/// A bulk string as a cell: cut at `MAX_CELL_BYTES` before it is copied when it is longer
+/// (and saying so), and kept as opaque bytes when it is not valid UTF-8 or carries control
+/// characters.
+fn bulk_to_cell(move bytes: Vec<u8>) -> (qdx.core.DataValue, bool) {
+    if bytes.len() > MAX_CELL_BYTES {
+        let keep = utf8_prefix_len(bytes.view_of(), MAX_CELL_BYTES)
+        let text = std.text.from_utf8_lossy(bytes.view_of()[..keep])
+        return (.String("${text}…[truncated from ${bytes.len()} bytes]"), true)
+    }
+    let decoded = try std.text.from_utf8_slice(bytes.view_of())
+    match move decoded {
+        .Ok(text) => if is_displayable_text(text) { (.String(text), false) } else { (.Bytes(bytes), false) },
+        .Err(_) => (.Bytes(bytes), false),
+    }
+}
+
+/// Estimated heap bytes of a reply tree, walked without allocating.
+fn reply_bytes(value: Reply) -> u64 {
+    let total = NODE_BYTES
+    match value {
+        .Nil | .Int(_) | .Double(_) | .Bool(_) => total,
+        .Simple(text) | .Verbatim(text) | .BigNumber(text) => total + text.len(),
+        .Bulk(bytes) => total + bytes.len(),
+        .Error { code, detail } => total + code.len() + detail.len(),
+        .Array(items) => {
+            for item in items {
+                total += reply_bytes(item)
+            }
+            total
+        },
+        .Set(items) => {
+            for item in items {
+                total += reply_bytes(item)
+            }
+            total
+        },
+        .Push(items) => {
+            for item in items {
+                total += reply_bytes(item)
+            }
+            total
+        },
+        .Map(pairs) => {
+            for pair in pairs {
+                total += reply_bytes(pair.0) + reply_bytes(pair.1)
+            }
+            total
+        },
+        .Attribute { attributes, data } => {
+            for pair in attributes {
+                total += reply_bytes(pair.0) + reply_bytes(pair.1)
+            }
+            for item in data {
+                total += reply_bytes(item)
+            }
+            total
+        },
+    }
+}
+
+/// Decodes one Redis reply into a single cell, and reports whether anything was cut.
+///
+/// A bulk string longer than `MAX_CELL_BYTES` is cut before it is copied; text that is not
+/// valid UTF-8, or that carries control characters, is kept as opaque bytes rather than shown.
+/// A composite reply becomes JSON, built only while it fits in the budget (and in one cell);
+/// past that it is replaced by a marker naming its size.
+pub fn decode_cell(move value: Reply, mut budget: ByteBudget) -> (qdx.core.DataValue, bool) {
+    match value {
+        .Nil => (.Null, false),
+        .Int(n) => (.Int(n), false),
+        .Double(f) => (.Float(f), false),
+        .Bool(b) => (.Bool(b), false),
+        .Simple(text) => (.String(text), false),
+        .Verbatim(text) => (.String(text), false),
+        .Bulk(bytes) => bulk_to_cell(move bytes),
+        // An integer beyond 64 bits, as the digits the server sent.
+        .BigNumber(digits) => (.Decimal(digits), false),
+        .Error { code, detail } => (.String("<server error $code: $detail>"), false),
+        composite => {
+            let bytes = reply_bytes(composite)
+            let built = to_json_within(move composite, mut budget, MAX_CELL_BYTES)
+            match built {
+                .Some(json) => (.Json(json), false),
+                // Too large for one cell, or for what was left of the budget.
+                .None => (.Json(truncation_marker(bytes)), true),
+            }
+        },
+    }
+}
+
+/// Charges `bytes` of string content, or gives up when that would outgrow `limit`.
+fn charge_text(move text: str, limit: u64, mut used: u64) -> Option<std.json.Value> {
+    used += text.len()
+    if used > limit {
+        return .None
+    }
+    .Some(.Str { value: text })
+}
+
+/// Converts a composite reply to JSON, charging every node it creates against `budget`. Gives
+/// up (`.None`), charging nothing, as soon as the value would outgrow what is left of the
+/// budget or `max_bytes`; the caller then keeps a marker instead.
+pub fn to_json_within(move value: Reply, mut budget: ByteBudget, max_bytes: u64) -> Option<std.json.Value> {
+    let limit = std.num.min(budget.remaining(), max_bytes)
+    let used: u64 = 0
+    let json = json_node(move value, limit, mut used)
+    if json is .Some(_) {
+        let _ = ByteBudget.charge(mut budget, used)
+    }
+    json
+}
+
+/// `to_json_within` with the size of one cell as the ceiling.
+pub fn to_json(move value: Reply, mut budget: ByteBudget) -> Option<std.json.Value> {
+    to_json_within(move value, mut budget, MAX_CELL_BYTES)
+}
+
+/// A JSON value that says a reply of `original_bytes` was too large to show.
+pub fn truncation_marker(original_bytes: u64) -> std.json.Value {
+    let out = std.json.object()
+    out.push("$$qdxTruncated", .Bool { value: true })
+    out.push("originalBytes", std.json.Value.from_u64(original_bytes))
+    out.finish()
+}
+
+/// A JSON node as a map key: a string as it is, anything else in its text form.
+pub fn json_key(move json: std.json.Value) -> str {
+    match json {
+        .Str { value: text } => text,
+        other => std.json.Value.encode(other),
+    }
+}
+
+/// A map key as the wire sends it, as text: a bulk or simple string as it is, a number in
+/// digits, and `?` for anything else a key never is.
+fn reply_key(move key: Reply) -> str {
+    match key {
+        .Bulk(bytes) => std.text.from_utf8_lossy(bytes.view_of()),
+        .Simple(text) | .Verbatim(text) | .BigNumber(text) => text,
+        .Int(n) => "$n",
+        _ => "?",
+    }
+}
+
+/// Builds one JSON node under `limit`, adding its footprint to `used`. Gives up (`.None`)
+/// as soon as the node would outgrow the limit.
+fn json_node(move value: Reply, limit: u64, mut used: u64) -> Option<std.json.Value> {
+    used += NODE_BYTES
+    if used > limit {
+        return .None
+    }
+    match value {
+        .Nil => .Some(.Null),
+        .Int(n) => .Some(std.json.Value.from_i64(n)),
+        // A double JSON has no syntax for is shown as null.
+        .Double(f) => .Some(if f.is_finite() { std.json.Value.from_f64(f) } else { .Null }),
+        .Bool(b) => .Some(.Bool { value: b }),
+        .Simple(text) => charge_text(move text, limit, mut used),
+        .Verbatim(text) => charge_text(move text, limit, mut used),
+        .Bulk(bytes) => charge_text(std.text.from_utf8_lossy(bytes.view_of()), limit, mut used),
+        .BigNumber(digits) => charge_text(move digits, limit, mut used),
+        .Error { code, detail } => charge_text("$code: $detail", limit, mut used),
+        .Array(items) => json_list(move items, limit, mut used),
+        .Set(items) => json_list(move items, limit, mut used),
+        .Push(items) => json_list(move items, limit, mut used),
+        .Map(pairs) => json_object(move pairs, limit, mut used),
+        .Attribute { attributes, data } => {
+            let named = json_object(move attributes, limit, mut used)
+            let .Some(named) = named else { return .None }
+            // The attributes are the object; the reply they describe is kept under `$value`.
+            let inner = json_list(move data, limit, mut used)
+            let .Some(inner) = inner else { return .None }
+            let object = std.json.object()
+            if named is .Object { keys, values } {
+                let i: u64 = 0
+                while i < std.buf.len(keys) {
+                    object.push(std.buf.get(keys, i).clone(), std.buf.get(values, i))
+                    i += 1
+                }
+            }
+            object.push("$$value", inner)
+            .Some(object.finish())
+        },
+    }
+}
+
+/// The items of an array, set or push as a JSON list.
+fn json_list(move items: Vec<Reply>, limit: u64, mut used: u64) -> Option<std.json.Value> {
+    let out = std.buf.new<std.json.Value>()
+    for item in move items {
+        let json = json_node(move item, limit, mut used)
+        let .Some(json) = json else { return .None }
+        out.push(json)
+    }
+    .Some(.List { items: out })
+}
+
+/// The pairs of a map as a JSON object.
+fn json_object(move pairs: Vec<(Reply, Reply)>, limit: u64, mut used: u64) -> Option<std.json.Value> {
+    let out = std.json.object()
+    for pair in move pairs {
+        let (key, value) = pair
+        // A map key is a string on the wire; the entry's own slot is charged with it.
+        used += 48
+        if used > limit {
+            return .None
+        }
+        let named = reply_key(move key)
+        used += named.len()
+        if used > limit {
+            return .None
+        }
+        let json = json_node(move value, limit, mut used)
+        let .Some(json) = json else { return .None }
+        out.push(named, json)
+    }
+    .Some(out.finish())
+}
+
+/// Flat `[field, value, ...]` JSON (or `[member, score, ...]`) as an object; any other shape
+/// is returned as it is.
+pub fn json_pairs_to_object(move json: std.json.Value) -> std.json.Value {
+    if json is .List { items } {
+        let object = std.json.object()
+        let values = std.buf.view_of(items)
+        let i: u64 = 0
+        while i < values.len() {
+            let field = json_key(values[i].clone())
+            let value = if i + 1 < values.len() { values[i + 1].clone() } else { std.json.Value.Null }
+            object.push(field, value)
+            i += 2
+        }
+        return object.finish()
+    }
+    json
+}

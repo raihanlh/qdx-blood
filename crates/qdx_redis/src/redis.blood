@@ -1,0 +1,401 @@
+/// The Redis driver: the one connection its calls share, how a call ends on it, and the
+/// layer that makes a live driver a `qdx.core.DatabaseDriver`.
+///
+/// Commands run on one connection that every call shares. That connection is thrown away,
+/// never recycled, whenever a command times out (the stalled command would otherwise hold up
+/// everything queued behind it) or whenever a batch contained anything but an allowlisted
+/// read: `SELECT`, `AUTH`, `HELLO` or a subscription would change what the shared connection
+/// is for every later caller. Nothing in here ever runs `KEYS`: every listing is a bounded
+/// `SCAN`.
+namespace qdx.redis
+
+/// What every operation of the layer reads and writes, behind the driver's lock.
+pub struct DriverInner {
+    /// The configuration a connection is opened from.
+    pub config: RedisConfig
+    /// The URI the configuration was read from, with its credential: what every server
+    /// message is scrubbed of before a caller sees it.
+    pub secret_uri: qdx.crypto.SecretString
+    /// The connection every call shares, opened on first use and gone whenever it is let
+    /// go of.
+    pub conn: Option<RedisConn>
+    /// Connections thrown away because a call timed out on them or lost them.
+    pub evicted: u64
+}
+
+/// The text every server message is scrubbed of before a caller sees it.
+pub fn secret_of(inner: DriverInner) -> str {
+    qdx.crypto.SecretString.expose(inner.secret_uri).to_owned()
+}
+
+/// Opens a connection as the configuration says and logs in on it, both before `d`.
+pub fn open_connection(config: RedisConfig, secret: str, d: Deadline) -> RedisConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { CallFailure } {
+    let target = RedisConfig.target(config)
+    let opened = try RedisConn.connect(target, config, d)
+    match move opened {
+        .Err(e) => fail call_failure(e, secret),
+        .Ok(conn) => {
+            let started = try RedisConn.startup(mut conn, config, secret, d)
+            match move started {
+                .Ok(_) => conn,
+                // A login that was refused, or never finished, leaves nothing worth keeping.
+                .Err(failure) => {
+                    RedisConn.discard(move conn)
+                    fail failure
+                },
+            }
+        },
+    }
+}
+
+/// A connection to run something on: the one held, or a fresh one opened under `d`.
+pub fn acquire(mut inner: DriverInner, d: Deadline) -> RedisConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { CallFailure } {
+    let held = std.mem.take(mut inner.conn)
+    match move held {
+        .Some(conn) => conn,
+        .None => open_connection(inner.config, secret_of(inner), d)?,
+    }
+}
+
+/// Puts `conn` back as the driver's connection, letting go of whatever was held there
+/// (nothing, since a connection is only ever taken out to be put back or discarded).
+fn park(mut inner: DriverInner, move conn: RedisConn) needs { std.sys.Net, qdx.tls.OpensslTls } {
+    let was = std.mem.replace(mut inner.conn, .Some(conn))
+    match move was {
+        .Some(old) => RedisConn.discard(move old),
+        .None => (),
+    }
+}
+
+/// Ends a call that ran on `conn`. A healthy connection goes back to the driver; one the call
+/// timed out on is thrown away, and the caller is told `TimedOut`; one the connection was
+/// lost on is thrown away too. Returns what the caller is told.
+pub fn settle<T>(mut inner: DriverInner, move conn: RedisConn, move ran: Result<T, CallFailure>) -> Result<T, CallFailure> needs { std.sys.Net, qdx.tls.OpensslTls } {
+    match move ran {
+        .Ok(value) => {
+            park(mut inner, move conn)
+            .Ok(value)
+        },
+        .Err(.Failed(err)) => {
+            park(mut inner, move conn)
+            .Err(.Failed(err))
+        },
+        .Err(.TimedOut) => {
+            RedisConn.discard(move conn)
+            inner.evicted += 1
+            .Err(.TimedOut)
+        },
+        .Err(.Broken(err)) => {
+            RedisConn.discard(move conn)
+            inner.evicted += 1
+            .Err(.Broken(err))
+        },
+    }
+}
+
+/// Runs one of the driver's own reads and returns its reply, refusals included.
+///
+/// A read is safe to repeat, so when the connection turned out to be spent (the server
+/// restarted since it was opened) the command runs once more on a fresh one instead of
+/// failing the whole operation. A connection that cannot be opened at all is not tried
+/// again: that would only wait for the same failure twice.
+pub fn driver_read(mut inner: DriverInner, args: [Vec<u8>], d: Deadline) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { CallFailure } {
+    let secret = secret_of(inner)
+    let conn = acquire(mut inner, d)?
+    let asked = try RedisConn.ask(mut conn, args, d, secret)
+    // Whether the connection was lost, decided before anything else touches the reply.
+    if !(asked is .Err(.Broken(_))) {
+        let settled = settle(mut inner, move conn, move asked)
+        match move settled {
+            .Ok(reply) => return reply,
+            .Err(failure) => fail failure,
+        }
+    }
+    RedisConn.discard(move conn)
+    inner.evicted += 1
+    let fresh = open_connection(inner.config, secret, d)?
+    let again = try RedisConn.ask(mut fresh, args, d, secret)
+    let settled = settle(mut inner, move fresh, move again)
+    match move settled {
+        .Ok(reply) => reply,
+        .Err(failure) => fail failure,
+    }
+}
+
+/// `driver_read` for a command written as text.
+pub fn driver_cmd(mut inner: DriverInner, args: Vec<str>, d: Deadline) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { CallFailure } {
+    let bytes = command_bytes(args.view_of())
+    driver_read(mut inner, bytes.view_of(), d)?
+}
+
+/// `driver_read` for a batch of reads sent in one round trip. The replies come back exactly
+/// as the server sent them, a refusal included: the driver's probes rely on most of their
+/// commands being answered with `WRONGTYPE`.
+pub fn driver_pipeline(mut inner: DriverInner, commands: [Vec<Vec<u8>>], d: Deadline) -> Vec<Reply> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { CallFailure } {
+    let secret = secret_of(inner)
+    let conn = acquire(mut inner, d)?
+    let asked = try RedisConn.pipeline(mut conn, commands, d, secret)
+    // Whether the connection was lost, decided before anything else touches the replies.
+    if !(asked is .Err(.Broken(_))) {
+        let settled = settle(mut inner, move conn, move asked)
+        match move settled {
+            .Ok(replies) => return replies,
+            .Err(failure) => fail failure,
+        }
+    }
+    RedisConn.discard(move conn)
+    inner.evicted += 1
+    let fresh = open_connection(inner.config, secret, d)?
+    let again = try RedisConn.pipeline(mut fresh, commands, d, secret)
+    let settled = settle(mut inner, move fresh, move again)
+    match move settled {
+        .Ok(replies) => replies,
+        .Err(failure) => fail failure,
+    }
+}
+
+/// `ran`, with its failure put into the one error type of `qdx`.
+pub fn reported<T>(move ran: Result<T, CallFailure>, move timeout_error: qdx.core.QdxError) -> Result<T, qdx.core.QdxError> {
+    match move ran {
+        .Ok(value) => .Ok(value),
+        .Err(.Failed(err)) => .Err(err),
+        .Err(.TimedOut) => .Err(timeout_error),
+        .Err(.Broken(err)) => .Err(err),
+    }
+}
+
+/// A live Redis driver: a client built from the stored URI and the one connection its calls
+/// share.
+///
+/// `linear`: every driver must reach `RedisDriver.close`, which releases the connection it
+/// holds; Blood refuses a path that drops one (`linear_not_consumed`). It is the connection
+/// type a `qdx.core.ConnectionManager` pools: a root opens one with `RedisDriver.open`, hands
+/// it to `DatabaseDriver.Redis`, and calls `RedisDriver.close` on it once, when the profile
+/// is disconnected.
+pub linear struct RedisDriver {
+    priv inner: std.sync.Shared<std.sync.Mutex<DriverInner>>
+}
+
+/// Builds the driver for `config`, as read from `secret_uri`. The connection itself is opened
+/// by the first command, under that command's own deadline, so an unreachable server fails
+/// with a timeout rather than blocking here.
+pub fn RedisDriver.build(move config: RedisConfig, move secret_uri: qdx.crypto.SecretString) -> RedisDriver {
+    let inner = DriverInner { config, secret_uri, conn: .None, evicted: 0 }
+    RedisDriver { inner: std.sync.Shared.new_mutex(inner) }
+}
+
+/// Builds the driver for `profile` from its stored URI: the URI is read and the profile's TLS
+/// mode enforced here, exactly as a profile saves them.
+pub fn RedisDriver.open(profile: qdx.core.ConnectionProfile, move secret_uri: qdx.crypto.SecretString) -> RedisDriver fails { qdx.core.QdxError } {
+    let config = RedisConfig.from_uri(profile.tls_mode, secret_uri)?
+    config.show_all_databases = profile.show_all_databases
+    RedisDriver.build(move config, move secret_uri)
+}
+
+/// A driver whose connection is `conn` already: what a test builds around a scripted session
+/// or a socket it made itself. Nothing is opened on first use while that connection is held.
+pub fn RedisDriver.over(move config: RedisConfig, move secret_uri: qdx.crypto.SecretString, move conn: RedisConn) -> RedisDriver {
+    let inner = DriverInner { config, secret_uri, conn: .Some(conn), evicted: 0 }
+    RedisDriver { inner: std.sync.Shared.new_mutex(inner) }
+}
+
+/// The database index the connection is bound to, as qdx names it (`"0"`, `"2"`).
+pub fn RedisDriver.db_label(d: RedisDriver) -> str {
+    d.inner.with_mutex { inner => RedisConfig.db_label(inner.config) }
+}
+
+/// Whether the profile opted into reaching databases other than its own.
+pub fn RedisDriver.show_all_databases(d: RedisDriver) -> bool {
+    d.inner.with_mutex { inner => inner.config.show_all_databases }
+}
+
+/// Everything the pooled connection of a scripted driver wrote, for its test to read.
+pub fn RedisDriver.sent(d: RedisDriver) -> Vec<u8> needs { std.sys.Net, qdx.tls.OpensslTls } {
+    d.inner.with_mutex { mut inner =>
+        let held = std.mem.take(mut inner.conn)
+        match move held {
+            .Some(conn) => {
+                let out = RedisConn.sent(conn)
+                park(mut inner, move conn)
+                out
+            },
+            .None => [],
+        }
+    }
+}
+
+/// True when the driver holds no connection at all, as after one was thrown away.
+pub fn RedisDriver.is_empty(d: RedisDriver) -> bool {
+    d.inner.with_mutex { inner => inner.conn is .None }
+}
+
+/// How many connections were thrown away because a call timed out on them or lost them.
+pub fn RedisDriver.evicted(d: RedisDriver) -> u64 {
+    d.inner.with_mutex { inner => inner.evicted }
+}
+
+/// True when the connection the driver holds runs over TLS.
+pub fn RedisDriver.on_tls(d: RedisDriver) -> bool needs { std.sys.Net, qdx.tls.OpensslTls } {
+    d.inner.with_mutex { mut inner =>
+        let held = std.mem.take(mut inner.conn)
+        match move held {
+            .Some(conn) => {
+                let secured = conn.tls
+                park(mut inner, move conn)
+                secured
+            },
+            .None => false,
+        }
+    }
+}
+
+/// Closes the driver: the connection it holds is closed and the rest is let go. A root calls
+/// this once, when the profile is disconnected; a driver that is dropped without it would
+/// leak its socket.
+pub fn RedisDriver.close(move d: RedisDriver) needs { std.sys.Net, qdx.tls.OpensslTls } {
+    let RedisDriver { inner, .. } = move d
+    std.sync.Shared.release_mutex_with(move inner) { move inner =>
+        match move inner.conn {
+            .Some(conn) => RedisConn.close(move conn),
+            .None => (),
+        }
+    }
+}
+
+/// What the Redis driver can do: it is a key-value store, whose objects are key prefixes.
+pub fn redis_capabilities() -> qdx.core.DriverCapabilities {
+    qdx.core.DriverCapabilities.of(.KEY_VALUE)
+}
+
+/// What the Redis driver package offers before any connection is open.
+@derive(Copy, Eq, Show)
+pub struct RedisDriverFactory {}
+
+impl qdx.core.DriverFactory for RedisDriverFactory {
+    fn kind(f: RedisDriverFactory) -> qdx.core.DriverKind {
+        .Redis
+    }
+
+    fn capabilities(f: RedisDriverFactory) -> qdx.core.DriverCapabilities {
+        redis_capabilities()
+    }
+}
+
+/// `qdx.core.DatabaseDriver` over a live `RedisDriver`.
+///
+/// A root provides it with the host services its connection needs and the TLS transport it is
+/// put on with, as in
+/// `provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, DatabaseDriver.Redis(driver) }`.
+pub layer qdx.core.DatabaseDriver.Redis(driver: RedisDriver): qdx.core.DatabaseDriver needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } {
+    fn kind() -> qdx.core.DriverKind {
+        .Redis
+    }
+
+    fn capabilities() -> qdx.core.DriverCapabilities {
+        redis_capabilities()
+    }
+
+    fn health_check() -> qdx.core.ConnectionHealth fails { qdx.core.QdxError } {
+        let started = std.sys.Clock.now()
+        let ran = driver.inner.with_mutex { mut inner =>
+            let d = Deadline.after(started, METADATA_TIMEOUT_MS)
+            let version = try server_label(mut inner, d)
+            let health: Result<qdx.core.ConnectionHealth, CallFailure> = match move version {
+                .Ok(version) => .Ok(qdx.core.ConnectionHealth { driver_version: version, latency_ms: (std.sys.Clock.now() - started) / 1_000_000 }),
+                .Err(failure) => .Err(failure),
+            }
+            reported(move health, .Timeout(METADATA_TIMEOUT_MS))
+        }
+        ran?
+    }
+
+    fn list_databases() -> Vec<str> fails { qdx.core.QdxError } {
+        let ran = driver.inner.with_mutex { mut inner =>
+            let d = Deadline.after(std.sys.Clock.now(), METADATA_TIMEOUT_MS)
+            let listed = try list_databases(mut inner, d)
+            reported(move listed, .Timeout(METADATA_TIMEOUT_MS))
+        }
+        ran?
+    }
+
+    fn introspect_schema() -> qdx.core.SchemaTree fails { qdx.core.QdxError } {
+        let ran = driver.inner.with_mutex { mut inner =>
+            let d = Deadline.after(std.sys.Clock.now(), METADATA_TIMEOUT_MS)
+            let tree = try introspect_schema(mut inner, d)
+            reported(move tree, .Timeout(METADATA_TIMEOUT_MS))
+        }
+        ran?
+    }
+
+    fn describe_object(r#namespace: str, name: str) -> qdx.core.ObjectSchema fails { qdx.core.QdxError } {
+        ensure_namespace(RedisDriver.db_label(driver), r#namespace)?
+        let ran = driver.inner.with_mutex { mut inner =>
+            let d = Deadline.after(std.sys.Clock.now(), METADATA_TIMEOUT_MS)
+            let described = try describe_object(mut inner, name, d)
+            reported(move described, .Timeout(METADATA_TIMEOUT_MS))
+        }
+        ran?
+    }
+
+    fn object_stats(r#namespace: str, name: str) -> qdx.core.ObjectStats fails { qdx.core.QdxError } {
+        ensure_namespace(RedisDriver.db_label(driver), r#namespace)?
+        let ran = driver.inner.with_mutex { mut inner =>
+            let d = Deadline.after(std.sys.Clock.now(), METADATA_TIMEOUT_MS)
+            let stats = try object_stats(mut inner, name, d)
+            reported(move stats, .Timeout(METADATA_TIMEOUT_MS))
+        }
+        ran?
+    }
+
+    fn count_rows(r#namespace: str, name: str, filter: Option<str>, policy: qdx.core.ExecutionPolicy) -> u64 fails { qdx.core.QdxError } {
+        ensure_namespace(RedisDriver.db_label(driver), r#namespace)?
+        let ran = driver.inner.with_mutex { mut inner =>
+            let d = Deadline.after(std.sys.Clock.now(), policy.timeout_ms)
+            let counted = try count_rows(mut inner, name, filter, d)
+            reported(move counted, .Timeout(policy.timeout_ms))
+        }
+        ran?
+    }
+
+    fn suggest_joins(r#namespace: Option<str>, object: Option<str>) -> Vec<qdx.core.JoinSuggestion> fails { qdx.core.QdxError } {
+        // A keyspace has no foreign keys: there is nothing to suggest.
+        []
+    }
+
+    fn execute_query(query: str, policy: qdx.core.ExecutionPolicy) -> Vec<qdx.core.QueryResult> fails { qdx.core.QdxError } {
+        // Validated before a connection is taken, so a refused batch never holds one.
+        let prepared = prepare(query, policy, RedisDriver.db_label(driver), RedisDriver.show_all_databases(driver))?
+        let started = std.sys.Clock.now()
+        let ran = driver.inner.with_mutex { mut inner =>
+            let d = Deadline.after(started, policy.timeout_ms)
+            let results = try execute_batch(mut inner, move prepared, policy, d)
+            reported(move results, .Timeout(policy.timeout_ms))
+        }
+        ran?
+    }
+
+    fn browse_object(request: qdx.core.BrowseRequest, policy: qdx.core.ExecutionPolicy) -> qdx.core.QueryResult fails { qdx.core.QdxError } {
+        ensure_namespace(RedisDriver.db_label(driver), request.r#namespace)?
+        let ran = driver.inner.with_mutex { mut inner =>
+            let d = Deadline.after(std.sys.Clock.now(), policy.timeout_ms)
+            let browsed = try browse_object(mut inner, request, policy, d)
+            reported(move browsed, .Timeout(policy.timeout_ms))
+        }
+        ran?
+    }
+
+    fn explain_query(query: str, analyze: bool, policy: qdx.core.ExecutionPolicy) -> qdx.core.ExplainPlan fails { qdx.core.QdxError } {
+        // Nothing is run: Redis has no execution plan to return, whether or not `analyze` asks
+        // for one to be measured.
+        fail .InvalidInput("Redis does not support EXPLAIN plans")
+    }
+
+    fn apply_staged_edits(edits: [qdx.core.StagedEdit], policy: qdx.core.ExecutionPolicy) -> qdx.core.MutationResult fails { qdx.core.QdxError } {
+        let ran = driver.inner.with_mutex { mut inner =>
+            let d = Deadline.after(std.sys.Clock.now(), policy.timeout_ms)
+            let applied = try apply_staged_edits(mut inner, edits, policy, d)
+            reported(move applied, .Timeout(policy.timeout_ms))
+        }
+        ran?
+    }
+}

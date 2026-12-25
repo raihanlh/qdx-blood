@@ -1,0 +1,532 @@
+/// Shaping one reply by the command that produced it, so that a table is only read into rows
+/// where the command's shape is known: a flat `[a, b, c, d]` is two `field, value` pairs from
+/// `HGETALL`, and four values from `LRANGE`. Every row is measured as it is kept, against the
+/// byte budget the whole batch shares, and every reply is cut at the row limit.
+namespace qdx.redis
+
+/// One reply shaped for the caller, with the reasons it is incomplete.
+pub struct Shaped {
+    pub kind: qdx.core.QueryResultKind
+    pub warnings: Vec<str>
+}
+
+/// A column of a shaped table.
+fn column(name: str, data_type: str) -> qdx.core.ColumnMeta {
+    qdx.core.ColumnMeta { name: name.clone(), data_type: data_type.clone(), nullable: true, is_primary_key: false }
+}
+
+/// The columns `specs` name, each with its type.
+fn columns(specs: [(str, str)]) -> Vec<qdx.core.ColumnMeta> {
+    let out: Vec<qdx.core.ColumnMeta> = []
+    for spec in specs {
+        out.push(column(spec.0.clone(), spec.1.clone()))
+    }
+    out
+}
+
+/// A fresh copy of what is left of `budget`, for a collector to draw on and hand back.
+fn budget_now(budget: ByteBudget) -> ByteBudget {
+    ByteBudget.new(ByteBudget.remaining(budget))
+}
+
+/// The collector's rows as a result, handing the budget it did not use back to `budget`.
+fn finish_rows(mut budget: ByteBudget, move rows: Rows, max_rows: u64) -> Shaped {
+    let (tabular, warnings, left) = Rows.into_result(move rows, max_rows)
+    budget = left
+    Shaped { kind: .Tabular(tabular), warnings }
+}
+
+/// Type label of a cell, for the column it is in.
+fn type_label(cell: qdx.core.DataValue) -> str {
+    match cell {
+        .Null => "null",
+        .Bool(_) => "bool",
+        .Int(_) => "int64",
+        .Float(_) => "float64",
+        .Decimal(_) => "numeric",
+        .String(_) => "string",
+        .Timestamp(_) => "string",
+        .Uuid(_) => "string",
+        .ObjectId(_) => "string",
+        .Bytes(_) => "binary",
+        .Json(_) => "json",
+    }
+}
+
+/// A reply that is text: a bulk string that is UTF-8, or a simple string.
+fn text_reply(reply: Reply) -> Option<str> {
+    if reply is .Bulk(bytes) {
+        let text = try std.text.from_utf8_slice(bytes.view_of())
+        if text is .Ok(named) {
+            return .Some(named.clone())
+        }
+        return .None
+    }
+    if reply is .Simple(text) {
+        return .Some(text.clone())
+    }
+    .None
+}
+
+/// One reply in one cell.
+fn single(move value: Reply, mut budget: ByteBudget) -> Shaped {
+    let rows = Rows.new([], 1, budget_now(budget))
+    let cell = Rows.cell(mut rows, move value)
+    Rows.set_columns(mut rows, [column("value", type_label(cell))])
+    let kept: Vec<qdx.core.DataValue> = [cell]
+    let _ = Rows.keep(mut rows, move kept)
+    finish_rows(mut budget, move rows, 1)
+}
+
+/// `TIME` as one `(seconds, microseconds)` row; anything else as a single value.
+fn time_row(move value: Reply, mut budget: ByteBudget) -> Shaped {
+    if value is .Array(items) && items.len() == 2 {
+        let rows = Rows.new(columns([("seconds", "string"), ("microseconds", "string")]), 1, budget_now(budget))
+        let kept: Vec<qdx.core.DataValue> = [Rows.cell(mut rows, items[0].clone()), Rows.cell(mut rows, items[1].clone())]
+        let _ = Rows.keep(mut rows, move kept)
+        return finish_rows(mut budget, move rows, 1)
+    }
+    single(move value, mut budget)
+}
+
+/// Every element of a flat reply as a row of one `value` column.
+fn list(move value: Reply, max_rows: u64, mut budget: ByteBudget) -> Shaped {
+    if value is .Array(values) {
+        let rows = Rows.new([column("value", "string")], max_rows, budget_now(budget))
+        let i: u64 = 0
+        while i < values.len() {
+            let cell = Rows.cell(mut rows, values[i].clone())
+            let kept: Vec<qdx.core.DataValue> = [cell]
+            let fitted = Rows.keep(mut rows, move kept)
+            i += 1
+            if !fitted || Rows.is_full(rows) {
+                break
+            }
+        }
+        return finish_rows(mut budget, move rows, max_rows)
+    }
+    single(move value, mut budget)
+}
+
+/// A flat reply next to the names of what it lists (`MGET key1 key2`), so a `nil` can be read
+/// as the key it belongs to. Names past the reply are dropped; values past the names are kept
+/// unnamed.
+fn labeled(labels: [str], move value: Reply, label: str, max_rows: u64, mut budget: ByteBudget) -> Shaped {
+    if value is .Array(values) {
+        let rows = Rows.new(columns([(label.clone(), "string"), ("value", "string")]), max_rows, budget_now(budget))
+        let i: u64 = 0
+        while i < values.len() {
+            let named = if i < labels.len() { labels[i].clone() } else { "" }
+            let cell = Rows.cell(mut rows, values[i].clone())
+            let kept: Vec<qdx.core.DataValue> = [.String(named), cell]
+            let fitted = Rows.keep(mut rows, move kept)
+            i += 1
+            if !fitted || Rows.is_full(rows) {
+                break
+            }
+        }
+        return finish_rows(mut budget, move rows, max_rows)
+    }
+    single(move value, mut budget)
+}
+
+/// A flat `[a, b, c, d]` reply as `(first, second)` rows.
+fn pairs(move value: Reply, first: str, second: str, max_rows: u64, mut budget: ByteBudget) -> Shaped {
+    if value is .Array(values) {
+        let rows = Rows.new(columns([(first.clone(), "string"), (second.clone(), "string")]), max_rows, budget_now(budget))
+        let i: u64 = 0
+        while i < values.len() {
+            let right: Reply = if i + 1 < values.len() { values[i + 1].clone() } else { .Nil }
+            let left = Rows.cell(mut rows, values[i].clone())
+            let right_cell = Rows.cell(mut rows, move right)
+            let kept: Vec<qdx.core.DataValue> = [left, right_cell]
+            let fitted = Rows.keep(mut rows, move kept)
+            i += 2
+            if !fitted || Rows.is_full(rows) {
+                break
+            }
+        }
+        return finish_rows(mut budget, move rows, max_rows)
+    }
+    single(move value, mut budget)
+}
+
+/// A `SCAN`-family reply, `[cursor, [item, ...]]`, as rows that each repeat the cursor the
+/// caller needs to continue with. The items are grouped by the width of the page (one key,
+/// a field and a value, a member and a score); a page that is empty, or ends in a partial
+/// group, still yields its cursor.
+fn cursor_page(move value: Reply, command: str, specs: [(str, str)], max_rows: u64, mut budget: ByteBudget) -> Shaped fails { qdx.core.QdxError } {
+    if !(value is .Array(items) && items.len() == 2 && items[1] is .Array(_)) {
+        fail .Query("unexpected reply to $command")
+    }
+    let cursor: Reply = if value is .Array(items) { items[0].clone() } else { .Nil }
+    let page: Vec<Reply> = if value is .Array(items) && items[1] is .Array(page_items) { page_items.clone() } else { [] }
+    let width = std.num.max(specs.len() - 1, 1)
+    let rows = Rows.new(columns(specs), max_rows, budget_now(budget))
+    let group: Vec<qdx.core.DataValue> = []
+    let full = false
+    for item in move page {
+        group.push(Rows.cell(mut rows, move item))
+        if group.len() == width {
+            let kept: Vec<qdx.core.DataValue> = [Rows.cell(mut rows, cursor.clone())]
+            kept.append_move(move group)
+            group = []
+            let fitted = Rows.keep(mut rows, move kept)
+            if !fitted || Rows.is_full(rows) {
+                full = true
+                break
+            }
+        }
+    }
+    // An empty page, or one ending in a partial group, still carries its cursor.
+    if !full && (group.len() > 0 || Rows.len(rows) == 0) {
+        while group.len() < width {
+            group.push(.Null)
+        }
+        let kept: Vec<qdx.core.DataValue> = [Rows.cell(mut rows, cursor.clone())]
+        kept.append_move(move group)
+        if !Rows.keep(mut rows, move kept) {
+            Rows.mark_exhausted(mut rows)
+        }
+    }
+    finish_rows(mut budget, move rows, max_rows)
+}
+
+/// `XRANGE` entries, `[id, [field, value, ...]]`, as `(id, fields)` rows.
+fn stream_rows(move value: Reply, max_rows: u64, mut budget: ByteBudget) -> Shaped {
+    if value is .Array(entries) {
+        let rows = Rows.new(columns([("id", "string"), ("fields", "json")]), max_rows, budget_now(budget))
+        let i: u64 = 0
+        while i < entries.len() {
+            let entry = entries[i].clone()
+            let kept: Vec<qdx.core.DataValue> = if entry is .Array(parts) && parts.len() == 2 {
+                let fields = Rows.cell(mut rows, parts[1].clone())
+                let shaped = match move fields {
+                    .Json(json) => qdx.core.DataValue.Json(json_pairs_to_object(move json)),
+                    other => other,
+                }
+                [Rows.cell(mut rows, parts[0].clone()), shaped]
+            } else {
+                [.Null, Rows.cell(mut rows, move entry)]
+            }
+            let fitted = Rows.keep(mut rows, move kept)
+            i += 1
+            if !fitted || Rows.is_full(rows) {
+                break
+            }
+        }
+        return finish_rows(mut budget, move rows, max_rows)
+    }
+    single(move value, mut budget)
+}
+
+/// An `INFO` reply as `(section, field, value)` rows.
+fn info_rows(move value: Reply, max_rows: u64, mut budget: ByteBudget) -> Shaped {
+    let text = text_reply(value) ?? ""
+    let rows = Rows.new(columns([("section", "string"), ("field", "string"), ("value", "string")]), max_rows, budget_now(budget))
+    for line in parse_info(text) {
+        let kept: Vec<qdx.core.DataValue> = [.String(line.section.clone()), .String(line.field.clone()), .String(line.value.clone())]
+        let fitted = Rows.keep(mut rows, move kept)
+        if !fitted || Rows.is_full(rows) {
+            break
+        }
+    }
+    finish_rows(mut budget, move rows, max_rows)
+}
+
+/// A document that says the reply was one value and not a map: `{"value": ...}`.
+fn wrapped_value(move json: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("value", json)
+    out.finish()
+}
+
+/// True when any item of the list is a map.
+fn any_object(items: buf<std.json.Value>) -> bool {
+    for item in std.buf.view_of(items) {
+        if item is .Object { .. } {
+            return true
+        }
+    }
+    false
+}
+
+/// A decoded reply as the documents a caller is shown: a map is one document, a list that
+/// holds maps is a list of them (anything else in it wrapped as a `value`), and any other
+/// shape is a single `value`.
+fn documents_of(move json: std.json.Value) -> Vec<std.json.Value> {
+    if json is .Object { .. } {
+        return [json]
+    }
+    if json is .List { items } && any_object(items) {
+        let .List { items } = move json else { return [] }
+        let docs: Vec<std.json.Value> = []
+        for item in std.buf.view_of(items) {
+            if item is .Object { .. } {
+                docs.push(item.clone())
+            } else {
+                docs.push(wrapped_value(item.clone()))
+            }
+        }
+        return docs
+    }
+    [wrapped_value(move json)]
+}
+
+/// A reply kept whole as documents. RESP2 sends a map as a flat `[key, value, ...]` and a
+/// list of maps as a list of those; both are read back into objects here.
+fn documents(move value: Reply, mut budget: ByteBudget) -> Shaped {
+    let whole = to_json_within(move value, mut budget, MAX_RESULT_BYTES)
+    let json = match whole {
+        .Some(decoded) => flatten_maps(move decoded),
+        .None => truncation_marker(0),
+    }
+    let docs = documents_of(move json)
+    let total = docs.len()
+    let inferred = infer_columns(docs.view_of())
+    Shaped {
+        kind: .Documents(qdx.core.DocumentResult { documents: docs, inferred_columns: inferred, total_docs: .Some(total), truncated: false }),
+        warnings: [],
+    }
+}
+
+/// Reads flat `[key, value, ...]` arrays as objects, at every level of a reply.
+fn flatten_maps(move json: std.json.Value) -> std.json.Value {
+    let flat = json is .List { items } && std.buf.len(items) > 0 && !(std.buf.get(items, 0) is .List { .. }) && !(std.buf.get(items, 0) is .Object { .. })
+    if flat {
+        let .List { items } = move json else { return std.json.Value.Null }
+        let object = std.json.object()
+        let i: u64 = 0
+        while i < std.buf.len(items) {
+            let key = json_key(std.buf.get(items, i).clone())
+            let value: std.json.Value = if i + 1 < std.buf.len(items) { std.buf.get(items, i + 1).clone() } else { std.json.Value.Null }
+            object.push(key, value)
+            i += 2
+        }
+        return object.finish()
+    }
+    if json is .List { .. } {
+        let .List { items } = move json else { return std.json.Value.Null }
+        let out = std.buf.new<std.json.Value>()
+        for item in std.buf.view_of(items) {
+            out.push(flatten_maps(item.clone()))
+        }
+        return .List { items: out }
+    }
+    json
+}
+
+/// The type a JSON value is shown with in an inferred column.
+fn json_type(value: std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool { .. } => "bool",
+        .Number { .. } => if value.as_i64() is .Some(_) || value.as_u64() is .Some(_) { "int64" } else { "float64" },
+        .Str { .. } => "string",
+        _ => "json",
+    }
+}
+
+/// Columns shared by the documents, in the order their keys first appear; a column's type is
+/// that of the first value in it that is not null.
+fn infer_columns(documents: [std.json.Value]) -> Vec<qdx.core.ColumnMeta> {
+    let names: Vec<str> = []
+    let types: Vec<str> = []
+    for document in documents {
+        if document is .Object { keys, values } {
+            let i: u64 = 0
+            while i < std.buf.len(keys) {
+                let key = std.buf.get(keys, i)
+                let value = std.buf.get(values, i)
+                let at: Option<u64> = .None
+                let j: u64 = 0
+                while j < names.len() {
+                    if names[j] == key {
+                        at = .Some(j)
+                    }
+                    j += 1
+                }
+                if at is .Some(ix) {
+                    if types[ix] == "null" {
+                        types[ix] = json_type(value)
+                    }
+                } else {
+                    names.push(key.clone())
+                    types.push(json_type(value))
+                }
+                i += 1
+            }
+        }
+    }
+    let out: Vec<qdx.core.ColumnMeta> = []
+    let i: u64 = 0
+    while i < names.len() {
+        out.push(column(names[i].clone(), types[i].clone()))
+        i += 1
+    }
+    out
+}
+
+/// What a count reply says, in the server's own terms.
+fn count_summary(name: str, n: i64) -> str {
+    if name == "DEL" || name == "UNLINK" {
+        return "Deleted $n key(s)"
+    }
+    if name == "HDEL" {
+        return "Removed $n hash field(s)"
+    }
+    if name == "HSET" {
+        return "Hash field(s) set; $n of them were new"
+    }
+    if name == "SADD" {
+        return "Added $n set member(s)"
+    }
+    if name == "SREM" {
+        return "Removed $n set member(s)"
+    }
+    if name == "ZADD" {
+        return "Added $n sorted-set member(s)"
+    }
+    if name == "ZREM" {
+        return "Removed $n sorted-set member(s)"
+    }
+    if name == "XDEL" {
+        return "Deleted $n stream entry(s)"
+    }
+    if name == "XTRIM" {
+        return "Trimmed $n stream entry(s)"
+    }
+    if name == "EXPIRE" || name == "PEXPIRE" || name == "EXPIREAT" || name == "PEXPIREAT" || name == "PERSIST" {
+        return "Applied to $n key(s)"
+    }
+    "$name: $n"
+}
+
+/// The result of a command that reports what it did: a status (`OK`), a count, or `nil` for
+/// "nothing changed". A reply that carries a value instead is left to the caller to show.
+pub fn mutation(name: str, command: [str], value: Reply) -> Option<qdx.core.MutationResult> {
+    if value is .Simple(text) {
+        let summary = if name == "MSET" {
+            let keys = (command.len() - 1) / 2
+            "Set $keys key(s)"
+        } else {
+            "$name: $text"
+        }
+        return .Some(qdx.core.MutationResult { affected_rows: 1, summary })
+    }
+    if value is .Nil {
+        return .Some(qdx.core.MutationResult { affected_rows: 0, summary: "$name: no change" })
+    }
+    if value is .Int(n) {
+        // A push replies with the new length of the list, not with how much it added.
+        let push = name == "LPUSH" || name == "RPUSH" || name == "LPUSHX" || name == "RPUSHX"
+        let affected = if push {
+            if command.len() >= 2 { command.len() - 2 } else { 0 }
+        } else if n >= 0 {
+            n.to_u64()
+        } else {
+            0
+        }
+        let summary = count_summary(name, n)
+        return .Some(qdx.core.MutationResult { affected_rows: affected, summary })
+    }
+    .None
+}
+
+/// True when `word` stands among the arguments of `command` after its name, in any letter
+/// case.
+fn flag_given(command: [str], word: str) -> bool {
+    let i: u64 = 1
+    while i < command.len() {
+        if std.text.eq_ignore_ascii_case(command[i], word) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// True for a write whose reply is the value the caller ran the command for.
+fn returns_value(name: str) -> bool {
+    for write in VALUE_RETURNING_WRITES {
+        if name == write {
+            return true
+        }
+    }
+    false
+}
+
+/// Shapes one reply by the command that produced it, so that a table is only read into rows
+/// where the command's shape is known: a flat `[a, b, c, d]` is two `field, value` pairs from
+/// `HGETALL`, and four values from `LRANGE`.
+pub fn shape_reply(command: [str], move value: Reply, max_rows: u64, mut budget: ByteBudget) -> Shaped fails { qdx.core.QdxError } {
+    let name = std.text.ascii_upper_str(command[0].clone())
+    let subcommand: Option<str> = if command.len() > 1 { .Some(std.text.ascii_upper_str(command[1].clone())) } else { .None }
+    let stats = if subcommand is .Some(sub) { sub == "STATS" } else { false }
+    let config_get = if subcommand is .Some(sub) { sub == "GET" } else { false }
+    if name == "INFO" {
+        return info_rows(move value, max_rows, mut budget)
+    }
+    if name == "TIME" {
+        return time_row(move value, mut budget)
+    }
+    if name == "MGET" {
+        return labeled(tail_of(command, 1), move value, "key", max_rows, mut budget)
+    }
+    if name == "HMGET" {
+        return labeled(tail_of(command, 2), move value, "field", max_rows, mut budget)
+    }
+    if name == "SMISMEMBER" {
+        return labeled(tail_of(command, 2), move value, "member", max_rows, mut budget)
+    }
+    if name == "HGETALL" {
+        return pairs(move value, "field", "value", max_rows, mut budget)
+    }
+    if name == "CONFIG" && config_get {
+        return pairs(move value, "parameter", "value", max_rows, mut budget)
+    }
+    if name == "SCAN" {
+        return cursor_page(move value, "SCAN", [("cursor", "string"), ("key", "string")], max_rows, mut budget)?
+    }
+    if name == "SSCAN" {
+        return cursor_page(move value, "SSCAN", [("cursor", "string"), ("member", "string")], max_rows, mut budget)?
+    }
+    if name == "HSCAN" {
+        return cursor_page(move value, "HSCAN", [("cursor", "string"), ("field", "string"), ("value", "string")], max_rows, mut budget)?
+    }
+    if name == "ZSCAN" {
+        return cursor_page(move value, "ZSCAN", [("cursor", "string"), ("member", "string"), ("score", "string")], max_rows, mut budget)?
+    }
+    let zrange = name == "ZRANGE" || name == "ZREVRANGE" || name == "ZRANGEBYSCORE" || name == "ZREVRANGEBYSCORE"
+    if zrange && flag_given(command, "WITHSCORES") {
+        return pairs(move value, "member", "score", max_rows, mut budget)
+    }
+    // With or without `KEYS`, which runs where writes are allowed.
+    let one_column = zrange || name == "KEYS" || name == "HKEYS" || name == "HVALS" || name == "SMEMBERS" || name == "LRANGE" || name == "JSON.OBJKEYS"
+    if one_column {
+        return list(move value, max_rows, mut budget)
+    }
+    if name == "XRANGE" || name == "XREVRANGE" {
+        return stream_rows(move value, max_rows, mut budget)
+    }
+    // Replies whose shape depends on the server: kept whole as documents.
+    if name == "XINFO" || (name == "MEMORY" && stats) {
+        return documents(move value, mut budget)
+    }
+    // A read is always shown as its value, and so is a write whose reply is the value.
+    let value_reply = qdx.core.redis_command_risk(command) == .SafeRead || returns_value(name.clone()) || (name == "SET" && flag_given(command, "GET"))
+    if !value_reply {
+        let change = mutation(name, command, value)
+        match move change {
+            .Some(m) => return Shaped { kind: .Mutation(m), warnings: [] },
+            .None => (),
+        }
+    }
+    single(move value, mut budget)
+}
+
+/// The arguments of `command` from `from` on; none when the command is shorter than that.
+fn tail_of(command: [str], from: u64) -> [str] from { command } {
+    let at = std.num.min(from, command.len())
+    command[at..]
+}

@@ -1,0 +1,555 @@
+/// Bounded `SCAN` walks of the keyspace, and the per-key reads that describe a key.
+///
+/// Every read here is bounded when it is issued: a string is fetched with `GETRANGE`, a list
+/// with `LRANGE 0 19`, a large hash or set through a first `HSCAN` / `SSCAN` page, and a
+/// collection whose engine memory is over `MAX_CELL_BYTES` is not fetched at all, since its
+/// preview could only be a marker. Nothing here runs `KEYS`, and nothing sends `MATCH`: the
+/// server is asked for `SCAN cursor COUNT n` alone, so a pattern can never make it traverse
+/// the whole keyspace in one blocking call. The container and the user's filter are matched on
+/// this side, key by key.
+namespace qdx.redis
+
+/// Bytes of a string value a preview shows.
+pub const PREVIEW_STRING_BYTES: u64 = 4096
+
+/// Elements of a list or sorted set a preview shows.
+pub const PREVIEW_ELEMENTS: u64 = 20
+
+/// Members a hash or set may have to be shown in full; past it a sample is shown.
+pub const PREVIEW_MEMBERS: u64 = 100
+
+/// Entries of a stream a preview shows.
+pub const PREVIEW_STREAM_ENTRIES: u64 = 10
+
+/// Keys described per pipelined round trip.
+pub const DESCRIBE_CHUNK: u64 = 100
+
+/// Longest a `SCAN ... MATCH` pattern may be, in bytes.
+pub const MAX_SCAN_MATCH_BYTES: u64 = 64
+
+/// What ended a `SCAN` walk.
+@derive(Copy, Eq, Show)
+pub enum ScanEnd {
+    /// The cursor came back to zero: the keyspace was walked to its end.
+    Exhaustive
+    /// Enough keys were collected.
+    Enough
+    /// The walk reached its `max_walked` first, so keys may be missing.
+    Limit
+}
+
+/// The keys a walk collected, and how it ended.
+pub struct Scanned {
+    pub end: ScanEnd
+    pub keys: Vec<Vec<u8>>
+}
+
+/// A walk limit that never stops a walk early.
+pub const NO_LIMIT: u64 = 18_446_744_073_709_551_615
+
+/// A linear-time (non-backtracking) glob match for `*` and `?`, over the bytes of `key`.
+pub fn matches_client_glob(key: [u8], pattern: str) -> bool {
+    let ki: u64 = 0
+    let pi: u64 = 0
+    // The pattern index of the last `*` tried, and the key index it stood at.
+    let star: Option<u64> = .None
+    let star_ki: u64 = 0
+    while ki < key.len() {
+        if pi < pattern.len() && (pattern.byte(pi) == '?' || pattern.byte(pi) == key[ki]) {
+            ki += 1
+            pi += 1
+        } else if pi < pattern.len() && pattern.byte(pi) == '*' {
+            star = .Some(pi)
+            star_ki = ki
+            pi += 1
+        } else if star is .Some(sp) {
+            pi = sp + 1
+            star_ki += 1
+            ki = star_ki
+        } else {
+            return false
+        }
+    }
+    while pi < pattern.len() && pattern.byte(pi) == '*' {
+        pi += 1
+    }
+    pi == pattern.len()
+}
+
+/// The cursor of a `SCAN` page: a bulk string of digits in RESP2, an integer in RESP3.
+fn cursor_number(reply: Reply) -> Option<u64> {
+    if reply is .Bulk(bytes) {
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        let parsed: Option<u64> = try std.num.parse_u64(text.trim())
+        return parsed
+    }
+    if reply is .Int(n) {
+        if n >= 0 {
+            return .Some(n.to_u64())
+        }
+    }
+    .None
+}
+
+/// Splits a `SCAN`-family reply into its next cursor and the page of keys it holds.
+pub fn parse_scan_page(reply: Reply) -> (u64, Vec<Vec<u8>>) fails { CallFailure } {
+    if reply is .Array(items) && items.len() == 2 {
+        let next = cursor_number(items[0])
+        if next is .Some(cursor) && items[1] is .Array(page) {
+            let keys: Vec<Vec<u8>> = []
+            for key in page {
+                if key is .Bulk(bytes) {
+                    keys.push(bytes.clone())
+                }
+            }
+            return (cursor, keys)
+        }
+    }
+    fail .Failed(.Query("unexpected reply to SCAN"))
+}
+
+/// Walks the keyspace with bounded `SCAN` steps and collects the keys of `container`, in the
+/// order the server returns them, until `max_keys` of them are collected.
+///
+/// `filter`, when given, is a glob of `*` and `?` the user wrote, matched on this side. A
+/// filter is at most `MAX_SCAN_MATCH_BYTES` bytes.
+///
+/// `max_walked` bounds how much of the keyspace the walk may cover before it gives up with
+/// `Limit`. A listing passes `MAX_SCANNED_KEYS` and reports that its result is incomplete; a
+/// count, which may not be wrong, passes everything and relies on its deadline alone.
+pub fn scan_keys(mut inner: DriverInner, container: str, filter: Option<str>, max_walked: u64, max_keys: u64, d: Deadline) -> Scanned needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { CallFailure } {
+    let filter: Option<str> = if filter is .Some(text) && !text.trim().is_empty() { .Some(text.trim()) } else { .None }
+    if filter is .Some(text) && text.len() > MAX_SCAN_MATCH_BYTES {
+        fail .Failed(.PolicyBlocked("SCAN filter exceeds $MAX_SCAN_MATCH_BYTES bytes"))
+    }
+    let cursor: u64 = 0
+    let walked: u64 = 0
+    let keys: Vec<Vec<u8>> = []
+    let end: ScanEnd = .Exhaustive
+    let done = false
+    while !done {
+        let args: Vec<Vec<u8>> = [str_bytes("SCAN"), str_bytes("$cursor"), str_bytes("COUNT"), str_bytes("$SCAN_COUNT")]
+        let reply = driver_read(mut inner, args.view_of(), d)?
+        let (next, page) = parse_scan_page(reply)?
+        for key in move page {
+            if !key_bytes_belong(key.view_of(), container) {
+                continue
+            }
+            if filter is .Some(text) && !matches_client_glob(key.view_of(), text) {
+                continue
+            }
+            keys.push(move key)
+            if keys.len() >= max_keys {
+                end = .Enough
+                done = true
+                break
+            }
+        }
+        if !done {
+            if next == 0 {
+                done = true
+            } else {
+                // Each step asks the server for about `SCAN_COUNT` buckets, whether or not
+                // they hold a matching key.
+                walked += SCAN_COUNT
+                if walked >= max_walked {
+                    end = .Limit
+                    done = true
+                } else {
+                    cursor = next
+                }
+            }
+        }
+    }
+    Scanned { end, keys }
+}
+
+/// Counts the keys of `container` (those matching `filter`, when given) by walking the
+/// keyspace once, the way `scan_keys` walks it, without keeping a key. A count may not be
+/// wrong, so the walk has no limit and stops only when the keyspace ends or `d` passes.
+pub fn count_keys(mut inner: DriverInner, container: str, filter: Option<str>, d: Deadline) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { CallFailure } {
+    let filter: Option<str> = if filter is .Some(text) && !text.trim().is_empty() { .Some(text.trim()) } else { .None }
+    if filter is .Some(text) && text.len() > MAX_SCAN_MATCH_BYTES {
+        fail .Failed(.PolicyBlocked("SCAN filter exceeds $MAX_SCAN_MATCH_BYTES bytes"))
+    }
+    let count: u64 = 0
+    let cursor: u64 = 0
+    let done = false
+    while !done {
+        let args: Vec<Vec<u8>> = [str_bytes("SCAN"), str_bytes("$cursor"), str_bytes("COUNT"), str_bytes("$SCAN_COUNT")]
+        let reply = driver_read(mut inner, args.view_of(), d)?
+        let (next, page) = parse_scan_page(reply)?
+        for key in move page {
+            if !key_bytes_belong(key.view_of(), container) {
+                continue
+            }
+            if filter is .Some(text) && !matches_client_glob(key.view_of(), text) {
+                continue
+            }
+            count += 1
+        }
+        if next == 0 {
+            done = true
+        } else {
+            cursor = next
+        }
+    }
+    count
+}
+
+/// One key as the browse grid and the object schema describe it.
+pub struct KeyRow {
+    /// The key name. One that is not valid UTF-8 is kept as opaque bytes, so it can be shown
+    /// but never addressed by a staged edit under some other name.
+    pub key: qdx.core.DataValue
+    /// The type as `TYPE` reports it: `string`, `hash`, `list`, `set`, `zset`, `stream`, the
+    /// name of a module type, or `none` for a key that no longer exists.
+    pub kind: str
+    /// Seconds until the key expires: `-1` when it never does, `-2` when it no longer exists.
+    pub ttl_seconds: i64
+    /// A bounded preview of the value; composite types are shown as JSON.
+    pub value: qdx.core.DataValue
+}
+
+/// What the first pipeline learned about one key.
+struct KeyFacts {
+    kind: str
+    ttl_ms: i64
+    string_len: i64
+    hash_len: i64
+    list_len: i64
+    set_len: i64
+    zset_len: i64
+    stream_len: i64
+    memory_bytes: Option<i64>
+}
+
+/// One of the per-key probes: the command and the key, as bytes.
+fn probe(name: str, key: [u8]) -> Vec<Vec<u8>> {
+    [str_bytes(name), key.to_vec()]
+}
+
+/// A reply that is an integer, as one.
+fn reply_int(reply: Reply) -> Option<i64> {
+    if reply is .Int(n) {
+        return .Some(n)
+    }
+    .None
+}
+
+/// A reply that is text: a bulk string (read lossily) or a simple string.
+fn reply_text(reply: Reply) -> Option<str> {
+    if reply is .Bulk(bytes) {
+        return .Some(std.text.from_utf8_lossy(bytes.view_of()))
+    }
+    if reply is .Simple(text) {
+        return .Some(text.clone())
+    }
+    .None
+}
+
+/// Whether a key of this type has a read the preview pipeline can issue. A `none` key has
+/// nothing to read and a module type has no read qdx could bound.
+fn read_kind(kind: str) -> bool {
+    kind == "string" || kind == "hash" || kind == "list" || kind == "set" || kind == "zset" || kind == "stream"
+}
+
+/// Milliseconds to live, rounded up to whole seconds; the two sentinel values pass through.
+fn seconds_left(ttl_ms: i64) -> i64 {
+    if ttl_ms == -2 || ttl_ms == -1 {
+        return ttl_ms
+    }
+    ((ttl_ms.to_u64() + 999) / 1000).to_i64()
+}
+
+/// A key name as a cell: text when it is UTF-8, opaque bytes otherwise.
+fn key_cell(key: [u8]) -> qdx.core.DataValue {
+    let decoded = try std.text.from_utf8_slice(key)
+    match move decoded {
+        .Ok(text) => .String(text),
+        .Err(_) => .Bytes(key.to_vec()),
+    }
+}
+
+/// Reads type, time to live and a value preview for `keys`.
+///
+/// Each chunk of keys costs two round trips: one pipeline of `TYPE`, `PTTL` and a size probe
+/// for every native type (all but one answer `WRONGTYPE`, which is expected and ignored), and
+/// one pipeline holding, for each key, the single bounded read its type calls for.
+pub fn describe_keys(mut inner: DriverInner, keys: [Vec<u8>], d: Deadline) -> Vec<KeyRow> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { CallFailure } {
+    let rows: Vec<KeyRow> = []
+    let at: u64 = 0
+    while at < keys.len() {
+        let count = std.num.min(DESCRIBE_CHUNK, keys.len() - at)
+        rows.append_move(describe_chunk(mut inner, keys[at..at + count], d)?)
+        at += count
+    }
+    rows
+}
+
+/// Describes one chunk of at most `DESCRIBE_CHUNK` keys.
+fn describe_chunk(mut inner: DriverInner, chunk: [Vec<u8>], d: Deadline) -> Vec<KeyRow> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { CallFailure } {
+    // Nine probes per key, in the order they were sent.
+    let probes: Vec<Vec<Vec<u8>>> = []
+    for key in chunk {
+        probes.push(probe("TYPE", key.view_of()))
+        probes.push(probe("PTTL", key.view_of()))
+        probes.push(probe("STRLEN", key.view_of()))
+        probes.push(probe("HLEN", key.view_of()))
+        probes.push(probe("LLEN", key.view_of()))
+        probes.push(probe("SCARD", key.view_of()))
+        probes.push(probe("ZCARD", key.view_of()))
+        probes.push(probe("XLEN", key.view_of()))
+        probes.push([str_bytes("MEMORY"), str_bytes("USAGE"), key.clone()])
+    }
+    let replies = driver_pipeline(mut inner, probes.view_of(), d)?
+    if replies.len() != chunk.len() * 9 {
+        fail .Failed(.Query("unexpected reply to the key probes"))
+    }
+    let facts: Vec<KeyFacts> = []
+    let i: u64 = 0
+    while i < chunk.len() {
+        let base = i * 9
+        facts.push(KeyFacts {
+            kind: reply_text(replies[base]) ?? "none",
+            ttl_ms: reply_int(replies[base + 1]) ?? -2,
+            string_len: reply_int(replies[base + 2]) ?? 0,
+            hash_len: reply_int(replies[base + 3]) ?? 0,
+            list_len: reply_int(replies[base + 4]) ?? 0,
+            set_len: reply_int(replies[base + 5]) ?? 0,
+            zset_len: reply_int(replies[base + 6]) ?? 0,
+            stream_len: reply_int(replies[base + 7]) ?? 0,
+            memory_bytes: reply_int(replies[base + 8]),
+        })
+        i += 1
+    }
+
+    // The preview, by type: one bounded read per key, all in one pipeline. A collection whose
+    // engine memory is over `MAX_CELL_BYTES` is not read at all: it could only be a marker.
+    let reads: Vec<Vec<Vec<u8>>> = []
+    let asked: Vec<bool> = []
+    let i: u64 = 0
+    while i < chunk.len() {
+        let key = chunk[i].view_of()
+        let known = facts[i]
+        let before = reads.len()
+        let too_large = known.memory_bytes is .Some(bytes) && bytes.to_u64() > MAX_CELL_BYTES
+        if !too_large {
+            let kind = known.kind.clone()
+            if kind == "string" {
+                reads.push([str_bytes("GETRANGE"), key.to_vec(), str_bytes("0"), str_bytes("${PREVIEW_STRING_BYTES - 1}")])
+            } else if kind == "hash" {
+                if known.hash_len.to_u64() <= PREVIEW_MEMBERS {
+                    reads.push(probe("HGETALL", key))
+                } else {
+                    reads.push([str_bytes("HSCAN"), key.to_vec(), str_bytes("0"), str_bytes("COUNT"), str_bytes("$PREVIEW_MEMBERS")])
+                }
+            } else if kind == "list" {
+                reads.push([str_bytes("LRANGE"), key.to_vec(), str_bytes("0"), str_bytes("${PREVIEW_ELEMENTS - 1}")])
+            } else if kind == "set" {
+                if known.set_len.to_u64() <= PREVIEW_MEMBERS {
+                    reads.push(probe("SMEMBERS", key))
+                } else {
+                    reads.push([str_bytes("SSCAN"), key.to_vec(), str_bytes("0"), str_bytes("COUNT"), str_bytes("$PREVIEW_MEMBERS")])
+                }
+            } else if kind == "zset" {
+                reads.push([str_bytes("ZRANGE"), key.to_vec(), str_bytes("0"), str_bytes("${PREVIEW_ELEMENTS - 1}"), str_bytes("WITHSCORES")])
+            } else if kind == "stream" {
+                reads.push([str_bytes("XRANGE"), key.to_vec(), str_bytes("-"), str_bytes("+"), str_bytes("COUNT"), str_bytes("$PREVIEW_STREAM_ENTRIES")])
+            }
+        }
+        asked.push(reads.len() > before)
+        i += 1
+    }
+    // Every key of the chunk may have vanished, be of a module type, or be too large: nothing
+    // to send then.
+    let previews: Vec<Reply> = if reads.is_empty() { [] } else { driver_pipeline(mut inner, reads.view_of(), d)? }
+
+    let rows: Vec<KeyRow> = []
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < chunk.len() {
+        let reply: Option<Reply> = if asked[i] {
+            let one = previews[at].clone()
+            at += 1
+            .Some(one)
+        } else {
+            .None
+        }
+        rows.push(KeyRow {
+            key: key_cell(chunk[i].view_of()),
+            kind: facts[i].kind.clone(),
+            ttl_seconds: seconds_left(facts[i].ttl_ms),
+            value: preview(facts[i], reply),
+        })
+        i += 1
+    }
+    rows
+}
+
+/// A bounded preview of a string: text when it is text, a marker for binary data, and a note
+/// when only the start of a longer value was fetched.
+fn string_preview(bytes: [u8], string_len: i64) -> qdx.core.DataValue {
+    let decoded = try std.text.from_utf8_slice(bytes)
+    let binary = "<$string_len bytes of binary data>"
+    match move decoded {
+        .Ok(text) => {
+            if !is_displayable_text(text) {
+                return .String(binary)
+            }
+            if string_len > 0 && string_len.to_u64() > text.len() {
+                return .String("${text}…[truncated from $string_len bytes]")
+            }
+            .String(text)
+        },
+        .Err(_) => .String(binary),
+    }
+}
+
+/// A `HSCAN` / `SSCAN` reply is `[cursor, [page]]`; only the page is of interest here.
+fn inner_page(move json: std.json.Value) -> std.json.Value {
+    if json is .List { items } && std.buf.len(items) == 2 {
+        return std.buf.get(items, 1).clone()
+    }
+    json
+}
+
+/// How many elements a sample shows: the length of a list, or of an object.
+fn shown_elements(sample: std.json.Value) -> u64 {
+    if sample is .List { items } {
+        return std.buf.len(items)
+    }
+    if sample is .Object { keys, .. } {
+        return std.buf.len(keys)
+    }
+    0
+}
+
+/// Wraps `sample` in a marker naming how many elements the key holds, when the sample does
+/// not hold all of them.
+fn truncated_sample(move sample: std.json.Value, total: i64) -> std.json.Value {
+    let shown = shown_elements(sample)
+    if !(total > 0 && total.to_u64() > shown) {
+        return sample
+    }
+    let out = std.json.object()
+    out.push("$$qdxTruncated", .Bool { value: true })
+    out.push("totalElements", std.json.Value.from_i64(total))
+    out.push("sample", sample)
+    out.finish()
+}
+
+/// A JSON list with its items in the order of their text form: sets are unordered on the
+/// server, and shown sorted. An insertion sort, since a preview holds a hundred at most.
+fn sorted(move json: std.json.Value) -> std.json.Value {
+    if json is .List { items } {
+        let list: Vec<std.json.Value> = []
+        for item in std.buf.view_of(items) {
+            list.push(item.clone())
+        }
+        let i: u64 = 1
+        while i < list.len() {
+            let j = i
+            while j > 0 && std.text.cmp(json_key(list[j].clone()), json_key(list[j - 1].clone())) == .Less {
+                let later = list[j - 1].clone()
+                list[j - 1] = list[j].clone()
+                list[j] = later
+                j -= 1
+            }
+            i += 1
+        }
+        let out = std.buf.new<std.json.Value>()
+        for item in move list {
+            out.push(item)
+        }
+        return .List { items: out }
+    }
+    json
+}
+
+/// `[[id, [field, value, ...]], ...]` as `[{"id": ..., "fields": {...}}, ...]`.
+fn stream_entries(move json: std.json.Value) -> std.json.Value {
+    if json is .List { items } {
+        let out = std.buf.new<std.json.Value>()
+        for entry in std.buf.view_of(items) {
+            if entry is .List { items } && std.buf.len(items) == 2 {
+                let object = std.json.object()
+                object.push("id", std.buf.get(items, 0).clone())
+                object.push("fields", json_pairs_to_object(std.buf.get(items, 1).clone()))
+                out.push(object.finish())
+            } else {
+                out.push(entry.clone())
+            }
+        }
+        return .List { items: out }
+    }
+    json
+}
+
+/// How many elements the key holds, for the type its preview shows.
+fn facts_total(facts: KeyFacts) -> i64 {
+    if facts.kind == "hash" {
+        return facts.hash_len
+    }
+    if facts.kind == "list" {
+        return facts.list_len
+    }
+    if facts.kind == "set" {
+        return facts.set_len
+    }
+    if facts.kind == "zset" {
+        return facts.zset_len
+    }
+    if facts.kind == "stream" {
+        return facts.stream_len
+    }
+    0
+}
+
+/// Builds the preview of one key from the reply its bounded read produced.
+fn preview(facts: KeyFacts, reply: Option<Reply>) -> qdx.core.DataValue {
+    if facts.kind == "none" {
+        return .Null
+    }
+    if !read_kind(facts.kind) {
+        // A module type has no read qdx could bound.
+        return .String("<${facts.kind} value>")
+    }
+    if reply is .None {
+        if facts.kind != "string" && facts.memory_bytes is .Some(bytes) {
+            return .String("<$bytes bytes, too large to preview>")
+        }
+        return .Null
+    }
+    if reply is .Some(r) && r is .Error { code, detail } {
+        // The key changed type between the two pipelines, or its read was refused.
+        return .String("<server error $code: $detail>")
+    }
+    if facts.kind == "string" && reply is .Some(r) && r is .Bulk(bytes) {
+        return string_preview(bytes.view_of(), facts.string_len)
+    }
+    let read: Reply = if reply is .Some(r) { r.clone() } else { .Nil }
+    let budget = ByteBudget.new(MAX_CELL_BYTES)
+    let json = to_json(read, mut budget)
+    if json is .None {
+        // Too large for one cell: the decoder's marker, naming the size.
+        let again: Reply = if reply is .Some(r) { r.clone() } else { .Nil }
+        return decode_cell(again, mut budget).0
+    }
+    let sample: std.json.Value = json ?? .Null
+    let total = facts_total(facts)
+    let shaped = if facts.kind == "hash" {
+        truncated_sample(json_pairs_to_object(inner_page(move sample)), total)
+    } else if facts.kind == "list" {
+        truncated_sample(move sample, total)
+    } else if facts.kind == "set" {
+        truncated_sample(sorted(inner_page(move sample)), total)
+    } else if facts.kind == "zset" {
+        truncated_sample(json_pairs_to_object(move sample), total)
+    } else if facts.kind == "stream" {
+        truncated_sample(stream_entries(move sample), total)
+    } else {
+        sample
+    }
+    .Json(shaped)
+}

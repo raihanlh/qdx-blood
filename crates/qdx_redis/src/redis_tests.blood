@@ -1,0 +1,2530 @@
+/// Tests for the Redis driver: the RESP codec and its bounds, the cells and rows a reply
+/// becomes, the preflight bounds of a command and the sizing that follows, the keyspace model
+/// and the client-side `SCAN` filter, the URI and its TLS modes, the login a connection makes,
+/// and the commands a scripted server, a TCP loopback and a TLS loopback make the driver send.
+///
+/// A connection is driven over the in-memory transport with a scripted server where the exact
+/// bytes matter; the loopback tests fork a small RESP server and speak to it for real, over
+/// TCP and over `qdx.tls`, wiring `provide { std.sys.Host, qdx.crypto.Openssl,
+/// qdx.tls.OpensslTls }` as a program root does.
+namespace qdx.redis
+
+/// How long every step of a test's loopback server may take. They finish in milliseconds, so
+/// running out of this is a stall, never a slow machine.
+const T_WAIT_MS: u64 = 10_000
+
+/// The bytes of `text`.
+fn t_bytes(text: str) -> Vec<u8> {
+    str_bytes(text)
+}
+
+/// A reply as text a test can compare: its kind and content, element by element.
+fn t_reply(reply: Reply) -> str {
+    match reply {
+        .Nil => "nil",
+        .Int(n) => "int $n",
+        .Double(f) => "double $f",
+        .Bool(b) => "bool $b",
+        .Simple(text) => "simple $text",
+        .Bulk(bytes) => "bulk ${std.text.from_utf8_lossy(bytes.view_of())}",
+        .Verbatim(text) => "verbatim $text",
+        .BigNumber(text) => "big $text",
+        .Array(items) => "array [${t_items(items.view_of())}]",
+        .Set(items) => "set [${t_items(items.view_of())}]",
+        .Push(items) => "push [${t_items(items.view_of())}]",
+        .Map(pairs) => "map {${t_pairs(pairs.view_of())}}",
+        .Attribute { attributes, data } => "attr {${t_pairs(attributes.view_of())}} + [${t_items(data.view_of())}]",
+        .Error { code, detail } => "error $code: $detail",
+    }
+}
+
+/// Replies as text, separated by commas.
+fn t_items(items: [Reply]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(t_reply(items[i]))
+        i += 1
+    }
+    out
+}
+
+/// Pairs as text, `key=value`, separated by commas.
+fn t_pairs(pairs: [(Reply, Reply)]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < pairs.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push("${t_reply(pairs[i].0)}=${t_reply(pairs[i].1)}")
+        i += 1
+    }
+    out
+}
+
+/// What reading one reply from the start of `bytes` came to. A whole reply must have taken
+/// every byte: these buffers hold exactly one. A refusal is named by its variant and its
+/// number, or by its message, rather than by how `Show` spells it.
+fn t_decoded(move bytes: Vec<u8>) -> str {
+    let decoded = decode_reply(bytes.view_of())
+    match move decoded {
+        .Ok(.Whole { reply, used }) => {
+            assert used == bytes.len()
+            "whole ${t_reply(reply)}"
+        },
+        .Ok(.Incomplete) => "incomplete",
+        .Err(.TooLarge { len }) => "refused TooLarge $len",
+        .Err(.TooDeep { depth }) => "refused TooDeep $depth",
+        .Err(.Protocol(message)) => "refused Protocol $message",
+    }
+}
+
+/// An execution policy of `max_rows` for a test.
+fn t_policy(readonly: bool, max_rows: u64) -> qdx.core.ExecutionPolicy {
+    qdx.core.ExecutionPolicy { readonly, max_rows, timeout_ms: 1_000 }
+}
+
+/// What `ensure_bounded` decides for one command line: the sizing it asks for, nothing, or its
+/// refusal.
+fn t_bounded(line: str, max_rows: u64) -> str fails { qdx.core.QdxError } {
+    let command = qdx.core.parse_redis_command_line(line)?
+    let bounded = try ensure_bounded(command.view_of(), max_rows)
+    match move bounded {
+        .Ok(.None) => "none",
+        .Ok(.Some(sizing)) => "$sizing",
+        .Err(e) => qdx.core.QdxError.display(e),
+    }
+}
+
+/// A cell as a test compares it: its JSON text when it is JSON, its display text otherwise.
+fn t_cell(value: qdx.core.DataValue) -> str {
+    match value {
+        .Json(json) => std.json.Value.encode(json),
+        other => qdx.core.DataValue.to_display_string(other),
+    }
+}
+
+/// One reply read whole from `bytes`, which must hold exactly one.
+fn t_whole(move bytes: Vec<u8>) -> Reply {
+    let decoded = decode_reply(bytes.view_of())
+    match move decoded {
+        .Ok(.Whole { reply, used }) => {
+            assert used == bytes.len()
+            reply
+        },
+        _ => {
+            assert false
+            .Nil
+        },
+    }
+}
+
+test "RESP2 replies decode whole, element by element, and encode back to the bytes they came from" {
+    assert t_decoded(t_bytes("$-1\r\n")) == "whole nil"
+    assert t_decoded(t_bytes(":42\r\n")) == "whole int 42"
+    assert t_decoded(t_bytes(":-7\r\n")) == "whole int -7"
+    assert t_decoded(t_bytes("+OK\r\n")) == "whole simple OK"
+    assert t_decoded(t_bytes("$5\r\nhello\r\n")) == "whole bulk hello"
+    assert t_decoded(t_bytes("$6\r\nhéllo\r\n")) == "whole bulk héllo"
+    assert t_decoded(t_bytes("$0\r\n\r\n")) == "whole bulk "
+    assert t_decoded(t_bytes("*0\r\n")) == "whole array []"
+    assert t_decoded(t_bytes("*-1\r\n")) == "whole nil"
+    assert t_decoded(t_bytes("*2\r\n$1\r\na\r\n$1\r\nb\r\n")) == "whole array [bulk a, bulk b]"
+    assert t_decoded(t_bytes("*2\r\n:1\r\n*1\r\n:2\r\n")) == "whole array [int 1, array [int 2]]"
+    assert t_decoded(t_bytes("-WRONGTYPE Operation against a key\r\n")) == "whole error WRONGTYPE: Operation against a key"
+    assert t_decoded(t_bytes("-\r\n")) == "whole error : "
+    // A bulk string holds any bytes, and its length counts bytes, not characters.
+    let binary: Vec<u8> = [36, 51, 13, 10, 0, 255, 1, 13, 10]
+    let raw_reply = t_whole(move binary)
+    if raw_reply is .Bulk(raw) {
+        assert raw.len() == 3 && raw[0] == 0 && raw[1] == 255 && raw[2] == 1
+    } else {
+        assert false
+    }
+    // Replies are read one after the other from what is received, each taking its own bytes.
+    let stream = t_bytes("+OK\r\n:7\r\n$-1\r\n")
+    let first = decode_reply(stream.view_of())
+    if first is .Ok(.Whole { reply, used }) {
+        assert t_reply(reply) == "simple OK" && used == 5
+    } else {
+        assert false
+    }
+    let second = decode_reply(stream.view_of()[5..])
+    if second is .Ok(.Whole { reply, used }) {
+        assert t_reply(reply) == "int 7" && used == 4
+    } else {
+        assert false
+    }
+    assert t_decoded(stream.view_of()[9..].to_vec()) == "whole nil"
+    // A reply that is only started is not a reply yet, and nothing is wrong with it.
+    assert t_decoded(t_bytes("")) == "incomplete"
+    assert t_decoded(t_bytes("$5\r\nhel")) == "incomplete"
+    assert t_decoded(t_bytes("$5\r\nhello\r")) == "incomplete"
+    assert t_decoded(t_bytes("*2\r\n:1\r\n")) == "incomplete"
+    assert t_decoded(t_bytes("%2\r\n$1\r\na\r\n")) == "incomplete"
+    assert t_decoded(t_bytes("+")) == "incomplete"
+    // What decodes encodes back to exactly the bytes it came from.
+    for wire in ["$-1\r\n", ":42\r\n", ":-7\r\n", "+OK\r\n", "$5\r\nhello\r\n", "$0\r\n\r\n", "*0\r\n", "*2\r\n$1\r\na\r\n$1\r\nb\r\n", "*2\r\n:1\r\n*1\r\n:2\r\n", "-ERR syntax error\r\n"] {
+        let reply = t_whole(t_bytes(wire))
+        let encoded = encode_reply(reply, false)
+        assert encoded == t_bytes(wire)
+    }
+    // A command is a RESP array of bulk strings, argument by argument, and its length says
+    // where an argument ends: a CRLF or a NUL inside one cannot end it or start another.
+    let args = command_bytes(["GET", "k"])
+    assert encode_command(args.view_of()) == t_bytes("*2\r\n$3\r\nGET\r\n$1\r\nk\r\n")
+    let ping = command_bytes(["PING"])
+    assert encode_command(ping.view_of()) == t_bytes("*1\r\n$4\r\nPING\r\n")
+    let tricky: Vec<Vec<u8>> = [t_bytes("SET"), t_bytes("a\r\nGET"), [98, 0, 99]]
+    let framed = std.bytes.Bytes.with_capacity(32)
+    framed.push_str("*3\r\n$3\r\nSET\r\n$6\r\na\r\nGET\r\n$3\r\nb")
+    framed.push_byte(0)
+    framed.push_str("c\r\n")
+    let expected = framed.into_vec()
+    assert encode_command(tricky.view_of()) == expected
+    let batch: Vec<Vec<Vec<u8>>> = [command_bytes(["PING"]), command_bytes(["GET", "k"])]
+    assert encode_pipeline(batch.view_of()) == t_bytes("*1\r\n$4\r\nPING\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n")
+}
+
+test "RESP3 replies decode too: maps, sets, doubles, booleans, verbatim strings, big numbers, attributes and pushes" {
+    assert t_decoded(t_bytes("_\r\n")) == "whole nil"
+    assert t_decoded(t_bytes("%2\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n")) == "whole map {bulk a=bulk 1, bulk b=bulk 2}"
+    assert t_decoded(t_bytes("%0\r\n")) == "whole map {}"
+    assert t_decoded(t_bytes("%-1\r\n")) == "whole nil"
+    assert t_decoded(t_bytes("~2\r\n$1\r\na\r\n$1\r\nb\r\n")) == "whole set [bulk a, bulk b]"
+    assert t_decoded(t_bytes(",3.5\r\n")) == "whole double 3.5"
+    assert t_decoded(t_bytes(",inf\r\n")).starts_with("whole double ")
+    assert t_decoded(t_bytes(",-inf\r\n")).starts_with("whole double ")
+    assert t_decoded(t_bytes(",nan\r\n")).starts_with("whole double ")
+    assert t_decoded(t_bytes("#t\r\n")) == "whole bool true"
+    assert t_decoded(t_bytes("#f\r\n")) == "whole bool false"
+    assert t_decoded(t_bytes("=15\r\ntxt:Some string\r\n")) == "whole verbatim Some string"
+    assert t_decoded(t_bytes("(3492890328409238509324850943850943825024385\r\n")) == "whole big 3492890328409238509324850943850943825024385"
+    assert t_decoded(t_bytes("(-12\r\n")) == "whole big -12"
+    assert t_decoded(t_bytes(">2\r\n$7\r\nmessage\r\n$5\r\nhello\r\n")) == "whole push [bulk message, bulk hello]"
+    assert t_decoded(t_bytes("|1\r\n+key\r\n+value\r\n$5\r\nhello\r\n")) == "whole attr {simple key=simple value} + [bulk hello]"
+    assert t_decoded(t_bytes("!14\r\nSYNTAX invalid\r\n")) == "whole error SYNTAX: invalid"
+    // The three doubles JSON has no syntax for are read as the values they name.
+    let inf = t_whole(t_bytes(",inf\r\n"))
+    let negative = t_whole(t_bytes(",-inf\r\n"))
+    let nan = t_whole(t_bytes(",nan\r\n"))
+    if inf is .Double(a) && negative is .Double(b) && nan is .Double(c) {
+        assert a == std.f64.INFINITY && b == std.f64.NEG_INFINITY && c.is_nan()
+    } else {
+        assert false
+    }
+    // What decodes encodes back, in the revision it came from.
+    for wire in ["_\r\n", "%2\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n", "~2\r\n$1\r\na\r\n$1\r\nb\r\n", ",3.5\r\n", "#t\r\n", "=15\r\ntxt:Some string\r\n", "(123\r\n", ">2\r\n$7\r\nmessage\r\n$5\r\nhello\r\n", "|1\r\n+key\r\n+value\r\n$5\r\nhello\r\n"] {
+        let reply = t_whole(t_bytes(wire))
+        let encoded = encode_reply(reply, true)
+        assert encoded == t_bytes(wire)
+    }
+    // A server of RESP2 has no map, set or attribute: it writes the pairs flat, and the reply
+    // an attribute describes on its own.
+    let map = t_whole(t_bytes("%2\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n"))
+    assert encode_reply(map, false) == t_bytes("*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n")
+    let attr = t_whole(t_bytes("|1\r\n+key\r\n+value\r\n$5\r\nhello\r\n"))
+    assert encode_reply(attr, false) == t_bytes("$5\r\nhello\r\n")
+}
+
+/// `depth` nested arrays around `:1`, as RESP writes them.
+fn t_nested(depth: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(depth * 4 + 4)
+    let i: u64 = 0
+    while i < depth {
+        out.push_str("*1\r\n")
+        i += 1
+    }
+    out.push_str(":1\r\n")
+    out.into_vec()
+}
+
+test "a reply past its bounds is refused whole: too long, too many elements, nested too deep, or not RESP" {
+    // A bulk string is bounded by its declared length, before a byte of it is read: one over
+    // the result budget is refused by that length, and one that would fill the budget once its
+    // own node is counted is refused by the total.
+    assert t_decoded(t_bytes("$16777168\r\n")) == "incomplete"
+    assert t_decoded(t_bytes("$16777217\r\n")) == "refused TooLarge 16777217"
+    assert t_decoded(t_bytes("$16777169\r\n")) == "refused TooLarge 16777217"
+    assert t_decoded(t_bytes("$9223372036854775807\r\n")) == "refused TooLarge 9223372036854775807"
+    // A sequence may not declare more elements than the budget could hold of bare nodes.
+    assert t_decoded(t_bytes("*349525\r\n")) == "incomplete"
+    assert t_decoded(t_bytes("*349526\r\n")) == "refused TooLarge 349526"
+    assert t_decoded(t_bytes("%174762\r\n")) == "incomplete"
+    assert t_decoded(t_bytes("%174763\r\n")) == "refused TooLarge 174763"
+    assert t_decoded(t_bytes("*9223372036854775807\r\n")) == "refused TooLarge 9223372036854775807"
+    // A reply is never nested deeper than MAX_REPLY_DEPTH: 64 composites around a value read,
+    // the 65th is refused, and the refusal names the depth it stopped at.
+    assert t_decoded(t_nested(MAX_REPLY_DEPTH)) == "whole ${t_nested_text(MAX_REPLY_DEPTH)}"
+    assert t_decoded(t_nested(MAX_REPLY_DEPTH + 1)) == "refused TooDeep 64"
+    // The total of a reply is bounded as well: what it holds is charged node by node.
+    let wide = t_bytes("*2\r\n*300000\r\n*300000\r\n")
+    let ints = std.bytes.Bytes.with_capacity(1_800_000)
+    let i: u64 = 0
+    while i < 600_000 {
+        ints.push_str(":1\r\n")
+        i += 1
+    }
+    let charged = std.bytes.Bytes.from_vec(wide)
+    charged.push_bytes(ints.view_of())
+    assert t_decoded(charged.into_vec()).starts_with("refused TooLarge")
+    // What is not RESP at all is refused by name, and never read as something else.
+    assert t_decoded(t_bytes("?\r\n")).starts_with("refused Protocol")
+    // An empty line is no reply: nothing to judge until more bytes follow, and then refused.
+    assert t_decoded(t_bytes("\r\n")) == "incomplete"
+    assert t_decoded(t_bytes("\r\n+OK\r\n")).starts_with("refused Protocol")
+    assert t_decoded(t_bytes(":x\r\n")).starts_with("refused Protocol")
+    assert t_decoded(t_bytes(":99999999999999999999\r\n")).starts_with("refused Protocol")
+    assert t_decoded(t_bytes("$-2\r\n")).starts_with("refused Protocol")
+    assert t_decoded(t_bytes("*-2\r\n")).starts_with("refused Protocol")
+    assert t_decoded(t_bytes("$2\r\nabXX\r\n")).starts_with("refused Protocol")
+    // A payload that has not all arrived is only incomplete, never refused.
+    assert t_decoded(t_bytes("$3\r\nab\r\n")) == "incomplete"
+    assert t_decoded(t_bytes("#x\r\n")).starts_with("refused Protocol")
+    assert t_decoded(t_bytes("(12a\r\n")).starts_with("refused Protocol")
+    assert t_decoded(t_bytes("=3\r\ntxt\r\n")).starts_with("refused Protocol")
+    assert t_decoded(t_bytes(",x\r\n")).starts_with("refused Protocol")
+    // A line is bounded too: a simple string longer than MAX_LINE_BYTES is refused once it
+    // could not have been legal, not waited out.
+    let long = "+${t_run_of("a", MAX_LINE_BYTES + 1)}\r\n"
+    assert t_decoded(t_bytes(long)).starts_with("refused Protocol")
+}
+
+/// `text` repeated `count` times.
+fn t_run_of(text: str, count: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < count {
+        out.push(text)
+        i += 1
+    }
+    out
+}
+
+/// `depth` nested arrays around `:1`, as `t_reply` renders them.
+fn t_nested_text(depth: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < depth {
+        out.push("array [")
+        i += 1
+    }
+    out.push("int 1")
+    let i: u64 = 0
+    while i < depth {
+        out.push("]")
+        i += 1
+    }
+    out
+}
+
+/// One string column of a table a test builds.
+fn t_column(name: str) -> qdx.core.ColumnMeta {
+    qdx.core.ColumnMeta { name: name.clone(), data_type: "string", nullable: true, is_primary_key: false }
+}
+
+test "a reply becomes a cell: text, opaque bytes, or JSON, cut at the per-cell limit and charged to the budget" {
+    let budget = ByteBudget.new(MAX_RESULT_BYTES)
+    assert t_cell(decode_cell(t_whole(t_bytes("$-1\r\n")), mut budget).0) == "NULL"
+    assert t_cell(decode_cell(t_whole(t_bytes(":42\r\n")), mut budget).0) == "42"
+    assert t_cell(decode_cell(t_whole(t_bytes("+PONG\r\n")), mut budget).0) == "PONG"
+    assert t_cell(decode_cell(t_whole(t_bytes("$5\r\nhello\r\n")), mut budget).0) == "hello"
+    assert t_cell(decode_cell(t_whole(t_bytes("$5\r\na\nb\tc\r\n")), mut budget).0) == "a\nb\tc"
+    assert t_cell(decode_cell(t_whole(t_bytes("*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$2\r\n22\r\n")), mut budget).0) == "[\"a\",\"1\",\"b\",\"22\"]"
+    assert t_cell(decode_cell(t_whole(t_bytes("*2\r\n*1\r\n:1\r\n*1\r\n:2\r\n")), mut budget).0) == "[[1],[2]]"
+    assert t_cell(decode_cell(t_whole(t_bytes("%2\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n")), mut budget).0) == "{\"a\":\"1\",\"b\":\"2\"}"
+    assert t_cell(decode_cell(t_whole(t_bytes("~2\r\n$1\r\na\r\n$1\r\nb\r\n")), mut budget).0) == "[\"a\",\"b\"]"
+    assert t_cell(decode_cell(t_whole(t_bytes(",3.5\r\n")), mut budget).0) == "3.5"
+    assert t_cell(decode_cell(t_whole(t_bytes("#t\r\n")), mut budget).0) == "true"
+    assert t_cell(decode_cell(t_whole(t_bytes("=15\r\ntxt:Some string\r\n")), mut budget).0) == "Some string"
+    // An integer beyond 64 bits keeps the digits the server sent.
+    assert t_cell(decode_cell(t_whole(t_bytes("(3492890328409238509324850943850943825024385\r\n")), mut budget).0) == "3492890328409238509324850943850943825024385"
+    assert t_cell(decode_cell(t_whole(t_bytes("-WRONGTYPE Operation against a key\r\n")), mut budget).0) == "<server error WRONGTYPE: Operation against a key>"
+    // Binary, and text with control characters, is kept as opaque bytes rather than shown.
+    let binary: Vec<u8> = [36, 51, 13, 10, 0, 255, 1, 13, 10]
+    let raw_cell = decode_cell(t_whole(move binary), mut budget).0
+    if raw_cell is .Bytes(raw) {
+        assert raw.len() == 3 && raw[1] == 255
+    } else {
+        assert false
+    }
+    let escape = decode_cell(t_whole(t_bytes("$5\r\na\x1b[2b\r\n")), mut budget).0
+    if escape is .Bytes(escaped) {
+        assert escaped.len() == 5 && escaped[1] == 27
+    } else {
+        assert false
+    }
+    // A bulk string over the per-cell limit is cut before it is kept, on a character
+    // boundary, and says how long the value really is.
+    let huge = std.bytes.Bytes.with_capacity(MAX_CELL_BYTES + 64)
+    huge.push_str("$$")
+    huge.push_str("${MAX_CELL_BYTES + 6}\r\n")
+    let i: u64 = 0
+    while i < MAX_CELL_BYTES + 4 {
+        huge.push_str("a")
+        i += 1
+    }
+    huge.push_str("é\r\n")
+    let (capped, was_cut) = decode_cell(t_whole(huge.into_vec()), mut budget)
+    assert was_cut
+    if capped is .String(text) {
+        let marker = "…[truncated from ${MAX_CELL_BYTES + 6} bytes]"
+        assert text.len() == MAX_CELL_BYTES + marker.len() && text.ends_with(marker)
+    } else {
+        assert false
+    }
+    // A composite reply becomes JSON only while it fits in what is left of the budget; past
+    // it a marker names the size of what was left out, and nothing is charged for the attempt.
+    let tight = ByteBudget.new(64)
+    let (marker, cut) = decode_cell(t_whole(t_bytes("*3\r\n$40\r\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n$1\r\nb\r\n$1\r\nc\r\n")), mut tight)
+    assert cut && ByteBudget.remaining(tight) == 64
+    // Four nodes (48 bytes each) and 42 bytes of text.
+    assert t_cell(marker).contains("\"originalBytes\":234") && t_cell(marker).contains("\"$$qdxTruncated\":true")
+    let roomy = ByteBudget.new(1_000_000)
+    let _ = decode_cell(t_whole(t_bytes("%2\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n")), mut roomy)
+    assert ByteBudget.remaining(roomy) < 1_000_000
+    // The budget itself only gives what it has.
+    let small = ByteBudget.new(10)
+    assert ByteBudget.charge(mut small, 6)
+    assert !ByteBudget.charge(mut small, 6)
+    assert ByteBudget.charge(mut small, 4) && ByteBudget.remaining(small) == 0
+}
+
+test "rows are kept while they fit the byte budget, cut at the row limit, and each reason is spelled out" {
+    // A complete reply keeps its exact count.
+    let whole = Rows.new([t_column("value"), t_column("other")], 10, ByteBudget.new(MAX_RESULT_BYTES))
+    assert Rows.keep(mut whole, [.Int(1), .Null])
+    assert Rows.keep(mut whole, [.String("x"), .Bool(true)])
+    let (table, warnings, left) = Rows.into_result(move whole, 10)
+    assert table.rows.len() == 2 && !table.truncated && table.total_rows == .Some(2)
+    assert warnings.is_empty() && table.columns.len() == 2 && table.columns[0].name == "value"
+    assert ByteBudget.remaining(left) < MAX_RESULT_BYTES
+    // One more row than the limit proves the cap was hit; the rest go undecoded.
+    let capped = Rows.new([t_column("value")], 2, ByteBudget.new(MAX_RESULT_BYTES))
+    let i: u64 = 0
+    while i < 5 {
+        let cell = Rows.cell(mut capped, t_whole(t_bytes(":1\r\n")))
+        let fitted = Rows.keep(mut capped, [cell])
+        i += 1
+        if !fitted || Rows.is_full(capped) {
+            break
+        }
+    }
+    let (table, warnings, _) = Rows.into_result(move capped, 2)
+    assert table.rows.len() == 2 && table.truncated && table.total_rows == .None
+    assert warnings.len() == 1 && warnings[0] == "Result truncated at 2 row limit"
+    // A row that does not fit what is left of the budget is dropped, and nothing after it is kept.
+    let tight = Rows.new([t_column("value")], 100, ByteBudget.new(200))
+    let i: u64 = 0
+    while i < 4 {
+        let cell = Rows.cell(mut tight, t_whole(t_bytes("$30\r\n${t_run_of("x", 30)}\r\n")))
+        let fitted = Rows.keep(mut tight, [cell])
+        if !fitted {
+            break
+        }
+        i += 1
+    }
+    let (table, warnings, _) = Rows.into_result(move tight, 100)
+    assert table.rows.len() == 2 && table.truncated && table.total_rows == .None
+    assert warnings.len() == 1 && warnings[0] == "Result truncated at the 16 MiB result-size limit; narrow the query"
+}
+
+/// The sizing a command asks for, in a test's own words.
+fn t_sizing_text(s: Sizing) -> str {
+    match s {
+        .Hash(key) => "HLEN ${t_key(key.view_of())}",
+        .Set(key) => "SCARD ${t_key(key.view_of())}",
+        .String(key) => "STRLEN ${t_key(key.view_of())}",
+        .Strings(keys) => "STRLEN ${t_keys(keys.view_of())}",
+        .Field { key, field } => "HSTRLEN ${t_key(key.view_of())} ${t_key(field.view_of())}",
+        .Fields { key, fields } => "HSTRLEN ${t_key(key.view_of())} ${t_keys(fields.view_of())}",
+        .Sets(keys) => "SCARD ${t_keys(keys.view_of())}",
+        .SortedSets(keys) => "ZCARD ${t_keys(keys.view_of())}",
+        .Memory(keys) => "MEMORY ${t_keys(keys.view_of())}",
+    }
+}
+
+/// A key as text.
+fn t_key(key: [u8]) -> str {
+    std.text.from_utf8_lossy(key)
+}
+
+/// Keys as text, separated by commas.
+fn t_keys(keys: [Vec<u8>]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < keys.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(t_key(keys[i].view_of()))
+        i += 1
+    }
+    out
+}
+
+/// What `ensure_bounded` decides for one command line: the sizing it asks for, in a test's
+/// own words, nothing, or its refusal as the CLI prints it.
+fn t_sized(line: str, max_rows: u64) -> str {
+    let parsed = try qdx.core.parse_redis_command_line(line)
+    match move parsed {
+        .Err(e) => qdx.core.QdxError.display(e),
+        .Ok(command) => {
+            let bounded = try ensure_bounded(command.view_of(), max_rows)
+            match move bounded {
+                .Ok(.None) => "none",
+                .Ok(.Some(sizing)) => t_sizing_text(sizing),
+                .Err(e) => qdx.core.QdxError.display(e),
+            }
+        },
+    }
+}
+
+/// What `Sizing.ensure_within` says of a measured `total`.
+fn t_within(s: Sizing, total: u64, max_rows: u64) -> str {
+    let within = try Sizing.ensure_within(s, total, max_rows)
+    match move within {
+        .Ok(_) => "within",
+        .Err(e) => qdx.core.QdxError.display(e),
+    }
+}
+
+/// What a call on a connection came to, as the CLI prints its failure.
+fn t_call<T>(move outcome: Result<T, CallFailure>) -> str {
+    match move outcome {
+        .Ok(_) => "ok",
+        .Err(.Failed(e)) => qdx.core.QdxError.display(e),
+        .Err(.TimedOut) => "timed out",
+        .Err(.Broken(e)) => "broken: ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+/// Whether `qdx.core` accepts a Redis batch under `policy`, or what it refuses it with.
+fn t_verdict(query: str, policy: qdx.core.ExecutionPolicy) -> str {
+    let parsed = try qdx.core.parse_and_validate_redis_commands(query, policy)
+    match move parsed {
+        .Ok(_) => "accepted",
+        .Err(e) => qdx.core.QdxError.display(e),
+    }
+}
+
+test "ensure_bounded fails closed: KEYS, DUMP, XINFO ... FULL and the JSON reads are refused under any policy, and so is a read with no bound" {
+    let blocked = "operation blocked by policy: "
+    // `KEYS` is not a readonly read, so a profile that may write gets past the policy with
+    // it: the driver refuses it itself, in any letter case, whatever the row limit.
+    assert t_verdict("KEYS *", t_policy(true, 100)).starts_with("operation blocked by readonly policy: KEYS scans the whole keyspace")
+    assert t_verdict("KEYS *", t_policy(false, 100)) == "accepted"
+    assert t_sized("KEYS *", 100).starts_with("${blocked}KEYS was refused: it walks the whole keyspace in one call and returns every matching key, with no limit on how many; page through them with SCAN 0 MATCH <pattern> COUNT <n> instead")
+    assert t_sized("keys user:*", 1_000_000).starts_with("${blocked}KEYS was refused")
+    // The rest the policy refuses under every policy, and the driver says the same.
+    for query in ["DUMP k", "XINFO STREAMS s FULL", "JSON.GET k", "JSON.OBJKEYS k"] {
+        assert t_verdict(query, t_policy(true, 100)).starts_with(blocked)
+        assert t_verdict(query, t_policy(false, 100)).starts_with(blocked)
+    }
+    assert t_sized("DUMP k", 100).starts_with("${blocked}DUMP was refused: its reply is the value as the server stores it, which is as long as the value itself and holds nothing qdx can show")
+    assert t_sized("XINFO STREAMS s FULL", 100) == "${blocked}XINFO ... FULL was refused because it returns the entire stream"
+    assert t_sized("xinfo stream s full", 100) == "${blocked}XINFO ... FULL was refused because it returns the entire stream"
+    assert t_sized("JSON.GET k", 100) == "${blocked}JSON.GET was refused: Redis provides no server-side size preflight for JSON reads"
+    assert t_sized("JSON.OBJKEYS k", 100) == "${blocked}JSON.OBJKEYS was refused: Redis provides no server-side size preflight for JSON reads"
+    // A stream's other facts are small, and a JSON length is a number.
+    assert t_sized("XINFO STREAMS s", 100) == "none"
+    assert t_sized("JSON.TYPE k", 100) == "none"
+    // A write is not a read to bound.
+    assert t_sized("SET k v", 100) == "none"
+    assert t_sized("DEL k", 100) == "none"
+    // Every read the policy allows has a bound of its own here, so the fail-closed rule, which
+    // refuses a safe read that has none, never fires for a known command: a readonly command
+    // added to the policy without a bound here fails this.
+    for name in qdx.core.REDIS_READONLY_COMMANDS {
+        let probe: Vec<str> = [name.clone(), "k", "0", "1", "COUNT", "10"]
+        let bounded = try ensure_bounded(probe.view_of(), 100)
+        if bounded is .Err(e) {
+            assert !qdx.core.QdxError.display(e).contains("no preflight bound is defined")
+        }
+    }
+    // An empty command is refused rather than sent.
+    let none: Vec<str> = []
+    assert t_sized_empty(none.view_of()) == "${blocked}an empty command was refused"
+}
+
+/// What `ensure_bounded` says of a command with no arguments at all.
+fn t_sized_empty(command: [str]) -> str {
+    let bounded = try ensure_bounded(command, 100)
+    match move bounded {
+        .Ok(_) => "accepted",
+        .Err(e) => qdx.core.QdxError.display(e),
+    }
+}
+
+test "range reads are bounded by their indexes, by rank, by score, by count and by LIMIT" {
+    let blocked = "operation blocked by policy: "
+    assert t_sized("LRANGE k 0 99", 100) == "MEMORY k"
+    assert t_sized("LRANGE k 0 100", 100).starts_with("${blocked}LRANGE on 'k' was refused: it asks for up to 101 elements, over the limit of 100")
+    assert t_sized("LRANGE k 0 -1", 100).ends_with("its end index -1 counts from the end, so it would read as far as the list goes; end at a plain index instead")
+    // A window that opens past where it ends reads nothing.
+    assert t_sized("LRANGE k 5 2", 100) == "MEMORY k"
+    assert t_sized("LRANGE k -5 4", 100) == "MEMORY k"
+    assert t_sized("LRANGE", 100).ends_with("LRANGE has too few arguments; qdx only sends a command whose read it can bound")
+    assert t_sized("LRANGE k a b", 100).contains("'a' is not an integer, so the read it names cannot be bounded")
+    assert t_sized("GETRANGE k 0 1048575", 100) == "none"
+    assert t_sized("GETRANGE k 0 1048576", 100).ends_with("it asks for up to 1048577 bytes, over the limit of 1048576")
+    assert t_sized("SUBSTR k 0 1048575", 100) == "none"
+    // ZRANGE by rank is a window, with `REV` or without; by score or by lex no rank bounds
+    // the read, so a LIMIT within the row limit is required.
+    assert t_sized("ZRANGE k 0 99", 100) == "MEMORY k"
+    assert t_sized("ZRANGE k 0 99 WITHSCORES", 100) == "MEMORY k"
+    assert t_sized("ZRANGE k 99 0 REV", 100) == "MEMORY k"
+    assert t_sized("ZRANGE k 0 99 REV", 100) == "MEMORY k"
+    assert t_sized("ZRANGE k -1 99 REV", 100).ends_with("with REV both ranks must be plain indexes, not -1 and 99")
+    assert t_sized("ZRANGE k 0 99 LIMIT 0 10", 100).ends_with("LIMIT goes with BYSCORE or BYLEX, not with ranks")
+    assert t_sized("ZRANGE k 0 1 BYSCORE LIMIT 0 100", 100) == "MEMORY k"
+    assert t_sized("ZRANGE k 0 1 BYSCORE LIMIT 0 101", 100).ends_with("LIMIT count 101 is over the row limit of 100")
+    assert t_sized("ZRANGE k 0 1 BYSCORE LIMIT 0 -1", 100).ends_with("LIMIT count -1 reads every member from the offset on")
+    assert t_sized("ZRANGE k 0 1 BYSCORE", 100).ends_with("a score range covers however many members fall in it; add LIMIT offset count, with count at most 100")
+    assert t_sized("ZRANGE k 0 1 BYLEX LIMIT 0 5 BYSCORE", 100).contains("'BYSCORE' is not an option qdx can bound, or repeats one")
+    assert t_sized("ZRANGE k 0 1 BYSCORE BYLEX LIMIT 0 5", 100).contains("'BYLEX' is not an option qdx can bound, or repeats one")
+    assert t_sized("ZRANGE k 0 1 BYSCORE LIMIT 0 5 LIMIT 0 5", 100).contains("'LIMIT' is not an option qdx can bound, or repeats one")
+    assert t_sized("ZRANGEBYSCORE k 0 1 LIMIT 0 100", 100) == "MEMORY k"
+    assert t_sized("ZREVRANGEBYSCORE k 1 0 LIMIT 0 100", 100) == "MEMORY k"
+    assert t_sized("ZRANGEBYSCORE k 0 1 LIMIT 0 100 REV", 100).ends_with("BYSCORE, BYLEX and REV are options of ZRANGE alone")
+    assert t_sized("ZREVRANGE k 0 99", 100) == "MEMORY k"
+    // Stream ranges need a COUNT within the row limit.
+    assert t_sized("XRANGE s - + COUNT 100", 100) == "MEMORY s"
+    assert t_sized("XRANGE s - + COUNT 101", 100).ends_with("COUNT 101 is not between 1 and 100")
+    assert t_sized("XRANGE s - +", 100).ends_with("without COUNT it returns every entry in the range, with no limit; add COUNT n, with n at most 100")
+    assert t_sized("XREVRANGE s + - COUNT 10", 100) == "MEMORY s"
+    // A pop or a random read says how many it returns.
+    assert t_sized("LPOP k", 100) == "MEMORY k"
+    assert t_sized("LPOP k 5", 100) == "MEMORY k"
+    assert t_sized("RPOP k 0", 100).ends_with("COUNT 0 is not between 1 and 100")
+    assert t_sized("SRANDMEMBER k 101", 100).ends_with("COUNT 101 is not between 1 and 100")
+    assert t_sized("LPOP k 5 EXTRA", 100).contains("'EXTRA' is not an option qdx can bound, or repeats one")
+    assert t_sized("HRANDFIELD k 5 WITHVALUES", 100) == "MEMORY k"
+    assert t_sized("HRANDFIELD k 5 WITHSCORES", 100).contains("'WITHSCORES' is not an option qdx can bound, or repeats one")
+    assert t_sized("ZRANDMEMBER k 5 WITHSCORES", 100) == "MEMORY k"
+    assert t_sized("LINDEX k 3", 100) == "MEMORY k"
+    assert t_sized("LPOS k v", 100) == "none"
+    assert t_sized("LPOS k v COUNT 100", 100) == "none"
+    assert t_sized("LPOS k v COUNT 101", 100).ends_with("COUNT 101 is not between 1 and 100")
+    assert t_sized("LPOS k v RANK 2 MAXLEN 50 COUNT 5", 100) == "none"
+    assert t_sized("LPOS k v BOGUS", 100).contains("'BOGUS' is not an option qdx can bound, or repeats one")
+    // SORT returns the whole collection unless its LIMIT says otherwise.
+    assert t_sized("SORT k LIMIT 0 100", 100) == "MEMORY k"
+    assert t_sized("SORT k BY score LIMIT 10 100 DESC ALPHA", 100) == "MEMORY k"
+    assert t_sized("SORT_RO k LIMIT 0 101", 100).ends_with("LIMIT count 101 is not between 1 and 100")
+    assert t_sized("SORT k", 100).ends_with("without LIMIT it returns the whole collection, with no limit; add LIMIT offset count, with count at most 100")
+    assert t_sized("SORT k LIMIT 0 10 LIMIT 0 10", 100).contains("'LIMIT' is not an option qdx can bound, or repeats one")
+    // A stream read refuses BLOCK, which would hold the connection, and needs a COUNT.
+    assert t_sized("XREAD COUNT 10 STREAMS s 0", 100) == "MEMORY s"
+    assert t_sized("XREAD COUNT 60 STREAMS a b 0 0", 100).starts_with("${blocked}XREAD was refused: COUNT 60 over 2 streams returns up to 120 entries, over the limit of 100")
+    assert t_sized("XREAD BLOCK 5 STREAMS s 0", 100).ends_with("BLOCK would hold this connection until an entry arrives; leave it out and page with COUNT n, with n at most 100")
+    assert t_sized("XREAD STREAMS s 0", 100).ends_with("without COUNT it returns every entry from each ID on, with no limit; add COUNT n, with n at most 100")
+    assert t_sized("XREAD COUNT 5", 100).ends_with("it names no STREAMS to read from")
+    assert t_sized("XREADGROUP GROUP g c COUNT 5 STREAMS s 0", 100) == "MEMORY s"
+    assert t_sized("XREADGROUP GROUP g c NOACK COUNT 5 STREAMS s 0", 100) == "MEMORY s"
+    assert t_sized("XREAD COUNT 5 BOGUS", 100).contains("'BOGUS' is not an option qdx can bound, or repeats one")
+    // A geographic search returns every match unless its COUNT says how many.
+    assert t_sized("GEOSEARCH k FROMLONLAT 1 1 BYRADIUS 10 km COUNT 100", 100) == "none"
+    assert t_sized("GEOSEARCH k FROMLONLAT 1 1 BYRADIUS 10 km", 100).ends_with("without COUNT it returns every matching member; add COUNT n (1..=100)")
+    assert t_sized("GEOSEARCH k COUNT 101", 100).ends_with("COUNT 101 is not between 1 and 100")
+}
+
+test "a SCAN page needs a COUNT within the row limit, and its MATCH may only be a plain prefix of at most 64 bytes" {
+    let blocked = "operation blocked by policy: "
+    assert t_sized("SCAN 0", 100).ends_with("without COUNT a page is as long as the server chooses, with no limit; add COUNT n, with n at most 100")
+    assert t_sized("SCAN 0 COUNT 101", 100).ends_with("COUNT 101 is not between 1 and 100")
+    assert t_sized("SCAN 0 COUNT 0", 100).ends_with("COUNT 0 is not between 1 and 100")
+    assert t_sized("SCAN 0 COUNT -5", 100).ends_with("COUNT -5 is not between 1 and 100")
+    assert t_sized("SCAN 0 COUNT 100", 100) == "none"
+    assert t_sized("SCAN 0 MATCH user:* COUNT 100", 100) == "none"
+    assert t_sized("SCAN 0 COUNT 100 TYPE string", 100) == "none"
+    assert t_sized("SCAN 0 COUNT 100 MATCH user:* TYPE hash", 100) == "none"
+    assert t_sized("HSCAN h 0 COUNT 100", 100) == "MEMORY h"
+    assert t_sized("SSCAN s 0 MATCH m:* COUNT 100", 100) == "MEMORY s"
+    assert t_sized("ZSCAN z 0 COUNT 100", 100) == "MEMORY z"
+    assert t_sized("HSCAN h 0 COUNT 100 NOVALUES", 100) == "MEMORY h"
+    // An option the server would read twice is refused, since of two counts it takes the last.
+    assert t_sized("SCAN 0 COUNT 10 COUNT 100", 100).contains("'COUNT' is not an option qdx can bound, or repeats one")
+    assert t_sized("SCAN 0 MATCH a* MATCH b* COUNT 10", 100).contains("'MATCH' is not an option qdx can bound, or repeats one")
+    assert t_sized("SCAN 0 COUNT x", 100).contains("'x' is not an integer")
+    assert t_sized("SCAN 0 COUNT", 100).ends_with("SCAN has too few arguments; qdx only sends a command whose read it can bound")
+    // `TYPE` is `SCAN`'s alone, and `NOVALUES` `HSCAN`'s.
+    assert t_sized("HSCAN h 0 COUNT 10 TYPE string", 100).contains("'TYPE' is not an option qdx can bound, or repeats one")
+    assert t_sized("SCAN 0 COUNT 10 NOVALUES", 100).contains("'NOVALUES' is not an option qdx can bound, or repeats one")
+    // MATCH is a plain prefix: at most 64 bytes, and no wildcard but one trailing `*`.
+    let prefix = "${t_run_of("u", 63)}*"
+    assert prefix.len() == 64 && t_sized("SCAN 0 MATCH $prefix COUNT 10", 100) == "none"
+    let longer = "${t_run_of("u", 64)}*"
+    assert t_sized("SCAN 0 MATCH $longer COUNT 10", 100).ends_with("MATCH pattern exceeds 64 bytes")
+    for pattern in ["user?*", "user[0]*", "user]*", "user\\*", "ab*cd*", "*user*", "**", "a**"] {
+        assert t_sized("SCAN 0 MATCH $pattern COUNT 10", 100).starts_with(blocked)
+    }
+    assert t_sized("SCAN 0 MATCH user?* COUNT 10", 100).ends_with("MATCH pattern may not contain '?', '[', ']', or '\\'")
+    assert t_sized("SCAN 0 MATCH ab*cd* COUNT 10", 100).ends_with("MATCH pattern allows '*' only as a single trailing wildcard")
+    assert t_sized("SCAN 0 MATCH * COUNT 10", 100) == "none"
+    assert t_sized("SCAN 0 MATCH users COUNT 10", 100) == "none"
+    // The same rule, on its own.
+    let safe = try ensure_safe_scan_match("SCAN", "users:*")
+    match move safe {
+        .Ok(_) => (),
+        .Err(_) => assert false,
+    }
+}
+
+test "MGET and HMGET are sized by STRLEN and HSTRLEN before a value is fetched, and a whole collection by its count" {
+    let blocked = "operation blocked by policy: "
+    assert t_sized("MGET a b", 100) == "STRLEN a, b"
+    assert t_sized("mget a", 100) == "STRLEN a"
+    assert t_sized("HMGET h f1 f2", 100) == "HSTRLEN h f1, f2"
+    // However high the row limit, one command names at most MAX_BATCH_KEYS keys.
+    let many = "MGET ${t_run_of("k ", MAX_BATCH_KEYS + 1)}"
+    assert t_sized(many, 5_000).ends_with("it names 1001 keys, over the limit of 1000; fetch them in smaller batches")
+    let most = "MGET ${t_run_of("k ", MAX_BATCH_KEYS)}"
+    assert t_sized(most, 5_000).starts_with("STRLEN k, k, k")
+    assert t_sized("MGET a b", 1).ends_with("it names 2 keys, over the limit of 1; fetch them in smaller batches")
+    assert t_sized("MGET", 100).ends_with("MGET has too few arguments; qdx only sends a command whose read it can bound")
+    assert t_sized("HMGET h", 100).ends_with("HMGET has too few arguments; qdx only sends a command whose read it can bound")
+    assert t_sized("GET k", 100) == "STRLEN k"
+    assert t_sized("GETDEL k", 100) == "STRLEN k"
+    assert t_sized("GETEX k", 100) == "STRLEN k"
+    assert t_sized("GETSET k v", 100) == "STRLEN k"
+    assert t_sized("HGET h f", 100) == "HSTRLEN h f"
+    assert t_sized("HGETALL h", 100) == "HLEN h"
+    assert t_sized("HKEYS h", 100) == "HLEN h"
+    assert t_sized("HVALS h", 100) == "HLEN h"
+    assert t_sized("SMEMBERS s", 100) == "SCARD s"
+    // An algebra of collections is as large as all of them together, so each is measured.
+    assert t_sized("SUNION a b c", 100) == "SCARD a, b, c"
+    assert t_sized("SINTER a b", 100) == "SCARD a, b"
+    assert t_sized("SDIFF a b", 100) == "SCARD a, b"
+    assert t_sized("ZUNION 2 a b", 100) == "ZCARD a, b"
+    assert t_sized("ZDIFF 1 a", 100) == "ZCARD a"
+    assert t_sized("ZINTER 3 a b", 100).ends_with("it names 3 keys but gives 2; qdx measures every set it would compute from before sending it")
+    assert t_sized("ZINTER 0", 100).starts_with("${blocked}ZINTER was refused: it names 0 keys but gives 0")
+    assert t_sized("ZINTER x a", 100).contains("'x' is not an integer")
+    // Reads whose reply is a fixed-size scalar need no sizing.
+    assert t_sized("STRLEN k", 100) == "none"
+    assert t_sized("HSTRLEN h f", 100) == "none"
+    assert t_sized("TYPE k", 100) == "none"
+    assert t_sized("MEMORY USAGE k", 100) == "none"
+    assert t_sized("OBJECT ENCODING k", 100) == "none"
+}
+
+test "the sizing probes are the commands the server answers first, and what they report is checked against the limit" {
+    let blocked = "operation blocked by policy: "
+    let probes = Sizing.probes(Sizing.Strings([t_bytes("a"), t_bytes("b")]))
+    assert probes.len() == 2
+    assert encode_command(probes[0].view_of()) == t_bytes("*2\r\n$6\r\nSTRLEN\r\n$1\r\na\r\n")
+    assert encode_command(probes[1].view_of()) == t_bytes("*2\r\n$6\r\nSTRLEN\r\n$1\r\nb\r\n")
+    let fields = Sizing.probes(Sizing.Fields { key: t_bytes("h"), fields: [t_bytes("f1"), t_bytes("f2")] })
+    assert fields.len() == 2
+    assert encode_command(fields[0].view_of()) == t_bytes("*3\r\n$7\r\nHSTRLEN\r\n$1\r\nh\r\n$2\r\nf1\r\n")
+    assert encode_command(fields[1].view_of()) == t_bytes("*3\r\n$7\r\nHSTRLEN\r\n$1\r\nh\r\n$2\r\nf2\r\n")
+    assert encode_command(Sizing.probes(Sizing.Field { key: t_bytes("h"), field: t_bytes("f") })[0].view_of()) == t_bytes("*3\r\n$7\r\nHSTRLEN\r\n$1\r\nh\r\n$1\r\nf\r\n")
+    assert encode_command(Sizing.probes(Sizing.Hash(t_bytes("h")))[0].view_of()) == t_bytes("*2\r\n$4\r\nHLEN\r\n$1\r\nh\r\n")
+    assert encode_command(Sizing.probes(Sizing.Set(t_bytes("s")))[0].view_of()) == t_bytes("*2\r\n$5\r\nSCARD\r\n$1\r\ns\r\n")
+    assert encode_command(Sizing.probes(Sizing.String(t_bytes("k")))[0].view_of()) == t_bytes("*2\r\n$6\r\nSTRLEN\r\n$1\r\nk\r\n")
+    assert encode_command(Sizing.probes(Sizing.SortedSets([t_bytes("z")]))[0].view_of()) == t_bytes("*2\r\n$5\r\nZCARD\r\n$1\r\nz\r\n")
+    assert encode_command(Sizing.probes(Sizing.Memory([t_bytes("k")]))[0].view_of()) == t_bytes("*3\r\n$6\r\nMEMORY\r\n$5\r\nUSAGE\r\n$1\r\nk\r\n")
+    // MGET: the sizes of its values, added together, are checked against MAX_RESULT_BYTES.
+    assert t_within(Sizing.Strings([t_bytes("k")]), MAX_RESULT_BYTES, 100) == "within"
+    let over = t_within(Sizing.Strings([t_bytes("k")]), MAX_RESULT_BYTES + 1, 100)
+    assert over == "${blocked}the strings 'k' have 16777217 bytes, over the limit of 16777216"
+    // HMGET: each field's size against the same total; HGET alone against one cell.
+    let hmget = Sizing.Fields { key: t_bytes("h"), fields: [t_bytes("f")] }
+    assert t_within(hmget, MAX_RESULT_BYTES, 100) == "within"
+    let fields_over = t_within(hmget, MAX_RESULT_BYTES + 1, 100)
+    assert fields_over == "${blocked}fields 'f' of the hash 'h' have 16777217 bytes, over the limit of 16777216"
+    let hget = Sizing.Field { key: t_bytes("h"), field: t_bytes("f") }
+    let field_over = t_within(hget, MAX_CELL_BYTES + 1, 100)
+    assert field_over == "${blocked}field 'f' of the hash 'h' has 1048577 bytes, over the limit of 1048576"
+    assert t_within(Sizing.String(t_bytes("k")), MAX_CELL_BYTES + 1, 100).ends_with("the string 'k' has 1048577 bytes, over the limit of 1048576; read it with GETRANGE instead")
+    assert t_within(Sizing.Hash(t_bytes("h")), 101, 100).ends_with("the hash 'h' has 101 fields, over the limit of 100; read it with HSCAN instead")
+    assert t_within(Sizing.Set(t_bytes("s")), 101, 100).ends_with("the set 's' has 101 members, over the limit of 100; read it with SSCAN instead")
+    assert t_within(Sizing.Sets([t_bytes("a"), t_bytes("b")]), 100, 100) == "within"
+    assert t_within(Sizing.Sets([t_bytes("a"), t_bytes("b")]), 101, 100).ends_with("the sets 'a', 'b' have 101 members, over the limit of 100")
+    assert t_within(Sizing.SortedSets([t_bytes("a"), t_bytes("b")]), 101, 100).ends_with("the sorted sets 'a', 'b' have 101 members, over the limit of 100")
+    assert t_within(Sizing.Memory([t_bytes("k")]), MAX_RESULT_BYTES, 100) == "within"
+    let memory_over = t_within(Sizing.Memory([t_bytes("k")]), MAX_RESULT_BYTES + 1, 100)
+    assert memory_over == "${blocked}the keys 'k' use 16777217 bytes, over the limit of 16777216"
+    // A size the server did not give refuses the read rather than let it through.
+    let unreadable = qdx.core.QdxError.display(Sizing.unreadable(Sizing.String(t_bytes("k"))))
+    assert unreadable == "${blocked}the size of the string 'k' could not be read, so it was not fetched"
+    // A long list of keys does not make a long message: the first three, then how many more.
+    let keys: Vec<Vec<u8>> = []
+    for i in 0..6 {
+        keys.push(t_bytes("k$i"))
+    }
+    let listed = t_within(Sizing.Sets(move keys), 1, 0)
+    assert listed == "${blocked}the sets 'k0', 'k1', 'k2' and 3 more have 1 members, over the limit of 0"
+    // A key that is not UTF-8 is named by what can be read of it, and cut short when long.
+    let long = Sizing.String(t_bytes(t_run_of("x", 80)))
+    let short = t_within(long, MAX_CELL_BYTES + 1, 100)
+    assert short.contains("the string '${t_run_of("x", 64)}… [truncated]' has 1048577 bytes")
+}
+
+/// The configuration of a scripted driver: a server called "scripted", which no DNS name
+/// resolves to, over plaintext, logged in as nobody.
+fn t_config() -> RedisConfig {
+    RedisConfig {
+        host: "scripted",
+        port: 6379,
+        db: 0,
+        username: .None,
+        password: qdx.crypto.SecretString.new(""),
+        tls: .Plaintext,
+        protocol: .RESP2,
+        connect_timeout_ms: CONNECT_TIMEOUT_MS,
+        show_all_databases: false,
+    }
+}
+
+/// A driver's state around one scripted connection, scrubbing a password the server may echo.
+fn t_inner(move conn: RedisConn) -> DriverInner {
+    DriverInner { config: t_config(), secret_uri: qdx.crypto.SecretString.new("redis://:s3cr3t@scripted:6379/0"), conn: .Some(conn), evicted: 0 }
+}
+
+/// What the scripted connection `inner` holds wrote, put back where it was.
+fn t_sent(mut inner: DriverInner) -> Vec<u8> needs { std.sys.Net, qdx.tls.OpensslTls } {
+    let held = std.mem.take(mut inner.conn)
+    match move held {
+        .Some(conn) => {
+            let out = RedisConn.sent(conn)
+            park(mut inner, move conn)
+            out
+        },
+        .None => [],
+    }
+}
+
+/// Lets go of a scripted driver's state and the connection it holds, as a root does when it
+/// is done with a driver: nothing of it is left to be dropped.
+fn t_release(move inner: DriverInner) needs { std.sys.Net, qdx.tls.OpensslTls } {
+    let DriverInner { conn, .. } = move inner
+    match move conn {
+        .Some(conn) => RedisConn.discard(move conn),
+        .None => (),
+    }
+}
+
+/// `Sizing.check` on the scripted connection `inner` holds, which is put back afterwards.
+fn t_check(mut inner: DriverInner, s: Sizing, max_rows: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    let held = std.mem.take(mut inner.conn)
+    match move held {
+        .Some(conn) => {
+            let outcome = try Sizing.check(mut conn, s, max_rows, NO_DEADLINE, "s3cr3t")
+            park(mut inner, move conn)
+            t_call(move outcome)
+        },
+        .None => "no connection",
+    }
+}
+
+test "the server sizes a read before it is fetched: MGET by STRLEN, HMGET by HSTRLEN, a collection by its count and by its memory" {
+    provide { std.sys.Host, qdx.tls.OpensslTls } {
+        let strlen = "*2\r\n$6\r\nSTRLEN\r\n$1\r\na\r\n*2\r\n$6\r\nSTRLEN\r\n$1\r\nb\r\n"
+        // MGET a b: two STRLEN replies, 5 and 7 bytes, fit; and only the probes were sent.
+        let inner = t_inner(RedisConn.scripted(t_bytes(":5\r\n:7\r\n")))
+        let mget = Sizing.Strings([t_bytes("a"), t_bytes("b")])
+        assert t_check(mut inner, mget, 100) == "ok"
+        assert t_sent(mut inner) == t_bytes(strlen)
+        t_release(move inner)
+        // One value over MAX_RESULT_BYTES refuses MGET before it is sent.
+        let inner = t_inner(RedisConn.scripted(t_bytes(":5\r\n:16777212\r\n")))
+        let mget = Sizing.Strings([t_bytes("a"), t_bytes("b")])
+        let refused = t_check(mut inner, mget, 100)
+        assert refused == "operation blocked by policy: the strings 'a', 'b' have 16777217 bytes, over the limit of 16777216"
+        assert t_sent(mut inner) == t_bytes(strlen)
+        t_release(move inner)
+        // HMGET h f1 f2: HSTRLEN for each field, in one round trip.
+        let inner = t_inner(RedisConn.scripted(t_bytes(":3\r\n:0\r\n")))
+        let hmget = Sizing.Fields { key: t_bytes("h"), fields: [t_bytes("f1"), t_bytes("f2")] }
+        assert t_check(mut inner, hmget, 100) == "ok"
+        assert t_sent(mut inner) == t_bytes("*3\r\n$7\r\nHSTRLEN\r\n$1\r\nh\r\n$2\r\nf1\r\n*3\r\n$7\r\nHSTRLEN\r\n$1\r\nh\r\n$2\r\nf2\r\n")
+        t_release(move inner)
+        // A probe the server refuses leaves the size unknown, so the read is refused, not sent.
+        let inner = t_inner(RedisConn.scripted(t_bytes("-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")))
+        let wrong = Sizing.String(t_bytes("k"))
+        assert t_check(mut inner, wrong, 100) == "operation blocked by policy: the size of the string 'k' could not be read, so it was not fetched"
+        assert t_sent(mut inner) == t_bytes("*2\r\n$6\r\nSTRLEN\r\n$1\r\nk\r\n")
+        t_release(move inner)
+        // A reply that is not a size cannot be read as one either.
+        let inner = t_inner(RedisConn.scripted(t_bytes("+OK\r\n")))
+        let status = Sizing.Set(t_bytes("s"))
+        assert t_check(mut inner, status, 100) == "operation blocked by policy: the size of the set 's' could not be read, so it was not fetched"
+        t_release(move inner)
+        // A hash is measured by HLEN, then by MEMORY USAGE: enough fields can still be huge.
+        let inner = t_inner(RedisConn.scripted(t_bytes(":5\r\n:20000000\r\n")))
+        let hash = Sizing.Hash(t_bytes("k"))
+        let heavy = t_check(mut inner, hash, 100)
+        assert heavy == "operation blocked by policy: the hash 'k' use(s) 20000000 bytes, over the 16 MiB result-size limit"
+        assert t_sent(mut inner) == t_bytes("*2\r\n$4\r\nHLEN\r\n$1\r\nk\r\n*3\r\n$6\r\nMEMORY\r\n$5\r\nUSAGE\r\n$1\r\nk\r\n")
+        t_release(move inner)
+        // The same hash within both bounds goes on to be fetched.
+        let inner = t_inner(RedisConn.scripted(t_bytes(":5\r\n:2000\r\n")))
+        let hash = Sizing.Hash(t_bytes("k"))
+        assert t_check(mut inner, hash, 100) == "ok"
+        t_release(move inner)
+        // A missing key sizes as nothing, and a set algebra is measured in every set.
+        let inner = t_inner(RedisConn.scripted(t_bytes("$-1\r\n")))
+        let gone = Sizing.Memory([t_bytes("gone")])
+        assert t_check(mut inner, gone, 100) == "ok"
+        t_release(move inner)
+        let inner = t_inner(RedisConn.scripted(t_bytes(":4\r\n:6\r\n:20000000\r\n:3\r\n")))
+        let sets = Sizing.Sets([t_bytes("a"), t_bytes("b")])
+        let heavy = t_check(mut inner, sets, 100)
+        assert heavy == "operation blocked by policy: the sets 'a', 'b' use(s) 20000003 bytes, over the 16 MiB result-size limit"
+        t_release(move inner)
+    }
+}
+
+/// How many times `needle` occurs in `hay`, not overlapping.
+fn t_occurrences(move hay: Vec<u8>, needle: str) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i + needle.len() <= hay.len() {
+        let same = true
+        let j: u64 = 0
+        while j < needle.len() {
+            if hay[i + j] != needle.byte(j) {
+                same = false
+            }
+            j += 1
+        }
+        if same {
+            count += 1
+            i += needle.len()
+        } else {
+            i += 1
+        }
+    }
+    count
+}
+
+/// How a `SCAN` walk ended, as a test reads it.
+fn t_scan_end(end: ScanEnd) -> str {
+    match end {
+        .Exhaustive => "exhaustive",
+        .Enough => "enough",
+        .Limit => "limit",
+    }
+}
+
+/// `scan_keys` on the scripted driver state `inner`, which is let go of afterwards. The bytes
+/// the walk sent must be exactly `expected`, so a test proves what did and did not reach the
+/// server. Returns how the walk ended and the keys it collected, or its failure.
+fn t_scan(move inner: DriverInner, container: str, filter: Option<str>, max_walked: u64, max_keys: u64, expected: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } {
+    let outcome = try scan_keys(mut inner, container, filter, max_walked, max_keys, NO_DEADLINE)
+    let sent = t_sent(mut inner)
+    t_release(move inner)
+    let wanted = t_bytes(expected)
+    match move outcome {
+        .Ok(scanned) => {
+            if sent != wanted {
+                return "SENT ${std.enc.hex_str(sent.view_of())} NOT ${std.enc.hex_str(wanted.view_of())}"
+            }
+            "${t_scan_end(scanned.end)} [${t_keys(scanned.keys.view_of())}]"
+        },
+        .Err(failure) => {
+            let failed: Result<Scanned, CallFailure> = .Err(failure)
+            "ERR ${t_call(move failed)} sent=${std.enc.hex_str(sent.view_of())}"
+        },
+    }
+}
+
+/// `count_keys` on the scripted driver state `inner`, the same way.
+fn t_count(move inner: DriverInner, container: str, filter: Option<str>, expected: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } {
+    let outcome = try count_keys(mut inner, container, filter, NO_DEADLINE)
+    let sent = t_sent(mut inner)
+    t_release(move inner)
+    let wanted = t_bytes(expected)
+    match move outcome {
+        .Ok(n) => {
+            if sent != wanted {
+                return "SENT ${std.enc.hex_str(sent.view_of())} NOT ${std.enc.hex_str(wanted.view_of())}"
+            }
+            "$n"
+        },
+        .Err(failure) => {
+            let failed: Result<u64, CallFailure> = .Err(failure)
+            "ERR ${t_call(move failed)} sent=${std.enc.hex_str(sent.view_of())}"
+        },
+    }
+}
+
+test "scan_keys never sends MATCH: the container and the user's filter are matched on this side, key by key" {
+    provide { std.sys.Host, qdx.tls.OpensslTls } {
+        // Two pages, in the order the server returns them; the cursor is a bulk string.
+        let script = "*2\r\n$1\r\n7\r\n*3\r\n$7\r\nusers:1\r\n$7\r\nusers:2\r\n$8\r\norders:9\r\n*2\r\n$1\r\n0\r\n*3\r\n$5\r\nusers\r\n$7\r\nuser:10\r\n$6\r\nusersX\r\n"
+        let first = "*4\r\n$4\r\nSCAN\r\n$1\r\n0\r\n$5\r\nCOUNT\r\n$3\r\n500\r\n"
+        let two_steps = "*4\r\n$4\r\nSCAN\r\n$1\r\n0\r\n$5\r\nCOUNT\r\n$3\r\n500\r\n*4\r\n$4\r\nSCAN\r\n$1\r\n7\r\n$5\r\nCOUNT\r\n$3\r\n500\r\n"
+        // A container is the key of its own name and everything below it, not a text prefix.
+        assert t_scan(t_inner(RedisConn.scripted(t_bytes(script))), "users", .None, NO_LIMIT, NO_LIMIT, two_steps) == "exhaustive [users:1, users:2, users]"
+        // The whole keyspace, with a glob of the user's, matched here: `SCAN` carries no MATCH.
+        assert t_scan(t_inner(RedisConn.scripted(t_bytes(script))), ALL_KEYS, .Some("users:*"), NO_LIMIT, NO_LIMIT, two_steps) == "exhaustive [users:1, users:2]"
+        assert t_scan(t_inner(RedisConn.scripted(t_bytes(script))), ALL_KEYS, .Some("user:1?"), NO_LIMIT, NO_LIMIT, two_steps) == "exhaustive [user:10]"
+        // A filter with no wildcard names one key; blank means none at all.
+        assert t_scan(t_inner(RedisConn.scripted(t_bytes(script))), ALL_KEYS, .Some("  users  "), NO_LIMIT, NO_LIMIT, two_steps) == "exhaustive [users]"
+        let every = "exhaustive [users:1, users:2, orders:9, users, user:10, usersX]"
+        assert t_scan(t_inner(RedisConn.scripted(t_bytes(script))), ALL_KEYS, .Some("   "), NO_LIMIT, NO_LIMIT, two_steps) == every
+        // Enough keys end the walk early: one page is read, not two.
+        assert t_scan(t_inner(RedisConn.scripted(t_bytes(script))), ALL_KEYS, .None, NO_LIMIT, 2, first) == "enough [users:1, users:2]"
+        // A filter over MAX_SCAN_MATCH_BYTES is refused before anything is sent.
+        let long: Option<str> = .Some(t_run_of("u", MAX_SCAN_MATCH_BYTES + 1))
+        let refused = t_scan(t_inner(RedisConn.scripted(t_bytes(script))), ALL_KEYS, long, NO_LIMIT, NO_LIMIT, "")
+        assert refused == "ERR operation blocked by policy: SCAN filter exceeds 64 bytes sent="
+        // The cursor may come back as an integer too, which is how RESP3 sends it.
+        let int_cursor = "*2\r\n:0\r\n*1\r\n$1\r\nk\r\n"
+        assert t_scan(t_inner(RedisConn.scripted(t_bytes(int_cursor))), ALL_KEYS, .None, NO_LIMIT, NO_LIMIT, first) == "exhaustive [k]"
+        // A key that is not UTF-8 is still a key, kept as its bytes and shown as unreadable.
+        let raw: Vec<u8> = [42, 50, 13, 10, 36, 49, 13, 10, 48, 13, 10, 42, 49, 13, 10, 36, 55, 13, 10, 117, 115, 101, 114, 115, 58, 255, 13, 10]
+        let unreadable = "exhaustive [users:${std.text.from_utf8_lossy([255])}]"
+        assert t_scan(t_inner(RedisConn.scripted(raw)), "users", .None, NO_LIMIT, NO_LIMIT, first) == unreadable
+        // Anything else is not a SCAN page.
+        assert t_scan(t_inner(RedisConn.scripted(t_bytes(":5\r\n"))), ALL_KEYS, .None, NO_LIMIT, NO_LIMIT, first).starts_with("ERR query error: unexpected reply to SCAN")
+        let one = "*1\r\n$1\r\n0\r\n"
+        assert t_scan(t_inner(RedisConn.scripted(t_bytes(one))), ALL_KEYS, .None, NO_LIMIT, NO_LIMIT, first).starts_with("ERR query error: unexpected reply to SCAN")
+    }
+}
+
+test "a listing stops after MAX_SCANNED_KEYS and says so, while a count walks the whole keyspace and keeps no key" {
+    provide { std.sys.Host, qdx.tls.OpensslTls } {
+        // Pages that each hold a key and a cursor that never returns to zero.
+        let pages = MAX_SCANNED_KEYS / SCAN_COUNT
+        let script = std.bytes.Bytes.with_capacity(pages * 32)
+        let expected = "*4\r\n$4\r\nSCAN\r\n$1\r\n0\r\n$5\r\nCOUNT\r\n$3\r\n500\r\n"
+        let i: u64 = 0
+        while i < pages {
+            script.push_str("*2\r\n$3\r\n999\r\n*1\r\n$1\r\nk\r\n")
+            i += 1
+        }
+        // Each step asks the server for about SCAN_COUNT buckets, whether or not they hold a
+        // matching key: the walk gives up with `Limit` once they reach MAX_SCANNED_KEYS.
+        let sent = "$expected${t_run_of("*4\r\n$4\r\nSCAN\r\n$3\r\n999\r\n$5\r\nCOUNT\r\n$3\r\n500\r\n", pages - 1)}"
+        let walked = t_scan(t_inner(RedisConn.scripted(script.into_vec())), ALL_KEYS, .None, MAX_SCANNED_KEYS, NO_LIMIT, sent)
+        assert walked.starts_with("limit [k, k, k, ") && t_occurrences(t_bytes(walked), "k") == pages
+        // A count may not be wrong: with no limit it walks until the cursor closes.
+        let pages_of_keys = "*2\r\n$1\r\n7\r\n*2\r\n$7\r\nusers:1\r\n$8\r\norders:9\r\n*2\r\n$1\r\n0\r\n*1\r\n$7\r\nusers:2\r\n"
+        let two_steps = "*4\r\n$4\r\nSCAN\r\n$1\r\n0\r\n$5\r\nCOUNT\r\n$3\r\n500\r\n*4\r\n$4\r\nSCAN\r\n$1\r\n7\r\n$5\r\nCOUNT\r\n$3\r\n500\r\n"
+        assert t_count(t_inner(RedisConn.scripted(t_bytes(pages_of_keys))), "users", .None, two_steps) == "2"
+        assert t_count(t_inner(RedisConn.scripted(t_bytes(pages_of_keys))), ALL_KEYS, .None, two_steps) == "3"
+        assert t_count(t_inner(RedisConn.scripted(t_bytes(pages_of_keys))), ALL_KEYS, .Some("orders:*"), two_steps) == "1"
+        let first = "*4\r\n$4\r\nSCAN\r\n$1\r\n0\r\n$5\r\nCOUNT\r\n$3\r\n500\r\n"
+        assert t_count(t_inner(RedisConn.scripted(t_bytes(":1\r\n"))), ALL_KEYS, .None, first).starts_with("ERR query error: unexpected reply to SCAN")
+    }
+}
+
+test "the keyspace is modelled as key prefixes: a container holds its own key and everything below it" {
+    assert match_pattern(ALL_KEYS) == "*"
+    assert match_pattern("users") == "users*"
+    // A name that is itself pattern syntax is matched literally.
+    assert match_pattern("user*") == "user\\**"
+    assert match_pattern("cache[0]") == "cache\\[0\\]*"
+    assert key_belongs("users", "users") && key_belongs("users:1", "users") && key_belongs("users:1:profile", "users")
+    assert !key_belongs("users2", "users") && !key_belongs("user", "users") && !key_belongs("users", "user")
+    assert key_belongs("anything:at:all", ALL_KEYS) && !key_belongs("user:1x", "user:1") && key_belongs("user:1:x", "user:1")
+    assert key_prefix("users") == "users" && key_prefix("users:1:profile") == "users" && key_prefix(":leading") == "" && key_prefix("") == ""
+    let sample: Vec<str> = ["users:1", "users:2", "users:3", "orders:9", "orders:1", "session:a", "counter", "counter"]
+    let containers = containers_from_sample(sample.view_of(), .Some(5_000))
+    assert containers.len() == 5 && containers[0].name == "*" && containers[0].estimated_rows == .Some(5_000)
+    // By number of sampled keys, then by name.
+    assert containers[1].name == "users" && containers[1].estimated_rows == .Some(3)
+    assert containers[2].name == "counter" && containers[2].estimated_rows == .Some(2)
+    assert containers[3].name == "orders" && containers[3].estimated_rows == .Some(2) && containers[4].name == "session"
+    for container in containers {
+        assert container.kind == .KeyPrefix
+    }
+    // A sample without keys yields no container at all, and the listing is capped.
+    let none: Vec<str> = []
+    assert containers_from_sample(none.view_of(), .Some(0)).is_empty()
+    assert containers_from_sample(none.view_of(), .None).is_empty()
+    let many: Vec<str> = []
+    for i in 0..(MAX_CONTAINERS + 10) {
+        many.push("k$i:x")
+    }
+    assert containers_from_sample(many.view_of(), .None).len() == MAX_CONTAINERS + 1
+}
+
+/// Numbers as text, separated by commas.
+fn t_numbers(values: [u64]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < values.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push("${values[i]}")
+        i += 1
+    }
+    out
+}
+
+test "INFO replies parse into sections and fields, the keyspace into database indices, and the server names its kind and version" {
+    let info = "# Server\r\nredis_version:7.2.6\r\nredis_git_sha1:00000000\r\n\r\n# Keyspace\r\ndb0:keys=3,expires=0,avg_ttl=0\r\n"
+    let lines = parse_info(info)
+    assert lines.len() == 3
+    assert lines[0].section == "Server" && lines[0].field == "redis_version" && lines[0].value == "7.2.6"
+    assert lines[1].field == "redis_git_sha1" && lines[1].value == "00000000"
+    assert lines[2].section == "Keyspace" && lines[2].field == "db0" && lines[2].value == "keys=3,expires=0,avg_ttl=0"
+    // A line without a separator is kept rather than dropped.
+    let loose = parse_info("executable:/usr/bin/redis-server\nconfig_file:\nnovalue")
+    assert loose.len() == 3 && loose[0].value == "/usr/bin/redis-server" && loose[1].value == ""
+    assert loose[2].field == "novalue" && loose[2].value == ""
+    assert t_numbers(parse_keyspace(info).view_of()) == "0"
+    assert t_numbers(parse_keyspace("# Keyspace\ndb15:keys=1\ndb2:keys=9,expires=1\ndb2:keys=10\n").view_of()) == "2, 15"
+    assert parse_keyspace("# Keyspace\n").is_empty()
+    assert server_version_label(info) == "Redis 7.2.6"
+    // A Valkey server is reported as such, whichever Redis version it also names.
+    assert server_version_label("# Server\r\nredis_version:7.2.7\r\nvalkey_version:8.0.1\r\n") == "Valkey 8.0.1"
+    assert server_version_label("# Server\r\n") == "Redis" && server_version_label("") == "Redis"
+}
+
+test "a Redis URI is read once, with the same rules that accept it for a profile, and never quoted back" {
+    let plain = parse_redis_uri("redis://cache.internal")?
+    assert plain.host == "cache.internal" && plain.port == 6379 && plain.db == 0 && plain.username == .None
+    assert !plain.encrypted && !plain.insecure_fragment && RedisUri.db_label(plain) == "0"
+    let trimmed = parse_redis_uri(" redis://cache.internal:6380/ ")?
+    assert trimmed.host == "cache.internal" && trimmed.port == 6380 && trimmed.db == 0
+    let seven = parse_redis_uri("redis://cache.internal/7")?
+    assert seven.db == 7 && RedisUri.db_label(seven) == "7"
+    // The userinfo is percent-decoded exactly once, to the bytes the server sees.
+    let valkey = read_uri("valkey://app:p%40ss@cache.internal/2")?
+    assert valkey.uri.host == "cache.internal" && valkey.uri.username == .Some("app") && valkey.uri.db == 2
+    assert valkey.password == "p@ss" && !valkey.uri.encrypted
+    std.text.zeroize(mut valkey.password)
+    let once = read_uri("redis://:p%2540ss@cache.internal")?
+    assert once.password == "p%40ss"
+    std.text.zeroize(mut once.password)
+    let nobody = read_uri("redis://user@cache.internal")?
+    assert nobody.uri.username == .Some("user") && nobody.password.is_empty()
+    let empty = read_uri("redis://:@cache.internal")?
+    assert empty.uri.username == .None && empty.password.is_empty()
+    let insecure = parse_redis_uri("valkeys://cache.internal/#insecure")?
+    assert insecure.encrypted && insecure.insecure_fragment && insecure.port == 6379
+    let v6 = parse_redis_uri("rediss://[::1]:6380/1")?
+    assert v6.host == "::1" && v6.port == 6380 && v6.db == 1 && v6.encrypted && !v6.insecure_fragment
+    let resp2 = parse_redis_uri("rediss://cache.internal/?protocol=resp2")?
+    assert resp2.encrypted
+    // Anything qdx does not support is refused by name, and the URI (with its credential) never is.
+    for case in [
+        ("postgres://app:s3cr3t@h:5432/app", "must start with"),
+        ("redis+unix://:s3cr3t@/tmp/redis.sock", "must start with"),
+        ("unix://:s3cr3t@/tmp/redis.sock", "must start with"),
+        ("redis://:s3cr3t@/2", "is missing a host"),
+        ("redis://h/app", "numeric database index"),
+        ("redis://h/999999999999", "out of range"),
+        ("rediss://h#s3cr3t", "'#insecure' fragment"),
+        ("redis://h#insecure", "not a rediss://"),
+        ("rediss://h/?protocol=resp3", "RESP3"),
+        ("rediss://h/?protocol=3", "RESP3"),
+        ("redis://h:notaport", "not a number"),
+        ("redis://[::1", "not closed with ]"),
+        ("redis://[::1]x", "text follows the IPv6 address"),
+        ("redis://::1", "between brackets"),
+        ("redis://:p%ff@h", "not valid UTF-8"),
+    ] {
+        let refused = try parse_redis_uri(case.0)
+        match move refused {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                let shown = qdx.core.QdxError.display(e)
+                assert shown.contains(case.1) && !shown.contains("s3cr3t")
+            },
+        }
+    }
+}
+
+test "the profile's TLS mode wins over the URI, and the TLS session verifies the peer exactly when it is not insecure" {
+    let plain = parse_redis_uri("redis://cache.internal:6379/0")?
+    let tls = parse_redis_uri("valkeys://cache.internal:6379/0#insecure")?
+    // `Require` and `VerifyFull` encrypt whatever the URI says; only `Require` skips verifying
+    // the server, and a weakening fragment never carries over into `VerifyFull`.
+    assert Transport.enforced(.Require, plain)? == .Tls { insecure: true }
+    assert Transport.enforced(.VerifyFull, plain)? == .Tls { insecure: false }
+    assert Transport.enforced(.Require, tls)? == .Tls { insecure: true }
+    assert Transport.enforced(.VerifyFull, tls)? == .Tls { insecure: false }
+    // `Disable` is plaintext, but refuses a URI that asks for TLS instead of downgrading it.
+    assert Transport.enforced(.Disable, plain)? == .Plaintext
+    let downgrade = try Transport.enforced(.Disable, tls)
+    match move downgrade {
+        .Ok(_) => assert false,
+        .Err(e) => assert qdx.core.QdxError.display(e).contains("the profile's TLS mode is 'disable'"),
+    }
+    // `Prefer` keeps exactly what the URI specified.
+    assert Transport.enforced(.Prefer, plain)? == .Plaintext
+    assert Transport.enforced(.Prefer, tls)? == .Tls { insecure: true }
+    let verified = parse_redis_uri("rediss://cache.internal")?
+    assert Transport.enforced(.Prefer, verified)? == .Tls { insecure: false }
+    // The TLS session checks the peer's chain and host name exactly when it is not insecure.
+    let strict = Transport.client_config(.Tls { insecure: false }, "cache.internal")
+    assert strict.verify_peer && strict.verify_hostname && strict.server_name == "cache.internal" && strict.ca_pem == .None
+    let loose = Transport.client_config(.Tls { insecure: true }, "cache.internal")
+    assert !loose.verify_peer && !loose.verify_hostname && loose.server_name == "cache.internal"
+    // A configuration is read from the URI the same way, with the password kept as a secret.
+    let config = RedisConfig.from_uri(.Require, qdx.crypto.SecretString.new("valkey://app:p%40ss@cache.internal:6380/3"))?
+    assert config.host == "cache.internal" && config.port == 6380 && config.db == 3 && config.username == .Some("app")
+    assert RedisConfig.db_label(config) == "3" && config.tls == .Tls { insecure: true } && RedisConfig.has_password(config)
+    let password = qdx.crypto.SecretString.expose(config.password).to_owned()
+    assert qdx.core.redact_secrets(password, ["p@ss"]) == "[REDACTED]"
+    let refused = try RedisConfig.from_uri(.Disable, qdx.crypto.SecretString.new("rediss://:s3cr3t@cache.internal"))
+    match move refused {
+        .Ok(_) => assert false,
+        .Err(e) => assert !qdx.core.QdxError.display(e).contains("s3cr3t"),
+    }
+}
+
+/// How a wire failure reaches a caller.
+fn t_wire(e: WireError, secret: str) -> str {
+    match call_failure(e, secret) {
+        .Failed(x) => "failed: ${qdx.core.QdxError.display(x)}",
+        .TimedOut => "timed out",
+        .Broken(x) => "broken: ${qdx.core.QdxError.display(x)}",
+    }
+}
+
+test "a server refusal is reported in the server's own words, bounded on a character boundary and redacted of the credential" {
+    let secret = "redis://:s3cr3t@cache.internal:6379/0"
+    let wrongtype = redis_error("WRONGTYPE", "Operation against a key holding the wrong kind of value", secret)
+    assert qdx.core.QdxError.display(wrongtype) == "query error: Redis error: WRONGTYPE Operation against a key holding the wrong kind of value"
+    // A server reply quoting the credential has it removed ...
+    let leaked = redis_error("ERR", "bad password s3cr3t", secret)
+    assert qdx.core.QdxError.display(leaked) == "query error: Redis error: ERR bad password [REDACTED]"
+    let bare = redis_error("ERR", "", secret)
+    assert qdx.core.QdxError.display(bare) == "query error: Redis error: ERR"
+    // ... and a huge reply is cut on a character boundary before it is formatted.
+    let huge = redis_error("ERR", t_run_of("é", 10_000), secret)
+    let text = qdx.core.QdxError.display(huge)
+    assert text.len() < MAX_REDIS_ERROR_BYTES + 128 && text.ends_with("… [truncated]")
+    // A refused login keeps its own kind.
+    let pass = redis_auth_error("WRONGPASS", "invalid username-password pair or user is disabled.", secret)
+    let shown = qdx.core.QdxError.display(pass)
+    assert shown == "unauthorized: Redis authentication failed: WRONGPASS invalid username-password pair or user is disabled."
+    assert truncate_error("ééé") == "ééé"
+    // A failure of the wire is sorted into what is to be done with the connection.
+    assert t_wire(.Io("the server closed the connection"), secret) == "broken: connection error: the server closed the connection"
+    assert t_wire(.TimedOut, secret) == "timed out"
+    assert t_wire(.Closed, secret) == "broken: connection error: the connection is closed"
+    let protocol = t_wire(.Protocol("a reply of a type RESP does not have (byte 63)"), secret)
+    assert protocol == "broken: connection error: the server broke the protocol: a reply of a type RESP does not have (byte 63)"
+    assert t_wire(.TooLarge { len: 16777217 }, secret).ends_with("the server sent a reply of 16777217 bytes, over the limit of 16777216")
+    assert t_wire(.TooDeep { depth: 64 }, secret).ends_with("the server sent a reply nested 64 composites deep, past the limit of 64")
+    let tls = "the server's certificate chain or host name did not verify"
+    assert t_wire(.Tls(tls), secret) == "broken: connection error: the server's certificate chain or host name did not verify"
+    assert t_wire(.Io("lost s3cr3t on the way"), secret) == "broken: connection error: lost [REDACTED] on the way"
+}
+
+/// A table as text a test compares: its columns, then one `;`-separated line per row, then
+/// whether it was cut and what the total was.
+fn t_table(table: qdx.core.TabularResult) -> str {
+    let head = ""
+    for meta in table.columns {
+        head.push("${meta.name}:${meta.data_type} ")
+    }
+    let body = ""
+    let i: u64 = 0
+    while i < table.rows.len() {
+        if i > 0 {
+            body.push("; ")
+        }
+        let row = ""
+        for cell in table.rows[i] {
+            row.push("${t_cell(cell)} ")
+        }
+        body.push(row.trim_end())
+        i += 1
+    }
+    let total = if table.total_rows is .Some(n) { "$n" } else { "none" }
+    "${head.trim_end()} | $body | truncated=${table.truncated} total=$total"
+}
+
+/// An optional count as text.
+fn t_total(total: Option<u64>) -> str {
+    if total is .Some(n) {
+        return "$n"
+    }
+    "none"
+}
+
+/// Documents as text: how many, the first one as JSON, and the columns inferred from them.
+fn t_documents(docs: qdx.core.DocumentResult) -> str {
+    let out = "${docs.documents.len()} documents"
+    if docs.documents.len() > 0 {
+        let first = docs.documents[0].clone()
+        out.push(" first=${std.json.Value.encode(first)}")
+    }
+    out.push(" columns=")
+    for meta in docs.inferred_columns {
+        out.push("${meta.name}:${meta.data_type} ")
+    }
+    out.push("total=${t_total(docs.total_docs)} truncated=${docs.truncated}")
+    out
+}
+
+/// What `shape_reply` makes of `wire` for `command`, as text, or its refusal.
+fn t_shaped(command: Vec<str>, wire: str, max_rows: u64) -> str {
+    let budget = ByteBudget.new(MAX_RESULT_BYTES)
+    let shaped = try shape_reply(command.view_of(), t_whole(t_bytes(wire)), max_rows, mut budget)
+    match move shaped {
+        .Err(e) => "ERR ${qdx.core.QdxError.display(e)}",
+        .Ok(shaped) => {
+            let Shaped { kind, warnings } = shaped
+            let text = match move kind {
+                .Tabular(table) => t_table(table),
+                .Documents(docs) => t_documents(docs),
+                .Mutation(m) => "mutation ${m.affected_rows} ${m.summary}",
+            }
+            if warnings.is_empty() {
+                return text
+            }
+            "$text warnings=${std.text.join(warnings, " / ")}"
+        },
+    }
+}
+
+test "replies are shaped by the command that produced them, so a table is read only where the shape is known" {
+    // A scalar reply is one cell, typed by the cell.
+    assert t_shaped(["PING"], "+PONG\r\n", 100) == "value:string | PONG | truncated=false total=1"
+    assert t_shaped(["GET", "k"], "$-1\r\n", 100) == "value:null | NULL | truncated=false total=1"
+    assert t_shaped(["GET", "k"], ":42\r\n", 100) == "value:int64 | 42 | truncated=false total=1"
+    assert t_shaped(["TYPE", "k"], "+string\r\n", 100) == "value:string | string | truncated=false total=1"
+    assert t_shaped(["TTL", "k"], ":-1\r\n", 100) == "value:int64 | -1 | truncated=false total=1"
+    assert t_shaped(["ECHO", "hi"], "$2\r\nhi\r\n", 100) == "value:string | hi | truncated=false total=1"
+    // INFO is (section, field, value) rows, and TIME one row of two.
+    let info = "$33\r\n# Server\r\nredis_version:7.2.6\r\n\r\n\r\n"
+    let info_row = "section:string field:string value:string | Server redis_version 7.2.6 | truncated=false total=1"
+    assert t_shaped(["INFO", "server"], info, 100) == info_row
+    let time = "*2\r\n$10\r\n1719488000\r\n$6\r\n123456\r\n"
+    let time_row = "seconds:string microseconds:string | 1719488000 123456 | truncated=false total=1"
+    assert t_shaped(["TIME"], time, 100) == time_row
+    assert t_shaped(["TIME"], ":5\r\n", 100) == "value:int64 | 5 | truncated=false total=1"
+    // MGET and HMGET keep the name of what each value is beside it.
+    let mget = "*2\r\n$3\r\nv-a\r\n$-1\r\n"
+    let mget_rows = "key:string value:string | a v-a; b NULL | truncated=false total=2"
+    assert t_shaped(["MGET", "a", "b"], mget, 100) == mget_rows
+    let hmget = "*2\r\n$1\r\n1\r\n$-1\r\n"
+    let hmget_rows = "field:string value:string | x 1; y NULL | truncated=false total=2"
+    assert t_shaped(["HMGET", "h", "x", "y"], hmget, 100) == hmget_rows
+    // A flat [a, b, c, d] is two pairs for HGETALL, and four values for LRANGE.
+    let flat = "*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$2\r\n22\r\n"
+    let pairs = "field:string value:string | a 1; b 22 | truncated=false total=2"
+    assert t_shaped(["HGETALL", "h"], flat, 100) == pairs
+    let values = "value:string | a; 1; b; 22 | truncated=false total=4"
+    assert t_shaped(["LRANGE", "k", "0", "3"], flat, 100) == values
+    assert t_shaped(["SMEMBERS", "s"], flat, 100) == values
+    let odd = "*3\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n"
+    let odd_pairs = "field:string value:string | a 1; b NULL | truncated=false total=2"
+    assert t_shaped(["HGETALL", "h"], odd, 100) == odd_pairs
+    let config = "*2\r\n$9\r\nmaxmemory\r\n$1\r\n0\r\n"
+    let config_rows = "parameter:string value:string | maxmemory 0 | truncated=false total=1"
+    assert t_shaped(["CONFIG", "GET", "maxmemory"], config, 100) == config_rows
+    // A SCAN page repeats its cursor on every row, grouped by the width of the page.
+    let page = "*2\r\n$1\r\n7\r\n*2\r\n$1\r\na\r\n$1\r\nb\r\n"
+    let scan_rows = "cursor:string key:string | 7 a; 7 b | truncated=false total=2"
+    assert t_shaped(["SCAN", "0", "COUNT", "10"], page, 100) == scan_rows
+    let sscan_rows = "cursor:string member:string | 7 a; 7 b | truncated=false total=2"
+    assert t_shaped(["SSCAN", "s", "0", "COUNT", "10"], page, 100) == sscan_rows
+    let triple = "*2\r\n$1\r\n7\r\n*3\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n"
+    let hscan_rows = "cursor:string field:string value:string | 7 a 1; 7 b NULL | truncated=false total=2"
+    assert t_shaped(["HSCAN", "h", "0", "COUNT", "10"], triple, 100) == hscan_rows
+    let empty = "*2\r\n$1\r\n0\r\n*0\r\n"
+    let empty_page = "cursor:string key:string | 0 NULL | truncated=false total=1"
+    assert t_shaped(["SCAN", "0", "COUNT", "10"], empty, 100) == empty_page
+    assert t_shaped(["SCAN", "0", "COUNT", "10"], "+OK\r\n", 100) == "ERR query error: unexpected reply to SCAN"
+    // ZRANGE with scores is pairs; without them, a list.
+    let scores = "*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$3\r\n2.5\r\n"
+    let with_scores = "member:string score:string | a 1; b 2.5 | truncated=false total=2"
+    assert t_shaped(["ZRANGE", "k", "0", "1", "WITHSCORES"], scores, 100) == with_scores
+    let members = "value:string | a; 1; b; 2.5 | truncated=false total=4"
+    assert t_shaped(["ZRANGE", "k", "0", "3"], scores, 100) == members
+    // A stream entry is its id and its fields as one JSON object.
+    let entries = "*1\r\n*2\r\n$15\r\n1719488000000-0\r\n*2\r\n$1\r\nf\r\n$1\r\nv\r\n"
+    let entry = "id:string fields:json | 1719488000000-0 {\"f\":\"v\"} | truncated=false total=1"
+    assert t_shaped(["XRANGE", "s", "-", "+", "COUNT", "10"], entries, 100) == entry
+    // Replies whose shape depends on the server are kept whole as documents.
+    let xinfo = "*4\r\n$6\r\nlength\r\n:3\r\n$15\r\nradix-tree-keys\r\n:1\r\n"
+    let facts = "1 documents first={\"length\":3,\"radix-tree-keys\":1} columns=length:int64 radix-tree-keys:int64 total=1 truncated=false"
+    assert t_shaped(["XINFO", "STREAMS", "s"], xinfo, 100) == facts
+    assert t_shaped(["MEMORY", "STATS"], xinfo, 100) == facts
+    // The row limit cuts a reply, says so, and leaves the total unknown.
+    let cut = t_shaped(["LRANGE", "k", "0", "9"], flat, 2)
+    assert cut == "value:string | a; 1 | truncated=true total=none warnings=Result truncated at 2 row limit"
+    // Writes report what they did; a write whose reply is the value shows the value.
+    assert t_shaped(["SET", "k", "v"], "+OK\r\n", 100) == "mutation 1 SET: OK"
+    assert t_shaped(["MSET", "a", "1", "b", "2"], "+OK\r\n", 100) == "mutation 1 Set 2 key(s)"
+    assert t_shaped(["DEL", "a", "b"], ":1\r\n", 100) == "mutation 1 Deleted 1 key(s)"
+    assert t_shaped(["HSET", "h", "f", "v"], ":1\r\n", 100) == "mutation 1 Hash field(s) set; 1 of them were new"
+    assert t_shaped(["SADD", "s", "m"], ":1\r\n", 100) == "mutation 1 Added 1 set member(s)"
+    assert t_shaped(["EXPIRE", "k", "5"], ":0\r\n", 100) == "mutation 0 Applied to 0 key(s)"
+    // A push replies with the new length of the list, not with how much it added.
+    assert t_shaped(["LPUSH", "l", "a", "b"], ":5\r\n", 100) == "mutation 2 LPUSH: 5"
+    assert t_shaped(["SET", "k", "v"], "$-1\r\n", 100) == "mutation 0 SET: no change"
+    assert t_shaped(["GETDEL", "k"], "$3\r\nold\r\n", 100) == "value:string | old | truncated=false total=1"
+    assert t_shaped(["SET", "k", "v", "GET"], "$3\r\nold\r\n", 100) == "value:string | old | truncated=false total=1"
+    // The byte budget is shared by a whole batch: what one reply keeps, the next cannot.
+    let command: Vec<str> = ["LRANGE", "k", "0", "0"]
+    let budget = ByteBudget.new(200)
+    let first: Vec<u8> = t_bytes("*1\r\n$60\r\n${t_run_of("x", 60)}\r\n")
+    let kept = shape_reply(command.view_of(), t_whole(move first), 100, mut budget)?
+    assert kept.warnings.is_empty() && ByteBudget.remaining(budget) == 92
+    let second: Vec<u8> = t_bytes("*1\r\n$60\r\n${t_run_of("y", 60)}\r\n")
+    let spent = shape_reply(command.view_of(), t_whole(move second), 100, mut budget)?
+    let Shaped { kind, warnings } = spent
+    match move kind {
+        .Tabular(table) => assert table.rows.is_empty() && table.truncated && table.total_rows == .None,
+        _ => assert false,
+    }
+    assert warnings.len() == 1 && warnings[0] == "Result truncated at the 16 MiB result-size limit; narrow the query"
+}
+
+/// A scripted bulk string.
+fn t_bulk(text: str) -> Vec<u8> {
+    encode_reply(.Bulk(t_bytes(text)), false)
+}
+
+/// A driver over one scripted connection to database 0.
+fn t_driver(move script: Vec<u8>) -> RedisDriver {
+    let secret = qdx.crypto.SecretString.new("redis://:s3cr3t@scripted:6379/0")
+    let conn = RedisConn.scripted(move script)
+    RedisDriver.over(t_config(), secret, move conn)
+}
+
+/// One result of a batch as text: its statement, then its table, documents or mutation.
+fn t_result(result: qdx.core.QueryResult) -> str {
+    let text = match result.result {
+        .Tabular(table) => t_table(table),
+        .Documents(docs) => t_documents(docs),
+        .Mutation(m) => "mutation ${m.affected_rows} ${m.summary}",
+    }
+    "#${result.statement_index} $text"
+}
+
+/// A batch's results as text, one after the other, or its refusal as the CLI prints it.
+fn t_results(move ran: Result<Vec<qdx.core.QueryResult>, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Err(e) => "ERR ${qdx.core.QdxError.display(e)}",
+        .Ok(results) => {
+            let out = ""
+            for result in results {
+                out.push("${t_result(result)}; ")
+            }
+            out
+        },
+    }
+}
+
+test "a batch is validated whole before a connection is taken, sent argument by argument with its sizing first, and shaped one result per command" {
+    provide { std.sys.Host, qdx.tls.OpensslTls } {
+        // PING; STRLEN k, GET k; STRLEN a (3), STRLEN b (0), MGET a b.
+        let script = "+PONG\r\n:5\r\n$5\r\nhello\r\n:3\r\n:0\r\n*2\r\n$3\r\nv-a\r\n$-1\r\n"
+        let driver = t_driver(t_bytes(script))
+        defer RedisDriver.close(move driver)
+        assert qdx.core.DriverCapabilities.label(qdx.redis.redis_capabilities()) == "KEY_VALUE"
+        assert RedisDriver.db_label(driver) == "0" && !RedisDriver.show_all_databases(driver) && !RedisDriver.on_tls(driver)
+        provide { qdx.core.DatabaseDriver.Redis(driver) } {
+            assert qdx.core.DatabaseDriver.kind() == .Redis
+            let ran = try qdx.core.DatabaseDriver.execute_query("PING\nGET k\nMGET a b", t_policy(true, 100))
+            let shown = t_results(move ran)
+            let wanted = "#0 value:string | PONG | truncated=false total=1; #1 value:string | hello | truncated=false total=1; #2 key:string value:string | a v-a; b NULL | truncated=false total=2; "
+            assert shown == wanted
+        }
+        // Exactly those commands reached the server, each sizing probe ahead of its read.
+        let got = RedisDriver.sent(driver)
+        let commands: Vec<Vec<Vec<u8>>> = [
+            command_bytes(["PING"]),
+            command_bytes(["STRLEN", "k"]),
+            command_bytes(["GET", "k"]),
+            command_bytes(["STRLEN", "a"]),
+            command_bytes(["STRLEN", "b"]),
+            command_bytes(["MGET", "a", "b"]),
+        ]
+        let wanted = encode_pipeline(commands.view_of())
+        assert std.enc.hex_str(got.view_of()) == std.enc.hex_str(wanted.view_of())
+    }
+}
+
+
+/// A call's refusal as the CLI prints it, or that it was accepted.
+fn t_err<T>(move ran: Result<T, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(_) => "accepted",
+        .Err(e) => qdx.core.QdxError.display(e),
+    }
+}
+
+test "a refused batch never takes the connection, and a size over the limit refuses the read itself" {
+    provide { std.sys.Host, qdx.tls.OpensslTls } {
+        let driver = t_driver(t_bytes("+PONG\r\n"))
+        defer RedisDriver.close(move driver)
+        provide { qdx.core.DatabaseDriver.Redis(driver) } {
+            // The policy, the preflight bounds and the namespace rules all refuse before a
+            // connection is taken, so nothing reaches the server.
+            let keys = t_err(try qdx.core.DatabaseDriver.execute_query("KEYS *", t_policy(false, 100)))
+            assert keys == "operation blocked by policy: KEYS was refused: it walks the whole keyspace in one call and returns every matching key, with no limit on how many; page through them with SCAN 0 MATCH <pattern> COUNT <n> instead"
+            let write = t_err(try qdx.core.DatabaseDriver.execute_query("SET k v", t_policy(true, 100)))
+            assert write == "operation blocked by readonly policy: Redis command 'SET' is not a permitted read and is refused in readonly mode"
+            let dump = t_err(try qdx.core.DatabaseDriver.execute_query("DUMP k", t_policy(false, 100)))
+            assert dump == "operation blocked by policy: DUMP was refused: its reply is the value as the server stores it, which is as long as the value itself and holds nothing qdx can show; read the value with the command for its type instead"
+            let unbounded = t_err(try qdx.core.DatabaseDriver.execute_query("SCAN 0", t_policy(true, 100)))
+            assert unbounded.ends_with("add COUNT n, with n at most 100")
+            let over = t_err(try qdx.core.DatabaseDriver.execute_query("SCAN 0 COUNT 500", t_policy(true, 100)))
+            assert over == "operation blocked by policy: SCAN was refused: COUNT 500 is not between 1 and 100"
+            let select = t_err(try qdx.core.DatabaseDriver.execute_query("SELECT 2", t_policy(false, 100)))
+            assert select == "operation blocked by policy: SELECT would move this connection to another database; it is bound to database '0'. Enable 'show all databases' on the profile, or open the connection on that database instead"
+            let whole = t_err(try qdx.core.DatabaseDriver.execute_query("GET k\nKEYS *", t_policy(false, 100)))
+            assert whole == keys
+            assert RedisDriver.sent(driver).is_empty()
+        }
+        // A size the server reports over the limit refuses the read: only the probe was sent.
+        let sized = t_driver(t_bytes(":2000000\r\n"))
+        defer RedisDriver.close(move sized)
+        provide { qdx.core.DatabaseDriver.Redis(sized) } {
+            let refused = t_err(try qdx.core.DatabaseDriver.execute_query("GET k", t_policy(true, 100)))
+            assert refused == "operation blocked by policy: the string 'k' has 2000000 bytes, over the limit of 1048576; read it with GETRANGE instead"
+            assert RedisDriver.sent(sized) == t_bytes("*2\r\n$6\r\nSTRLEN\r\n$1\r\nk\r\n")
+        }
+    }
+}
+
+test "the first command the server refuses ends a batch, a timed-out call loses its connection for good, and a write lets it go" {
+    provide { std.sys.Host, qdx.tls.OpensslTls } {
+        // A refused command ends the batch: the commands before it ran, nothing after it is sent.
+        let refused = t_driver(t_bytes("+PONG\r\n-ERR unknown command 'BOGUS'\r\n"))
+        defer RedisDriver.close(move refused)
+        provide { qdx.core.DatabaseDriver.Redis(refused) } {
+            let shown = t_results(try qdx.core.DatabaseDriver.execute_query("PING\nBOGUS\nPING", t_policy(false, 100)))
+            assert shown == "ERR query error: Redis error: ERR unknown command 'BOGUS'"
+        }
+        // A connection that was lost is not handed to the next caller, and is counted. This
+        // one was not lost: the server merely refused a command.
+        assert RedisDriver.evicted(refused) == 0
+        // The batch held a command that is not a read, so the connection was let go of once
+        // it was over, and nothing of it is kept to be handed to the next caller.
+        assert RedisDriver.is_empty(refused)
+        // A call that outlives its budget has its connection thrown away, never recycled: a
+        // stalled command would otherwise hold up everything queued behind it.
+        let secret = qdx.crypto.SecretString.new("redis://:s3cr3t@scripted:6379/0")
+        let stalled = RedisDriver.over(t_config(), secret, RedisConn.stalling([]))
+        defer RedisDriver.close(move stalled)
+        provide { qdx.core.DatabaseDriver.Redis(stalled) } {
+            let policy = qdx.core.ExecutionPolicy { readonly: true, max_rows: 10, timeout_ms: 30 }
+            assert t_err(try qdx.core.DatabaseDriver.execute_query("PING", policy)) == "query timed out after 30 ms"
+        }
+        assert RedisDriver.evicted(stalled) == 1 && RedisDriver.is_empty(stalled)
+        assert RedisDriver.sent(stalled).is_empty()
+        // A write, an administrative command or a subscription changes what the shared
+        // connection is for every later caller, so it is let go of once the batch is over.
+        let written = t_driver(t_bytes("+OK\r\n"))
+        defer RedisDriver.close(move written)
+        provide { qdx.core.DatabaseDriver.Redis(written) } {
+            let shown = t_results(try qdx.core.DatabaseDriver.execute_query("SET k v", t_policy(false, 100)))
+            assert shown == "#0 mutation 1 SET: OK; "
+        }
+        assert RedisDriver.is_empty(written) && RedisDriver.evicted(written) == 0
+    }
+}
+
+test "SELECT runs only where the profile opted into other databases, a request naming another namespace is refused, and there is no EXPLAIN" {
+    provide { std.sys.Host, qdx.tls.OpensslTls } {
+        let config = t_config()
+        config.show_all_databases = true
+        let secret = qdx.crypto.SecretString.new("redis://:s3cr3t@scripted:6379/0")
+        let reaching = RedisDriver.over(move config, secret, RedisConn.scripted(t_bytes("+OK\r\n")))
+        defer RedisDriver.close(move reaching)
+        assert RedisDriver.show_all_databases(reaching)
+        provide { qdx.core.DatabaseDriver.Redis(reaching) } {
+            let shown = t_results(try qdx.core.DatabaseDriver.execute_query("SELECT 2", t_policy(false, 100)))
+            assert shown == "#0 mutation 1 SELECT: OK; "
+        }
+        // `SELECT` changes what the shared connection is for, so it was let go of afterwards.
+        assert RedisDriver.is_empty(reaching) && RedisDriver.evicted(reaching) == 0
+        // A Redis connection is bound to one database: anything naming another is refused
+        // before a connection is taken. An empty namespace means the connection's own.
+        let meta = t_driver(t_bytes(""))
+        defer RedisDriver.close(move meta)
+        provide { qdx.core.DatabaseDriver.Redis(meta) } {
+            let other = "operation blocked by policy: namespace '1' is not the database this connection is bound to ('0'); open the connection on that database instead"
+            assert t_err(try qdx.core.DatabaseDriver.describe_object("1", "*")) == other
+            assert t_err(try qdx.core.DatabaseDriver.describe_object(" 1 ", "*")) == other
+            assert t_err(try qdx.core.DatabaseDriver.object_stats("2", "users")).starts_with("operation blocked by policy: namespace '2'")
+            let counted = try qdx.core.DatabaseDriver.count_rows("7", "*", .None, t_policy(true, 100))
+            assert t_err(move counted).starts_with("operation blocked by policy: namespace '7'")
+            let elsewhere = qdx.core.BrowseRequest { r#namespace: "9", container: "*", filter: .None, order_by: .None, limit: 10, offset: 0 }
+            let browsed = try qdx.core.DatabaseDriver.browse_object(elsewhere, t_policy(true, 100))
+            assert t_err(move browsed).starts_with("operation blocked by policy: namespace '9'")
+            // Redis has no execution plan to return, whether or not one was to be measured.
+            let plan = t_err(try qdx.core.DatabaseDriver.explain_query("GET k", false, t_policy(true, 100)))
+            assert plan == "invalid input: Redis does not support EXPLAIN plans"
+            let measured = t_err(try qdx.core.DatabaseDriver.explain_query("GET k", true, t_policy(true, 100)))
+            assert measured == plan
+            let joins = qdx.core.DatabaseDriver.suggest_joins(.None, .None)?
+            assert joins.is_empty()
+            assert RedisDriver.sent(meta).is_empty()
+        }
+    }
+}
+
+/// Replies joined into one script.
+fn t_joined(move parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in move parts {
+        out.append_move(part)
+    }
+    out
+}
+
+/// Strings as text, separated by commas.
+fn t_strings(values: [str]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < values.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(values[i])
+        i += 1
+    }
+    out
+}
+
+/// A health check as text: the server it reached, or its refusal.
+fn t_health(move checked: Result<qdx.core.ConnectionHealth, qdx.core.QdxError>) -> str {
+    match move checked {
+        .Ok(health) => "${health.driver_version}",
+        .Err(e) => "ERR ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+/// A list of strings from a call, as text, or the call's refusal.
+fn t_listed(move listed: Result<Vec<str>, qdx.core.QdxError>) -> str {
+    match move listed {
+        .Ok(names) => t_strings(names.view_of()),
+        .Err(e) => "ERR ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+/// The refusal `-WRONGTYPE ...` the probes of a key of another type get.
+fn t_wrongtype() -> Vec<u8> {
+    t_bytes("-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+}
+
+test "health is one PING and the server's version, a Valkey server says so, and the databases are those with keys plus the connected one" {
+    provide { std.sys.Host, qdx.tls.OpensslTls } {
+        let info = t_bulk("# Server\r\nredis_version:7.2.6\r\n\r\n")
+        let health = t_driver(t_joined([t_bytes("+PONG\r\n"), info]))
+        defer RedisDriver.close(move health)
+        provide { qdx.core.DatabaseDriver.Redis(health) } {
+            let checked = try qdx.core.DatabaseDriver.health_check()
+            assert t_health(move checked) == "Redis 7.2.6"
+        }
+        let ping = command_bytes(["PING"])
+        let server = command_bytes(["INFO", "server"])
+        let asks: Vec<Vec<Vec<u8>>> = [ping, server]
+        let asked = encode_pipeline(asks.view_of())
+        assert RedisDriver.sent(health) == asked        // A Valkey server reports itself as such, whichever Redis version it also names.
+        let valkey = t_bulk("# Server\r\nredis_version:7.2.7\r\nvalkey_version:8.0.1\r\n\r\n")
+        let compatible = t_driver(t_joined([t_bytes("+PONG\r\n"), valkey]))
+        defer RedisDriver.close(move compatible)
+        provide { qdx.core.DatabaseDriver.Redis(compatible) } {
+            let checked = try qdx.core.DatabaseDriver.health_check()
+            assert t_health(move checked) == "Valkey 8.0.1"
+        }
+        // A server that does not answer PING is not reached.
+        let silent = t_driver(t_bytes(":1\r\n"))
+        defer RedisDriver.close(move silent)
+        provide { qdx.core.DatabaseDriver.Redis(silent) } {
+            let checked = try qdx.core.DatabaseDriver.health_check()
+            assert t_health(move checked) == "ERR connection error: Redis server did not answer PING"
+        }
+        // The databases are those the keyspace lists, plus the connected one even when it is empty.
+        let keyspace = t_bulk("# Keyspace\r\ndb15:keys=1\r\ndb2:keys=9\r\n")
+        let info_again = t_bulk("# Server\r\nredis_version:7.2.6\r\n\r\n")
+        let databases = t_driver(t_joined([t_bytes("+PONG\r\n"), info_again, keyspace]))
+        defer RedisDriver.close(move databases)
+        provide { qdx.core.DatabaseDriver.Redis(databases) } {
+            assert t_health(try qdx.core.DatabaseDriver.health_check()) == "Redis 7.2.6"
+            assert t_listed(try qdx.core.DatabaseDriver.list_databases()) == "0, 2, 15"
+        }
+        // A driver bound to database 2 lists it first among equals, even when nothing holds keys.
+        let config = t_config()
+        config.db = 2
+        let secret = qdx.crypto.SecretString.new("redis://:s3cr3t@scripted:6379/2")
+        let second = RedisDriver.over(move config, secret, RedisConn.scripted(t_bulk("# Keyspace\r\n")))
+        defer RedisDriver.close(move second)
+        provide { qdx.core.DatabaseDriver.Redis(second) } {
+            assert RedisDriver.db_label(second) == "2"
+            assert t_listed(try qdx.core.DatabaseDriver.list_databases()) == "2"
+        }
+    }
+}
+
+/// A schema tree as text: each namespace, then its containers with their estimated rows.
+fn t_tree(tree: qdx.core.SchemaTree) -> str {
+    let out = ""
+    for ns in tree.namespaces {
+        out.push("[${ns.name} ${ns.kind}")
+        for container in ns.containers {
+            out.push(" ${container.name}=${t_total(container.estimated_rows)}")
+        }
+        out.push("]")
+    }
+    out
+}
+
+/// An object's schema as text.
+fn t_described(schema: qdx.core.ObjectSchema) -> str {
+    let head = "${schema.namespace}.${schema.name} ${schema.kind} pk=${t_strings(schema.primary_key.view_of())}"
+    let tail = "rows=${t_total(schema.estimated_rows)} sampled=${t_total(schema.sampled_docs)} fk=${schema.foreign_keys.len()} ix=${schema.indexes.len()} fields:"
+    let out = "$head $tail"
+    for field in schema.fields {
+        out.push(" ${field.name}:${field.data_type}:${field.nullable}:${field.is_primary_key}")
+    }
+    out
+}
+
+test "the schema tree samples the keyspace into prefix containers, and a container is described from a sample of its keys" {
+    provide { std.sys.Host, qdx.tls.OpensslTls } {
+        // DBSIZE, then one page of keys.
+        let page = "*2\r\n$1\r\n0\r\n*3\r\n$7\r\nusers:1\r\n$7\r\nusers:2\r\n$8\r\norders:9\r\n"
+        let tree = t_driver(t_joined([t_bytes(":5000\r\n"), t_bytes(page)]))
+        defer RedisDriver.close(move tree)
+        provide { qdx.core.DatabaseDriver.Redis(tree) } {
+            let scanned = try qdx.core.DatabaseDriver.introspect_schema()
+            match move scanned {
+                .Ok(schema) => assert t_tree(schema) == "[0 NamespaceKind.Database *=5000 users=2 orders=1]",
+                .Err(e) => assert false,
+            }
+        }
+        // A database with no key yields no container at all.
+        let bare = t_driver(t_joined([t_bytes(":0\r\n"), t_bytes("*2\r\n$1\r\n0\r\n*0\r\n")]))
+        defer RedisDriver.close(move bare)
+        provide { qdx.core.DatabaseDriver.Redis(bare) } {
+            let scanned = try qdx.core.DatabaseDriver.introspect_schema()
+            match move scanned {
+                .Ok(schema) => assert t_tree(schema) == "[0 NamespaceKind.Database]",
+                .Err(e) => assert false,
+            }
+        }
+        // `*` is described from a sample of its keys: the probes of every key in one pipeline,
+        // then one bounded preview read per key, then its size, which the server knows.
+        let wrong = t_wrongtype()
+        let string_probes = t_joined([t_bytes("+string\r\n:-1\r\n:5\r\n"), wrong.clone(), wrong.clone(), wrong.clone(), wrong.clone(), wrong.clone(), t_bytes(":100\r\n")])
+        let hash_probes = t_joined([t_bytes("+hash\r\n:60000\r\n"), wrong.clone(), t_bytes(":2\r\n"), wrong.clone(), wrong.clone(), wrong.clone(), wrong.clone(), t_bytes(":300\r\n")])
+        let previews = t_bytes("$5\r\nhello\r\n*4\r\n$2\r\nf1\r\n$2\r\nv1\r\n$2\r\nf2\r\n$2\r\nv2\r\n")
+        let page = "*2\r\n$1\r\n0\r\n*2\r\n$7\r\nusers:1\r\n$1\r\nh\r\n"
+        let script = t_joined([t_bytes(page), string_probes.clone(), hash_probes, previews, t_bytes(":2\r\n")])
+        let described = t_driver(script)
+        defer RedisDriver.close(move described)
+        provide { qdx.core.DatabaseDriver.Redis(described) } {
+            let schema = try qdx.core.DatabaseDriver.describe_object("", "*")
+            match move schema {
+                .Ok(schema) => {
+                    let fields = "fields: key:string:false:true type:string:true:false ttl:int64:true:false value:string:true:false"
+                    assert t_described(schema) == "0.* ContainerKind.KeyPrefix pk=key rows=2 sampled=2 fk=0 ix=0 $fields"
+                    // The `type` column says which Redis types the sample actually holds.
+                    let note = "Redis data type: string, hash, list, set, zset, stream, a module type, or none; observed here: hash, string"
+                    assert schema.fields[1].comment == .Some(note) && schema.fields[0].comment == .Some("Redis key name")
+                },
+                .Err(e) => assert false,
+            }
+        }
+        // A prefix is not counted: that would take a full walk of the keyspace.
+        let one = "*2\r\n$1\r\n0\r\n*1\r\n$7\r\nusers:1\r\n"
+        let prefix = t_driver(t_joined([t_bytes(one), string_probes.clone(), t_bytes("$5\r\nhello\r\n")]))
+        defer RedisDriver.close(move prefix)
+        provide { qdx.core.DatabaseDriver.Redis(prefix) } {
+            let schema = try qdx.core.DatabaseDriver.describe_object("0", " users ")
+            match move schema {
+                .Ok(schema) => {
+                    let fields = "fields: key:string:false:true type:string:true:false ttl:int64:true:false value:string:true:false"
+                    assert t_described(schema) == "0.users ContainerKind.KeyPrefix pk=key rows=none sampled=1 fk=0 ix=0 $fields"
+                },
+                .Err(e) => assert false,
+            }
+        }
+        // A container must be named.
+        let blank = t_driver(t_bytes(""))
+        defer RedisDriver.close(move blank)
+        provide { qdx.core.DatabaseDriver.Redis(blank) } {
+            let named = try qdx.core.DatabaseDriver.describe_object("", "   ")
+            assert t_err(move named) == "query error: a Redis container is a key prefix, or '*' for every key"
+        }
+    }
+}
+
+/// Object statistics as text.
+fn t_stats(stats: qdx.core.ObjectStats) -> str {
+    let head = "${stats.namespace}.${stats.name} rows=${t_total(stats.estimated_rows)}"
+    let tail = "table=${t_total(stats.table_size_bytes)} index=${t_total(stats.index_size_bytes)} total=${t_total(stats.total_size_bytes)}"
+    "$head $tail"
+}
+
+/// A count as text, or its refusal.
+fn t_counted(move counted: Result<u64, qdx.core.QdxError>) -> str {
+    match move counted {
+        .Ok(n) => "$n",
+        .Err(e) => "ERR ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+test "object statistics are the size the server knows for the whole keyspace, a walk for a prefix, and the memory of a sample; a count is DBSIZE or a walk" {
+    provide { std.sys.Host, qdx.tls.OpensslTls } {
+        // `*`: DBSIZE, a sample of one key, MEMORY USAGE for it, then DBSIZE again for a count.
+        let sample = "*2\r\n$1\r\n0\r\n*1\r\n$7\r\nusers:1\r\n"
+        let whole = t_driver(t_joined([t_bytes(":10\r\n"), t_bytes(sample), t_bytes(":120\r\n"), t_bytes(":42\r\n")]))
+        defer RedisDriver.close(move whole)
+        provide { qdx.core.DatabaseDriver.Redis(whole) } {
+            let stats = try qdx.core.DatabaseDriver.object_stats("", "*")
+            match move stats {
+                .Ok(stats) => assert t_stats(stats) == "0.* rows=10 table=120 index=none total=120",
+                .Err(_) => assert false,
+            }
+            assert t_counted(try qdx.core.DatabaseDriver.count_rows("", "*", .None, t_policy(true, 100))) == "42"
+        }
+        // A prefix is counted by walking the keyspace once, and a sample of it is measured.
+        let first = "*2\r\n$1\r\n7\r\n*2\r\n$7\r\nusers:1\r\n$8\r\norders:9\r\n"
+        let last = "*2\r\n$1\r\n0\r\n*1\r\n$7\r\nusers:2\r\n"
+        let pages: Vec<Vec<u8>> = [t_bytes(first), t_bytes(last)]
+        let script = t_joined([t_bytes(first), t_bytes(last), t_bytes(sample), t_bytes(":120\r\n"), t_joined(pages.clone())])
+        let users = t_driver(script)
+        defer RedisDriver.close(move users)
+        provide { qdx.core.DatabaseDriver.Redis(users) } {
+            let stats = try qdx.core.DatabaseDriver.object_stats("0", "users")
+            match move stats {
+                .Ok(stats) => assert t_stats(stats) == "0.users rows=2 table=120 index=none total=120",
+                .Err(_) => assert false,
+            }
+            assert t_counted(try qdx.core.DatabaseDriver.count_rows("0", "users", .None, t_policy(true, 100))) == "2"
+            // A container must be named.
+            let unnamed = try qdx.core.DatabaseDriver.object_stats("", " ")
+            assert t_err(move unnamed) == "query error: a Redis container is a key prefix, or '*' for every key"
+        }
+        // A server without MEMORY USAGE answers nil, and the size stays unknown.
+        let bare = t_driver(t_joined([t_bytes(":10\r\n"), t_bytes(sample), t_bytes("$-1\r\n")]))
+        defer RedisDriver.close(move bare)
+        provide { qdx.core.DatabaseDriver.Redis(bare) } {
+            let stats = try qdx.core.DatabaseDriver.object_stats("", "*")
+            match move stats {
+                .Ok(stats) => assert t_stats(stats) == "0.* rows=10 table=none index=none total=none",
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+
+/// One SCAN page that ends a walk (cursor 0) and lists `count` keys named `k`.
+fn t_page_of(count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(count * 8 + 16)
+    out.push_str("*2\r\n$1\r\n0\r\n*${count}\r\n")
+    let i: u64 = 0
+    while i < count {
+        out.push_str("$1\r\nk\r\n")
+        i += 1
+    }
+    out.into_vec()
+}
+
+/// The replies `describe_keys` gets for `count` string keys holding `hello`, in the order it
+/// asks: per chunk of `DESCRIBE_CHUNK`, the probes of every key, then the preview of every key.
+fn t_string_keys(count: u64) -> Vec<u8> {
+    let wrong = t_wrongtype()
+    let probes = t_joined([t_bytes("+string\r\n:-1\r\n:5\r\n"), wrong.clone(), wrong.clone(), wrong.clone(), wrong.clone(), wrong.clone(), t_bytes(":100\r\n")])
+    let out = std.bytes.Bytes.with_capacity(count * 256)
+    let done: u64 = 0
+    while done < count {
+        let in_chunk = std.num.min(DESCRIBE_CHUNK, count - done)
+        let i: u64 = 0
+        while i < in_chunk {
+            out.push_bytes(probes.view_of())
+            i += 1
+        }
+        let i: u64 = 0
+        while i < in_chunk {
+            out.push_str("$5\r\nhello\r\n")
+            i += 1
+        }
+        done += in_chunk
+    }
+    out.into_vec()
+}
+
+/// A browse as text: its table and its warnings, or its refusal.
+fn t_browsed(move browsed: Result<qdx.core.QueryResult, qdx.core.QdxError>) -> str {
+    match move browsed {
+        .Err(e) => "ERR ${qdx.core.QdxError.display(e)}",
+        .Ok(result) => {
+            let qdx.core.QueryResult { result: kind, warnings, .. } = result
+            match move kind {
+                .Tabular(table) => "${t_table(table)} warnings=[${t_strings(warnings.view_of())}]",
+                _ => "not a table",
+            }
+        },
+    }
+}
+
+/// A browse of `limit` keys of `container` from `offset`, in the server's own order.
+fn t_browse(container: str, filter: Option<str>, limit: u64, offset: u64) -> qdx.core.BrowseRequest {
+    qdx.core.BrowseRequest { r#namespace: "", container: container.clone(), filter: filter.clone(), order_by: .None, limit, offset }
+}
+
+test "a browse lists a page of keys with type, time to live and a bounded preview, describing them chunk by chunk" {
+    provide { std.sys.Host, qdx.tls.OpensslTls } {
+        let wrong = t_wrongtype()
+        let probes = t_joined([t_bytes("+string\r\n:-1\r\n:5\r\n"), wrong.clone(), wrong.clone(), wrong.clone(), wrong.clone(), wrong.clone(), t_bytes(":100\r\n")])
+        let hello = "$5\r\nhello\r\n"
+        let columns = "key:string type:string ttl:int64 value:string | "
+        let one = "*2\r\n$1\r\n0\r\n*1\r\n$7\r\nusers:1\r\n"
+        let page = t_driver(t_joined([t_bytes(one), probes.clone(), t_bytes(hello)]))
+        defer RedisDriver.close(move page)
+        provide { qdx.core.DatabaseDriver.Redis(page) } {
+            let browsed = try qdx.core.DatabaseDriver.browse_object(t_browse("*", .None, 10, 0), t_policy(true, 100))
+            let wanted = "${columns}users:1 string -1 hello | truncated=false total=1 warnings=[]"
+            assert t_browsed(move browsed) == wanted
+        }
+        // One key more than the page proves there is more: the total is then unknown.
+        let two = "*2\r\n$1\r\n0\r\n*2\r\n$7\r\nusers:1\r\n$7\r\nusers:2\r\n"
+        let more = t_driver(t_joined([t_bytes(two), probes.clone(), t_bytes(hello)]))
+        defer RedisDriver.close(move more)
+        provide { qdx.core.DatabaseDriver.Redis(more) } {
+            let browsed = try qdx.core.DatabaseDriver.browse_object(t_browse("*", .None, 1, 0), t_policy(true, 100))
+            let wanted = "${columns}users:1 string -1 hello | truncated=true total=none warnings=[]"
+            assert t_browsed(move browsed) == wanted
+        }
+        // A filter is matched on this side, and an offset skips keys.
+        let three = "*2\r\n$1\r\n0\r\n*3\r\n$7\r\nusers:1\r\n$8\r\norders:9\r\n$7\r\nusers:2\r\n"
+        let skipped = t_driver(t_joined([t_bytes(three), probes.clone(), t_bytes(hello)]))
+        defer RedisDriver.close(move skipped)
+        provide { qdx.core.DatabaseDriver.Redis(skipped) } {
+            let request = t_browse("*", .Some("users:*"), 10, 1)
+            let browsed = try qdx.core.DatabaseDriver.browse_object(request, t_policy(true, 100))
+            let wanted = "${columns}users:2 string -1 hello | truncated=false total=2 warnings=[]"
+            assert t_browsed(move browsed) == wanted
+        }
+        // 101 keys are described a chunk at a time: the probes of a chunk in one pipeline,
+        // then its previews in another, and no chunk is asked for before the last is kept.
+        let many = t_driver(t_joined([t_page_of(101), t_string_keys(101)]))
+        defer RedisDriver.close(move many)
+        provide { qdx.core.DatabaseDriver.Redis(many) } {
+            let browsed = try qdx.core.DatabaseDriver.browse_object(t_browse("*", .None, 500, 0), t_policy(true, 500))
+            match move browsed {
+                .Ok(result) => {
+                    let qdx.core.QueryResult { result: kind, warnings, .. } = result
+                    match move kind {
+                        .Tabular(table) => {
+                            assert table.rows.len() == 101 && table.total_rows == .Some(101) && !table.truncated
+                            assert t_cell(table.rows[100][0]) == "k" && t_cell(table.rows[100][3]) == "hello"
+                        },
+                        _ => assert false,
+                    }
+                    assert warnings.is_empty()
+                },
+                .Err(e) => assert false,
+            }
+        }
+        // One SCAN, then a TYPE and a GETRANGE for every key.
+        let sent = RedisDriver.sent(many)
+        assert t_occurrences(sent.clone(), "SCAN") == 1 && t_occurrences(sent.clone(), "TYPE") == 101
+        assert t_occurrences(sent, "GETRANGE") == 101
+        // A listing that reaches MAX_SCANNED_KEYS first says its result may be missing keys.
+        let pages = MAX_SCANNED_KEYS / SCAN_COUNT
+        let walked = t_run_of("*2\r\n$3\r\n999\r\n*1\r\n$1\r\nk\r\n", pages)
+        let cut = t_driver(t_joined([t_bytes(walked), t_string_keys(pages)]))
+        defer RedisDriver.close(move cut)
+        provide { qdx.core.DatabaseDriver.Redis(cut) } {
+            let browsed = try qdx.core.DatabaseDriver.browse_object(t_browse("*", .None, 500, 0), t_policy(true, 500))
+            match move browsed {
+                .Ok(result) => {
+                    let qdx.core.QueryResult { result: kind, warnings, .. } = result
+                    match move kind {
+                        .Tabular(table) => assert table.rows.len() == pages && table.truncated && table.total_rows == .None,
+                        _ => assert false,
+                    }
+                    let said = "Scan stopped after $MAX_SCANNED_KEYS keys; narrow the pattern or filter"
+                    assert warnings.len() == 1 && warnings[0] == said
+                },
+                .Err(e) => assert false,
+            }
+        }
+    }
+}
+
+/// A staged edit of the `value` of `key`, as the inspector stages one, on database 0.
+fn t_edit(container: str, key: str, column: str, move new_value: qdx.core.DataValue) -> qdx.core.StagedEdit {
+    qdx.core.StagedEdit {
+        id: std.Uuid.nil(),
+        r#namespace: "0",
+        container: container.clone(),
+        primary_key: [("key", .String(key.clone()))],
+        column: column.clone(),
+        old_value: .Null,
+        new_value,
+    }
+}
+
+/// A staged edit applied, as text.
+fn t_applied(move applied: Result<qdx.core.MutationResult, qdx.core.QdxError>) -> str {
+    match move applied {
+        .Err(e) => "ERR ${qdx.core.QdxError.display(e)}",
+        .Ok(m) => "${m.affected_rows} ${m.summary}",
+    }
+}
+
+test "a staged edit sets one string key and keeps its time to live, and anything else is refused before a write runs" {
+    provide { std.sys.Host, qdx.tls.OpensslTls } {
+        let applied = t_driver(t_bytes("+string\r\n+OK\r\n"))
+        defer RedisDriver.close(move applied)
+        provide { qdx.core.DatabaseDriver.Redis(applied) } {
+            let edits: Vec<qdx.core.StagedEdit> = [t_edit("*", "users:1", "value", .String("new value"))]
+            assert t_applied(try qdx.core.DatabaseDriver.apply_staged_edits(edits.view_of(), t_policy(false, 100))) == "1 Set 1 key(s), keeping their time to live"
+        }
+        // The key was checked to still hold a string, then set with its time to live kept; the
+        // value is one argument, whatever it holds.
+        let probed = command_bytes(["TYPE", "users:1"])
+        let set = command_bytes(["SET", "users:1", "new value", "KEEPTTL"])
+        let writes: Vec<Vec<Vec<u8>>> = [probed, set]
+        assert RedisDriver.sent(applied) == encode_pipeline(writes.view_of())
+        // Readonly refuses before a connection is taken, and nothing staged is nothing to do.
+        let readonly = t_driver(t_bytes(""))
+        defer RedisDriver.close(move readonly)
+        provide { qdx.core.DatabaseDriver.Redis(readonly) } {
+            let edits: Vec<qdx.core.StagedEdit> = [t_edit("*", "k", "value", .String("v"))]
+            let refused = t_err(try qdx.core.DatabaseDriver.apply_staged_edits(edits.view_of(), t_policy(true, 100)))
+            assert refused == "operation blocked by readonly policy: cannot apply staged edits while connection is readonly"
+            let none: Vec<qdx.core.StagedEdit> = []
+            assert t_applied(try qdx.core.DatabaseDriver.apply_staged_edits(none.view_of(), t_policy(false, 100))) == "0 No staged edits to apply"
+            assert RedisDriver.sent(readonly).is_empty()
+        }
+        // The whole batch is verified before its first write runs: a key of another container,
+        // a column that is not the value, a NULL, another database, or a primary key that is
+        // not one key name.
+        let mixed = t_driver(t_bytes(""))
+        defer RedisDriver.close(move mixed)
+        provide { qdx.core.DatabaseDriver.Redis(mixed) } {
+            let elsewhere: Vec<qdx.core.StagedEdit> = [t_edit("*", "k", "value", .String("v")), t_edit("users", "orders:1", "value", .String("v"))]
+            let refused = t_err(try qdx.core.DatabaseDriver.apply_staged_edits(elsewhere.view_of(), t_policy(false, 100)))
+            assert refused == "invalid input: the key is not one of the container the edit was staged for"
+            let typed: Vec<qdx.core.StagedEdit> = [t_edit("*", "k", "type", .String("v"))]
+            let refused = t_err(try qdx.core.DatabaseDriver.apply_staged_edits(typed.view_of(), t_policy(false, 100)))
+            assert refused == "invalid input: only the 'value' of a string key can be edited inline; column 'type' is not writable here"
+            let nulled: Vec<qdx.core.StagedEdit> = [t_edit("*", "k", "value", .Null)]
+            let refused = t_err(try qdx.core.DatabaseDriver.apply_staged_edits(nulled.view_of(), t_policy(false, 100)))
+            assert refused == "invalid input: a Redis string cannot be set to NULL; delete the key (DEL) instead"
+            let other = qdx.core.StagedEdit { id: std.Uuid.nil(), r#namespace: "1", container: "*", primary_key: [("key", .String("k"))], column: "value", old_value: .Null, new_value: .String("v") }
+            let others: Vec<qdx.core.StagedEdit> = [other]
+            let refused = t_err(try qdx.core.DatabaseDriver.apply_staged_edits(others.view_of(), t_policy(false, 100)))
+            let named = "operation blocked by policy: namespace '1' is not the database this connection is bound to ('0'); open the connection on that database instead"
+            assert refused == named
+            let numbered = qdx.core.StagedEdit { id: std.Uuid.nil(), r#namespace: "0", container: "*", primary_key: [("id", .Int(7)), ("key", .String("k"))], column: "value", old_value: .Null, new_value: .String("v") }
+            let numbered_edits: Vec<qdx.core.StagedEdit> = [numbered]
+            let refused = t_err(try qdx.core.DatabaseDriver.apply_staged_edits(numbered_edits.view_of(), t_policy(false, 100)))
+            let one_key = "invalid input: a Redis key is identified by its name alone: the primary key must be exactly one 'key' column holding the key name"
+            assert refused == one_key
+            assert RedisDriver.sent(mixed).is_empty()
+        }
+        // A key that no longer holds a string is left alone: replacing a hash with a string is
+        // not what editing a cell means.
+        let changed = t_driver(t_bytes("+hash\r\n"))
+        defer RedisDriver.close(move changed)
+        provide { qdx.core.DatabaseDriver.Redis(changed) } {
+            let edits: Vec<qdx.core.StagedEdit> = [t_edit("*", "k", "value", .String("v"))]
+            let refused = t_err(try qdx.core.DatabaseDriver.apply_staged_edits(edits.view_of(), t_policy(false, 100)))
+            assert refused == "query error: key 'k' was not updated: it no longer holds a string (it is hash now)"
+        }
+        let gone = t_driver(t_bytes("+none\r\n"))
+        defer RedisDriver.close(move gone)
+        provide { qdx.core.DatabaseDriver.Redis(gone) } {
+            let edits: Vec<qdx.core.StagedEdit> = [t_edit("*", "k", "value", .String("v"))]
+            let refused = t_err(try qdx.core.DatabaseDriver.apply_staged_edits(edits.view_of(), t_policy(false, 100)))
+            assert refused == "query error: key 'k' was not updated: it no longer holds a string (it is gone now)"
+        }
+    }
+}
+
+/// A login on a scripted connection: what it came to, and what it sent.
+fn t_login(cfg: RedisConfig, move script: Vec<u8>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    let conn = RedisConn.scripted(move script)
+    let outcome = try RedisConn.startup(mut conn, cfg, "redis://:s3cr3t@scripted:6379/0", NO_DEADLINE)
+    let sent = RedisConn.sent(conn)
+    let revision = if conn.protocol == .RESP3 { "resp3" } else { "resp2" }
+    RedisConn.discard(move conn)
+    match move outcome {
+        .Ok(_) => "ok $revision sent=${std.enc.hex_str(sent.view_of())}",
+        .Err(failure) => {
+            let failed: Result<(), CallFailure> = .Err(failure)
+            "ERR ${t_call(move failed)}"
+        },
+    }
+}
+
+/// The bytes of `commands`, as hex, to compare a login's output with.
+fn t_hex_of(commands: Vec<Vec<str>>) -> str {
+    let encoded: Vec<Vec<u8>> = []
+    for command in commands {
+        let args = command_bytes(command.view_of())
+        let wire = encode_command(args.view_of())
+        encoded.push(move wire)
+    }
+    std.enc.hex_str(t_joined(move encoded).view_of())
+}
+
+/// A configuration that logs in as `password` on database `db`.
+fn t_login_config(db: u64, password: str) -> RedisConfig {
+    let cfg = t_config()
+    cfg.db = db
+    cfg.password = qdx.crypto.SecretString.new(password)
+    cfg
+}
+
+test "a connection logs in with AUTH and is bound to its database with SELECT, by HELLO in RESP3, and a refused login is reported in the server's words" {
+    provide { std.sys.Host, qdx.tls.OpensslTls } {
+        // A password alone: AUTH, then SELECT for a database other than 0.
+        let asked = t_hex_of([["AUTH", "s3cr3t"], ["SELECT", "3"]])
+        assert t_login(t_login_config(3, "s3cr3t"), t_bytes("+OK\r\n+OK\r\n")) == "ok resp2 sent=$asked"
+        // A user name goes first; database 0 needs no SELECT; no password means no AUTH at all.
+        let with_user = t_login_config(0, "p@ss")
+        with_user.username = .Some("app")
+        assert t_login(with_user, t_bytes("+OK\r\n")) == "ok resp2 sent=${t_hex_of([["AUTH", "app", "p@ss"]])}"
+        assert t_login(t_config(), t_bytes("")) == "ok resp2 sent="
+        // RESP3 logs in with HELLO, which carries the credential and names the revision.
+        let hello = "%7\r\n$6\r\nserver\r\n$5\r\nredis\r\n$7\r\nversion\r\n$5\r\n7.2.6\r\n$5\r\nproto\r\n:3\r\n$2\r\nid\r\n:10\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
+        let resp3 = t_login_config(0, "s3cr3t")
+        resp3.protocol = .RESP3
+        assert t_login(resp3, t_bytes(hello)) == "ok resp3 sent=${t_hex_of([["HELLO", "3", "AUTH", "s3cr3t"]])}"
+        // A refused login keeps the server's words, scrubbed of the credential.
+        let password = t_login_config(0, "s3cr3t")
+        let refused = "-WRONGPASS invalid username-password pair or user is disabled.\r\n"
+        let refused_login = t_login(password, t_bytes(refused))
+        assert refused_login == "ERR unauthorized: Redis authentication failed: WRONGPASS invalid username-password pair or user is disabled."
+        let leaked = t_login(t_login_config(0, "s3cr3t"), t_bytes("-ERR bad password s3cr3t\r\n"))
+        assert leaked == "ERR unauthorized: Redis authentication failed: ERR bad password [REDACTED]"
+        // In RESP3, HELLO can be refused for a reason that is not the credential.
+        let no_proto = t_login_config(0, "s3cr3t")
+        no_proto.protocol = .RESP3
+        let unsupported = t_login(no_proto, t_bytes("-NOPROT unsupported protocol version\r\n"))
+        assert unsupported == "ERR query error: Redis error: NOPROT unsupported protocol version"
+        // Anything but OK is not a login, and the connection is not trusted afterwards.
+        let odd = t_login(t_login_config(0, "s3cr3t"), t_bytes(":1\r\n"))
+        assert odd == "ERR broken: connection error: unexpected reply to AUTH"
+        let queued = t_login(t_login_config(0, "s3cr3t"), t_bytes("+QUEUED\r\n"))
+        assert queued == odd
+        assert t_login(t_login_config(1, "s3cr3t"), t_bytes("+OK\r\n:1\r\n")) == "ERR broken: connection error: unexpected reply to SELECT"
+        // A SELECT the server refuses is the server's error.
+        let out_of_range = t_login(t_login_config(1, "s3cr3t"), t_bytes("+OK\r\n-ERR DB index is out of range\r\n"))
+        assert out_of_range == "ERR query error: Redis error: ERR DB index is out of range"
+        // A server that goes away mid-login is a lost connection.
+        let lost = t_login(t_login_config(0, "s3cr3t"), t_bytes(""))
+        assert lost == "ERR broken: connection error: the server closed the connection"
+    }
+}
+
+/// The value the test server holds for `key`, as text.
+fn t_value_of(key: [u8]) -> str {
+    let name = std.text.from_utf8_lossy(key)
+    if name == "greeting" {
+        return "hello"
+    }
+    "v-$name"
+}
+
+/// Answers one command the way a small Redis would. A few keys hold fixed values, `SCAN`
+/// returns one page, and anything else is refused by name.
+fn t_answer(move args: Vec<Vec<u8>>) -> Vec<u8> {
+    if args.is_empty() {
+        return t_bytes("-ERR empty array\r\n")
+    }
+    let name = std.text.ascii_upper_str(std.text.from_utf8_lossy(args[0].view_of()))
+    if name == "PING" || name == "AUTH" || name == "SELECT" {
+        return encode_reply(.Simple(if name == "PING" { "PONG" } else { "OK" }), false)
+    }
+    if name == "INFO" {
+        return t_bulk("# Server\r\nredis_version:7.2.6\r\n\r\n")
+    }
+    if name == "SCAN" {
+        return t_bytes("*2\r\n$1\r\n0\r\n*2\r\n$7\r\nusers:1\r\n$7\r\nusers:2\r\n")
+    }
+    if name == "GET" && args.len() == 2 {
+        return t_bulk(t_value_of(args[1].view_of()))
+    }
+    if name == "STRLEN" && args.len() == 2 {
+        return encode_reply(.Int(t_value_of(args[1].view_of()).len().to_i64()), false)
+    }
+    if name == "MGET" && args.len() > 1 {
+        let values: Vec<Reply> = []
+        let i: u64 = 1
+        while i < args.len() {
+            let value = t_bytes(t_value_of(args[i].view_of()))
+            values.push(.Bulk(move value))
+            i += 1
+        }
+        return encode_reply(.Array(move values), false)
+    }
+    encode_reply(.Error { code: "ERR", detail: "unknown command '$name'" }, false)
+}
+
+/// Answers every whole command in `pending` from `at` on, moving `at` past what it answered
+/// and keeping a copy of it in `seen`. Returns the bytes to send back.
+fn t_answers(mut pending: std.bytes.Bytes, mut at: u64, mut seen: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let serving = true
+    while serving {
+        let decoded = decode_reply(pending.view_range(at, pending.len()))
+        match move decoded {
+            .Ok(.Whole { reply, used }) => {
+                let from = at
+                at += used
+                seen.append_move(pending.view_range(from, at).to_vec())
+                if reply is .Array(parts) {
+                    let command: Vec<Vec<u8>> = []
+                    for part in parts {
+                        if part is .Bulk(bytes) {
+                            command.push(bytes.clone())
+                        }
+                    }
+                    out.append_move(t_answer(move command))
+                }
+            },
+            _ => serving = false,
+        }
+    }
+    out
+}
+
+/// Writes every byte of `data` to the non-blocking socket `fd`, waiting as long as `by` allows.
+fn t_send_all(fd: std.os.Fd, data: [u8], by: Deadline) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tx = std.bytes.Bytes.from_vec(data.to_vec())
+    let sent: u64 = 0
+    while sent < tx.len() {
+        let n = try std.sys.Net.send_from(fd, tx, sent)
+        let blocked = match move n {
+            .Ok(0) => true,
+            .Ok(count) => {
+                sent += count
+                false
+            },
+            .Err(e) => e.kind is std.sys.IoKind.WouldBlock || std.sys.IoError.is_interrupted(e),
+        }
+        if blocked {
+            let ready = try wait_ready(fd, true, by)
+            if !(ready is .Ok(true)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// A small RESP server on the connected socket `fd`: it answers each command as it arrives
+/// whole, until the client closes the connection or `T_WAIT_MS` passes without a word.
+/// Returns everything the client sent.
+fn t_serve_plain(move fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let by = Deadline.after(std.sys.Clock.now(), T_WAIT_MS)
+    let pending = std.bytes.Bytes.with_capacity(4096)
+    let at: u64 = 0
+    let seen: Vec<u8> = []
+    let serving = true
+    while serving {
+        pending.reserve(65_536)
+        let got = try std.sys.Net.recv(fd, mut pending)
+        let blocked = match move got {
+            .Ok(0) => {
+                serving = false
+                false
+            },
+            .Ok(_) => false,
+            .Err(e) => e.kind is std.sys.IoKind.WouldBlock || std.sys.IoError.is_interrupted(e),
+        }
+        if serving && blocked {
+            let ready = try wait_ready(fd, false, by)
+            if !(ready is .Ok(true)) {
+                serving = false
+            }
+        }
+        if serving {
+            let answers = t_answers(mut pending, mut at, mut seen)
+            if !answers.is_empty() && !t_send_all(fd, answers.view_of(), by) {
+                serving = false
+            }
+        }
+    }
+    seen
+}
+
+/// The same server, over TLS from the very first byte: it takes the handshake with `server`,
+/// then answers inside the record layer until the client ends the session or `T_WAIT_MS`
+/// passes. Returns everything the client sent, read as TLS records.
+fn t_serve_tls(move fd: std.os.Fd, server: qdx.tls.TlsServerConfig) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let accepted = try qdx.tls.tls_accept_fd(fd.borrow().raw_fd(), server, T_WAIT_MS)
+    let conn = match move accepted {
+        .Ok(conn) => conn,
+        .Err(_) => return [],
+    }
+    defer qdx.tls.tls_close(move conn)
+    let pending = std.bytes.Bytes.with_capacity(4096)
+    let at: u64 = 0
+    let seen: Vec<u8> = []
+    let serving = true
+    while serving {
+        let chunk: [u8; 16384] = [0; 16384]
+        let got = try qdx.tls.tls_read(mut conn, mut chunk, T_WAIT_MS)
+        match move got {
+            .Ok(0) => serving = false,
+            .Ok(count) => {
+                pending.push_bytes(chunk[0..count])
+                let answers = t_answers(mut pending, mut at, mut seen)
+                if !answers.is_empty() {
+                    let sent = try qdx.tls.tls_write_all(mut conn, answers.view_of(), T_WAIT_MS)
+                    if sent is .Err(_) {
+                        serving = false
+                    }
+                }
+            },
+            .Err(_) => serving = false,
+        }
+    }
+    seen
+}
+
+/// The first connection to `listener` before `by`, or nothing.
+fn t_accept_within(listener: std.os.Fd, by: Deadline) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    loop {
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        match move accepted {
+            .Ok(fd) => return .Some(fd),
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.WouldBlock || std.sys.IoError.is_interrupted(e)) {
+                    return .None
+                }
+            },
+        }
+        let ready = try wait_ready(listener, false, by)
+        if !(ready is .Ok(true)) {
+            return .None
+        }
+    }
+}
+
+/// Serves the first connection to `listener` in plaintext, then closes the listener.
+fn t_accept(move listener: std.os.Fd) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move listener)
+    let by = Deadline.after(std.sys.Clock.now(), T_WAIT_MS)
+    let peer = t_accept_within(listener, by)
+    match move peer {
+        .Some(fd) => t_serve_plain(move fd),
+        .None => [],
+    }
+}
+
+/// Serves the first connection to `listener` over TLS, then closes the listener.
+fn t_accept_tls(move listener: std.os.Fd, server: qdx.tls.TlsServerConfig) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    defer std.sys.Net.close_quiet(move listener)
+    let by = Deadline.after(std.sys.Clock.now(), T_WAIT_MS)
+    let peer = t_accept_within(listener, by)
+    match move peer {
+        .Some(fd) => t_serve_tls(move fd, server),
+        .None => [],
+    }
+}
+
+/// A configuration that reaches the test server on `port` as `password` says, on database 1.
+fn t_server_config(port: u16, password: str, encrypted: bool) -> RedisConfig {
+    let cfg = t_config()
+    cfg.host = "127.0.0.1"
+    cfg.port = port
+    cfg.db = 1
+    cfg.password = qdx.crypto.SecretString.new(password)
+    cfg.tls = if encrypted { .Tls { insecure: true } } else { .Plaintext }
+    cfg
+}
+
+/// The batch every loopback test runs, and what it comes to on the test server.
+const T_BATCH: str = "PING\nGET greeting\nMGET a b\nSCAN 0 COUNT 10"
+
+const T_BATCH_RESULT: str = "#0 value:string | PONG | truncated=false total=1; #1 value:string | hello | truncated=false total=1; #2 key:string value:string | a v-a; b v-b | truncated=false total=2; #3 cursor:string key:string | 0 users:1; 0 users:2 | truncated=false total=2; "
+
+/// A listener on an ephemeral local port, and that port.
+fn t_listen() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})
+    let opened = match move listener {
+        .Err(e) => fail e,
+        .Ok(listener) => listener,
+    }
+    let named = try std.sys.Net.local_port(opened)
+    match move named {
+        .Err(e) => {
+            std.sys.Net.close_quiet(move opened)
+            fail e
+        },
+        .Ok(port) => (opened, port),
+    }
+}
+
+test "over TCP the driver connects, logs in, binds its database, and runs PING, GET, MGET and SCAN against a real server" {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        let (listener, port) = t_listen()?
+        scope {
+            let raw = std.os.into_raw(move listener)
+            let peer = fork { t_accept(std.os.from_raw(raw)) }
+            let cfg = t_server_config(port, "s3cr3t", false)
+            let driver = RedisDriver.build(move cfg, qdx.crypto.SecretString.new("redis://:s3cr3t@127.0.0.1:$port/1"))
+            provide { qdx.core.DatabaseDriver.Redis(driver) } {
+                assert t_health(try qdx.core.DatabaseDriver.health_check()) == "Redis 7.2.6"
+                assert RedisDriver.db_label(driver) == "1" && !RedisDriver.on_tls(driver)
+                assert t_results(try qdx.core.DatabaseDriver.execute_query(T_BATCH, t_policy(true, 100))) == T_BATCH_RESULT
+                // One connection served every call, and it is kept for the next one.
+                assert !RedisDriver.is_empty(driver) && RedisDriver.evicted(driver) == 0
+            }
+            RedisDriver.close(move driver)
+            let seen = std.tasks.Task.join_ok(move peer)
+            // Everything arrived as RESP commands: the login first, then one PING for the
+            // health check and one for the batch, each read sized before it was fetched, and
+            // no MATCH on SCAN.
+            assert t_occurrences(seen.clone(), "AUTH") == 1 && t_occurrences(seen.clone(), "SELECT") == 1
+            assert t_occurrences(seen.clone(), "PING") == 2 && t_occurrences(seen.clone(), "STRLEN") == 3
+            assert t_occurrences(seen.clone(), "MGET") == 1 && t_occurrences(seen.clone(), "SCAN") == 1
+            assert t_occurrences(seen, "MATCH") == 0
+        }
+    }
+}
+
+test "over TLS the driver makes the session before anything of a login is sent, and speaks only TLS after" {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        let pair = qdx.crypto.generate_self_signed_cert_pem(["localhost", "127.0.0.1"])?
+        let server = qdx.tls.TlsServerConfig { cert_pem: pair.cert_pem.clone(), key_pem: pair.key_pem.clone() }
+        scope {
+            // `Require`, as a rediss:// URI with `#insecure` carries it: the handshake comes
+            // first, the self-signed certificate is taken as it is, and the login, the sizing
+            // and every command go over the record layer.
+            let (listener, port) = t_listen()?
+            let raw = std.os.into_raw(move listener)
+            let peer = fork { t_accept_tls(std.os.from_raw(raw), server.clone()) }
+            let cfg = t_server_config(port, "s3cr3t", true)
+            let driver = RedisDriver.build(move cfg, qdx.crypto.SecretString.new("rediss://:s3cr3t@127.0.0.1:$port/1#insecure"))
+            provide { qdx.core.DatabaseDriver.Redis(driver) } {
+                assert t_health(try qdx.core.DatabaseDriver.health_check()) == "Redis 7.2.6"
+                assert RedisDriver.on_tls(driver) && RedisDriver.db_label(driver) == "1"
+                assert t_results(try qdx.core.DatabaseDriver.execute_query(T_BATCH, t_policy(true, 100))) == T_BATCH_RESULT
+            }
+            RedisDriver.close(move driver)
+            let seen = std.tasks.Task.join_ok(move peer)
+            // Everything the server read, it read inside TLS: the first command it decoded
+            // was the login, and nothing reached it in plaintext before the session was made.
+            let auth = command_bytes(["AUTH", "s3cr3t"])
+            let login = encode_command(auth.view_of())
+            assert std.bytes.eq(seen.view_of()[..login.len()], login.view_of())
+            assert t_occurrences(seen.clone(), "SCAN") == 1 && t_occurrences(seen.clone(), "STRLEN") == 3
+            assert t_occurrences(seen, "MATCH") == 0
+            // `VerifyFull` against the self-signed certificate nobody vouched for: the
+            // handshake is refused, the login is never sent, and the server decodes nothing.
+            let untrusted = qdx.tls.loopback_pair()?
+            let untrusted_peer = fork { t_serve_tls(std.os.from_raw(untrusted[1]), server.clone()) }
+            let client = std.os.from_raw(untrusted[0])
+            let _ = try std.sys.Net.set_nonblocking(client, true)
+            let conn = RedisConn.over_socket(move client)
+            let by = Deadline.after(std.sys.Clock.now(), T_WAIT_MS)
+            let strict = Transport.client_config(.Tls { insecure: false }, "localhost")
+            let refused = try RedisConn.start_tls(mut conn, strict, by)
+            RedisConn.discard(move conn)
+            match move refused {
+                .Err(.Tls(text)) => assert text == "the server's certificate chain or host name did not verify",
+                _ => assert false,
+            }
+            assert std.tasks.Task.join_ok(move untrusted_peer).is_empty()
+        }
+    }
+}
+
+/// A local profile of `tls_mode` that may show every database when `reaching` is set.
+fn t_profile(tls_mode: qdx.core.TlsMode, reaching: bool) -> qdx.core.ConnectionProfile {
+    qdx.core.ConnectionProfile {
+        name: "cache",
+        driver: .Redis,
+        env: .Local,
+        readonly: true,
+        show_all_databases: reaching,
+        host: "scripted",
+        port: .Some(6379),
+        database: .Some("3"),
+        username: .None,
+        tls_mode,
+        secret_key: "",
+        remote: .None,
+        created_at: "",
+        updated_at: "",
+    }
+}
+
+test "a driver is opened from a profile the way the profile is saved: its URI read once, its TLS mode enforced, and its reach kept" {
+    provide { std.sys.Host, qdx.tls.OpensslTls } {
+        assert qdx.core.DriverFactory.kind(RedisDriverFactory {}) == .Redis
+        assert qdx.core.DriverCapabilities.label(qdx.core.DriverFactory.capabilities(RedisDriverFactory {})) == "KEY_VALUE"
+        // The URI asks for plaintext and the profile for TLS: the profile wins.
+        let opened = try RedisDriver.open(t_profile(.Require, true), qdx.crypto.SecretString.new("valkey://app:p%40ss@cache.internal:6380/3"))
+        let driver = match move opened {
+            .Err(e) => {
+                assert false
+                RedisDriver.build(t_config(), qdx.crypto.SecretString.new("redis://scripted"))
+            },
+            .Ok(driver) => driver,
+        }
+        defer RedisDriver.close(move driver)
+        assert RedisDriver.db_label(driver) == "3" && RedisDriver.show_all_databases(driver)
+        assert RedisDriver.is_empty(driver)
+        // A URI that contradicts the profile is refused without one byte of its password.
+        for case in [
+            (qdx.core.TlsMode.Disable, "rediss://:s3cr3t@cache.internal"),
+            (qdx.core.TlsMode.Disable, "postgres://:s3cr3t@cache.internal/app"),
+            (qdx.core.TlsMode.Disable, "redis://:s3cr3t@cache.internal/not-a-number"),
+            (qdx.core.TlsMode.Prefer, "rediss://:s3cr3t@cache.internal/?protocol=resp3"),
+        ] {
+            let refused = try RedisDriver.open(t_profile(case.0, false), qdx.crypto.SecretString.new(case.1))
+            match move refused {
+                .Ok(other) => {
+                    RedisDriver.close(move other)
+                    assert false
+                },
+                .Err(e) => assert !qdx.core.QdxError.display(e).contains("s3cr3t"),
+            }
+        }
+    }
+}
+
+test "a connection the server closed is thrown away: a caller's command fails once and is never repeated, while a driver read is repeated once on a fresh connection" {
+    provide { std.sys.Host, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        // The script ends at once: the server closed the connection, and nothing else is
+        // reachable to replace it with.
+        let driver = t_driver(t_bytes(""))
+        defer RedisDriver.close(move driver)
+        provide { qdx.core.DatabaseDriver.Redis(driver) } {
+            // A user's command is never repeated: a write whose reply was lost may already
+            // have been applied, so the loss is only reported.
+            let lost = t_err(try qdx.core.DatabaseDriver.execute_query("PING", t_policy(true, 100)))
+            assert lost == "connection error: the server closed the connection"
+        }
+        assert RedisDriver.evicted(driver) == 1 && RedisDriver.is_empty(driver)
+        // A driver read is safe to repeat. Here the connection that was lost gives way to a
+        // real server, which answers the repeated PING and the INFO after it.
+        scope {
+            let (listener, port) = t_listen()?
+            let raw = std.os.into_raw(move listener)
+            let peer = fork { t_accept(std.os.from_raw(raw)) }
+            let cfg = t_server_config(port, "", false)
+            let secret = qdx.crypto.SecretString.new("redis://127.0.0.1:$port/1")
+            let retrying = RedisDriver.over(move cfg, secret, RedisConn.scripted(t_bytes("")))
+            provide { qdx.core.DatabaseDriver.Redis(retrying) } {
+                assert t_health(try qdx.core.DatabaseDriver.health_check()) == "Redis 7.2.6"
+                assert RedisDriver.evicted(retrying) == 1 && !RedisDriver.is_empty(retrying)
+            }
+            RedisDriver.close(move retrying)
+            let seen = std.tasks.Task.join_ok(move peer)
+            assert t_occurrences(seen.clone(), "PING") == 1 && t_occurrences(seen, "INFO") == 1
+        }
+    }
+}

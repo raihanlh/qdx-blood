@@ -1,0 +1,243 @@
+/// The keyspace as qdx models it, and the text replies the driver has to parse. Everything in
+/// here is pure: no connection, no clock.
+///
+/// A Redis "database" is one numbered keyspace, so the driver's namespace is the database
+/// index of the connection (`"0"`, `"2"`). Its containers are *key prefixes*: `*` for every
+/// key, or the part of a key name before its first `:` (`users` groups `users:1`, `users:2`).
+namespace qdx.redis
+
+/// The container that names every key of the database.
+pub const ALL_KEYS: str = "*"
+
+/// Keys a schema listing samples before it groups them into prefixes.
+pub const SCHEMA_SAMPLE_KEYS: u64 = 500
+
+/// Most distinct prefix containers a schema listing reports.
+pub const MAX_CONTAINERS: u64 = 200
+
+/// Keys requested from the server by each `SCAN` step the driver issues.
+pub const SCAN_COUNT: u64 = 500
+
+/// Most keys a listing walks with `SCAN` before it returns what it found.
+pub const MAX_SCANNED_KEYS: u64 = 200_000
+
+/// Most keys `describe_object` and `object_stats` look at.
+pub const SAMPLE_KEYS: u64 = 100
+
+/// The `SCAN ... MATCH` pattern that lists the keys of `container`.
+///
+/// `*` matches every key. Any other container is a prefix: `users` names the key `users`
+/// itself and every key below it (`users:1`), so the pattern is the escaped prefix followed by
+/// `*`. That is a little wider than the container (`users2` matches as well), which
+/// `key_belongs` settles for each key. The driver never sends the pattern to the server: it
+/// is kept for a caller that wants to write the command out, and spelled as itself.
+pub fn match_pattern(container: str) -> str {
+    if container == ALL_KEYS {
+        return ALL_KEYS.clone()
+    }
+    "${qdx.core.redis_glob_escape(container)}*"
+}
+
+/// Whether `key` is one of `container`'s keys: the key of that very name, or the prefix, a
+/// colon, and anything after it. A key that merely starts with the same characters is another
+/// container's.
+pub fn key_belongs(key: str, container: str) -> bool {
+    if container == ALL_KEYS {
+        return true
+    }
+    key == container || key.starts_with("$container:")
+}
+
+/// `key_belongs` for a key as it came from the server, which need not be UTF-8.
+pub fn key_bytes_belong(key: [u8], container: str) -> bool {
+    if container == ALL_KEYS {
+        return true
+    }
+    if key.len() == container.len() {
+        let same = true
+        let i: u64 = 0
+        while i < key.len() {
+            if key[i] != container.byte(i) {
+                same = false
+            }
+            i += 1
+        }
+        if same {
+            return true
+        }
+    }
+    // The prefix, a colon, and anything after it.
+    if key.len() < container.len() + 1 {
+        return false
+    }
+    let i: u64 = 0
+    while i < container.len() {
+        if key[i] != container.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    key[container.len()] == ':'
+}
+
+/// The container a key belongs to: the part before its first `:`, or the whole key when it
+/// has none (such a key is a container of its own).
+pub fn key_prefix(key: str) -> str {
+    let cut = try key.find(":")
+    if cut is .Ok(at) {
+        return key[..at].clone()
+    }
+    key.clone()
+}
+
+/// The order the listing shows prefixes in: by how many sampled keys they hold, most first,
+/// then by name.
+fn by_count_then_name(a: (str, u64), b: (str, u64)) -> std.Ordering {
+    if a.1 != b.1 {
+        return if a.1 > b.1 { .Less } else { .Greater }
+    }
+    std.text.cmp(a.0, b.0)
+}
+
+/// Sorts `prefixes` into the order the listing shows them in. A sample holds a few hundred
+/// prefixes at most, so an insertion sort is all this takes, and it keeps the order of equals.
+fn sort_prefixes(mut items: Vec<(str, u64)>) {
+    let i: u64 = 1
+    while i < items.len() {
+        let j = i
+        while j > 0 && by_count_then_name(items[j].clone(), items[j - 1].clone()) == .Less {
+            let later = items[j - 1].clone()
+            items[j - 1] = items[j].clone()
+            items[j] = later
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+/// Groups sampled keys into the containers qdx shows: `*` for the whole keyspace, then every
+/// prefix by how many of the sampled keys it holds. A sample with no keys yields no container
+/// at all. `total` is the database size, when it is known.
+pub fn containers_from_sample(keys: [str], total: Option<u64>) -> Vec<qdx.core.ContainerNode> {
+    let names: Vec<str> = []
+    let counts: Vec<u64> = []
+    let sampled: u64 = 0
+    for key in keys {
+        let prefix = key_prefix(key.clone())
+        let known: Option<u64> = .None
+        let i: u64 = 0
+        while i < names.len() {
+            if names[i] == prefix {
+                known = .Some(i)
+            }
+            i += 1
+        }
+        if known is .Some(at) {
+            counts[at] += 1
+        } else {
+            names.push(prefix.clone())
+            counts.push(1)
+        }
+        sampled += 1
+    }
+    if sampled == 0 {
+        return []
+    }
+    let prefixes: Vec<(str, u64)> = []
+    let i: u64 = 0
+    while i < names.len() {
+        prefixes.push((names[i].clone(), counts[i]))
+        i += 1
+    }
+    sort_prefixes(mut prefixes)
+    let out: Vec<qdx.core.ContainerNode> = [qdx.core.ContainerNode { name: ALL_KEYS.clone(), kind: .KeyPrefix, estimated_rows: total }]
+    let i: u64 = 0
+    while i < prefixes.len() && i < MAX_CONTAINERS {
+        out.push(qdx.core.ContainerNode { name: prefixes[i].0.clone(), kind: .KeyPrefix, estimated_rows: .Some(prefixes[i].1) })
+        i += 1
+    }
+    out
+}
+
+/// One `field: value` line of an `INFO` reply, under the `# section` header above it.
+pub struct InfoLine {
+    pub section: str
+    pub field: str
+    pub value: str
+}
+
+/// Parses an `INFO` reply. Header lines (`# Server`) set the section of the lines after them,
+/// and every other non-empty line is split at its first `:`; a line without one is kept with an
+/// empty value so that nothing of the reply is dropped.
+pub fn parse_info(text: str) -> Vec<InfoLine> {
+    let section = ""
+    let lines: Vec<InfoLine> = []
+    for raw in std.text.lines(text) {
+        let line = raw.trim()
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("#") {
+            section = line[1..].trim().clone()
+            continue
+        }
+        let cut = try line.find(":")
+        if cut is .Ok(at) {
+            lines.push(InfoLine { section: section.clone(), field: line[..at].trim().clone(), value: line[at + 1..].trim().clone() })
+        } else {
+            lines.push(InfoLine { section: section.clone(), field: line.clone(), value: "" })
+        }
+    }
+    lines
+}
+
+/// Database indices named by an `INFO keyspace` reply, ascending. The reply only lists
+/// databases that hold keys.
+pub fn parse_keyspace(text: str) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    for line in parse_info(text) {
+        if line.field.starts_with("db") {
+            let index: Option<u64> = try std.num.parse_u64(line.field[2..].clone())
+            if index is .Some(db) {
+                indices.push(db)
+            }
+        }
+    }
+    indices.sort()
+    indices.dedup()
+    indices
+}
+
+/// The value of the first `field` line of `info_server` that is not empty.
+fn info_value(info_server: str, name: str) -> Option<str> {
+    for line in parse_info(info_server) {
+        if line.field == name && !line.value.is_empty() {
+            return .Some(line.value.clone())
+        }
+    }
+    .None
+}
+
+/// The server kind and version read from an `INFO server` reply: `Valkey` when the server
+/// reports a `valkey_version`, otherwise `Redis`.
+pub fn server_version(info_server: str) -> Option<(str, str)> {
+    let valkey = info_value(info_server, "valkey_version")
+    if valkey is .Some(version) {
+        return .Some(("Valkey", version))
+    }
+    let redis = info_value(info_server, "redis_version")
+    if redis is .Some(version) {
+        return .Some(("Redis", version))
+    }
+    .None
+}
+
+/// The server kind and version as the health check reports them (`Redis 7.2.6`), or `Redis`
+/// alone when the server did not say.
+pub fn server_version_label(info_server: str) -> str {
+    let found = server_version(info_server)
+    if found is .Some((kind, version)) {
+        return "$kind $version"
+    }
+    "Redis".clone()
+}

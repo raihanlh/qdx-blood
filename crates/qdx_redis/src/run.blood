@@ -1,0 +1,324 @@
+/// Running Redis command batches, and browsing and counting the keys of a container.
+///
+/// A command is sent only once its read is known to stay within the policy: from its
+/// arguments where they fix its size (`query.blood`), and from sizing commands the server
+/// answers first where they do not.
+namespace qdx.redis
+
+/// A batch validated whole before its first command is sent.
+pub struct Prepared {
+    pub commands: Vec<Vec<str>>
+    /// The sizing each command needs before it runs, in the order of `commands`.
+    pub sizings: Vec<Option<Sizing>>
+    /// The batch holds a write, an administrative command or a subscription: those change what
+    /// the shared connection is for every later caller, so it is let go of once the batch is
+    /// over.
+    pub touched: bool
+}
+
+/// A caller-supplied name as a refusal may quote it: at most 64 bytes, on a character
+/// boundary.
+fn short(text: str) -> str {
+    truncate_utf8(text, 64, "… [truncated]")
+}
+
+/// Validates a batch from its text alone, before a connection is taken: the policy of
+/// `qdx.core` (`parse_and_validate_redis_commands`), then the namespace of `SELECT`, then the
+/// preflight bound of every command.
+pub fn prepare(query: str, policy: qdx.core.ExecutionPolicy, db_label: str, show_all_databases: bool) -> Prepared fails { qdx.core.QdxError } {
+    let commands = qdx.core.parse_and_validate_redis_commands(query, policy)?
+    let sizings: Vec<Option<Sizing>> = []
+    let touched = false
+    for command in commands {
+        ensure_select_allowed(show_all_databases, db_label, command.view_of())?
+        sizings.push(ensure_bounded(command.view_of(), policy.max_rows)?)
+        if qdx.core.redis_command_risk(command.view_of()) != .SafeRead {
+            touched = true
+        }
+    }
+    Prepared { commands, sizings, touched }
+}
+
+/// A `qdx.core` refusal, as the failure of a call.
+fn blocked(move detail: str) -> CallFailure {
+    .Failed(.PolicyBlocked(detail))
+}
+
+/// A refusal of `qdx.core` as a failure of a call; nothing when it passed.
+fn checked(move outcome: Result<(), qdx.core.QdxError>) fails { CallFailure } {
+    match move outcome {
+        .Ok(_) => (),
+        .Err(e) => fail .Failed(e),
+    }
+}
+
+/// Runs the probes of `s` on `conn` first and refuses the read they do not clear: the sizes
+/// they report, added together, must be within what the policy allows to be fetched whole.
+/// A probe that is not a plain non-negative integer means the size is not known, so the read
+/// is refused.
+///
+/// For a collection measured by its count, the engine memory of each of its keys is probed
+/// against `MAX_RESULT_BYTES` as well, so a collection read cannot buffer arbitrarily many
+/// bytes before its reply is trimmed.
+pub fn Sizing.check(mut conn: RedisConn, s: Sizing, max_rows: u64, d: Deadline, secret: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { CallFailure } {
+    let probes = Sizing.probes(s)
+    let replies = RedisConn.pipeline(mut conn, probes.view_of(), d, secret)?
+    if replies.len() != probes.len() {
+        fail .Failed(Sizing.unreadable(s))
+    }
+    let total: u64 = 0
+    for reply in replies {
+        // A missing key sizes as nothing.
+        if s is .Memory(_) && reply is .Nil {
+            continue
+        }
+        if !(reply is .Int(n) && n >= 0) {
+            fail .Failed(Sizing.unreadable(s))
+        }
+        if reply is .Int(n) {
+            total = add_saturating(total, n.to_u64())
+        }
+    }
+    checked(try Sizing.ensure_within(s, total, max_rows))?
+    if sized_memory(s) is .Some(keys) {
+        let memory: Vec<Vec<Vec<u8>>> = []
+        for key in keys {
+            memory.push([str_bytes("MEMORY"), str_bytes("USAGE"), key.clone()])
+        }
+        let replies = RedisConn.pipeline(mut conn, memory.view_of(), d, secret)?
+        let used: u64 = 0
+        for reply in replies {
+            if reply is .Nil {
+                continue
+            }
+            if !(reply is .Int(n) && n >= 0) {
+                fail .Failed(Sizing.unreadable(s))
+            }
+            if reply is .Int(n) {
+                used = add_saturating(used, n.to_u64())
+            }
+        }
+        if used > MAX_RESULT_BYTES {
+            fail blocked("${Sizing.subject(s)} use(s) $used bytes, over the ${MAX_RESULT_BYTES / (1024 * 1024)} MiB result-size limit")
+        }
+    }
+}
+
+/// Runs the commands of a prepared batch, one after the other, on `conn`.
+///
+/// Every command shares one deadline and one byte budget, so a batch cannot take longer, or
+/// keep more, than the policy allows for one. The first command the server refuses ends the
+/// batch; the commands before it have run, as they would in a shell. No command is sent until
+/// its read is known to stay within the policy: a command that would fetch a whole collection
+/// is sized first, and refused when it is over the limit. Measuring and fetching are one
+/// round trip apart, so a collection that grows in between is still trimmed on arrival.
+fn run_commands(mut conn: RedisConn, move prepared: Prepared, policy: qdx.core.ExecutionPolicy, d: Deadline, secret: str) -> Vec<qdx.core.QueryResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { CallFailure } {
+    let budget = ByteBudget.new(MAX_RESULT_BYTES)
+    let results: Vec<qdx.core.QueryResult> = []
+    let commands = prepared.commands
+    let sizings = prepared.sizings
+    let index: u64 = 0
+    while index < commands.len() {
+        if Deadline.passed(d, std.sys.Clock.now()) {
+            fail .TimedOut
+        }
+        // A whole collection is measured first, since only the server knows how much of it
+        // there is: an algebra of several in each of them, and the sizes added.
+        if sizings[index] is .Some(sizing) {
+            Sizing.check(mut conn, sizing.clone(), policy.max_rows, d, secret)?
+        }
+        let started = std.sys.Clock.now()
+        let wire = command_bytes(commands[index].view_of())
+        let reply = RedisConn.send(mut conn, wire.view_of(), d, secret)?
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000
+        let shaped = try shape_reply(commands[index].view_of(), move reply, policy.max_rows, mut budget)
+        match move shaped {
+            .Ok(shaped) => results.push(qdx.core.QueryResult { statement_index: index, elapsed_ms, result: shaped.kind, warnings: shaped.warnings }),
+            .Err(e) => fail .Failed(e),
+        }
+        index += 1
+    }
+    results
+}
+
+/// Runs a prepared batch on the shared connection. The batch was validated before a
+/// connection was taken; one the batch changed (`touched`) is let go of once it is over.
+pub fn execute_batch(mut inner: DriverInner, move prepared: Prepared, policy: qdx.core.ExecutionPolicy, d: Deadline) -> Vec<qdx.core.QueryResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { CallFailure } {
+    let touched = prepared.touched
+    let secret = secret_of(inner)
+    let conn = acquire(mut inner, d)?
+    let ran = try run_commands(mut conn, move prepared, policy, d, secret)
+    if touched {
+        RedisConn.discard(move conn)
+        match move ran {
+            .Ok(results) => return results,
+            .Err(failure) => fail failure,
+        }
+    }
+    let settled = settle(mut inner, move conn, move ran)
+    match move settled {
+        .Ok(results) => results,
+        .Err(failure) => fail failure,
+    }
+}
+
+/// One column of a browse table.
+fn one_column(move name: str, data_type: str) -> qdx.core.ColumnMeta {
+    qdx.core.ColumnMeta { name, data_type: data_type.clone(), nullable: true, is_primary_key: false }
+}
+
+/// Lists a page of the keys of a container, each with its type, time to live and a bounded
+/// preview of its value.
+///
+/// Keys come in the order `SCAN` returns them, which is stable for an unchanged keyspace but
+/// not sorted; a page is the `offset`-th run of matching keys in that order. The keys are
+/// described one chunk at a time, and each row is kept only while it fits the result budget:
+/// once one does not, no further pipeline is sent for the keys after it.
+pub fn browse_object(mut inner: DriverInner, request: qdx.core.BrowseRequest, policy: qdx.core.ExecutionPolicy, d: Deadline) -> qdx.core.QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { CallFailure } {
+    let container = container_of(request.container)?
+    let filter = filter_of(request.filter)
+    let limit = std.num.min(std.num.max(request.limit, 1), policy.max_rows)
+    let offset = request.offset
+    // One key past the page proves there is more to show.
+    let page_end = if offset > NO_LIMIT - limit { NO_LIMIT } else { offset + limit }
+    let wanted = if page_end == NO_LIMIT { NO_LIMIT } else { page_end + 1 }
+    let started = std.sys.Clock.now()
+    let scanned = scan_keys(mut inner, container, filter, MAX_SCANNED_KEYS, wanted, d)?
+    let found = scanned.keys.len()
+    let page: Vec<Vec<u8>> = []
+    let i: u64 = offset
+    while i < scanned.keys.len() && i < page_end {
+        let key = scanned.keys[i].clone()
+        page.push(key)
+        i += 1
+    }
+    let rows = Rows.new(
+        [one_column("key", "string"), one_column("type", "string"), one_column("ttl", "int64"), one_column("value", "string")],
+        limit,
+        ByteBudget.new(MAX_RESULT_BYTES),
+    )
+    let exhausted = false
+    let at: u64 = 0
+    while at < page.len() && !exhausted {
+        let count = std.num.min(DESCRIBE_CHUNK, page.len() - at)
+        let described = describe_keys(mut inner, page.view_of()[at..at + count], d)?
+        for key in move described {
+            let kept: Vec<qdx.core.DataValue> = [key.key, .String(key.kind), .Int(key.ttl_seconds), key.value]
+            if !Rows.keep(mut rows, move kept) {
+                exhausted = true
+                break
+            }
+        }
+        at += count
+    }
+    let (tabular, warnings, left) = Rows.into_result(move rows, limit)
+    // The total is only known when the keyspace was walked to its end and this is the last page.
+    if scanned.end == .Limit {
+        warnings.push("Scan stopped after $MAX_SCANNED_KEYS keys; narrow the pattern or filter")
+    }
+    let complete = scanned.end == .Exhaustive && !tabular.truncated && found <= page_end
+    tabular.truncated = !complete
+    tabular.total_rows = if complete { .Some(found) } else { .None }
+    qdx.core.QueryResult {
+        statement_index: 0,
+        elapsed_ms: (std.sys.Clock.now() - started) / 1_000_000,
+        result: .Tabular(tabular),
+        warnings,
+    }
+}
+
+/// Keys of a container. The whole keyspace is `DBSIZE`; anything else is counted by walking it
+/// once, without keeping a key. A count may not be wrong, so the walk has no key limit and
+/// stops only when the keyspace ends or the deadline passes.
+pub fn count_rows(mut inner: DriverInner, name: str, filter: Option<str>, d: Deadline) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { CallFailure } {
+    let container = container_of(name)?
+    let filter = filter_of(filter)
+    if container == ALL_KEYS && filter is .None {
+        let reply = driver_cmd(mut inner, ["DBSIZE"], d)?
+        if reply is .Int(count) && count >= 0 {
+            return count.to_u64()
+        }
+        fail .Failed(.Query("unexpected reply to DBSIZE"))
+    }
+    count_keys(mut inner, container, filter, d)?
+}
+
+/// The write a staged edit stands for, checked before anything is applied: the key, and the
+/// value to set.
+///
+/// A Redis key is identified by its name alone and only a string value can be written inline;
+/// any other shape is refused, so the batch is verified whole before its first write runs.
+fn staged_write(db_label: str, edit: qdx.core.StagedEdit) -> (str, str) fails { qdx.core.QdxError } {
+    ensure_namespace(db_label, edit.r#namespace)?
+    if !(edit.primary_key.len() == 1 && edit.primary_key[0].1 is .String(_)) {
+        fail .InvalidInput("a Redis key is identified by its name alone: the primary key must be exactly one 'key' column holding the key name")
+    }
+    let key = if edit.primary_key[0].1 is .String(k) { k.clone() } else { "" }
+    if edit.column != "value" {
+        fail .InvalidInput("only the 'value' of a string key can be edited inline; column '${short(edit.column.clone())}' is not writable here")
+    }
+    if edit.container != ALL_KEYS && !key_belongs(key.clone(), edit.container.trim()) {
+        fail .InvalidInput("the key is not one of the container the edit was staged for")
+    }
+    if edit.new_value is .Null {
+        fail .InvalidInput("a Redis string cannot be set to NULL; delete the key (DEL) instead")
+    }
+    (key, qdx.core.DataValue.to_display_string(edit.new_value))
+}
+
+/// Sets each key to its new value, keeping its time to live.
+///
+/// The value is sent as one argument, whatever it contains. A key that no longer holds a
+/// string is left alone: replacing a hash or a list with a string is not what editing a cell
+/// means. (`TYPE` and `SET` are two commands, so the check and the write are not atomic; the
+/// window between them is one round trip.)
+fn run_edits(mut conn: RedisConn, writes: [(str, str)], d: Deadline, secret: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { CallFailure } {
+    let applied: u64 = 0
+    for write in writes {
+        let key = write.0.clone()
+        let probe: Vec<Vec<u8>> = [str_bytes("TYPE"), str_bytes(key.clone())]
+        let probed = try RedisConn.ask(mut conn, probe.view_of(), d, secret)
+        match move probed {
+            .Err(failure) => fail failure,
+            .Ok(reply) => {
+                let kind = if reply is .Simple(text) { text.clone() } else { "none" }
+                if kind != "string" {
+                    let now = if kind == "none" { "gone" } else { kind }
+                    fail .Failed(.Query("key '${short(key.clone())}' was not updated: it no longer holds a string (it is $now now)"))
+                }
+            },
+        }
+        let set: Vec<Vec<u8>> = [str_bytes("SET"), str_bytes(key.clone()), str_bytes(write.1.clone()), str_bytes("KEEPTTL")]
+        RedisConn.send(mut conn, set.view_of(), d, secret)?
+        applied += 1
+    }
+    applied
+}
+
+/// Applies staged inline edits: each one sets a string key's value and keeps its time to live.
+/// Fails `ReadOnlyViolation` under a readonly `policy`, before a connection is taken.
+pub fn apply_staged_edits(mut inner: DriverInner, edits: [qdx.core.StagedEdit], policy: qdx.core.ExecutionPolicy, d: Deadline) -> qdx.core.MutationResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls } fails { CallFailure } {
+    if policy.readonly {
+        fail .Failed(.ReadOnlyViolation("cannot apply staged edits while connection is readonly"))
+    }
+    if edits.is_empty() {
+        return qdx.core.MutationResult { affected_rows: 0, summary: "No staged edits to apply" }
+    }
+    // The batch is verified whole before its first write runs.
+    let writes: Vec<(str, str)> = []
+    for edit in edits {
+        let write = try staged_write(RedisConfig.db_label(inner.config), edit)
+        match move write {
+            .Ok(one) => writes.push(one),
+            .Err(e) => fail .Failed(e),
+        }
+    }
+    let secret = secret_of(inner)
+    let conn = acquire(mut inner, d)?
+    let ran = try run_edits(mut conn, writes.view_of(), d, secret)
+    let settled = settle(mut inner, move conn, move ran)
+    match move settled {
+        .Ok(applied) => qdx.core.MutationResult { affected_rows: applied, summary: "Set $applied key(s), keeping their time to live" },
+        .Err(failure) => fail failure,
+    }
+}

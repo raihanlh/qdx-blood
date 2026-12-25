@@ -1,0 +1,30 @@
+/// `qdx.redis`: the Redis driver `qdx` speaks with, in pure Blood.
+///
+/// The RESP2 and RESP3 wire protocol lives here (the codec in `decode.blood`, the connection
+/// in `client.blood`), so everything the policy depends on stays under this package's control:
+/// the depth a reply may nest to, the length of a bulk string and the count of an array, the
+/// bytes one operation may keep, and the deadline every read waits until. No socket does
+/// anything but carry bytes; a connection that needs TLS makes it with `qdx.tls` over the same
+/// socket before anything of a login is sent, and releases it when the connection is let go.
+///
+/// A command reaches the server only once its read is known to stay within the policy: the
+/// batch is validated by `qdx.core.parse_and_validate_redis_commands` before a connection is
+/// even taken, every command is then bounded by its arguments (`query.blood`), and one that
+/// would fetch a whole collection is sized by the server first (`STRLEN`, `HLEN`, `SCARD`,
+/// `ZCARD`, `MEMORY USAGE`). A call that outlives its deadline has its connection thrown away
+/// rather than handed to the next caller.
+///
+/// `qdx.core` reaches `qdx.crypto` and `qdx.keychain` through their C shims, and `qdx.tls`
+/// links libssl, so every edge is opted in with `allow_ffi: true`, and both capabilities are
+/// declared here because the `DatabaseDriver.Redis` layer names those extern services in its
+/// `needs`. A root provides them beside the layer, as in
+/// `provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, DatabaseDriver.Redis(driver) }`.
+Package {
+    name: "qdx.redis"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "qdx.core", source: .Path { path: "../qdx_core" }, allow_ffi: true }
+        Dep { name: "qdx.crypto", source: .Path { path: "../../deps/crypto" }, allow_ffi: true }
+        Dep { name: "qdx.tls", source: .Path { path: "../../deps/tls" }, allow_ffi: true }
+    ]
+}

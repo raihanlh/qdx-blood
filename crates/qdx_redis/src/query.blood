@@ -1,0 +1,838 @@
+/// The preflight bounds of a Redis command: what decides, from a command's arguments alone,
+/// whether its read can be bounded, and which sizing commands the server must answer first
+/// where the arguments do not fix its size.
+///
+/// Every reply is capped and trimmed once decoded, but by then the server has already built
+/// and sent the whole of it. A read whose size is fixed by its arguments is refused here when
+/// that size is over the limit; one that would fetch a whole collection, or a value, comes
+/// back with the `Sizing` commands to run first. Anything that cannot be read with certainty
+/// is refused, and a read the driver does not know how to bound is refused too: a missing
+/// bound never reads as an unbounded read.
+namespace qdx.redis
+
+/// Longest a caller-supplied name is quoted in an error message.
+const MAX_ECHOED_NAME_BYTES: u64 = 64
+
+/// Most keys one `MGET`-style command may name, however high the row limit is: each of them
+/// brings back a value of its own, and the whole batch shares one byte budget.
+pub const MAX_BATCH_KEYS: u64 = 1000
+
+/// Writes whose reply is the value the caller ran the command for.
+const VALUE_RETURNING_WRITES: [str; 16] = [
+    "INCR", "DECR", "INCRBY", "DECRBY", "INCRBYFLOAT", "APPEND", "GETSET", "GETDEL", "LPOP", "RPOP", "LMOVE",
+    "RPOPLPUSH", "SPOP", "ZPOPMIN", "ZPOPMAX", "XADD",
+]
+
+/// A command refused because it would read more than the policy allows.
+fn refused(move detail: str) -> qdx.core.QdxError {
+    .PolicyBlocked(detail)
+}
+
+/// The upper-cased command name.
+fn upper(name: str) -> str {
+    std.text.ascii_upper_str(name)
+}
+
+/// A caller-supplied name as a refusal may quote it: at most `MAX_ECHOED_NAME_BYTES` bytes,
+/// on a character boundary.
+fn echo(text: str) -> str {
+    truncate_utf8(text, MAX_ECHOED_NAME_BYTES, "… [truncated]")
+}
+
+/// The bytes of every argument from `from` on.
+fn bytes_from(command: [str], from: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let i: u64 = from
+    while i < command.len() {
+        out.push(str_bytes(command[i].clone()))
+        i += 1
+    }
+    out
+}
+
+/// The bytes of the first `count` arguments from `from` on.
+fn bytes_upto(command: [str], from: u64, count: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let i: u64 = from
+    while i < command.len() && i < from + count {
+        out.push(str_bytes(command[i].clone()))
+        i += 1
+    }
+    out
+}
+
+/// True when any argument of `command` is `word`, in any letter case.
+fn has_word(command: [str], word: str) -> bool {
+    for arg in command {
+        if std.text.eq_ignore_ascii_case(arg, word) {
+            return true
+        }
+    }
+    false
+}
+
+/// The largest 64-bit signed count a row limit allows.
+fn most_rows(max_rows: u64) -> i64 {
+    if max_rows > 9_223_372_036_854_775_807 {
+        return 9_223_372_036_854_775_807
+    }
+    max_rows.to_i64()
+}
+
+/// A Redis connection is bound to one database, so a request naming any other namespace is
+/// refused rather than answered from the wrong keyspace. An empty namespace means the
+/// connection's own database.
+pub fn ensure_namespace(db_label: str, r#namespace: str) fails { qdx.core.QdxError } {
+    let r#namespace = r#namespace.trim()
+    if r#namespace.is_empty() || r#namespace == db_label {
+        return
+    }
+    fail refused("namespace '${echo(r#namespace.clone())}' is not the database this connection is bound to ('$db_label'); open the connection on that database instead")
+}
+
+/// The container of a request: `*`, or a key prefix. It is handed on trimmed.
+pub fn requested_container(raw: str) -> str fails { qdx.core.QdxError } {
+    let container = raw.trim()
+    if container.is_empty() {
+        fail .Query("a Redis container is a key prefix, or '*' for every key")
+    }
+    container.clone()
+}
+
+/// The user's filter as a client-side glob; blank means none.
+pub fn filter_of(filter: Option<str>) -> Option<str> {
+    if filter is .Some(text) && !text.trim().is_empty() {
+        return .Some(text.trim())
+    }
+    .None
+}
+
+/// `SELECT` moves the shared connection to another database for every later command, so it
+/// runs only where the profile opted into reaching other databases. Readonly mode refuses it
+/// outright, whatever the profile says.
+pub fn ensure_select_allowed(show_all_databases: bool, db_label: str, command: [str]) fails { qdx.core.QdxError } {
+    if show_all_databases || !std.text.eq_ignore_ascii_case(command[0], "SELECT") {
+        return
+    }
+    fail refused("SELECT would move this connection to another database; it is bound to database '$db_label'. Enable 'show all databases' on the profile, or open the connection on that database instead")
+}
+
+/// The argument at `index`. A command too short to hold it is refused: the server would
+/// reject it as well, and qdx does not send a command it has not checked.
+fn argument(command: [str], index: u64) -> str fails { qdx.core.QdxError } {
+    if index < command.len() {
+        return command[index].clone()
+    }
+    fail refused("${upper(command[0].clone())} has too few arguments; qdx only sends a command whose read it can bound")
+}
+
+/// An index, rank, offset or count as Redis reads it: a plain 64-bit integer. Anything else
+/// is refused, since the read it names could not be bounded.
+fn integer(name: str, arg: str) -> i64 fails { qdx.core.QdxError } {
+    let parsed: Option<i64> = try std.num.parse_i64(arg)
+    if parsed is .Some(n) {
+        return n
+    }
+    fail refused("$name was refused: '${echo(arg.clone())}' is not an integer, so the read it names cannot be bounded")
+}
+
+/// An inclusive window of indexes, `start` to `end`, that returns at most the policy's limit
+/// however long the value it reads is.
+///
+/// Redis clamps both ends to the value, so an index past its end returns nothing, and a
+/// negative `start` is its beginning. But an end counted from the end (`-1` is the last
+/// element) reads as far as the value goes, so the end must be a plain index; and the window
+/// the two open must fit the limit: rows for a collection, bytes for a string.
+fn ensure_window(name: str, key: str, start: i64, end: i64, max_rows: u64) fails { qdx.core.QdxError } {
+    let (collection, unit, limit): (str, str, u64) = if name == "LRANGE" {
+        ("list", "elements", max_rows)
+    } else if name == "ZRANGE" || name == "ZREVRANGE" {
+        ("sorted set", "elements", max_rows)
+    } else {
+        ("string", "bytes", MAX_CELL_BYTES)
+    }
+    if end < 0 {
+        fail refused("$name on '${echo(key.clone())}' was refused: its end index $end counts from the end, so it would read as far as the $collection goes; end at a plain index instead")
+    }
+    let from = if start > 0 { start.to_u64() } else { 0 }
+    // A window that opens past where it ends reads nothing, and is as small as it looks.
+    let span = if end.to_u64() >= from { end.to_u64() - from + 1 } else { 0 }
+    if span > limit {
+        fail refused("$name on '${echo(key.clone())}' was refused: it asks for up to $span $unit, over the limit of $limit")
+    }
+}
+
+/// The options that may follow a `ZRANGE`'s range arguments.
+struct RangeOptions {
+    by_score: bool = false
+    by_lex: bool = false
+    rev: bool = false
+    /// `LIMIT offset count`; absent unless given.
+    limit: Option<(i64, i64)> = .None
+}
+
+/// Reads the options from `from` on. Anything that is not one of them, or that is given
+/// twice, is refused: the server rejects the first outright and may take the last of the
+/// second, and neither can be bounded with certainty.
+fn range_options(command: [str], from: u64) -> RangeOptions fails { qdx.core.QdxError } {
+    let name = upper(command[0].clone())
+    let options = RangeOptions {}
+    let withscores = false
+    let index = from
+    while index < command.len() {
+        let arg = upper(command[index].clone())
+        if arg == "BYSCORE" && !options.by_score && !options.by_lex {
+            options.by_score = true
+        } else if arg == "BYLEX" && !options.by_score && !options.by_lex {
+            options.by_lex = true
+        } else if arg == "REV" && !options.rev {
+            options.rev = true
+        } else if arg == "WITHSCORES" && !withscores {
+            withscores = true
+        } else if arg == "LIMIT" && options.limit is .None && index + 2 < command.len() {
+            let offset = integer(name.clone(), argument(command, index + 1)?)?
+            let count = integer(name.clone(), argument(command, index + 2)?)?
+            options.limit = .Some((offset, count))
+            index += 2
+        } else {
+            fail refused_option(name, arg)
+        }
+        index += 1
+    }
+    options
+}
+
+/// A refusal for an argument that is not an option qdx can bound, or that repeats one: the
+/// server rejects the first outright, and may take the last of the second.
+fn refused_option(name: str, arg: str) -> qdx.core.QdxError {
+    refused("$name was refused: '${echo(arg.clone())}' is not an option qdx can bound, or repeats one")
+}
+
+/// `ZRANGE key start stop [BYSCORE | BYLEX] [REV] [LIMIT offset count] [WITHSCORES]`, with
+/// the older `ZRANGEBYSCORE` and `ZREVRANGEBYSCORE`, which are the same read by score.
+///
+/// By rank it is a window like `LRANGE`; with `REV` the ranks are counted from the top, and
+/// whichever end is ranked first is easy to get backwards, so both must be plain indexes. By
+/// score or by lex no rank bounds the read at all, since how many members share a score is
+/// the server's to know: a `LIMIT` with a bounded count is then required.
+fn ensure_zrange_bounded(command: [str], max_rows: u64) fails { qdx.core.QdxError } {
+    let name = upper(command[0].clone())
+    let key = argument(command, 1)?
+    let on = "${name} on '${echo(key.clone())}'"
+    let options = range_options(command, 4)?
+    if options.by_score || options.by_lex || name != "ZRANGE" {
+        // `BYSCORE`, `BYLEX` and `REV` are `ZRANGE`'s alone.
+        if name != "ZRANGE" && (options.by_score || options.by_lex || options.rev) {
+            fail refused("$name was refused: BYSCORE, BYLEX and REV are options of ZRANGE alone")
+        }
+        if options.limit is .None {
+            fail refused("$on was refused: a score range covers however many members fall in it; add LIMIT offset count, with count at most $max_rows")
+        }
+        let count = options.limit ?? (0, 0)
+        let most = most_rows(max_rows)
+        let n = count.1
+        if n < 0 || n > most {
+            let why = if n < 0 { "reads every member from the offset on" } else { "is over the row limit of $most" }
+            fail refused("$on was refused: LIMIT count $n $why")
+        }
+        return
+    }
+    if options.limit is .Some(_) {
+        fail refused("$on was refused: LIMIT goes with BYSCORE or BYLEX, not with ranks")
+    }
+    let start = integer(name.clone(), argument(command, 2)?)?
+    let end = integer(name.clone(), argument(command, 3)?)?
+    if !options.rev {
+        ensure_window(name, key, start, end, max_rows)?
+        return
+    }
+    // With REV the window is the difference of the ranks, whichever way round they are.
+    if start < 0 || end < 0 {
+        fail refused("$on was refused: with REV both ranks must be plain indexes, not $start and $end")
+    }
+    let span = (if end > start { end.to_u64() - start.to_u64() } else { start.to_u64() - end.to_u64() }) + 1
+    if span > max_rows {
+        fail refused("$on was refused: it asks for up to $span elements, over the limit of $max_rows")
+    }
+}
+
+/// A command to run before one that would fetch a whole collection, since only the server
+/// knows how much of it there is.
+@derive(Eq, Show)
+pub enum Sizing {
+    /// `HLEN` before a whole hash is fetched.
+    Hash(Vec<u8>)
+    /// `SCARD` before a whole set is fetched.
+    Set(Vec<u8>)
+    /// `STRLEN` before a whole string is fetched.
+    String(Vec<u8>)
+    /// `STRLEN` for each key of `MGET`, checked against `MAX_RESULT_BYTES`.
+    Strings(Vec<Vec<u8>>)
+    /// `HSTRLEN` before the value of one field of a hash is fetched.
+    Field { key: Vec<u8>, field: Vec<u8> }
+    /// `HSTRLEN` for each field of `HMGET`, checked against `MAX_RESULT_BYTES`.
+    Fields { key: Vec<u8>, fields: Vec<Vec<u8>> }
+    /// `SCARD` of every set an algebra of sets is computed from, before its reply is fetched:
+    /// the reply holds at most as many members as all of them together.
+    Sets(Vec<Vec<u8>>)
+    /// `ZCARD` of every sorted set an algebra of them is computed from, likewise.
+    SortedSets(Vec<Vec<u8>>)
+    /// `MEMORY USAGE` of each collection key, checked against `MAX_RESULT_BYTES`.
+    Memory(Vec<Vec<u8>>)
+}
+
+/// The keys a `Sizing` measures with `MEMORY USAGE` besides its count probes: the count of a
+/// hash, set or algebra bounds its rows, and the engine memory bounds its bytes.
+pub fn sized_memory(s: Sizing) -> Option<Vec<Vec<u8>>> {
+    match s {
+        .Hash(key) => .Some([key.clone()]),
+        .Set(key) => .Some([key.clone()]),
+        .Sets(keys) => .Some(keys.clone()),
+        .SortedSets(keys) => .Some(keys.clone()),
+        .String(_) | .Strings(_) | .Field { .. } | .Fields { .. } | .Memory(_) => .None,
+    }
+}
+
+/// One sizing command: the command and the key it measures, as bytes.
+fn probe_of(name: str, key: [u8]) -> Vec<Vec<u8>> {
+    [str_bytes(name), key.to_vec()]
+}
+
+/// The sizing commands to run first, in order: one for each collection measured.
+pub fn Sizing.probes(s: Sizing) -> Vec<Vec<Vec<u8>>> {
+    match s {
+        .Hash(key) => [probe_of("HLEN", key.view_of())],
+        .Set(key) => [probe_of("SCARD", key.view_of())],
+        .String(key) => [probe_of("STRLEN", key.view_of())],
+        .Strings(keys) => {
+            let out: Vec<Vec<Vec<u8>>> = []
+            for key in keys {
+                out.push(probe_of("STRLEN", key.view_of()))
+            }
+            out
+        },
+        .Field { key, field } => [[str_bytes("HSTRLEN"), key.clone(), field.clone()]],
+        .Fields { key, fields } => {
+            let out: Vec<Vec<Vec<u8>>> = []
+            for field in fields {
+                out.push([str_bytes("HSTRLEN"), key.clone(), field.clone()])
+            }
+            out
+        },
+        .Sets(keys) => {
+            let out: Vec<Vec<Vec<u8>>> = []
+            for key in keys {
+                out.push(probe_of("SCARD", key.view_of()))
+            }
+            out
+        },
+        .SortedSets(keys) => {
+            let out: Vec<Vec<Vec<u8>>> = []
+            for key in keys {
+                out.push(probe_of("ZCARD", key.view_of()))
+            }
+            out
+        },
+        .Memory(keys) => {
+            let out: Vec<Vec<Vec<u8>>> = []
+            for key in keys {
+                out.push([str_bytes("MEMORY"), str_bytes("USAGE"), key.clone()])
+            }
+            out
+        },
+    }
+}
+
+/// A key as a refusal names it: its bytes read as text, cut short when long.
+fn key_text(key: [u8]) -> str {
+    echo(std.text.from_utf8_lossy(key))
+}
+
+/// The keys a command names, for a refusal: the first few by name, then how many more there
+/// are, so that a long command does not make a long message.
+fn listed(keys: [Vec<u8>]) -> str {
+    let shown: u64 = 3
+    let out = ""
+    let i: u64 = 0
+    while i < keys.len() && i < shown {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push("'${key_text(keys[i].view_of())}'")
+        i += 1
+    }
+    let more = keys.len() - std.num.min(shown, keys.len())
+    if more > 0 {
+        out.push(" and $more more")
+    }
+    out
+}
+
+/// What is measured, as a refusal names it.
+pub fn Sizing.subject(s: Sizing) -> str {
+    match s {
+        .Hash(key) => "the hash '${key_text(key.view_of())}'",
+        .Set(key) => "the set '${key_text(key.view_of())}'",
+        .String(key) => "the string '${key_text(key.view_of())}'",
+        .Strings(keys) => "the strings ${listed(keys.view_of())}",
+        .Field { key, field } => "field '${key_text(field.view_of())}' of the hash '${key_text(key.view_of())}'",
+        .Fields { key, fields } => "fields ${listed(fields.view_of())} of the hash '${key_text(key.view_of())}'",
+        .Sets(keys) => "the sets ${listed(keys.view_of())}",
+        .SortedSets(keys) => "the sorted sets ${listed(keys.view_of())}",
+        .Memory(keys) => "the keys ${listed(keys.view_of())}",
+    }
+}
+
+/// The size of what is measured could not be read, so it was not fetched.
+pub fn Sizing.unreadable(s: Sizing) -> qdx.core.QdxError {
+    refused("the size of ${Sizing.subject(s)} could not be read, so it was not fetched")
+}
+
+/// Checks the sizes the sizing commands reported, added together: what is read is within what
+/// the policy allows to be fetched whole, or the read is refused.
+pub fn Sizing.ensure_within(s: Sizing, total: u64, max_rows: u64) fails { qdx.core.QdxError } {
+    let (verb, unit, instead, limit): (str, str, Option<str>, u64) = match s {
+        .Hash(_) => ("has", "fields", .Some("HSCAN"), max_rows),
+        .Set(_) => ("has", "members", .Some("SSCAN"), max_rows),
+        .String(_) => ("has", "bytes", .Some("GETRANGE"), MAX_CELL_BYTES),
+        .Strings(_) | .Fields { .. } => ("have", "bytes", .None, MAX_RESULT_BYTES),
+        // One value is measured against the per-cell limit, whatever the row limit.
+        .Field { .. } => ("has", "bytes", .None, MAX_CELL_BYTES),
+        // An algebra of collections is as large as all of them together.
+        .Sets(_) | .SortedSets(_) => ("have", "members", .None, max_rows),
+        .Memory(_) => ("use", "bytes", .None, MAX_RESULT_BYTES),
+    }
+    if total <= limit {
+        return
+    }
+    let instead = if instead is .Some(command) { "; read it with $command instead" } else { "" }
+    fail refused("${Sizing.subject(s)} $verb $total $unit, over the limit of $limit$instead")
+}
+
+/// A `COUNT` that keeps a read within the row limit: from 1 to `max_rows`. Zero and a negative
+/// count are refused, since the server reads those as "however many there are", or waits for
+/// them to come. A read that names no count returns a single element, which the limit still
+/// has to allow.
+fn ensure_count(name: str, what: str, count: Option<i64>, max_rows: u64) fails { qdx.core.QdxError } {
+    let most = most_rows(max_rows)
+    if count is .Some(n) {
+        if n >= 1 && n <= most {
+            return
+        }
+        fail refused("$name was refused: $what $n is not between 1 and $max_rows")
+    }
+    if most >= 1 {
+        return
+    }
+    fail refused("$name was refused: the one element it returns is over the limit of $max_rows")
+}
+
+/// A read of some of a collection's elements, as `LPOP key [count]` and `SRANDMEMBER key
+/// [count]` are: one element without a count, at most `count` with one, and nothing after it
+/// but `tail`, the command's own `WITHVALUES` or `WITHSCORES`.
+fn ensure_counted(command: [str], tail: [str], max_rows: u64) fails { qdx.core.QdxError } {
+    let name = upper(command[0].clone())
+    let _ = argument(command, 1)?
+    let count: Option<i64> = if command.len() > 2 { .Some(integer(name.clone(), command[2].clone())?) } else { .None }
+    if command.len() > 3 {
+        if command.len() == 4 {
+            let flag = command[3].clone()
+            let allowed = has_word(tail, flag.clone())
+            if !allowed {
+                fail refused_option(name, flag)
+            }
+        } else {
+            fail refused("$name was refused: it has arguments past its count that qdx cannot bound")
+        }
+    }
+    ensure_count(name, "COUNT", count, max_rows)?
+}
+
+/// The keys a `ZUNION`, `ZINTER` or `ZDIFF` names. Each says first how many keys follow, with
+/// the options after them, so that number is read as the server reads it: the sets measured
+/// are the ones the server computes from.
+fn algebra_keys(command: [str]) -> Vec<Vec<u8>> fails { qdx.core.QdxError } {
+    let name = upper(command[0].clone())
+    let numkeys = integer(name.clone(), argument(command, 1)?)?
+    let given = command.len() - 2
+    let named = if numkeys < 0 { NO_LIMIT } else { numkeys.to_u64() }
+    if named == 0 || named > given {
+        fail refused("$name was refused: it names $numkeys keys but gives $given; qdx measures every set it would compute from before sending it")
+    }
+    bytes_upto(command, 2, named)
+}
+
+/// Validates a `SCAN`-family `MATCH` pattern, so the server cannot stall on a backtracking
+/// glob: at most `MAX_SCAN_MATCH_BYTES` bytes, no `?`, `[`, `]` or `\`, and `*` only as the
+/// single trailing character. That is a plain prefix.
+pub fn ensure_safe_scan_match(name: str, pattern: str) fails { qdx.core.QdxError } {
+    if pattern.len() > MAX_SCAN_MATCH_BYTES {
+        fail refused("$name was refused: MATCH pattern exceeds $MAX_SCAN_MATCH_BYTES bytes")
+    }
+    if pattern.contains("?") || pattern.contains("[") || pattern.contains("]") || pattern.contains("\\") {
+        fail refused("$name was refused: MATCH pattern may not contain '?', '[', ']', or '\\'")
+    }
+    let star = try pattern.find("*")
+    if star is .Ok(pos) && pos != pattern.len() - 1 {
+        fail refused("$name was refused: MATCH pattern allows '*' only as a single trailing wildcard")
+    }
+}
+
+/// `SCAN`, and `SSCAN`, `HSCAN` and `ZSCAN` over one key: a page of a collection per call.
+///
+/// A page is as long as the server chooses, and only `COUNT` says how long, so a count within
+/// the row limit is required. It is a hint, which the server overshoots for a collection small
+/// enough to come back in one page, so the page is trimmed on arrival as every reply is; but
+/// it keeps a large one from being sent whole. The options are read as the server reads them,
+/// each taking the argument after it; anything else is refused, an option given twice
+/// included, since of two counts the server takes the last.
+fn ensure_scan_bounded(command: [str], max_rows: u64) fails { qdx.core.QdxError } {
+    let name = upper(command[0].clone())
+    // `SCAN` pages the whole database; the others page one key, which comes before the cursor.
+    let from: u64 = if name == "SCAN" { 2 } else { 3 }
+    let _ = argument(command, from - 1)?
+    let count: Option<i64> = .None
+    let matched = false
+    let typed = false
+    let no_values = false
+    let index = from
+    while index < command.len() {
+        let arg = upper(command[index].clone())
+        if arg == "COUNT" && count is .None {
+            count = .Some(integer(name.clone(), argument(command, index + 1)?)?)
+            index += 1
+        } else if arg == "MATCH" && !matched {
+            let pattern = argument(command, index + 1)?
+            ensure_safe_scan_match(name.clone(), pattern)?
+            matched = true
+            index += 1
+        } else if arg == "TYPE" && name == "SCAN" && !typed {
+            // `TYPE` is `SCAN`'s alone, and `NOVALUES` `HSCAN`'s.
+            let _ = argument(command, index + 1)?
+            typed = true
+            index += 1
+        } else if arg == "NOVALUES" && name == "HSCAN" && !no_values {
+            no_values = true
+        } else {
+            fail refused_option(name, arg)
+        }
+        index += 1
+    }
+    if count is .None {
+        fail refused("$name was refused: without COUNT a page is as long as the server chooses, with no limit; add COUNT n, with n at most $max_rows")
+    }
+    ensure_count(name, "COUNT", count, max_rows)?
+}
+
+/// `XREAD [COUNT count] [BLOCK ms] STREAMS key [key ...] id [id ...]`, and `XREADGROUP`, which
+/// names its group and consumer first and may say `NOACK`.
+///
+/// Without `COUNT` every entry from each ID on is returned, and a negative count is the same,
+/// since the server reads it as no limit. `BLOCK` would hold the shared connection until an
+/// entry arrives, so it is refused whatever the count. Each stream named is read with the
+/// same count, so all of them together have to fit the row limit.
+fn ensure_xread_bounded(command: [str], max_rows: u64) fails { qdx.core.QdxError } {
+    let name = upper(command[0].clone())
+    let group = name == "XREADGROUP"
+    let count: Option<i64> = .None
+    let in_group = false
+    let noack = false
+    let streams: Option<u64> = .None
+    let index: u64 = 1
+    while streams is .None {
+        if index >= command.len() {
+            break
+        }
+        let arg = upper(command[index].clone())
+        if arg == "BLOCK" {
+            fail refused("$name was refused: BLOCK would hold this connection until an entry arrives; leave it out and page with COUNT n, with n at most $max_rows")
+        }
+        if arg == "COUNT" && count is .None {
+            count = .Some(integer(name.clone(), argument(command, index + 1)?)?)
+            index += 1
+        } else if arg == "GROUP" && group && !in_group {
+            let _ = argument(command, index + 1)?
+            let _ = argument(command, index + 2)?
+            in_group = true
+            index += 2
+        } else if arg == "NOACK" && group && !noack {
+            noack = true
+        } else if arg == "STREAMS" {
+            streams = .Some(index + 1)
+        } else {
+            fail refused_option(name, arg)
+        }
+        index += 1
+    }
+    if streams is .None {
+        fail refused("$name was refused: it names no STREAMS to read from")
+    }
+    let streams_at = streams ?? 0
+    // Every key has an ID after it.
+    let _ = argument(command, streams_at)?
+    let _ = argument(command, streams_at + 1)?
+    let named = (command.len() - streams_at) / 2
+    if count is .None {
+        fail refused("$name was refused: without COUNT it returns every entry from each ID on, with no limit; add COUNT n, with n at most $max_rows")
+    }
+    ensure_count(name.clone(), "COUNT", count, max_rows)?
+    let n = count ?? 0
+    let total = n.to_u64() * named
+    if total > max_rows {
+        fail refused("$name was refused: COUNT $n over $named streams returns up to $total entries, over the limit of $max_rows")
+    }
+}
+
+/// `SORT key [BY pattern] [LIMIT offset count] [GET pattern ...] [ASC | DESC] [ALPHA] [STORE
+/// key]`, and `SORT_RO`, the same without `STORE`.
+///
+/// Without `LIMIT` the whole collection comes back, so one is required, with a count the row
+/// limit allows; the offset only skips elements. The options are read as the server reads
+/// them, each taking the arguments after it, and a second `LIMIT`, of which the server would
+/// take the last, is refused.
+fn ensure_sort_bounded(command: [str], max_rows: u64) fails { qdx.core.QdxError } {
+    let name = upper(command[0].clone())
+    let _ = argument(command, 1)?
+    let limit_count: Option<i64> = .None
+    let index: u64 = 2
+    while index < command.len() {
+        let arg = upper(command[index].clone())
+        if arg == "LIMIT" && limit_count is .None {
+            let _ = integer(name.clone(), argument(command, index + 1)?)?
+            limit_count = .Some(integer(name.clone(), argument(command, index + 2)?)?)
+            index += 2
+        } else if arg == "BY" || arg == "GET" || arg == "STORE" {
+            // Each takes the argument after it for its own.
+            let _ = argument(command, index + 1)?
+            index += 1
+        } else if arg == "ASC" || arg == "DESC" || arg == "ALPHA" {
+            ()
+        } else {
+            fail refused_option(name, arg)
+        }
+        index += 1
+    }
+    if limit_count is .None {
+        fail refused("$name was refused: without LIMIT it returns the whole collection, with no limit; add LIMIT offset count, with count at most $max_rows")
+    }
+    ensure_count(name, "LIMIT count", limit_count, max_rows)?
+}
+
+/// Checks, from its arguments alone, that a command cannot read more than the policy allows.
+///
+/// Every reply is capped and trimmed once decoded, but by then the server has already built
+/// and sent the whole of it. A read whose size is fixed by its arguments is refused here when
+/// that size is over the limit; one that would fetch a whole collection, or a value, comes
+/// back with the `Sizing` commands to run first. Anything that cannot be read with certainty
+/// is refused, and so is a read on this function's blind spot: a command the policy calls a
+/// safe read that has no bound defined here is refused, never sent.
+pub fn ensure_bounded(command: [str], max_rows: u64) -> Option<Sizing> fails { qdx.core.QdxError } {
+    if command.is_empty() {
+        fail refused("an empty command was refused")
+    }
+    let name = upper(command[0].clone())
+    if name == "KEYS" {
+        fail refused("KEYS was refused: it walks the whole keyspace in one call and returns every matching key, with no limit on how many; page through them with SCAN 0 MATCH <pattern> COUNT <n> instead")
+    }
+    if name == "DUMP" {
+        fail refused("DUMP was refused: its reply is the value as the server stores it, which is as long as the value itself and holds nothing qdx can show; read the value with the command for its type instead")
+    }
+    if name == "XINFO" {
+        if has_word(command, "FULL") {
+            fail refused("XINFO ... FULL was refused because it returns the entire stream")
+        }
+        return .None
+    }
+    if name == "JSON.GET" || name == "JSON.OBJKEYS" {
+        fail refused("$name was refused: Redis provides no server-side size preflight for JSON reads")
+    }
+    if name == "LRANGE" || name == "ZREVRANGE" || name == "GETRANGE" || name == "SUBSTR" {
+        let key = argument(command, 1)?
+        let start = integer(name.clone(), argument(command, 2)?)?
+        let end = integer(name.clone(), argument(command, 3)?)?
+        ensure_window(name.clone(), key.clone(), start, end, max_rows)?
+        if name == "LRANGE" || name == "ZREVRANGE" {
+            return .Some(.Memory([str_bytes(key)]))
+        }
+        return .None
+    }
+    if name == "ZRANGE" || name == "ZRANGEBYSCORE" || name == "ZREVRANGEBYSCORE" {
+        ensure_zrange_bounded(command, max_rows)?
+        return .Some(.Memory([str_bytes(argument(command, 1)?)]))
+    }
+    if name == "XRANGE" || name == "XREVRANGE" {
+        let key = argument(command, 1)?
+        let _ = argument(command, 2)?
+        let _ = argument(command, 3)?
+        // `XRANGE key start end [COUNT count]`: without COUNT, every entry in the range.
+        if command.len() != 6 || !std.text.eq_ignore_ascii_case(command[4], "COUNT") {
+            fail refused("$name was refused: without COUNT it returns every entry in the range, with no limit; add COUNT n, with n at most $max_rows")
+        }
+        let count = integer(name.clone(), command[5].clone())?
+        ensure_count(name, "COUNT", .Some(count), max_rows)?
+        return .Some(.Memory([str_bytes(key)]))
+    }
+    if name == "MGET" || name == "HMGET" {
+        let (first_named, named): (u64, str) = if name == "MGET" {
+            let _ = argument(command, 1)?
+            (1, "keys")
+        } else {
+            let _ = argument(command, 1)?
+            let _ = argument(command, 2)?
+            (2, "fields")
+        }
+        let most = std.num.min(max_rows, MAX_BATCH_KEYS)
+        let count = command.len() - first_named
+        if count > most {
+            fail refused("$name was refused: it names $count $named, over the limit of $most; fetch them in smaller batches")
+        }
+        if name == "MGET" {
+            return .Some(.Strings(bytes_from(command, 1)))
+        }
+        return .Some(.Fields { key: str_bytes(command[1].clone()), fields: bytes_from(command, 2) })
+    }
+    if name == "HGETALL" || name == "HKEYS" || name == "HVALS" {
+        return .Some(.Hash(str_bytes(argument(command, 1)?)))
+    }
+    if name == "SMEMBERS" {
+        return .Some(.Set(str_bytes(argument(command, 1)?)))
+    }
+    // Each of these replies with the whole value of the key.
+    if name == "GET" || name == "GETDEL" || name == "GETEX" || name == "GETSET" {
+        return .Some(.String(str_bytes(argument(command, 1)?)))
+    }
+    if name == "HGET" {
+        let key = argument(command, 1)?
+        let field = argument(command, 2)?
+        return .Some(.Field { key: str_bytes(key), field: str_bytes(field) })
+    }
+    // An algebra of collections is as large as all of them together, so each is measured.
+    if name == "SDIFF" || name == "SUNION" || name == "SINTER" {
+        let _ = argument(command, 1)?
+        return .Some(.Sets(bytes_from(command, 1)))
+    }
+    if name == "ZDIFF" || name == "ZUNION" || name == "ZINTER" {
+        return .Some(.SortedSets(algebra_keys(command)?))
+    }
+    // A page of a collection is as long as the server chooses unless COUNT says otherwise.
+    if name == "SCAN" {
+        ensure_scan_bounded(command, max_rows)?
+        return .None
+    }
+    if name == "SSCAN" || name == "HSCAN" || name == "ZSCAN" {
+        ensure_scan_bounded(command, max_rows)?
+        return .Some(.Memory([str_bytes(argument(command, 1)?)]))
+    }
+    if name == "XREAD" || name == "XREADGROUP" {
+        ensure_xread_bounded(command, max_rows)?
+        let streams_at = streams_position(command)
+        let named = (command.len() - streams_at) / 2
+        return .Some(.Memory(bytes_upto(command, streams_at, named)))
+    }
+    if name == "SORT" || name == "SORT_RO" {
+        ensure_sort_bounded(command, max_rows)?
+        return .Some(.Memory([str_bytes(argument(command, 1)?)]))
+    }
+    // A read of some of a collection's elements, which says how many.
+    if name == "LPOP" || name == "RPOP" || name == "SRANDMEMBER" {
+        ensure_counted(command, [], max_rows)?
+        return .Some(.Memory([str_bytes(argument(command, 1)?)]))
+    }
+    if name == "HRANDFIELD" || name == "ZRANDMEMBER" {
+        let tail: Vec<str> = if name == "HRANDFIELD" { ["WITHVALUES"] } else { ["WITHSCORES"] }
+        ensure_counted(command, tail.view_of(), max_rows)?
+        return .Some(.Memory([str_bytes(argument(command, 1)?)]))
+    }
+    if name == "LINDEX" {
+        let key = argument(command, 1)?
+        let _ = integer(name.clone(), argument(command, 2)?)?
+        // One element or none, which the row limit still has to allow.
+        ensure_count(name, "COUNT", .None, max_rows)?
+        return .Some(.Memory([str_bytes(key)]))
+    }
+    if name == "LPOS" {
+        let _ = argument(command, 1)?
+        let _ = argument(command, 2)?
+        let count: Option<i64> = .None
+        let seen_rank = false
+        let seen_maxlen = false
+        let idx: u64 = 3
+        while idx < command.len() {
+            let arg = upper(command[idx].clone())
+            if arg == "COUNT" && count is .None {
+                count = .Some(integer(name.clone(), argument(command, idx + 1)?)?)
+                idx += 1
+            } else if arg == "RANK" && !seen_rank {
+                let _ = integer(name.clone(), argument(command, idx + 1)?)?
+                seen_rank = true
+                idx += 1
+            } else if arg == "MAXLEN" && !seen_maxlen {
+                let _ = integer(name.clone(), argument(command, idx + 1)?)?
+                seen_maxlen = true
+                idx += 1
+            } else {
+                fail refused_option(name.clone(), arg)
+            }
+            idx += 1
+        }
+        ensure_count(name, "COUNT", count, max_rows)?
+        return .None
+    }
+    if name == "GEOSEARCH" {
+        let count: Option<i64> = .None
+        let idx: u64 = 1
+        while idx < command.len() {
+            if std.text.eq_ignore_ascii_case(command[idx], "COUNT") {
+                if count is .Some(_) {
+                    fail refused_option(name.clone(), command[idx].clone())
+                }
+                count = .Some(integer(name.clone(), argument(command, idx + 1)?)?)
+                idx += 1
+            }
+            idx += 1
+        }
+        if count is .None {
+            fail refused("$name was refused: without COUNT it returns every matching member; add COUNT n (1..=$max_rows)")
+        }
+        ensure_count(name, "COUNT", count, max_rows)?
+        return .None
+    }
+    if is_fixed_size_read(name) {
+        return .None
+    }
+    if qdx.core.redis_command_risk(command) == .SafeRead {
+        fail refused("$name was refused: no preflight bound is defined for this readonly command")
+    }
+    .None
+}
+
+/// Where the stream keys of an `XREAD` start: after the `STREAMS` word, or nowhere when the
+/// command is not shaped as one (which `ensure_xread_bounded` refuses first).
+fn streams_position(command: [str]) -> u64 {
+    let i: u64 = 0
+    while i < command.len() {
+        if std.text.eq_ignore_ascii_case(command[i], "STREAMS") {
+            return i + 1
+        }
+        i += 1
+    }
+    command.len()
+}
+
+/// The reads whose reply is a fixed-size scalar or short status, whatever the keys hold.
+const FIXED_SIZE_READS: [str; 36] = [
+    "PING", "ECHO", "INFO", "DBSIZE", "TIME", "TYPE", "TTL", "PTTL", "EXPIRETIME", "PEXPIRETIME",
+    "EXISTS", "STRLEN", "HSTRLEN", "HLEN", "HEXISTS", "LLEN", "SCARD", "SISMEMBER", "SMISMEMBER",
+    "ZCARD", "ZCOUNT", "ZSCORE", "ZRANK", "ZREVRANK", "XLEN", "BITCOUNT", "GETBIT", "PFCOUNT",
+    "GEOPOS", "GEODIST", "OBJECT", "MEMORY", "JSON.TYPE", "JSON.OBJLEN", "JSON.ARRLEN",
+    "JSON.STRLEN",
+]
+
+fn is_fixed_size_read(name: str) -> bool {
+    for fixed in FIXED_SIZE_READS {
+        if name == fixed {
+            return true
+        }
+    }
+    false
+}
