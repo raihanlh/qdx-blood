@@ -324,14 +324,14 @@ test "connections are read: list, remove and the DBeaver import" {
     assert refused_with(["connections", "list", "--local-only", "--local-only"], "was given more than once")
 }
 
-test "a connection is added with a name the keychain holds, a driver of this build and one URI" {
+test "a connection is added with a name the keychain holds, one of the eight drivers and one URI" {
     let added = command_of(["connections", "add", "warehouse", "--driver=postgres", "--uri", "postgres://u:pw@localhost:5432/app", "--env", "prod", "--tls", "verify-full", "--read-only", "--replace"])?
     match added {
         .Connections(.Add(args)) => {
             assert args.name == "warehouse" && args.driver == .Postgres && args.replace
             assert args.uri == .Some("postgres://u:pw@localhost:5432/app") && !args.uri_stdin
             assert args.env == .Prod && args.tls == .Some(.VerifyFull)
-            assert args.read_only && !args.allow_write
+            assert args.read_only && !args.allow_write && !args.show_all_databases
         }
         _ => assert false,
     }
@@ -352,13 +352,51 @@ test "a connection is added with a name the keychain holds, a driver of this bui
     assert exit_of(["connections", "add", "warehouse", "--driver", "postgres", "--uri", "mysql://localhost/app", "--uri-stdin"]) == EXIT_USAGE_ERROR
     assert exit_of(["connections", "add", "warehouse", "--driver", "postgres", "--uri", "postgres://localhost/app", "--env", "qa"]) == EXIT_USAGE_ERROR
     assert exit_of(["connections", "add", "warehouse", "--driver", "postgres", "--uri", "postgres://localhost/app", "--tls", "maybe"]) == EXIT_USAGE_ERROR
-    // This build speaks to PostgreSQL and MongoDB only.
-    for other in ["mysql", "sqlite", "redis", "clickhouse", "duckdb", "pgsql"] {
-        assert refused_with(["connections", "add", "warehouse", "--driver", other.clone(), "--uri-stdin"], "unsupported driver")
-    }
-    assert exit_of(["connections", "add", "--driver", "postgres", "--uri-stdin"]) == EXIT_USAGE_ERROR
     // A blank value is no value at all.
     assert refused_with(["connections", "add", "warehouse", "--driver=", "--uri-stdin"], "option '--driver' of 'qdx connections add' needs a value")
+}
+
+test "every driver is read by each of its names, in any letter case, and nothing else is a driver" {
+    // The eight drivers, with the short forms a person types.
+    let spelled: Vec<(str, qdx.core.DriverKind)> = [
+        ("postgres", .Postgres), ("PostgreSQL", .Postgres), ("pg", .Postgres), ("PG", .Postgres),
+        ("mongo", .Mongo), ("MongoDB", .Mongo),
+        ("SQLite", .Sqlite), ("sqlite3", .Sqlite),
+        ("MySQL", .Mysql),
+        ("MariaDB", .Mariadb), ("maria", .Mariadb),
+        ("Redis", .Redis), ("valkey", .Redis), ("Dragonfly", .Redis),
+        ("ClickHouse", .Clickhouse), ("ch", .Clickhouse), ("CH", .Clickhouse),
+        ("DuckDB", .Duckdb), ("duck", .Duckdb),
+    ]
+    for (name, driver) in spelled {
+        assert parse_driver(name.clone())? == driver
+        assert parse_driver("  $name ")? == driver
+        // A profile can be added for it, whatever the build links: the registry of the root
+        // says whether a connection can be opened, not the command line.
+        let uri = if driver == .Sqlite { "sqlite://:memory:" } else if driver == .Duckdb { "duckdb://:memory:" } else if driver == .Redis { "redis://localhost:6379/0" } else if driver == .Clickhouse { "clickhouse://localhost:8123" } else if driver == .Mysql || driver == .Mariadb { "mysql://localhost:3306/shop" } else if driver == .Mongo { "mongodb://localhost:27017/shop" } else { "postgres://localhost:5432/app" }
+        match command_of(["connections", "add", std.text.ascii_lower_str(name.clone()), "--driver", name.clone(), "--uri", uri])? {
+            .Connections(.Add(args)) => assert args.driver == driver && args.show_all_databases == false,
+            _ => assert false,
+        }
+    }
+    // Every driver is on the choices a refusal and the help name, in the order of the catalog.
+    assert driver_choices() == "postgres, mongo, redis, sqlite, clickhouse, mysql, mariadb, duckdb"
+    assert refused_with(["connections", "add", "warehouse", "--driver", "pgsql", "--uri-stdin"], "unsupported driver 'pgsql': expected postgres, mongo, redis, sqlite, clickhouse, mysql, mariadb, duckdb")
+    for other in ["oracle", "mssql", "pgsql", "duck db", "mongodb+srv", "click", "postgresql3"] {
+        assert refused_with(["connections", "add", "warehouse", "--driver", other.clone(), "--uri-stdin"], "unsupported driver")
+    }
+    // The help names every driver, in the heading and at the option.
+    let root = printed(["--help"])?
+    assert root.contains("PostgreSQL, MongoDB, SQLite, MySQL, MariaDB, Redis, ClickHouse & DuckDB")
+    let page = printed(["connections", "add", "--help"])?
+    assert page.contains("--driver <DRIVER>") && page.contains("postgres, mongo, redis, sqlite, clickhouse, mysql, mariadb, duckdb")
+    assert page.contains("--show-all-databases")
+    // `--show-all-databases` opts the profile out of the confinement to its own database.
+    let wide = command_of(["connections", "add", "warehouse", "--driver", "mysql", "--uri", "mysql://localhost/shop", "--show-all-databases"])?
+    match wide {
+        .Connections(.Add(args)) => assert args.show_all_databases && args.driver == .Mysql,
+        _ => assert false,
+    }
 }
 
 test "schema, query and export are read" {
@@ -533,7 +571,7 @@ test "drafts, API keys and remote hosts are read" {
     assert exit_of(["remotes"]) == EXIT_USAGE_ERROR
     assert refused_with(["draft", "bogus"], "unrecognized command 'qdx draft bogus'")
     assert refused_with(["api-keys", "update", "k"], "unrecognized command 'qdx api-keys update'")
-    assert refused_with(["remotes", "export"], "unrecognized command 'qdx remotes export'")
+    assert refused_with(["remotes", "bogus"], "unrecognized command 'qdx remotes bogus'")
     assert refused_with(["api-keys", "create"], "qdx api-keys create needs --label <LABEL>")
     assert refused_with(["api-keys", "create", "--label", "   "], "must not be blank")
     assert refused_with(["api-keys", "create", "--label"], "needs a value")
@@ -542,6 +580,89 @@ test "drafts, API keys and remote hosts are read" {
     assert exit_of(["remotes", "add", "Bad_Name", "--url", "https://h"]) == EXIT_USAGE_ERROR
     assert refused_with(["remotes", "add", "bastion"], "qdx remotes add needs --url <URL>")
     assert refused_with(["remotes", "add", "bastion", "--url", "ftp://h"], "invalid remote URL")
+}
+
+test "a remote host is tested, imported and exported, and its key may come from a QDX_REMOTE_ variable" {
+    // `test`: one host, named like `remove`.
+    let tested = command_of(["remotes", "test", "bastion"])?
+    match tested {
+        .Remotes(.Test(args)) => assert args.name == "bastion",
+        _ => assert false,
+    }
+    assert exit_of(["remotes", "test"]) == EXIT_USAGE_ERROR
+    assert exit_of(["remotes", "test", "Bad_Name"]) == EXIT_USAGE_ERROR
+    // `import <file>`, with `--replace` to overwrite a host of the same origin.
+    let imported = command_of(["remotes", "import", "team/remotes.yaml", "--replace"])?
+    match imported {
+        .Remotes(.Import(args)) => assert args.file == "team/remotes.yaml" && args.replace,
+        _ => assert false,
+    }
+    let plain_import = command_of(["remotes", "import", "remotes.yaml"])?
+    match plain_import {
+        .Remotes(.Import(args)) => assert args.file == "remotes.yaml" && !args.replace,
+        _ => assert false,
+    }
+    assert exit_of(["remotes", "import"]) == EXIT_USAGE_ERROR
+    assert exit_of(["remotes", "import", "a", "b"]) == EXIT_USAGE_ERROR
+    // `export [OPTIONS]`: to stdout, or to a file by `-o` or `--output`.
+    let exported = command_of(["remotes", "export", "-o", "remotes.yaml"])?
+    match exported {
+        .Remotes(.Export(args)) => assert args.output == .Some("remotes.yaml"),
+        _ => assert false,
+    }
+    let to_stdout = command_of(["remotes", "export", "--output", "x.yaml"])?
+    match to_stdout {
+        .Remotes(.Export(args)) => assert args.output == .Some("x.yaml"),
+        _ => assert false,
+    }
+    let bare = command_of(["remotes", "export"])?
+    match bare {
+        .Remotes(.Export(args)) => assert args.output is .None,
+        _ => assert false,
+    }
+    assert exit_of(["remotes", "export", "extra"]) == EXIT_USAGE_ERROR
+    // The help lists every command under `remotes`.
+    let page = printed(["remotes", "--help"])?
+    for word in ["list", "add", "remove", "test", "sync", "import", "export"] {
+        assert page.contains("  $word ")
+    }
+    // A key read from stdin, or one a QDX_REMOTE_... variable holds at run time; never both
+    // needed, and the variable's name is kept to the dedicated prefix.
+    let from_env = command_of(["remotes", "add", "bastion", "--url", "https://db-bastion.internal:28431", "--api-key-env", "QDX_REMOTE_BASTION", "--ca-cert", "/etc/qdx/bastion.pem"])?
+    match from_env {
+        .Remotes(.Add(args)) => {
+            assert args.api_key_env == .Some("QDX_REMOTE_BASTION") && args.ca_cert == .Some("/etc/qdx/bastion.pem")
+            assert !args.api_key_stdin && args.insecure_skip_verify == false
+        }
+        _ => assert false,
+    }
+    assert refused_with(["remotes", "add", "bastion", "--url", "https://h", "--api-key-env", "AWS_SECRET_ACCESS_KEY"], "QDX_REMOTE_")
+    assert refused_with(["remotes", "add", "bastion", "--url", "https://h", "--api-key-env", "QDX_REMOTE_"], "QDX_REMOTE_")
+    // The keys and the hosts list and sync in the simple layouts, YAML among them; a query
+    // does not.
+    let keys = command_of(["api-keys", "list", "--format", "yaml"])?
+    match keys {
+        .ApiKeys(.List(args)) => assert args.format == .Yaml,
+        _ => assert false,
+    }
+    let created = command_of(["api-keys", "create", "--label", "ci", "--format", "YAML"])?
+    match created {
+        .ApiKeys(.Create(args)) => assert args.format == .Yaml,
+        _ => assert false,
+    }
+    let hosts = command_of(["remotes", "list", "--format", "jsonl"])?
+    match hosts {
+        .Remotes(.List(args)) => assert args.format == .Jsonl,
+        _ => assert false,
+    }
+    let synced = command_of(["remotes", "sync", "--format", "csv"])?
+    match synced {
+        .Remotes(.Sync(args)) => assert args.format == .Csv,
+        _ => assert false,
+    }
+    assert SimpleFormat.parse("Yaml")? == .Yaml && SimpleFormat.label(.Yaml) == "yaml" && SimpleFormat.label(.Table) == "table"
+    assert SimpleFormat.output(.Json) == .Some(.Json) && SimpleFormat.output(.Yaml) is .None
+    assert refused_with(["api-keys", "list", "--format", "toml"], "unknown output format 'toml' (expected table, json, jsonl, csv or yaml)")
 }
 
 test "a remote host is not stored for a plaintext URL unless skipping verification was asked for" {
@@ -1018,3 +1139,168 @@ test "CSV output makes formula cells literal and quotes what needs it" {
     unauthenticated.secret_key = .None
     assert format_remotes([from_env, with_ca, unauthenticated], .Csv) == "name,url,auth,tls,enabled\nops,http://h:1,env:QDX_REMOTE_OPS,insecure-skip-verify,false\nca,https://h,vault,ca:/etc/qdx.pem,true\nnone,https://h,missing,system,true\n"
 }
+
+test "a query explains instead of running, and analyze only with explain" {
+    let explained = command_of(["query", "dev", "SELECT 1", "--explain", "--format", "json"])?
+    match explained {
+        .Query(args) => {
+            assert args.explain && !args.analyze && args.format == .Json && args.query == .Some("SELECT 1")
+        }
+        _ => assert false,
+    }
+    let analyzed = command_of(["query", "dev", "SELECT 1", "--explain", "--analyze", "--allow-write", "--limit", "5"])?
+    match analyzed {
+        .Query(args) => {
+            assert args.explain && args.analyze && args.allow_write && args.limit == .Some(5)
+        }
+        _ => assert false,
+    }
+    // Read from stdin, with the plan shown as a table.
+    let from_stdin = command_of(["query", "dev", "-", "--explain"])?
+    match from_stdin {
+        .Query(args) => {
+            assert args.explain && args.query is .None && args.format == .Table
+        }
+        _ => assert false,
+    }
+    let plain = command_of(["query", "dev", "SELECT 1"])?
+    match plain {
+        .Query(args) => assert !args.explain && !args.analyze,
+        _ => assert false,
+    }
+    // `--analyze` on its own runs nothing, so it is refused rather than ignored.
+    assert refused_with(["query", "dev", "SELECT 1", "--analyze"], "--analyze only applies with --explain")
+    assert exit_of(["query", "dev", "SELECT 1", "--analyze"]) == EXIT_USAGE_ERROR
+    // The help names both.
+    let page = printed(["query", "--help"])?
+    assert page.contains("--explain") && page.contains("--analyze") && page.contains("Redis commands, one per line")
+}
+
+test "serve healthcheck probes a healthz URL with a certificate to trust or skip, and a timeout" {
+    let probed = command_of(["serve", "healthcheck"])?
+    match probed {
+        .Serve(.Healthcheck(args)) => {
+            assert args.url == DEFAULT_HEALTHCHECK_URL && args.url == "http://127.0.0.1:28431/healthz"
+            assert args.ca_cert is .None && !args.insecure_skip_verify && args.timeout_ms == DEFAULT_HEALTHCHECK_TIMEOUT_MS
+        }
+        _ => assert false,
+    }
+    let custom = command_of(["serve", "healthcheck", "--url", " https://db-bastion.internal:28431/healthz ", "--ca-cert", "/etc/qdx/bastion.pem", "--timeout-ms", "500"])?
+    match custom {
+        .Serve(.Healthcheck(args)) => {
+            assert args.url == "https://db-bastion.internal:28431/healthz" && args.ca_cert == .Some("/etc/qdx/bastion.pem")
+            assert args.timeout_ms == 500 && !args.insecure_skip_verify
+        }
+        _ => assert false,
+    }
+    let lax = command_of(["serve", "healthcheck", "--insecure-skip-verify", "--url=http://127.0.0.1:28431/healthz"])?
+    match lax {
+        .Serve(.Healthcheck(args)) => assert args.insecure_skip_verify && args.timeout_ms == 2_000,
+        _ => assert false,
+    }
+    assert exit_of(["serve", "healthcheck", "extra"]) == EXIT_USAGE_ERROR
+    assert exit_of(["serve", "healthcheck", "--timeout-ms", "0"]) == EXIT_USAGE_ERROR
+    assert refused_with(["serve", "healthcheck", "--url", "ftp://h/healthz"], "expected an http:// or https:// address")
+    assert refused_with(["serve", "healthcheck", "--url", " "], "must not be blank")
+    // The options of `serve` are not those of `serve healthcheck`.
+    assert exit_of(["serve", "healthcheck", "--check"]) == EXIT_USAGE_ERROR
+    assert exit_of(["serve", "healthcheck", "--tls"]) == EXIT_USAGE_ERROR
+    let page = printed(["serve", "healthcheck", "--help"])?
+    assert page.contains("Usage: qdx serve healthcheck [OPTIONS]") && page.contains("--url <URL>") && page.contains("--ca-cert <FILE>") && page.contains("--insecure-skip-verify") && page.contains("--timeout-ms <TIMEOUT_MS>")
+    let serve = printed(["serve", "--help"])?
+    assert serve.contains("healthcheck") && serve.contains("Probe a running qdx serve /healthz endpoint")
+}
+
+test "an object name splits by the rules of each of the eight drivers" {
+    // PostgreSQL: any dotted name is `<schema>.<table>`; MongoDB and ClickHouse, `<db>.<collection>`.
+    let plain = split_object_name("orders", .Postgres, .None)
+    assert plain.0 == "public" && plain.1 == "orders"
+    let qualified = split_object_name("analytics.events", .Postgres, .None)
+    assert qualified.0 == "analytics" && qualified.1 == "events"
+    let in_shop = split_object_name("orders", .Mongo, .Some("shop"))
+    assert in_shop.0 == "shop" && in_shop.1 == "orders"
+    let in_test = split_object_name("orders", .Mongo, .None)
+    assert in_test.0 == "test" && in_test.1 == "orders"
+    let named = split_object_name("shop.orders", .Mongo, .Some("other"))
+    assert named.0 == "shop" && named.1 == "orders"
+    // ClickHouse connects to `default`; MySQL and MariaDB have no default database.
+    let events = split_object_name("analytics.events", .Clickhouse, .None)
+    assert events.0 == "analytics" && events.1 == "events"
+    assert split_object_name("events", .Clickhouse, .None).0 == "default"
+    assert split_object_name("events", .Clickhouse, .Some("logs")).0 == "logs"
+    let users = split_object_name("shop.users", .Mysql, .None)
+    assert users.0 == "shop" && users.1 == "users"
+    assert split_object_name("users", .Mariadb, .None).0 == "" && split_object_name("users", .Mariadb, .Some("shop")).0 == "shop"
+    // A SQLite file has one schema, `main`; a dot after any other word belongs to the name.
+    assert split_object_name("main.users", .Sqlite, .None) == ("main", "users")
+    assert split_object_name("data.users", .Sqlite, .None) == ("main", "data.users")
+    assert split_object_name("users", .Sqlite, .None) == ("main", "users")
+    // A DuckDB database keeps its objects in schemas, `main` when none is named.
+    assert split_object_name("main.users", .Duckdb, .None) == ("main", "users")
+    assert split_object_name("staging.users", .Duckdb, .None) == ("staging", "users")
+    assert split_object_name("users", .Duckdb, .None) == ("main", "users")
+    // A Redis namespace is a database index: a key prefix may hold dots and stays whole.
+    assert split_object_name("0.cache", .Redis, .None) == ("0", "cache")
+    assert split_object_name("2.user:1", .Redis, .None) == ("2", "user:1")
+    assert split_object_name("cache.user", .Redis, .None) == ("0", "cache.user")
+    assert split_object_name("cache.user", .Redis, .Some("3")) == ("3", "cache.user")
+    assert split_object_name("cache", .Redis, .Some("3")) == ("3", "cache")
+}
+
+test "the keys, the hosts and a sync print as YAML, a block-style document a person reads" {
+    let keys = format_api_keys([api_key("ci")], .Yaml, "2026-01-01T00:00:00Z")
+    assert keys == "- id: ci\n  label: ci-runner\n  key_prefix: qdx_ak_abcd12…\n  key_sha256: \"00\"\n  connections: []\n  allow_write: false\n  max_rows: null\n  timeout_ms: null\n  enabled: true\n  created_at: \"2026-01-01T00:00:00Z\"\n  expires_at: null\n  last_used_at: null\n"
+    assert format_api_keys([], .Yaml, "2026-01-01T00:00:00Z") == "[]\n"
+    // A host names where its key is kept; a timestamp and a number-like string are quoted so
+    // YAML reads them back as text.
+    let hosts = format_remotes([remote("ci", "https://h:1")], .Yaml)
+    assert hosts == "- name: ci\n  url: https://h:1\n  api_key_env: null\n  secret_key: remote:ci:api_key\n  ca_cert_path: null\n  insecure_skip_verify: false\n  enabled: true\n  created_at: \"2026-01-01T00:00:00Z\"\n  updated_at: \"2026-01-01T00:00:00Z\"\n"
+    assert format_remotes([], .Yaml) == "[]\n"
+    // A key just minted shows its raw form once, in YAML too.
+    let created = qdx.core.CreatedApiKey { record: api_key("ci"), raw_key: qdx.crypto.SecretString.new("qdx_ak_raw") }
+    assert format_created_key(created, .Yaml) == "id: ci\nlabel: ci-runner\napi_key: qdx_ak_raw\nkey_sha256: \"00\"\nconnections: []\nallow_write: false\nmax_rows: null\ntimeout_ms: null\nexpires_at: null\n"
+    // A sync result carries its connections as a nested sequence.
+    let orders = qdx.core.RemoteConnectionInfo { name: "orders", driver: .Mongo, env: .Local, readonly: true, host: "h", port: .Some(27017), database: .Some("shop"), username: .None, tls_mode: .Require, capabilities: qdx.core.DriverCapabilities.of(.DOCUMENT).with(.EXPLAIN) }
+    let found = qdx.core.RemoteSyncResult { remote_name: "ci", url: "https://ci/", ok: true, connections: [orders], latency_ms: 12 }
+    let synced = format_sync_results([found], .Yaml)
+    assert synced == "- remote_name: ci\n  url: https://ci/\n  ok: true\n  connections:\n    - name: orders\n      driver: mongo\n      env: local\n      readonly: true\n      show_all_databases: false\n      host: h\n      port: 27017\n      database: shop\n      username: null\n      tls_mode: require\n      capabilities: 6\n  latency_ms: 12\n  error: null\n"
+    assert format_sync_results([], .Yaml) == "[]\n"
+    // The YAML layout is the same document as the JSON one.
+    assert std.json.Value.parse(format_api_keys([api_key("ci")], .Json, "2026-01-01T00:00:00Z"))?.at(0)?.get("id")?.as_str() == .Some("ci")
+    // A string is quoted only where YAML would read it as something else.
+    assert json_to_yaml(json("{\"bare\": \"read-only\", \"number\": \"123\", \"bool\": \"yes\", \"blank\": \" padded\", \"empty\": \"\", \"flow\": \"a: b\", \"star\": \"* (all)\", \"dash\": \"- item\", \"quote\": \"it\\\"s\", \"list\": [], \"map\": {}}")) == "bare: read-only\nnumber: \"123\"\nbool: \"yes\"\nblank: \" padded\"\nempty: \"\"\nflow: \"a: b\"\nstar: \"* (all)\"\ndash: \"- item\"\nquote: \"it\\\"s\"\nlist: []\nmap: {}\n"
+}
+
+test "an execution plan prints as a tree of its nodes, or as JSON" {
+    let plan = qdx.core.ExplainPlan {
+        root: qdx.core.ExplainNode {
+            operation: "Hash Join",
+            startup_cost: .Some(10.5),
+            total_cost: .Some(100.25),
+            estimated_rows: .Some(42),
+            detail: .Some("Hash Cond: (a.id = b.id)"),
+            children: [
+                qdx.core.ExplainNode { operation: "Seq Scan", relation: .Some("users"), total_cost: .Some(12.0), estimated_rows: .Some(100) },
+                qdx.core.ExplainNode { operation: "Seq Scan", relation: .Some("orders"), actual_time_ms: .Some(0.125), actual_rows: .Some(7) },
+            ],
+        },
+        total_cost: .Some(100.25),
+        execution_time_ms: .Some(1.5),
+        raw_json: .Null,
+    }
+    let tree = format_explain_plan(plan.clone(), .Table)
+    // A cost is shown from the pair of its bounds; a node with one bound only shows its rows.
+    assert tree == "-> Hash Join (cost=10.50..100.25) rows=42\n   Hash Cond: (a.id = b.id)\n  -> Seq Scan on users rows=100\n  -> Seq Scan on orders actual=0.125ms\nExecution time: 1.500 ms\n"
+    // CSV prints the same tree: a plan is not a table.
+    assert format_explain_plan(plan.clone(), .Csv) == tree
+    // JSON carries the whole plan, the raw one included.
+    let json_plan = json(format_explain_plan(plan.clone(), .Json))
+    assert json_plan.get("root")?.get("operation")?.as_str() == .Some("Hash Join")
+    assert json_plan.get("root")?.get("children")?.at(1)?.get("relation")?.as_str() == .Some("orders")
+    assert json_plan.get("execution_time_ms")?.as_f64() == .Some(1.5)
+    assert format_explain_plan(plan.clone(), .Jsonl) == "${std.json.Value.encode(json_plan)}\n"
+    // A node that says nothing about its costs prints bare; a destructive detail is escaped.
+    let bare = qdx.core.ExplainNode { operation: "COLLSCAN", detail: .Some("\u{1b}[31mfilter"), children: [] }
+    assert format_explain_plan(qdx.core.ExplainPlan { root: bare, raw_json: .Null }, .Table) == "-> COLLSCAN\n   \\x1b[31mfilter\n"
+}
+

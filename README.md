@@ -1,6 +1,6 @@
 # qdx-blood
 
-A Blood (`0.0.21`) rewrite of [`qdx`](../qdx) — universal database connector for PostgreSQL and MongoDB with a CLI, safe-tools-only MCP server, remote HTTP/HTTPS federation API, and a native desktop workbench.
+A Blood (`0.0.21`) rewrite of [`qdx`](../qdx) — universal database connector for PostgreSQL, MongoDB, SQLite, MySQL, MariaDB, Redis, ClickHouse and DuckDB with a CLI, safe-tools-only MCP server, remote HTTP/HTTPS federation API, and a native desktop workbench.
 
 ## Workspace Layout
 

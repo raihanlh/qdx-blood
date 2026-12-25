@@ -218,7 +218,11 @@ fn spells_bytes(word: [u8], words: [str]) -> bool {
     false
 }
 
-/// The keywords that end the `FROM` clause of a `SELECT` under every dialect.
+/// The keywords that end the `FROM` clause of a `SELECT` under every dialect. Each is a
+/// reserved word, so none of them can name a table and end the clause where it only continues;
+/// the clauses that begin with an unreserved word (`CONNECT BY`, `SORT BY`, `START WITH`, ...)
+/// are recognised by the confinement walk with their second word
+/// (`is_two_word_clause_end` in `confine.blood`).
 const COMMON_CLAUSE_ENDS: [str; 8] = ["where", "group", "having", "window", "order", "limit", "offset", "fetch"]
 
 /// The same for ClickHouse, which has `PREWHERE` and `QUALIFY` around its `WHERE`.

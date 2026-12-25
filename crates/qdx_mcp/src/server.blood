@@ -5,7 +5,10 @@
 /// config directory. There is no tool that applies an edit, stages a write, resolves a secret
 /// or takes a path, so none can be talked into doing either: `run_query`, `explain_query` and
 /// `export_query_result` work under `ExecutionPolicy.for_mcp`, which is always readonly, and
-/// their text is judged by the policy of `qdx.core` before any driver hears of it.
+/// their text is judged by the policy of `qdx.core` before any driver hears of it, by the rules
+/// of the driver of the connection, for each of the eight. A profile that may not browse other
+/// databases has every SQL text confined to its own database first, and `list_schemas` shows
+/// that database alone.
 /// `draft_query` files a query for a person to review and never runs it. Every row cap and
 /// every `:param` binding is bounded here, and every call is written to the activity log of a
 /// server that has one.
@@ -28,7 +31,7 @@ pub const SERVER_VERSION: str = "0.1.0"
 pub const PROTOCOL_VERSION: str = "2025-06-18"
 
 /// What `initialize` tells a client about the server.
-pub const SERVER_INSTRUCTIONS: str = "qdx MCP server (safe tools only): inspect schemas, foreign keys, statistics, sample rows and execution plans, run read-only queries against the configured PostgreSQL and MongoDB profiles, and file queries as drafts for a person to review. Nothing here can change a database: a statement that writes is refused before it reaches a connection."
+pub const SERVER_INSTRUCTIONS: str = "qdx MCP server (safe tools only): inspect schemas, foreign keys, statistics, sample rows and execution plans, run read-only queries against the configured PostgreSQL, MongoDB, SQLite, MySQL, MariaDB, Redis, ClickHouse and DuckDB profiles, and file queries as drafts for a person to review. Nothing here can change a database: a statement that writes is refused before it reaches a connection."
 
 /// JSON-RPC 2.0: the text sent was not valid JSON.
 pub const PARSE_ERROR: i64 = -32700
@@ -204,7 +207,9 @@ pub fn PendingTool.tool(p: PendingTool) -> view str from { p } {
 /// What a waiting tool does once its driver is lent.
 priv enum ToolJob {
     Health
-    Schema
+    /// The schema of the connection, kept to the database `allowed` names when it is `.Some`:
+    /// the one a profile that may not browse other databases is bound to.
+    Schema(Option<str>)
     Describe(str, str)
     Joins(Option<str>, Option<str>)
     Stats(str, str)
@@ -634,20 +639,84 @@ fn ensure_namespace_allowed(profile: qdx.core.ConnectionProfile, ns: str) fails 
     fail .InvalidInput("namespace '${echoed(ns)}' is outside the database '${echoed(database)}' allowed for connection '${profile.name}'")
 }
 
-/// Judges `text` under the readonly `policy` before any driver hears of it, so a statement that
-/// writes is refused here and never reaches a connection. Only PostgreSQL and MongoDB have a
-/// driver package in this build: for any other driver the policy judges the text all the same
-/// (`qdx.core.classify_query`), but none is run, since nothing here could run it.
+/// Judges `text` under the readonly `policy` before any driver hears of it, by the rules of
+/// its driver: a SQL text with the grammar of its own dialect (`validate_sql_statements_for_driver`),
+/// a MongoDB command through `parse_and_validate_mongo_command`, and a Redis batch through
+/// `parse_and_validate_redis_commands`. Every driver is listed, so one cannot be added without
+/// deciding how its text is judged; a statement that writes is refused here and never reaches a
+/// connection.
 fn ensure_query_readable(driver: qdx.core.DriverKind, text: str, policy: qdx.core.ExecutionPolicy) fails { qdx.core.QdxError } {
-    match driver {
-        .Postgres => {
-            let _ = qdx.core.validate_sql_statements(text, policy)?
-        }
-        .Mongo => {
-            let _ = qdx.core.parse_and_validate_mongo_command(text, policy)?
-        }
-        .Redis | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => fail .PolicyBlocked("queries are not available for ${qdx.core.DriverKind.display_name(driver)} profiles: this build has no driver for it, so no text can be run")
+    if driver == .Mongo {
+        let _ = qdx.core.parse_and_validate_mongo_command(text, policy)?
+        return
     }
+    if driver == .Redis {
+        let _ = qdx.core.parse_and_validate_redis_commands(text, policy)?
+        return
+    }
+    let _ = qdx.core.validate_sql_statements_for_driver(driver, text, policy)?
+}
+
+/// True for a driver whose queries are SQL, read with the grammar of its own dialect. A
+/// MongoDB command and a Redis batch are not SQL, and are checked by their own policy instead.
+fn is_sql_driver(driver: qdx.core.DriverKind) -> bool {
+    !(driver == .Mongo || driver == .Redis)
+}
+
+/// Refuses SQL that is not confined to the database of a profile which does not allow
+/// browsing other ones.
+///
+/// `ensure_namespace_allowed` confines the namespace of the object a tool names, but the text
+/// of a query could still name another database of the same server itself (`otherdb.table`,
+/// `ATTACH DATABASE`, a foreign-data wrapper, ...), which then ran with the credentials of the
+/// profile. So, unless `show_all_databases` is set, the SQL handed to a driver is confined to
+/// the database the profile is bound to, checked once its `:param` bindings are rendered. A
+/// profile bound to no database has no boundary to check against, except where its driver
+/// holds a single one by itself (`default` for ClickHouse, `main` for SQLite and DuckDB); and
+/// the commands of the drivers that are not SQL are checked by their own policy instead.
+fn ensure_sql_confined(profile: qdx.core.ConnectionProfile, sql: str) fails { qdx.core.QdxError } {
+    if profile.show_all_databases || !is_sql_driver(profile.driver) {
+        return
+    }
+    if qdx.core.confined_database(profile.driver, profile.database.clone()) is .Some(allowed) {
+        qdx.core.ensure_sql_confined_for_driver(profile.driver, sql, allowed)?
+    }
+}
+
+/// The database a `list_schemas` answer is kept to for `profile`, or `.None` when every
+/// namespace may be shown.
+///
+/// A profile that may browse other databases sees them all. One that may not, and whose
+/// driver groups objects under a database (MongoDB, Redis, ClickHouse, MySQL, MariaDB), is
+/// shown the database it is bound to only: the one it names, or the one its driver connects
+/// to by itself (`test`, `0`, `default`); a MySQL or MariaDB profile bound to no database has
+/// no default to keep. The drivers whose namespaces are schemas are confined by their SQL
+/// instead and list every schema of the profile database.
+fn schema_namespace_limit(profile: qdx.core.ConnectionProfile) -> Option<str> {
+    if profile.show_all_databases {
+        return .None
+    }
+    let named = profile.database.clone()
+    match profile.driver {
+        .Mongo => .Some(option_text(named, MONGO_DEFAULT_DATABASE)),
+        .Redis => .Some(option_text(named, REDIS_DEFAULT_DATABASE)),
+        .Clickhouse => .Some(option_text(named, CLICKHOUSE_DEFAULT_DATABASE)),
+        .Mysql | .Mariadb => named,
+        .Postgres | .Sqlite | .Duckdb => .None,
+    }
+}
+
+/// `tree` without every namespace that is a database other than `allowed`: a second line of
+/// defence behind the driver, which is asked for the profile's own database alone, so a
+/// listing never names a sibling database of the server whatever the driver answered. A
+/// namespace that is a schema lies inside the profile database and is kept; `.None` allows
+/// every namespace.
+pub fn confine_schema_tree(move tree: qdx.core.SchemaTree, allowed: Option<str>) -> qdx.core.SchemaTree {
+    if allowed is .Some(keep) {
+        let name = keep.clone()
+        tree.namespaces.retain { ns => ns.kind != .Database || ns.name == name }
+    }
+    tree
 }
 
 /// Renders a client's query with its named `:param` bindings, for `run_query`,
@@ -706,7 +775,8 @@ fn export_format_arg(args: std.json.Value) -> str fails { ArgProblem } {
     fail .Unsupported("export format", raw)
 }
 
-/// The driver `format_query` formats for, by the names a profile file uses.
+/// The driver `format_query` formats for, by every name a profile file or a user may spell it:
+/// the eight drivers `qdx` speaks to. A name that is none of them is refused.
 fn parse_driver_label(value: str) -> qdx.core.DriverKind fails { qdx.core.QdxError } {
     let lower = std.text.ascii_lower_str(value.trim())
     if lower == "postgres" || lower == "postgresql" || lower == "pg" {
@@ -721,7 +791,19 @@ fn parse_driver_label(value: str) -> qdx.core.DriverKind fails { qdx.core.QdxErr
     if lower == "sqlite" || lower == "sqlite3" {
         return .Sqlite
     }
-    fail .InvalidInput("unknown driver '${echoed(value)}'")
+    if lower == "clickhouse" || lower == "ch" {
+        return .Clickhouse
+    }
+    if lower == "mysql" {
+        return .Mysql
+    }
+    if lower == "mariadb" || lower == "maria" {
+        return .Mariadb
+    }
+    if lower == "duckdb" || lower == "duck" {
+        return .Duckdb
+    }
+    fail .InvalidInput("unknown driver '${echoed(value)}' (expected postgres, mongo, sqlite, mysql, mariadb, redis, clickhouse or duckdb)")
 }
 
 /// The string at `key`, when it is absent or `null`: none. A refusal when it is there and is
@@ -822,8 +904,8 @@ fn prepare_health(mut server: McpServer, call: Call, connection: str) -> Pending
 
 fn prepare_schema(mut server: McpServer, call: Call, connection: str) -> PendingTool needs { qdx.core.SecretStore, std.sys.Fs } fails { qdx.core.QdxError } {
     let profile = ensure_allowed(mut server, connection.clone())?
-    let policy = policy_for(server, profile, .None, .None)
-    Call.pending(call, connection.clone(), .Some(connection.clone()), policy, .Schema, server.activity)
+    let policy = policy_for(server, profile.clone(), .None, .None)
+    Call.pending(call, connection.clone(), .Some(connection.clone()), policy, .Schema(schema_namespace_limit(profile.clone())), server.activity)
 }
 
 fn prepare_describe(mut server: McpServer, call: Call, connection: str, object: str) -> PendingTool needs { qdx.core.SecretStore, std.sys.Fs } fails { qdx.core.QdxError } {
@@ -853,12 +935,14 @@ fn prepare_stats(mut server: McpServer, call: Call, connection: str, object: str
 }
 
 /// `run_query` and `export_query_result`: the row cap and the timeout of the policy come from
-/// the call or the server, the bindings are rendered within their limits, and the text is
-/// judged a read under the readonly policy before any driver is asked for.
+/// the call or the server, the bindings are rendered within their limits, the text is confined
+/// to the database of the profile, and it is judged a read under the readonly policy before
+/// any driver is asked for.
 fn prepare_query(mut server: McpServer, call: Call, connection: str, query: str, move params: Vec<(str, str)>, max_rows: Option<u64>, timeout_ms: Option<u64>, move export_format: Option<str>) -> PendingTool needs { qdx.core.SecretStore, std.sys.Fs } fails { qdx.core.QdxError } {
     let profile = ensure_allowed(mut server, connection.clone())?
     let policy = policy_for(server, profile.clone(), max_rows, timeout_ms)
     let rendered = apply_params(query, params)?
+    ensure_sql_confined(profile.clone(), rendered.clone())?
     ensure_query_readable(profile.driver, rendered.clone(), policy)?
     Call.pending(call, connection.clone(), .Some(connection.clone()), policy, .RunQuery(rendered, export_format), server.activity)
 }
@@ -868,6 +952,9 @@ fn prepare_explain(mut server: McpServer, call: Call, connection: str, query: st
     let profile = ensure_allowed(mut server, connection.clone())?
     let policy = policy_for(server, profile.clone(), .None, .None)
     let rendered = apply_params(query, params)?
+    // A plan names the tables and the indexes it walks, so the text is confined to the
+    // database of the profile.
+    ensure_sql_confined(profile.clone(), rendered.clone())?
     ensure_query_readable(profile.driver, rendered.clone(), policy)?
     Call.pending(call, connection.clone(), .Some(connection.clone()), policy, .Explain(rendered), server.activity)
 }
@@ -881,23 +968,25 @@ fn prepare_sample(mut server: McpServer, call: Call, connection: str, object: st
     Call.pending(call, connection.clone(), .Some(object_target(connection, name)), policy, .Sample(ns, name, rows), server.activity)
 }
 
-/// `count_rows`: a filter is a `WHERE` predicate for PostgreSQL and a document filter for
-/// MongoDB, judged before any driver is asked for. A driver without policy rules may count an
-/// object whole, but takes no filter.
+/// `count_rows`: a filter is a `WHERE` predicate for the SQL drivers and a document filter for
+/// MongoDB, judged by the rules of the driver before any driver is asked for, and confined to
+/// the database of the profile like a query. A Redis filter is a key pattern the driver
+/// matches on this side and never sends to the server, so it is only bounded.
 fn prepare_count(mut server: McpServer, call: Call, connection: str, object: str, move filter: Option<str>) -> PendingTool needs { qdx.core.SecretStore, std.sys.Fs } fails { qdx.core.QdxError } {
     let profile = ensure_allowed(mut server, connection.clone())?
     let (ns, name) = split_object_name(object, profile.clone())?
     let policy = policy_for(server, profile.clone(), .None, .None)
     if filter is .Some(text) {
         if !text.trim().is_empty() {
-            match profile.driver {
-                .Postgres => {
-                    let _ = qdx.core.validate_sql_where_clause(text.clone())?
+            if profile.driver == .Mongo {
+                let _ = qdx.core.parse_mongo_browse_filter(text.clone(), true)?
+            } else if profile.driver == .Redis {
+                if text.len() > qdx.core.MAX_REDIS_INPUT_BYTES {
+                    fail .Query("filter is ${text.len()} bytes; the maximum is ${{qdx.core.MAX_REDIS_INPUT_BYTES}}")
                 }
-                .Mongo => {
-                    let _ = qdx.core.parse_mongo_browse_filter(text.clone(), true)?
-                }
-                .Redis | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => fail .PolicyBlocked("count_rows takes no filter for ${qdx.core.DriverKind.display_name(profile.driver)} profiles: this build has no driver for it")
+            } else {
+                let predicate = qdx.core.validate_sql_where_clause_for_driver(profile.driver, text.clone())?
+                ensure_sql_confined(profile.clone(), "SELECT 1 FROM _qdx_probe WHERE $predicate")?
             }
         }
     }
@@ -1001,7 +1090,11 @@ pub fn PendingTool.finish(move pending: PendingTool) -> str needs { qdx.core.Dat
 fn run_job(move job: ToolJob, policy: qdx.core.ExecutionPolicy) -> ToolReply needs { qdx.core.DatabaseDriver } fails { qdx.core.QdxError } {
     match job {
         .Health => ToolReply.ok(pretty(health_json(qdx.core.DatabaseDriver.health_check()?))),
-        .Schema => ToolReply.ok(pretty(schema_tree_json(qdx.core.DatabaseDriver.introspect_schema()?))),
+        // Whatever the driver lists, a sibling database of the server is not published.
+        .Schema(allowed) => {
+            let listed = qdx.core.DatabaseDriver.introspect_schema()?
+            ToolReply.ok(pretty(schema_tree_json(confine_schema_tree(move listed, allowed))))
+        },
         .Describe(ns, name) => ToolReply.ok(pretty(object_schema_json(qdx.core.DatabaseDriver.describe_object(ns, name)?))),
         .Joins(ns, object) => {
             let joins: Vec<std.json.Value> = []
@@ -1207,15 +1300,15 @@ pub fn tool_definitions() -> Vec<ToolDef> {
     let tools: Vec<ToolDef> = []
     tools.push(ToolDef { name: "list_connections", description: "List the configured qdx connection profiles: sanitized metadata only (driver, environment, host, port, database, TLS mode). Never returns a password, a token or a connection URI.", schema: SCHEMA_NO_ARGS })
     tools.push(ToolDef { name: "test_connection", description: "Ping a configured connection and return the database server version and the round-trip latency in milliseconds.", schema: SCHEMA_CONNECTION })
-    tools.push(ToolDef { name: "list_schemas", description: "List the schemas (PostgreSQL) or databases (MongoDB) of a connection with the tables, views and collections each holds.", schema: SCHEMA_CONNECTION })
+    tools.push(ToolDef { name: "list_schemas", description: "List the schemas or databases of a connection with the tables, views, collections or key prefixes each holds.", schema: SCHEMA_CONNECTION })
     tools.push(ToolDef { name: "describe_object", description: "Describe the columns or fields of a table, view or collection, with types, primary and foreign keys and indexes.", schema: SCHEMA_OBJECT })
-    tools.push(ToolDef { name: "suggest_joins", description: "Discover the foreign-key relationships (PostgreSQL) or reference fields (MongoDB) that join one object to another.", schema: SCHEMA_JOINS })
+    tools.push(ToolDef { name: "suggest_joins", description: "Discover the foreign-key relationships or reference fields that join one object to another.", schema: SCHEMA_JOINS })
     tools.push(ToolDef { name: "get_object_stats", description: "Return the estimated row or document count of an object and its storage sizes, without scanning rows.", schema: SCHEMA_OBJECT })
-    tools.push(ToolDef { name: "run_query", description: "Run a read-only SQL query (SELECT, WITH ... SELECT) or MongoDB command (find, aggregate, count, distinct) with optional named :param bindings and a bounded row cap (at most 1000). A statement that writes is refused before it reaches the database.", schema: SCHEMA_RUN_QUERY })
+    tools.push(ToolDef { name: "run_query", description: "Run a read-only SQL query (SELECT, WITH ... SELECT), MongoDB command (find, aggregate, count, distinct) or Redis read command with optional named :param bindings and a bounded row cap (at most 1000). A statement that writes is refused before it reaches the database.", schema: SCHEMA_RUN_QUERY })
     tools.push(ToolDef { name: "explain_query", description: "Show the execution plan of a SQL query or MongoDB command without running it: EXPLAIN without ANALYZE, so nothing is executed for its side effects.", schema: SCHEMA_EXPLAIN })
     tools.push(ToolDef { name: "sample_rows", description: "Fetch a small sample of rows or documents from a table or collection (at most 50).", schema: SCHEMA_SAMPLE })
     tools.push(ToolDef { name: "count_rows", description: "Count the rows or documents of a table or collection, with an optional filter.", schema: SCHEMA_COUNT })
-    tools.push(ToolDef { name: "format_query", description: "Format SQL or a MongoDB JSON command for reading, in memory. No database is touched.", schema: SCHEMA_FORMAT })
+    tools.push(ToolDef { name: "format_query", description: "Format SQL, a MongoDB JSON command or a Redis command batch for reading, in memory. No database is touched.", schema: SCHEMA_FORMAT })
     tools.push(ToolDef { name: "export_query_result", description: "Run a read-only query and return its rows formatted as json, jsonl, csv or markdown, in memory. Nothing is written to disk.", schema: SCHEMA_EXPORT })
     tools.push(ToolDef { name: "list_saved_queries", description: "List the queries a person saved, with their default parameters. Private notes are left out.", schema: SCHEMA_FILTER })
     tools.push(ToolDef { name: "list_query_history", description: "List recent queries that ran on the permitted connections. Only statements verified to be reads are shown, with literals redacted.", schema: SCHEMA_FILTER })
@@ -1231,7 +1324,7 @@ const SCHEMA_OBJECT: str = r#"{"type":"object","properties":{"connection":{"type
 
 const SCHEMA_JOINS: str = r#"{"type":"object","properties":{"connection":{"type":"string","description":"Name of a configured qdx connection profile"},"namespace":{"type":"string","description":"Optional schema or database filter"},"object":{"type":"string","description":"Optional table or collection filter"}},"required":["connection"],"additionalProperties":false}"#
 
-const SCHEMA_RUN_QUERY: str = r#"{"type":"object","properties":{"connection":{"type":"string","description":"Name of a configured qdx connection profile"},"query":{"type":"string","description":"Read-only SQL (PostgreSQL) or JSON command (MongoDB find, aggregate, count, distinct)"},"params":{"type":"object","description":"Optional named :param bindings, a string per name","additionalProperties":{"type":"string"}},"max_rows":{"type":"integer","description":"Row cap (default 100, maximum 1000)"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 10000, maximum 60000)"}},"required":["connection","query"],"additionalProperties":false}"#
+const SCHEMA_RUN_QUERY: str = r#"{"type":"object","properties":{"connection":{"type":"string","description":"Name of a configured qdx connection profile"},"query":{"type":"string","description":"Read-only SQL, a MongoDB JSON command (find, aggregate, count, distinct) or Redis read commands, one per line"},"params":{"type":"object","description":"Optional named :param bindings, a string per name","additionalProperties":{"type":"string"}},"max_rows":{"type":"integer","description":"Row cap (default 100, maximum 1000)"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 10000, maximum 60000)"}},"required":["connection","query"],"additionalProperties":false}"#
 
 const SCHEMA_EXPLAIN: str = r#"{"type":"object","properties":{"connection":{"type":"string","description":"Name of a configured qdx connection profile"},"query":{"type":"string","description":"SQL query or MongoDB JSON command to plan; never runs ANALYZE"},"params":{"type":"object","description":"Optional named :param bindings, a string per name","additionalProperties":{"type":"string"}}},"required":["connection","query"],"additionalProperties":false}"#
 
@@ -1239,7 +1332,7 @@ const SCHEMA_SAMPLE: str = r#"{"type":"object","properties":{"connection":{"type
 
 const SCHEMA_COUNT: str = r#"{"type":"object","properties":{"connection":{"type":"string","description":"Name of a configured qdx connection profile"},"object":{"type":"string","description":"Table, view or collection"},"filter":{"type":"string","description":"Optional SQL WHERE expression or MongoDB JSON filter object"}},"required":["connection","object"],"additionalProperties":false}"#
 
-const SCHEMA_FORMAT: str = r#"{"type":"object","properties":{"driver":{"type":"string","description":"Target driver (postgres, mongo, redis or sqlite)"},"query":{"type":"string","description":"SQL or MongoDB JSON query text to format"}},"required":["driver","query"],"additionalProperties":false}"#
+const SCHEMA_FORMAT: str = r#"{"type":"object","properties":{"driver":{"type":"string","description":"Target driver: postgres, mongo, sqlite, mysql, mariadb, redis, clickhouse or duckdb"},"query":{"type":"string","description":"SQL, MongoDB JSON command or Redis command batch to format"}},"required":["driver","query"],"additionalProperties":false}"#
 
 const SCHEMA_EXPORT: str = r#"{"type":"object","properties":{"connection":{"type":"string","description":"Name of a configured qdx connection profile"},"query":{"type":"string","description":"Read-only SQL or MongoDB query to run and format in memory"},"format":{"type":"string","description":"Output format: json, jsonl, csv or markdown"},"params":{"type":"object","description":"Optional named :param bindings, a string per name","additionalProperties":{"type":"string"}},"max_rows":{"type":"integer","description":"Row cap (default 100, maximum 1000)"}},"required":["connection","query","format"],"additionalProperties":false}"#
 

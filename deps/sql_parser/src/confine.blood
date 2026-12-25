@@ -8,10 +8,13 @@
 ///
 /// The text is read by its tokens. Object names are found by where they stand: after the head
 /// of a statement that names objects (`INSERT INTO`, `UPDATE`, `DELETE FROM`, `CREATE TABLE`,
-/// `DROP`, `TRUNCATE`, `ALTER TABLE`, `DESCRIBE`, `SHOW ...`), and in the `FROM` clause of every
-/// query, at every nesting depth. Every parenthesised group is entered, so a subquery in a
-/// `WHERE`, in a `JOIN ... ON`, behind `IN`, `EXISTS` or `RLIKE`, or in a data-modifying CTE is
-/// read as the query it is. Anything else where an object should be is refused rather than
+/// `DROP`, `TRUNCATE`, `ALTER TABLE`, `DESCRIBE`, `SHOW ...`), behind the `RENAME` of an
+/// `ALTER TABLE`, and in the `FROM` clause of every query, at every nesting depth. Every
+/// parenthesised group is entered, so a subquery in a
+/// `WHERE`, in a `JOIN ... ON`, behind `IN`, `EXISTS` or `RLIKE`, in a data-modifying CTE, in
+/// `DISTINCT ON (...)` or `TOP (...)` before the `FROM`, or in a clause behind it
+/// (`CONNECT BY`, `CLUSTER BY`, `DISTRIBUTE BY`, `SORT BY`, `NAMED WINDOW`, `ORDER BY`, ...)
+/// is read as the query it is. Anything else where an object should be is refused rather than
 /// guessed at, and so is any statement this walk does not know how to read.
 namespace qdx.sql_parser
 
@@ -108,8 +111,33 @@ const SHOW_CREATE_TYPES: [str; 10] = [
     "table", "view", "index", "database", "schema", "procedure", "function", "trigger", "event", "sequence",
 ]
 
+/// The clauses behind a `FROM` that begin with a word a table could be named by, each known by
+/// the word that follows it: `START WITH`, `CONNECT BY`, `CLUSTER BY`, `DISTRIBUTE BY`,
+/// `SORT BY` and `NAMED WINDOW`. A table called `sort` or `start` is followed by a comma, an
+/// alias or nothing, never by its `BY` or `WITH`, so the clause ends where it does and not
+/// where a table of that name continues the list.
+const TWO_WORD_CLAUSE_ENDS: [str; 12] = [
+    "start", "with", "connect", "by", "cluster", "by", "distribute", "by", "sort", "by", "named", "window",
+]
+
+/// True when the two words at `i` of `toks` are one of `TWO_WORD_CLAUSE_ENDS`.
+priv fn is_two_word_clause_end(sql: str, toks: [Token], i: u64) -> bool {
+    if i + 1 >= toks.len() {
+        return false
+    }
+    let j: u64 = 0
+    while j + 1 < TWO_WORD_CLAUSE_ENDS.len() {
+        if is_word(sql, toks[i], TWO_WORD_CLAUSE_ENDS[j]) && is_word(sql, toks[i + 1], TWO_WORD_CLAUSE_ENDS[j + 1]) {
+            return true
+        }
+        j += 2
+    }
+    false
+}
+
 /// The keywords that end a `FROM` clause besides those of the dialect: MySQL's `DELETE ... FROM
-/// ... USING`, an `UPDATE ... SET`, and a `RETURNING`.
+/// ... USING`, an `UPDATE ... SET`, a `RETURNING`, and the two-word clauses of the wider
+/// grammars (`CONNECT BY`, `SORT BY`, ...).
 priv fn ends_from_clause(sql: str, toks: [Token], i: u64, d: SqlDialect) -> bool {
     let t = toks[i]
     if is_kw(sql, t, "SET") || is_kw(sql, t, "RETURNING") {
@@ -118,6 +146,9 @@ priv fn ends_from_clause(sql: str, toks: [Token], i: u64, d: SqlDialect) -> bool
     // `USING` ends the clause where it starts another table list (`DELETE ... FROM t USING u`);
     // after a join it names the columns of the join and is followed by `(`.
     if is_kw(sql, t, "USING") && !(i + 1 < toks.len() && toks[i + 1].kind == .LParen) {
+        return true
+    }
+    if is_two_word_clause_end(sql, toks, i) {
         return true
     }
     (t.kind == .Keyword || t.kind == .Ident) && d.ends_from_clause(sql[t.start..t.end])
@@ -252,6 +283,12 @@ priv fn confine_branch(sql: str, b: [Token], depth: u64, c: Confine) fails { Err
 
 /// One `SELECT`: its `FROM` clause names the tables, and everything else it carries is read
 /// through its parenthesised groups.
+///
+/// What stands before the `FROM` is the projection with its modifiers (`DISTINCT ON (...)`,
+/// `TOP (...)`), and what follows the clause is every clause behind it (`WHERE`, `GROUP BY`,
+/// `HAVING`, `WINDOW` / `NAMED WINDOW`, `QUALIFY`, `CONNECT BY`, `CLUSTER BY`, `DISTRIBUTE BY`,
+/// `SORT BY`, `ORDER BY`, `LIMIT`): each names columns only, and a subquery any of them carries
+/// sits in a group of its own, which is read as the query it is at every depth.
 priv fn confine_select(sql: str, b: [Token], depth: u64, c: Confine) fails { Error } {
     // DuckDB lets the query start with `FROM`, so the clause begins one token earlier.
     let start: u64 = if is_kw(sql, b[0], "FROM") { 0 } else { 1 }
@@ -540,15 +577,57 @@ priv fn confine_drop(sql: str, toks: [Token], truncate: bool, depth: u64, c: Con
     confine_groups(sql, toks[end..], depth + 1, c)?
 }
 
-/// `ALTER TABLE name ...`: the object the statement changes. The other `ALTER` forms name their
-/// object the same way.
+/// The words that may follow `RENAME` in an `ALTER TABLE` and name a part of the table rather
+/// than the table itself: a column, an index, a constraint or a partition keeps the statement
+/// on the table it is run on, wherever the part is moved to.
+const ALTER_RENAME_PARTS: [str; 10] = [
+    "COLUMN", "KEY", "INDEX", "CONSTRAINT", "PARTITION", "PRIMARY", "UNIQUE", "FOREIGN", "FULLTEXT", "SPATIAL",
+]
+
+/// `ALTER TABLE name ...`: the object the statement changes, and the name a `RENAME` gives it.
+/// The other `ALTER` forms name their object the same way.
 priv fn confine_alter(sql: str, toks: [Token], depth: u64, c: Confine) fails { Error } {
     let at = skip_if_exists(sql, toks, 2)
     if at >= toks.len() || !(toks[at].kind == .Ident || toks[at].kind == .QuotedIdent || toks[at].kind == .Keyword) {
         fail statement_refused("ALTER", c)
     }
     check_name(sql, toks, at, c)?
+    check_alter_renames(sql, toks, at, c)?
     confine_groups(sql, toks[at..], depth + 1, c)?
+}
+
+/// Every `RENAME` of an `ALTER TABLE` at the top level of the statement: `RENAME [TO|AS] name`
+/// gives the table its new name, and under MySQL and MariaDB `RENAME name` does too, so the
+/// new name is judged like the old one: a table cannot be moved into another database, which
+/// would run with the profile's credentials and leave nothing behind in its own. A `RENAME` of
+/// a column, an index, a constraint or a partition names a part of the table and nothing
+/// outside of it.
+priv fn check_alter_renames(sql: str, toks: [Token], from: u64, c: Confine) fails { Error } {
+    let depth: u64 = 0
+    let i = from
+    while i < toks.len() {
+        let t = toks[i]
+        if t.kind == .LParen {
+            depth += 1
+        } else if t.kind == .RParen {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth == 0 && is_word(sql, t, "RENAME") {
+            let j = i + 1
+            if j >= toks.len() || toks[j].kind == .Eof || toks[j].kind == .Semi {
+                i += 1
+                continue
+            }
+            if is_word(sql, toks[j], "TO") || is_word(sql, toks[j], "AS") {
+                check_name(sql, toks, j + 1, c)?
+            } else if !is_word_in(sql, toks[j], ALTER_RENAME_PARTS) {
+                // `RENAME new_name`, the form MySQL and MariaDB also accept.
+                check_name(sql, toks, j, c)?
+            }
+        }
+        i += 1
+    }
 }
 
 /// The `SHOW` statements that name a database or a table: `SHOW TABLES [FROM|IN db]`,

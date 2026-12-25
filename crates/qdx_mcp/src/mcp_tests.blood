@@ -412,7 +412,10 @@ test "an unknown tool is rejected, and a write is refused before any driver is a
             let outcome = McpServer.handle(mut server, call_on("run_query", "local-pg", ", \"query\": \"$query\""))
             assert outcome is .Reply(_)
             let result = result_of(reply_text(move outcome))?
-            assert is_error(result.clone()) && text_of(result).contains("readonly mode")
+            // Every one is refused by the readonly policy; `COPY`, which no policy allows, is
+            // already refused by the confinement of the profile to its own database.
+            let refusal = text_of(result.clone())
+            assert is_error(result) && (refusal.contains("readonly mode") || refusal.contains("statement 'COPY' is not permitted on a profile confined"))
         }
         // A parameter value is text, not an escape hatch: what it writes is judged like the query.
         let smuggled = McpServer.handle(mut server, call_on("run_query", "local-pg", ", \"query\": \"SELECT 1; :x\", \"params\": {\"x\": \"DELETE FROM users\"}"))
@@ -1465,11 +1468,16 @@ test "the object tools keep to their caps and their namespaces, and explain neve
         assert resource is .Reply(_) && resource_text_of(result_of(reply_text(move resource))?).contains("outside the database 'shop'")
         let joins = McpServer.handle(mut server, call("suggest_joins", r#"{"connection": "shop-mongo", "namespace": "admin"}"#))
         assert joins is .Reply(_) && text_of(result_of(reply_text(move joins))?).contains("outside the database 'shop'")
-        // A driver this build has no package for lists its objects but runs no query.
-        let no_rules = McpServer.handle(mut server, call("run_query", r#"{"connection": "app-sqlite", "query": "SELECT 1"}"#))
-        assert no_rules is .Reply(_) && text_of(result_of(reply_text(move no_rules))?).contains("queries are not available for SQLite")
-        let no_filter = McpServer.handle(mut server, call("count_rows", r#"{"connection": "app-sqlite", "object": "users", "filter": "1 = 1"}"#))
-        assert no_filter is .Reply(_) && text_of(result_of(reply_text(move no_filter))?).contains("count_rows takes no filter")
+        // Every driver's text is judged by the rules of its own dialect, and none is refused for
+        // want of a driver: a SQLite read and a filtered count are jobs, what reaches the host
+        // is refused before the driver.
+        let sqlite_read = McpServer.handle(mut server, call("run_query", r#"{"connection": "app-sqlite", "query": "SELECT 1"}"#))
+        assert sqlite_read is .NeedsDriver(_) && PendingTool.connection(waiting(sqlite_read)) == "app-sqlite"
+        let sqlite_count = McpServer.handle(mut server, call("count_rows", r#"{"connection": "app-sqlite", "object": "users", "filter": "1 = 1"}"#))
+        assert sqlite_count is .NeedsDriver(_)
+        let attached = McpServer.handle(mut server, call("run_query", r#"{"connection": "app-sqlite", "query": "ATTACH DATABASE '/tmp/other.db' AS other"}"#))
+        // The profile is bound to its file (`:memory:`), which is its boundary.
+        assert attached is .Reply(_) && text_of(result_of(reply_text(move attached))?).contains("statement 'ATTACH' is not permitted on a profile confined to database")
         // The schema, statistics and joins all come back through the driver.
         let schemas = text_of(result_of(PendingTool.finish(waiting(McpServer.handle(mut server, call("list_schemas", r#"{"connection": "local-pg"}"#)))))?)
         assert schemas.contains("\"name\": \"public\"") && schemas.contains("\"users\"") && schemas.contains("\"estimated_rows\": 42")
@@ -1532,5 +1540,143 @@ test "the daemon names each connection by its peer address, which is what the fa
         std.sys.Net.close_quiet(move server_side)
         std.sys.Net.close_quiet(move client)
         std.sys.Net.close_quiet(move listener)
+    }
+}
+
+test "SQL is confined to the database of a profile that may not browse other ones, on run_query, explain_query, export_query_result and the filter of count_rows" {
+    let conn = StubConn { version: "stub 1.0", kind: .Mysql }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy, qdx.core.DatabaseDriver.McpStub(conn) } {
+        let dir = std.test.TempDir.with_prefix("qdx-mcp-confine")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store = qdx.core.ProfileStore.with_path(std.path.join(std.test.TempDir.path(dir), "connections.toml"))
+        let _ = store.add_profile(qdx.core.AddProfileRequest { name: "shop-mysql", driver: .Mysql, uri: qdx.crypto.SecretString.new("mysql://dev:pw@localhost:3306/shop"), env: .Local })?
+        let _ = store.add_profile(qdx.core.AddProfileRequest { name: "loose-mysql", driver: .Mariadb, uri: qdx.crypto.SecretString.new("mysql://dev:pw@localhost:3306/"), env: .Local })?
+        let _ = store.add_profile(qdx.core.AddProfileRequest { name: "wide-mysql", driver: .Mysql, uri: qdx.crypto.SecretString.new("mysql://dev:pw@localhost:3306/shop"), env: .Local, show_all_databases: true })?
+        let server = McpServer.new(store, McpServerConfig.default())
+        // A text that names another database of the server is refused before any driver is asked
+        // for, on every tool that runs text, with or without bindings and however it is spelled.
+        for query in ["SELECT * FROM otherdb.users", "SELECT * FROM shop.users UNION SELECT * FROM otherdb.users", "SELECT * FROM users WHERE id IN (SELECT id FROM otherdb.users)", "ALTER TABLE shop.t RENAME TO other_db.t"] {
+            for tool in ["run_query", "explain_query", "export_query_result"] {
+                let outcome = McpServer.handle(mut server, call(tool, "{\"connection\": \"shop-mysql\", \"format\": \"json\", \"query\": \"$query\"}"))
+                assert outcome is .Reply(_)
+                let refused = result_of(reply_text(outcome))?
+                assert is_error(refused.clone()) && text_of(refused).contains("outside the profile's allowed database 'shop'")
+            }
+        }
+        // The bindings are rendered before the text is confined, so a value cannot name another
+        // database either.
+        let bound = McpServer.handle(mut server, call("run_query", r#"{"connection": "shop-mysql", "query": "SELECT * FROM users WHERE id = :id OR x IN (SELECT x FROM :tbl)", "params": {"id": "1", "tbl": "otherdb.users"}}"#))
+        assert bound is .Reply(_) && text_of(result_of(reply_text(bound))?).contains("outside the profile's allowed database 'shop'")
+        // The same text inside the database reaches the driver.
+        for query in ["SELECT * FROM shop.users", "SELECT * FROM users", "SELECT a FROM shop.t WINDOW w AS (PARTITION BY (SELECT count(*) FROM shop.secrets))"] {
+            assert McpServer.handle(mut server, call_query("run_query", "shop-mysql", query)) is .NeedsDriver(_)
+            assert McpServer.handle(mut server, call_query("explain_query", "shop-mysql", query)) is .NeedsDriver(_)
+        }
+        // `show_all_databases` is the explicit opt-out, and a profile bound to no database has
+        // no boundary to check against.
+        assert McpServer.handle(mut server, call_query("run_query", "wide-mysql", "SELECT * FROM otherdb.users")) is .NeedsDriver(_)
+        assert McpServer.handle(mut server, call_query("run_query", "loose-mysql", "SELECT * FROM otherdb.users")) is .NeedsDriver(_)
+        // count_rows: a filter is judged by its own dialect and confined through a probe query.
+        let outside = McpServer.handle(mut server, call("count_rows", r#"{"connection": "shop-mysql", "object": "users", "filter": "id IN (SELECT id FROM otherdb.users)"}"#))
+        assert outside is .Reply(_) && text_of(result_of(reply_text(outside))?).contains("outside the profile's allowed database 'shop'")
+        let stacked = McpServer.handle(mut server, call("count_rows", r#"{"connection": "shop-mysql", "object": "users", "filter": "id > 0; DROP TABLE users"}"#))
+        assert stacked is .Reply(_) && text_of(result_of(reply_text(stacked))?).contains("single SQL predicate")
+        assert McpServer.handle(mut server, call("count_rows", r#"{"connection": "shop-mysql", "object": "users", "filter": "id IN (SELECT id FROM shop.orders)"}"#)) is .NeedsDriver(_)
+        assert McpServer.handle(mut server, call("count_rows", r#"{"connection": "shop-mysql", "object": "users"}"#)) is .NeedsDriver(_)
+        // The commands of a driver that is not SQL are checked by their own policy instead.
+        let mongo_dir = std.test.TempDir.with_prefix("qdx-mcp-confine-mongo")?
+        defer std.test.TempDir.close_quiet(move mongo_dir)
+        let mongo_store = qdx.core.ProfileStore.with_path(std.path.join(std.test.TempDir.path(mongo_dir), "connections.toml"))
+        add_profiles(mut mongo_store)?
+        let mongo = McpServer.new(mongo_store, McpServerConfig.default())
+        assert McpServer.handle(mut mongo, call_query("run_query", "shop-mongo", r#"{"find": "orders", "filter": {"status": "open"}}"#)) is .NeedsDriver(_)
+    }
+}
+
+test "list_schemas names no sibling database of a profile that may not browse other ones, and format_query takes every driver but no oversized query" {
+    let conn = StubConn { version: "stub 1.0", kind: .Postgres }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy, qdx.core.DatabaseDriver.McpStub(conn) } {
+        let dir = std.test.TempDir.with_prefix("qdx-mcp-schemas")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store = qdx.core.ProfileStore.with_path(std.path.join(std.test.TempDir.path(dir), "connections.toml"))
+        let _ = store.add_profile(qdx.core.AddProfileRequest { name: "shop-mysql", driver: .Mysql, uri: qdx.crypto.SecretString.new("mysql://dev:pw@localhost:3306/shop"), env: .Local })?
+        let _ = store.add_profile(qdx.core.AddProfileRequest { name: "loose-mysql", driver: .Mariadb, uri: qdx.crypto.SecretString.new("mysql://dev:pw@localhost:3306/"), env: .Local })?
+        let _ = store.add_profile(qdx.core.AddProfileRequest { name: "wide-mysql", driver: .Mysql, uri: qdx.crypto.SecretString.new("mysql://dev:pw@localhost:3306/shop"), env: .Local, show_all_databases: true })?
+        let _ = store.add_profile(qdx.core.AddProfileRequest { name: "ch", driver: .Clickhouse, uri: qdx.crypto.SecretString.new("clickhouse://localhost:8123"), env: .Local })?
+        let server = McpServer.new(store, McpServerConfig.default())
+        // The listing a tool waits for is kept to the database the profile is bound to, to the
+        // one its driver connects to by itself, or to nothing where there is no database to keep.
+        assert schema_kept_to(mut server, "shop-mysql") == .Some("shop")
+        assert schema_kept_to(mut server, "loose-mysql") is .None
+        assert schema_kept_to(mut server, "wide-mysql") is .None
+        assert schema_kept_to(mut server, "ch") == .Some("default")
+        // The filter itself: a database namespace other than the allowed one is dropped, a
+        // schema namespace is kept, and `.None` keeps everything.
+        let tree = qdx.core.SchemaTree {
+            namespaces: [
+                qdx.core.NamespaceNode { name: "shop", kind: .Database, containers: [qdx.core.ContainerNode { name: "users", kind: .Table }] },
+                qdx.core.NamespaceNode { name: "otherdb", kind: .Database, containers: [qdx.core.ContainerNode { name: "secrets", kind: .Table }] },
+                qdx.core.NamespaceNode { name: "main", kind: .Schema, containers: [] },
+            ],
+        }
+        let kept = confine_schema_tree(tree.clone(), .Some("shop"))
+        assert kept.namespaces.len() == 2 && kept.namespaces[0].name == "shop" && kept.namespaces[1].name == "main"
+        let everything = confine_schema_tree(tree.clone(), .None)
+        assert everything.namespaces.len() == 3
+        let nothing = confine_schema_tree(tree.clone(), .Some("nowhere"))
+        assert nothing.namespaces.len() == 1 && nothing.namespaces[0].name == "main"
+        // The answer a client gets is the filtered one: the stub lists the `public` schema,
+        // which stays whatever the profile is kept to.
+        let listed = text_of(result_of(PendingTool.finish(waiting(McpServer.handle(mut server, call("list_schemas", r#"{"connection": "shop-mysql"}"#)))))?)
+        assert listed.contains("\"name\": \"public\"") && !listed.contains("otherdb")
+        // format_query: every driver is accepted by each of its names, and none other.
+        let drivers: Vec<(str, qdx.core.DriverKind)> = [("postgres", .Postgres), ("postgresql", .Postgres), ("PG", .Postgres), ("redis", .Redis), ("valkey", .Redis), ("dragonfly", .Redis), ("sqlite", .Sqlite), ("sqlite3", .Sqlite), ("clickhouse", .Clickhouse), ("CH", .Clickhouse), ("mysql", .Mysql), ("mariadb", .Mariadb), ("maria", .Mariadb), ("duckdb", .Duckdb), ("duck", .Duckdb)]
+        for (label, driver) in drivers {
+            // A name is accepted in any letter case, and the same one line comes back.
+            let _ = driver
+            let formatted = result_of(round_trip(mut server, call("format_query", "{\"driver\": \"$label\", \"query\": \"SELECT 1\"}")))?
+            assert !is_error(formatted.clone()) && text_of(formatted) == "SELECT 1"
+        }
+        // A MongoDB command is indented JSON.
+        for label in ["mongo", "mongodb"] {
+            let document = text_of(result_of(round_trip(mut server, call("format_query", "{\"driver\": \"$label\", \"query\": \"{\\\"find\\\": \\\"users\\\"}\"}")))?)
+            assert document.starts_with("{\n") && document.contains("\"find\": \"users\"")
+        }
+        let unknown = result_of(round_trip(mut server, call("format_query", r#"{"driver": "odbc", "query": "select 1"}"#)))?
+        assert is_error(unknown.clone()) && text_of(unknown).contains("unknown driver 'odbc' (expected postgres, mongo, sqlite, mysql, mariadb, redis, clickhouse or duckdb)")
+        // A query over MAX_SQL_INPUT_BYTES is refused before anything formats it, for every
+        // driver, and one exactly at the limit is formatted.
+        let oversized = repeat_text("x", qdx.core.MAX_SQL_INPUT_BYTES + 1)
+        // The refusal is the tool's own (`isError`), and nothing is formatted.
+        for label in ["postgres", "mysql", "clickhouse", "duckdb", "sqlite", "mariadb", "redis", "mongo"] {
+            let too_big = McpServer.handle(mut server, call("format_query", "{\"driver\": \"$label\", \"query\": \"$oversized\"}"))
+            assert too_big is .Reply(_)
+            let refused = result_of(reply_text(too_big))?
+            assert is_error(refused.clone()) && text_of(refused).contains("bytes; the maximum is ${qdx.core.MAX_SQL_INPUT_BYTES}")
+        }
+        let at_limit = "SELECT ${repeat_text("x", qdx.core.MAX_SQL_INPUT_BYTES - 7)}"
+        assert at_limit.len() == qdx.core.MAX_SQL_INPUT_BYTES
+        let fits = result_of(round_trip(mut server, call("format_query", "{\"driver\": \"postgres\", \"query\": \"$at_limit\"}")))?
+        assert !is_error(fits)
+        // A Redis batch is formatted as one command per line, in memory.
+        let batch = text_of(result_of(round_trip(mut server, call("format_query", r#"{"driver": "redis", "query": "GET   a\r\n  LRANGE b 0 9"}"#)))?)
+        assert batch == "GET a\nLRANGE b 0 9"
+    }
+}
+
+/// The database the `list_schemas` tool of `connection` is kept to, or `.None` when it is kept
+/// to none.
+fn schema_kept_to(mut server: McpServer, connection: str) -> Option<str> needs { std.test.Asserts, qdx.core.SecretStore, qdx.core.QueryClassifier, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let pending = waiting(McpServer.handle(mut server, call("list_schemas", "{\"connection\": \"$connection\"}")))
+    match pending.job {
+        .Schema(allowed) => allowed,
+        _ => {
+            std.test.assert_msg(false, "the job is no schema listing")
+            .None
+        },
     }
 }

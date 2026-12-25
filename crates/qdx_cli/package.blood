@@ -1,4 +1,5 @@
-/// `qdx.cli`: the command line of `qdx`, for PostgreSQL and MongoDB.
+/// `qdx.cli`: the command line of `qdx`, for PostgreSQL, MongoDB, SQLite, MySQL, MariaDB,
+/// Redis, ClickHouse and DuckDB.
 ///
 /// It holds what a command line is read into, the help text of every command, and the text
 /// a command prints. Nothing here talks to a database, a file or a terminal: the root binary

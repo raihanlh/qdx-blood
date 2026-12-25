@@ -177,6 +177,10 @@ fn sql_refusal(e: qdx.sql_parser.Error, d: qdx.sql_parser.SqlDialect, readonly: 
         .ClickhouseOutfile => .ReadOnlyViolation("ClickHouse INTO OUTFILE / FROM INFILE is not permitted")
         .ClickhouseDictionary => .ReadOnlyViolation("ClickHouse CREATE DICTIONARY with external SOURCE() is not permitted")
         .ClickhouseEngine { engine } => .ReadOnlyViolation("ClickHouse table engine '${echoed(engine)}' is not permitted; only local storage engines are allowed")
+        .ClickhouseEngineNotBare => .ReadOnlyViolation("ClickHouse table engine must be a bare local storage engine identifier: a quoted name, a string literal, a parenthesised group or a missing engine is not permitted")
+        // PostgreSQL: what crosses a database or host boundary is refused for a write as well.
+        .PostgresFunctionForbidden { name } => .ReadOnlyViolation("PostgreSQL function '${echoed(name)}' is not permitted because it crosses database or host boundaries")
+        .PostgresFdwDdl => .ReadOnlyViolation("PostgreSQL foreign-data-wrapper DDL is not permitted")
         .NotConfined { message } => .ReadOnlyViolation(message.clone())
     }
 }
@@ -194,11 +198,14 @@ fn sql_refusal(e: qdx.sql_parser.Error, d: qdx.sql_parser.SqlDialect, readonly: 
 /// answers without changing anything, are statements, at most `MAX_READONLY_STATEMENTS` of
 /// them, and nothing in them may write, take a row lock or call a function outside the
 /// allow-list of the dialect, at any depth. A write policy applies no readonly rule, but the
-/// same bounds, and what no policy allows: a PostgreSQL `COPY`, an SQLite `ATTACH`, `DETACH` or
-/// `VACUUM ... INTO`, a MySQL `INTO OUTFILE` / `INTO DUMPFILE`, the DuckDB statements and
-/// functions that load extensions or reach the host, and the ClickHouse functions, files and
-/// engines that reach outside the database are refused whatever the policy says. Whatever else
-/// scans is handed back, for a caller that has confirmed the risk with `classify_query`.
+/// same bounds, and what no policy allows: a PostgreSQL `COPY`, its foreign-data-wrapper DDL
+/// and the calls that cross a database or host boundary (`dblink`, `pg_read_file`, `lo_import`,
+/// ...), an SQLite `ATTACH`, `DETACH` or `VACUUM ... INTO`, a MySQL `INTO OUTFILE` /
+/// `INTO DUMPFILE`, the DuckDB statements and functions that load extensions or reach the host,
+/// and the ClickHouse functions, files and engines that reach outside the database (an engine
+/// that is quoted, parenthesised or not a bare word included) are refused whatever the policy
+/// says. Whatever else scans is handed back, for a caller that has confirmed the risk with
+/// `classify_query`.
 pub fn validate_sql_statements_for_driver(driver: DriverKind, sql: str, policy: ExecutionPolicy) -> Vec<str> fails { QdxError } {
     let d = sql_dialect(driver)?
     try { qdx.sql_parser.validate_sql_statements_for(sql, d, policy.readonly)? } catch { e => fail sql_refusal(e, d, policy.readonly) }

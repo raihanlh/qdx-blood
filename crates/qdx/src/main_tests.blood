@@ -357,17 +357,17 @@ test "what a sync found, a minted key and an internal error are laid out in ever
     }
     let found = qdx.core.RemoteSyncResult { remote_name: "ci", url: "https://ci/", ok: true, connections: [orders], latency_ms: 12 }
     let failed = unsynced("old", "http://old/", "connection refused")
-    let table = format_sync_results([found.clone(), failed.clone()], .Table)
+    let table = qdx.cli.format_sync_results([found.clone(), failed.clone()], .Table)
     assert table == "Remote 'ci' (https://ci/) — 1 connection(s) discovered in 12 ms:\n  - ci/orders (MongoDB, env=local, readonly=true)\nRemote 'old' (http://old/) — FAILED: connection refused\n"
-    assert format_sync_results([], .Table) == "No enabled remote hosts to sync.\n"
-    let json = format_sync_results([found.clone()], .Json)
+    assert qdx.cli.format_sync_results([], .Table) == "No enabled remote hosts to sync.\n"
+    let json = qdx.cli.format_sync_results([found.clone()], .Json)
     assert json.contains("\"remote_name\": \"ci\"")
     assert json.contains("\"driver\": \"mongo\"")
     assert json.contains("\"latency_ms\": 12")
     assert json.ends_with("]\n")
-    let jsonl = format_sync_results([failed.clone()], .Jsonl)
+    let jsonl = qdx.cli.format_sync_results([failed.clone()], .Jsonl)
     assert jsonl == "{\"remote_name\":\"old\",\"url\":\"http://old/\",\"ok\":false,\"connections\":[],\"latency_ms\":0,\"error\":\"connection refused\"}\n"
-    assert format_sync_results([failed.clone()], .Csv) == "remote_name,url,ok,connections,latency_ms,error\nold,http://old/,false,,0,connection refused\n"
+    assert qdx.cli.format_sync_results([failed.clone()], .Csv) == "remote_name,url,ok,connections,latency_ms,error\nold,http://old/,false,,0,connection refused\n"
 
     let record = qdx.core.ApiKeyRecord {
         id: "ci",
@@ -384,9 +384,9 @@ test "what a sync found, a minted key and an internal error are laid out in ever
         last_used_at: .None,
     }
     let created = qdx.core.CreatedApiKey { record: record.clone(), raw_key: qdx.crypto.SecretString.new("qdx_ak_raw") }
-    assert format_created_key(created.clone(), .Jsonl) == "{\"id\":\"ci\",\"label\":\"CI, runner\",\"api_key\":\"qdx_ak_raw\",\"key_sha256\":\"00\",\"connections\":[\"app-pg\"],\"allow_write\":true,\"max_rows\":10,\"timeout_ms\":null,\"expires_at\":null}\n"
-    assert format_created_key(created.clone(), .Csv) == "id,label,api_key,key_sha256,connections,allow_write,max_rows,timeout_ms,expires_at\nci,\"CI, runner\",qdx_ak_raw,00,app-pg,true,10,,\n"
-    let shown = format_created_key(created, .Table)
+    assert qdx.cli.format_created_key(created.clone(), .Jsonl) == "{\"id\":\"ci\",\"label\":\"CI, runner\",\"api_key\":\"qdx_ak_raw\",\"key_sha256\":\"00\",\"connections\":[\"app-pg\"],\"allow_write\":true,\"max_rows\":10,\"timeout_ms\":null,\"expires_at\":null}\n"
+    assert qdx.cli.format_created_key(created.clone(), .Csv) == "id,label,api_key,key_sha256,connections,allow_write,max_rows,timeout_ms,expires_at\nci,\"CI, runner\",qdx_ak_raw,00,app-pg,true,10,,\n"
+    let shown = qdx.cli.format_created_key(created, .Table)
     assert shown.contains("  Access:               read/write (still bounded by host profile readonly)\n") && shown.contains("  Connections:          app-pg\n")
 
     let fault = std.json.Value.parse(rpc_internal_error("cannot connect"))?
@@ -522,6 +522,101 @@ test "a confirmation is asked only at a terminal; without one nothing is printed
             std.sys.Stdio.Capture.clear_stdout()
             let status = try { app.run_draft(drafts, qdx.cli.DraftRunArgs { id: draft.id.clone(), format: .Json, yes: true })?; 0u8 } catch { e => exit_with_error(e) }
             assert status == 1 && std.sys.Stdio.Capture.stdout_text()? == "" && std.sys.Stdio.Capture.stdin_left() == 5
+        }
+    }
+}
+
+test "a query with --explain is planned, and --analyze is refused on a readonly profile before anything is opened" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        provide { std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
+            let app = test_app()
+            unreachable_profile(mut app.store, "locked", .Local, true)?
+            std.sys.Stdio.Capture.set_tty(false)
+            app.interactive = false
+            // `EXPLAIN ANALYZE` runs the statement, so a readonly profile refuses it however
+            // harmless the text looks to the classifier: before a connection is opened.
+            let analyze = qdx.cli.QueryArgs { profile: "locked", query: .Some("SELECT 1"), explain: true, analyze: true }
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let status = try { app.query(analyze)?; 0u8 } catch { e => exit_with_error(e) }
+            assert status == 3 && std.sys.Stdio.Capture.stdout_text()? == ""
+            assert std.sys.Stdio.Capture.stderr_text()? == "error: operation blocked by readonly policy: connection 'locked' is readonly; EXPLAIN ANALYZE runs the statement, so it is not permitted\n"
+            // A plain plan never runs the statement: on the readonly profile it goes as far as
+            // the connection, where nothing answers, and prints nothing.
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let status = try { app.query(qdx.cli.QueryArgs { profile: "locked", query: .Some("SELECT 1"), explain: true })?; 0u8 } catch { e => exit_with_error(e) }
+            assert status == 1 && std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+    }
+}
+
+test "remote hosts are exported as a manifest, imported back without their keys, and tested" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test, qdx.core.SecretStore.Memory(mem) } {
+            let dir = std.test.TempDir.with_prefix("qdx-remotes-cli")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let app = App {
+                store: qdx.core.ProfileStore.in_memory(),
+                remotes: qdx.core.RemoteHostStore.with_path(std.path.join(std.test.TempDir.path(dir), "remotes.yaml")),
+                registry: qdx.core.DriverRegistry.new<Factory>(),
+                interactive: false,
+            }
+            // An empty store exports an empty manifest, to stdout or to a file.
+            std.sys.Stdio.Capture.clear_stdout()
+            app.remote_hosts(.Export(qdx.cli.RemotesExportArgs { output: .None }))?
+            assert std.sys.Stdio.Capture.stdout_text()? == "version: 1\nremotes: {}\n"
+            let path = std.path.join(std.test.TempDir.path(dir), "shared.yaml")
+            std.sys.Stdio.Capture.clear_stdout()
+            app.remote_hosts(.Export(qdx.cli.RemotesExportArgs { output: .Some(path.clone()) }))?
+            assert std.sys.Stdio.Capture.stdout_text()? == "Exported remotes YAML to $path.\n"
+            assert read_file(path.clone())? == "version: 1\nremotes: {}\n"
+            // A manifest names each host and the variable its key is read from; importing it
+            // stores the hosts, spells out every destination, and keeps no key.
+            let manifest = "version: 1\nremotes:\n  bastion:\n    url: https://db-bastion.internal:28431\n    api_key_env: QDX_REMOTE_BASTION\n    insecure_skip_verify: false\n    enabled: true\n"
+            let imported_path = std.path.join(std.test.TempDir.path(dir), "team.yaml")
+            write_file(imported_path.clone(), manifest)?
+            std.sys.Stdio.Capture.clear_stdout()
+            app.remote_hosts(.Import(qdx.cli.RemotesImportArgs { file: imported_path.clone(), replace: true }))?
+            let printed = std.sys.Stdio.Capture.stdout_text()?
+            let manifest_path = app.remotes.manifest_path().to_owned()
+            assert printed == "Imported 1 remote host(s) into $manifest_path:\n  - bastion -> https://db-bastion.internal:28431 (api_key_env: QDX_REMOTE_BASTION)\nReview these destinations: 'qdx connections list' and 'qdx remotes sync' send each remote's API key to its URL.\n"
+            let hosts = app.remotes.list_remotes()?
+            assert hosts.len() == 1 && hosts[0].name == "bastion" && hosts[0].secret_key is .None
+            // What was imported is exported again the same way, dates aside.
+            std.sys.Stdio.Capture.clear_stdout()
+            app.remote_hosts(.Export(qdx.cli.RemotesExportArgs { output: .None }))?
+            let again = std.sys.Stdio.Capture.stdout_text()?
+            assert again.contains("  bastion:\n    url: https://db-bastion.internal:28431\n    api_key_env: QDX_REMOTE_BASTION\n")
+            // `test` asks one host: a host that cannot be reached is reported, not raised.
+            std.sys.Stdio.Capture.clear_stdout()
+            app.remote_hosts(.Test(qdx.cli.RemoteNameArgs { name: "bastion" }))?
+            let tested = std.sys.Stdio.Capture.stdout_text()?
+            assert tested.starts_with("Remote 'bastion' (https://db-bastion.internal:28431) — FAILED: ")
+            // A manifest that is not there is the failure of the command.
+            std.sys.Stdio.Capture.clear_stderr()
+            let status = try { app.remote_hosts(.Import(qdx.cli.RemotesImportArgs { file: std.path.join(std.test.TempDir.path(dir), "missing.yaml"), replace: false }))?; 0u8 } catch { e => exit_with_error(e) }
+            assert status == 1 && std.sys.Stdio.Capture.stderr_text()?.starts_with("error: I/O error: could not read '")
+        }
+    }
+}
+
+test "serve healthcheck reports a host that answers, and ends with a failure for one that does not" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        provide { std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem) } {
+            // Nothing listens on the loopback's port 1: the probe is the failure of the command.
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let app = test_app()
+            let status = try { app.serve_command(.Healthcheck(qdx.cli.ServeHealthcheckArgs { url: "http://127.0.0.1:1/healthz", timeout_ms: 500 }))?; 0u8 } catch { e => exit_with_error(e) }
+            assert status == 1 && std.sys.Stdio.Capture.stdout_text()? == ""
+            assert std.sys.Stdio.Capture.stderr_text()?.starts_with("error: connection error: healthcheck request failed: ")
         }
     }
 }

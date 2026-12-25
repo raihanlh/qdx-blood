@@ -928,6 +928,111 @@ test "ClickHouse enforces the local engine allow-list and blocks external source
     assert for_refused("CREATE TABLE analytics.copy ENGINE = Memory AS SELECT * FROM remote('h', 'd', 't')", .Clickhouse, false, .FunctionForbidden { name: "remote" })
 }
 
+test "a ClickHouse engine is read off the tokens: one that is quoted, a literal, parenthesised or missing is refused, and a CREATE or ATTACH names one without an =" {
+    // Run 13: the bytes outside the literals showed a hole where the engine should be, and a
+    // hole was waved through. A quoted name, a string literal, a parenthesised group, a number
+    // or nothing at all is refused as the non-bare engine it is, under every policy.
+    let not_bare = Error.ClickhouseEngineNotBare
+    for sql in [
+        r#"CREATE TABLE t (a String) ENGINE = "Distributed"(c, d, t)"#,
+        "CREATE TABLE t (a String) ENGINE = `MaterializedPostgreSQL`('h', 'd', 't', 'u', 'p')",
+        "CREATE TABLE t (a String) ENGINE = 'Kafka'('b', 't', 'g', 'JSONEachRow')",
+        "CREATE TABLE t (a String) ENGINE = (MergeTree)",
+        "CREATE TABLE t (a String) ENGINE = (SELECT 1)",
+        "CREATE TABLE t (a String) ENGINE = 42",
+        "CREATE TABLE t (a String) ENGINE = = Memory",
+        "CREATE TABLE t (a String) ENGINE =",
+        "CREATE TABLE t (a String) ENGINE",
+        "ATTACH TABLE t ENGINE",
+        "ATTACH TABLE t (a String) ENGINE =",
+    ] {
+        assert for_refused(sql, .Clickhouse, false, not_bare)
+    }
+    // A `CREATE` or `ATTACH` may write the engine without its `=`, and it is judged the same.
+    assert for_refused("CREATE TABLE t (a String) ENGINE Distributed(c, d, t)", .Clickhouse, false, .ClickhouseEngine { engine: "DISTRIBUTED" })
+    assert for_refused("CREATE TABLE t (a String) ENGINE `Distributed`(c, d, t)", .Clickhouse, false, not_bare)
+    assert for_refused("ATTACH TABLE t ENGINE Kafka", .Clickhouse, false, .ClickhouseEngine { engine: "KAFKA" })
+    // A forbidden function is refused by its own name before the engine it is written as.
+    assert for_refused("ATTACH TABLE t ENGINE Kafka('b', 't')", .Clickhouse, false, .FunctionForbidden { name: "Kafka" })
+    assert for_ok("CREATE TABLE t (a String) ENGINE MergeTree ORDER BY a", .Clickhouse, false)
+    assert for_ok("CREATE TABLE t (a String) ENGINE Memory", .Clickhouse, false)
+    assert for_ok("ATTACH TABLE t ENGINE Memory", .Clickhouse, false)
+    assert for_ok("CREATE MATERIALIZED VIEW v ENGINE Memory POPULATE AS SELECT 1", .Clickhouse, false)
+    // A column called `engine` inside the column list opens no clause.
+    assert for_ok("CREATE TABLE t (engine String, id UInt64) ENGINE = Memory", .Clickhouse, false)
+    assert for_ok("CREATE TABLE t (a String, engine UInt8) ENGINE MergeTree ORDER BY engine", .Clickhouse, false)
+    assert for_ok("CREATE TABLE t (a String) ENGINE = MergeTree ORDER BY engine", .Clickhouse, false)
+    // `ENGINE = value` is the clause wherever it is written, so a comparison with a literal or
+    // a number is judged like an engine, and refused as not a bare one.
+    assert for_refused("SELECT * FROM system.tables WHERE engine = 'MergeTree'", .Clickhouse, false, not_bare)
+    assert for_refused("SELECT * FROM system.tables WHERE engine = 8", .Clickhouse, false, not_bare)
+    // The local engines pass, and a name that merely contains the word is no clause at all.
+    for engine in ["Memory", "MergeTree", "TinyLog", "StripeLog", "Log", "Null", "Set", "Join", "Buffer", "ReplacingMergeTree", "SummingMergeTree", "AggregatingMergeTree", "CollapsingMergeTree", "VersionedCollapsingMergeTree", "GraphiteMergeTree", "MaterializedView", "View", "memory", "mergetree"] {
+        assert for_ok("CREATE TABLE x (a String) ENGINE = $engine", .Clickhouse, false)
+    }
+    assert for_ok("SELECT engine, engine_full FROM system.tables", .Clickhouse, false)
+    assert for_ok("SELECT * FROM system.tables WHERE engine_full = 'MergeTree'", .Clickhouse, false)
+    assert for_ok("SELECT * FROM t WHERE x_engine = 8", .Clickhouse, false)
+}
+
+test "PostgreSQL refuses dblink, the fdw helpers, the host-file functions and the FDW DDL under every policy" {
+    // Run 13: under a policy that may write, where the readonly allow-list does not run, a call
+    // that reaches another server, another database or a file of the host is refused by name.
+    let calls: Vec<(str, str)> = [
+        ("dblink('dbname=other', 'SELECT 1')", "dblink"),
+        ("dblink_exec('dbname=other', 'DELETE FROM t')", "dblink_exec"),
+        ("dblink_connect_u('dbname=other')", "dblink_connect_u"),
+        ("postgres_fdw_get_connections()", "postgres_fdw_get_connections"),
+        ("postgres_fdw_disconnect('c')", "postgres_fdw_disconnect"),
+        ("mysql_fdw_handler()", "mysql_fdw_handler"),
+        ("pg_read_file('/etc/passwd')", "pg_read_file"),
+        ("pg_read_binary_file('/etc/passwd', 0, 100)", "pg_read_binary_file"),
+        ("pg_stat_file('/etc/passwd')", "pg_stat_file"),
+        ("pg_ls_dir('/tmp')", "pg_ls_dir"),
+        ("pg_ls_logdir()", "pg_ls_logdir"),
+        ("pg_ls_waldir()", "pg_ls_waldir"),
+        ("pg_ls_tmpdir()", "pg_ls_tmpdir"),
+        ("pg_ls_archive_statusdir()", "pg_ls_archive_statusdir"),
+        ("pg_execute_server_program('cat /etc/passwd')", "pg_execute_server_program"),
+        ("lo_import('/etc/passwd')", "lo_import"),
+        ("lo_export(16401, '/tmp/x')", "lo_export"),
+        ("pg_catalog.dblink('dbname=x', 'select 1')", "dblink"),
+        ("\"DBLINK\"('dbname=x', 'select 1')", "DBLINK"),
+    ]
+    for (call, name) in calls {
+        for sql in ["SELECT $call", "SELECT 1 FROM t WHERE x IN (SELECT s FROM $call AS t(s int))", "EXPLAIN SELECT $call"] {
+            assert for_refused(sql, .Postgres, false, .PostgresFunctionForbidden { name: name.clone() })
+        }
+    }
+    // The foreign-data-wrapper DDL names a server, a credential or a whole schema of another
+    // database.
+    for sql in [
+        "CREATE FOREIGN DATA WRAPPER evil",
+        "CREATE FOREIGN DATA WRAPPER evil OPTIONS (handler 'h')",
+        "CREATE SERVER other FOREIGN DATA WRAPPER evil",
+        "create server s foreign data wrapper w",
+        "CREATE USER MAPPING FOR me SERVER other",
+        "CREATE USER MAPPING IF NOT EXISTS FOR PUBLIC SERVER other",
+        "CREATE FOREIGN TABLE t (a int) SERVER other",
+        "CREATE FOREIGN TABLE IF NOT EXISTS t () SERVER other OPTIONS (schema_name 's')",
+        "IMPORT FOREIGN SCHEMA public FROM SERVER other INTO local",
+    ] {
+        assert for_refused(sql, .Postgres, false, .PostgresFdwDdl)
+    }
+    // `COPY` keeps its own refusal.
+    assert for_refused("COPY t TO '/tmp/x'", .Postgres, false, .PostgresCopy)
+    // What stays inside the database is a write like any other, and a name that merely holds
+    // a refused one is not it.
+    for sql in ["CREATE TABLE t (a int)", "CREATE VIEW v AS SELECT 1", "CREATE INDEX i ON t (a)", "CREATE SCHEMA s", "CREATE USER me", "CREATE ROLE r", "CREATE TYPE t AS ENUM ('a')", "SELECT my_dblink_helper(1)", "SELECT pg_read_file_count FROM t", "SELECT lo_importance(1)"] {
+        assert for_ok(sql, .Postgres, false)
+    }
+    // Under a readonly policy the allow-list refuses the call, and the verb the statement.
+    assert for_refused("SELECT dblink('dbname=x', 'select 1')", .Postgres, true, .FunctionDenied { name: "dblink" })
+    assert for_refused("SELECT pg_read_file('/etc/passwd')", .Postgres, true, .FunctionDenied { name: "pg_read_file" })
+    assert for_refused("CREATE FOREIGN DATA WRAPPER evil", .Postgres, true, .NotPermitted { verb: "CREATE" })
+    assert for_refused("IMPORT FOREIGN SCHEMA public FROM SERVER other INTO local", .Postgres, true, .NotPermitted { verb: "IMPORT" })
+}
+
 test "a readonly policy refuses every ClickHouse statement that is not a read, and the SETTINGS clause" {
     // Settings could undo the limits the call runs under.
     let settings = Error.SettingsClause

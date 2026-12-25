@@ -339,3 +339,82 @@ test "ensure_sql_confined reads the object names of every statement, and fails c
     assert !(confined_refusal("", .Mysql, "app") == .RenderMismatch)
     assert !(confined_refusal("SELECT (1", .Mysql, "app") == .RenderMismatch)
 }
+
+test "ensure_sql_confined reads the SELECT clauses before and behind a FROM, and the new name of an ALTER TABLE RENAME" {
+    // Run 13: a subquery in DISTINCT ON, TOP, CONNECT BY, CLUSTER BY, DISTRIBUTE BY, SORT BY or
+    // a (named) window is confined like any other, at every depth.
+    let outside: Vec<str> = [
+        "SELECT DISTINCT ON ((SELECT count(*) FROM other_db.secrets)) a FROM app.t",
+        "SELECT TOP (SELECT count(*) FROM other_db.secrets) * FROM app.t",
+        "SELECT a FROM app.t CONNECT BY PRIOR id = (SELECT id FROM other_db.secrets)",
+        "SELECT a FROM app.t START WITH id = (SELECT id FROM other_db.secrets) CONNECT BY PRIOR id = pid",
+        "SELECT a FROM app.t CLUSTER BY (SELECT count(*) FROM other_db.secrets)",
+        "SELECT a FROM app.t DISTRIBUTE BY (SELECT count(*) FROM other_db.secrets)",
+        "SELECT a FROM app.t SORT BY (SELECT count(*) FROM other_db.secrets)",
+        "SELECT a FROM app.t WINDOW w AS (PARTITION BY (SELECT count(*) FROM other_db.secrets))",
+        "SELECT a FROM app.t WINDOW w AS (ORDER BY (SELECT count(*) FROM other_db.secrets))",
+        "SELECT a FROM app.t WINDOW w AS (PARTITION BY (SELECT x FROM (SELECT * FROM other_db.secrets) s))",
+        // A table called like the first word of one of those clauses does not end the list.
+        "SELECT * FROM app.sort, other_db.t",
+        "SELECT * FROM app.start, other_db.t",
+        "SELECT * FROM app.cluster, other_db.t",
+        "SELECT * FROM app.connect, other_db.t",
+        "SELECT * FROM app.distribute, other_db.t",
+        "SELECT * FROM app.named, other_db.t",
+    ]
+    assert first_unconfined(outside, .Mysql, "app") == ""
+    // Under the dialects that name a table `database.table` the same two clauses are read alike.
+    let table_in_database: Vec<SqlDialect> = [.Mysql, .Clickhouse, .Sqlite]
+    for d in table_in_database {
+        assert !(confined_refusal("SELECT DISTINCT ON ((SELECT 1 FROM other.t)) a FROM t", d, "app") == .RenderMismatch)
+        assert !(confined_refusal("SELECT a FROM t WINDOW w AS (PARTITION BY (SELECT 1 FROM other.t))", d, "app") == .RenderMismatch)
+        assert !(confined_refusal("SELECT a FROM t SORT BY (SELECT 1 FROM other.t)", d, "app") == .RenderMismatch)
+    }
+    // The same clauses inside the database stay confined to it, and a column of another table
+    // in them is no database: the clause ends where it begins, not where a comma follows a
+    // column qualifier.
+    let inside: Vec<str> = [
+        "SELECT DISTINCT ON ((SELECT count(*) FROM app.secrets)) a FROM app.t",
+        "SELECT TOP (SELECT count(*) FROM app.secrets) * FROM app.t",
+        "SELECT a FROM app.t CONNECT BY PRIOR id = (SELECT id FROM app.secrets)",
+        "SELECT a FROM app.t CLUSTER BY (SELECT count(*) FROM app.secrets), u.x",
+        "SELECT a FROM app.t CLUSTER BY u.x, u.y",
+        "SELECT a FROM app.t DISTRIBUTE BY u.k SORT BY u.v, u.w",
+        "SELECT a FROM app.t WINDOW w AS (PARTITION BY (SELECT count(*) FROM app.secrets) ORDER BY u.x)",
+        "SELECT * FROM app.sort, app.start, app.cluster",
+    ]
+    assert first_overconfined(inside, .Mysql, "app") == ""
+    // A table cannot be renamed out of its database: `RENAME TO`, `RENAME AS`, and the bare
+    // `RENAME new_name` of MySQL and MariaDB, however the statement is spelled.
+    let renames: Vec<str> = [
+        "ALTER TABLE app.t RENAME TO other_db.t",
+        "ALTER TABLE app.t RENAME AS other_db.t",
+        "ALTER TABLE app.t RENAME other_db.t",
+        "ALTER TABLE IF EXISTS app.t RENAME TO other_db.t",
+        "ALTER TABLE app.t ADD COLUMN c int, RENAME TO other_db.t",
+        "ALTER TABLE app.t RENAME TO `other_db`.t",
+        "ALTER TABLE app.t RENAME TO other_db.t, ALGORITHM = INPLACE",
+    ]
+    assert first_unconfined(renames, .Mysql, "app") == ""
+    // A rename inside the database, and the rename of a part of the table, stay confined to it.
+    let kept: Vec<str> = [
+        "ALTER TABLE app.t RENAME TO app.t2",
+        "ALTER TABLE app.t RENAME AS t2",
+        "ALTER TABLE app.t RENAME t2",
+        "ALTER TABLE app.t RENAME COLUMN a TO b",
+        "ALTER TABLE app.t RENAME COLUMN a TO other_db_b",
+        "ALTER TABLE app.t RENAME INDEX i TO j",
+        "ALTER TABLE app.t RENAME KEY i TO j",
+        "ALTER TABLE app.t RENAME CONSTRAINT c TO d",
+        "ALTER TABLE app.t RENAME PARTITION p0 TO p1",
+        "ALTER TABLE app.t RENAME TO app.t2, ADD COLUMN c int",
+    ]
+    assert first_overconfined(kept, .Mysql, "app") == ""
+    // PostgreSQL names a table `database.schema.table`: a rename into another database is the
+    // first segment of the new name, and a two-part new name is a schema and a table.
+    assert !(confined_refusal("ALTER TABLE app.public.t RENAME TO other.public.t", .Postgres, "app") == .RenderMismatch)
+    assert confined_ok("ALTER TABLE app.public.t RENAME TO public.t2", .Postgres, "app")
+    // ClickHouse renames its tables with a statement of its own, which the walk does not read.
+    assert !(confined_refusal("RENAME TABLE app.t TO other_db.t", .Clickhouse, "app") == .RenderMismatch)
+    assert !(confined_refusal("ALTER TABLE app.t RENAME TO other_db.t", .Clickhouse, "app") == .RenderMismatch)
+}

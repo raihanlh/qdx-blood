@@ -123,6 +123,13 @@ pub enum Error {
     DuckdbHostAccess { what: str }
     /// PostgreSQL `COPY`, which accesses files or programs on the database host.
     PostgresCopy
+    /// PostgreSQL function `name`, which crosses a database or host boundary: `dblink` and
+    /// the `*_fdw_*` helpers of a foreign data wrapper, or a function that reads, writes or
+    /// runs something on the host (`pg_read_file`, `lo_import`, ...).
+    PostgresFunctionForbidden { name: str }
+    /// PostgreSQL foreign-data-wrapper DDL: `CREATE FOREIGN DATA WRAPPER`, `CREATE SERVER`,
+    /// `CREATE USER MAPPING`, `CREATE FOREIGN TABLE` or `IMPORT FOREIGN SCHEMA`.
+    PostgresFdwDdl
     /// SQLite `ATTACH`, `DETACH` or `VACUUM ... INTO`: `what` names it.
     SqliteHostAccess { what: str }
     /// MySQL `SELECT ... INTO OUTFILE` or `INTO DUMPFILE`.
@@ -135,6 +142,9 @@ pub enum Error {
     ClickhouseDictionary
     /// ClickHouse table engine `engine`, which is outside the local storage engines.
     ClickhouseEngine { engine: str }
+    /// A ClickHouse `ENGINE` clause whose engine is not one bare word: a quoted name, a string
+    /// literal, a parenthesised group, a number, or nothing at all where the engine should be.
+    ClickhouseEngineNotBare
     /// The text is not confined to the database of its profile; `message` says what it names.
     NotConfined { message: str }
 }

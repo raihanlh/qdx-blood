@@ -25,6 +25,13 @@
 ///   than the profile's own is a 403, and every namespace is normalized here and handed on only
 ///   in that form. An `explain` with `analyze` runs what it plans, so its text is judged under
 ///   the policy whatever that policy's `readonly` flag says.
+/// - Unless the profile allows browsing other databases, every SQL text is confined to the
+///   profile's own before any driver hears of it: the query, the explain (planned or analyzed),
+///   and the filter and the order of a browse. Whatever the driver then lists for `schema`, only
+///   the database namespace the profile is bound to is published.
+/// - The text of every driver is judged by its own rules, with the grammar of its own dialect
+///   for the six SQL ones, the MongoDB command validator and the Redis batch validator for the
+///   other two; nothing is refused for want of a driver, which the root lends.
 namespace qdx.remote
 
 /// Failed API-key authentications one client address may accumulate before it is throttled.
@@ -84,12 +91,19 @@ pub const MYSQL_DEFAULT_DATABASE: str = ""
 
 /// The bucket a client address is counted under for the connection caps: its exact IPv4
 /// address, or the `/64` prefix for IPv6, so one host cannot take several shares by using
-/// several `/128` addresses of its own range. An IPv4-mapped IPv6 address is its IPv4 address.
+/// several `/128` addresses of its own range. An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) is
+/// its IPv4 address, and so is the address embedded in the well-known NAT64 prefix
+/// `64:ff9b::/96` (RFC 6052): the IPv4 clients behind one NAT64 gateway would otherwise share
+/// a single `/64` bucket and throttle each other.
 pub fn peer_bucket(ip: std.sys.IpAddr) -> str {
     match ip {
         .V4(_) => std.sys.IpAddr.text(ip),
         .V6(v6) => {
             if v6.hi == 0 && (v6.lo >> 32) == 0xffff {
+                return std.sys.Ipv4Addr.text(std.sys.Ipv4Addr.from_bits((v6.lo & 0xffffffff).to_u32()))
+            }
+            // `0064:ff9b::/96`: the upper 96 bits are the prefix, the lower 32 the IPv4 address.
+            if v6.hi == 0x0064ff9b00000000 && (v6.lo >> 32) == 0 {
                 return std.sys.Ipv4Addr.text(std.sys.Ipv4Addr.from_bits((v6.lo & 0xffffffff).to_u32()))
             }
             std.sys.Ipv6Addr.text(std.sys.Ipv6Addr { hi: v6.hi, lo: 0 })
@@ -555,18 +569,40 @@ pub fn AuthFailureTracker.new() -> AuthFailureTracker needs { std.sys.Random } f
 }
 
 /// True while `peer` has at least `MAX_AUTH_FAILURES` failures inside the window, as of
-/// `now_ns`.
+/// `now_ns`; and for an address with no failures of its own once the table is saturated, as
+/// long as every address it remembers failed inside the window (fail closed).
 pub fn AuthFailureTracker.is_throttled(t: AuthFailureTracker, peer: str, now_ns: u64) -> bool {
     let window = t.failures.get_view_str(peer)
     if window is .Some(stamps) {
         return active_failures(stamps, now_ns) >= MAX_AUTH_FAILURES
     }
+    // An address nobody has failed from yet cannot be counted once the table is full of
+    // addresses that did: there is no room to count its failures, so it is held off like the
+    // ones that are rather than left free to guess. Only windows that are still open count,
+    // so the table recovers as the failures grow old.
+    if t.failures.len() >= MAX_TRACKED_AUTH_PEERS {
+        return live_peers(t, now_ns) >= MAX_TRACKED_AUTH_PEERS
+    }
     false
 }
 
+/// How many addresses the table remembers with a failure still inside the window.
+fn live_peers(t: AuthFailureTracker, now_ns: u64) -> u64 {
+    let live: u64 = 0
+    for key in t.failures.keys_view() {
+        let window = t.failures.get_view_str(key)
+        if window is .Some(stamps) && active_failures(stamps, now_ns) > 0 {
+            live += 1
+        }
+    }
+    live
+}
+
 /// Records a failed authentication of `peer` at `now_ns`, and says whether `peer` is throttled
-/// from now on. A table that is full forgets its closed windows before it grows, and an
-/// address it still has no room for is not tracked rather than displacing a live one.
+/// from now on. A table that is full forgets its closed windows before it grows; still full of
+/// addresses that failed inside the window, it has no room for this one, which is throttled
+/// all the same rather than left uncounted and free to guess (fail closed). A live one is never
+/// displaced.
 pub fn AuthFailureTracker.record_failure(mut t: AuthFailureTracker, peer: str, now_ns: u64) -> bool {
     expire_closed(mut t, now_ns)
     let current = t.failures.get_cloned_str(peer.clone())
@@ -574,7 +610,7 @@ pub fn AuthFailureTracker.record_failure(mut t: AuthFailureTracker, peer: str, n
         .Some(stamps) => prune(move stamps, now_ns),
         .None => {
             if t.failures.len() >= MAX_TRACKED_AUTH_PEERS {
-                return false
+                return true
             }
             []
         },
@@ -842,7 +878,9 @@ pub fn route_of(path: str) -> Option<Route> {
 /// What a request that waits for a driver does with it.
 pub enum RequestJob {
     Health
-    Schema
+    /// The schema of the connection, kept to the database `allowed` names when it is `.Some`:
+    /// the one a profile that may not browse other databases is bound to.
+    Schema(Option<str>)
     Query(str)
     Browse(qdx.core.BrowseRequest)
     /// The statement, and whether to run it for its plan.
@@ -915,11 +953,59 @@ pub fn PendingRequest.http_response(move pending: PendingRequest) -> HttpRespons
 fn run_job(move job: RequestJob, policy: qdx.core.ExecutionPolicy) -> std.json.Value needs { qdx.core.DatabaseDriver } fails { qdx.core.QdxError } {
     match job {
         .Health => health_json(qdx.core.DatabaseDriver.health_check()?),
-        .Schema => schema_tree_json(qdx.core.DatabaseDriver.introspect_schema()?),
+        // Whatever the driver lists, a sibling database of the server is not published.
+        .Schema(allowed) => {
+            let listed = qdx.core.DatabaseDriver.introspect_schema()?
+            schema_tree_json(confine_schema_tree(move listed, allowed))
+        },
         .Query(query) => query_results_json(qdx.core.DatabaseDriver.execute_query(query, policy)?),
         .Browse(request) => query_result_json(qdx.core.DatabaseDriver.browse_object(request, policy)?),
         .Explain(query, analyze) => explain_plan_json(qdx.core.DatabaseDriver.explain_query(query, analyze, policy)?),
     }
+}
+
+/// `tree` without every namespace that is a database other than `allowed`: a second line of
+/// defence behind the driver, which is asked for the profile's own database alone, so a
+/// listing never names a sibling database of the server whatever the driver answered. A
+/// namespace that is a schema (PostgreSQL, SQLite, DuckDB) lies inside the profile database
+/// and is kept; `.None` allows every namespace.
+pub fn confine_schema_tree(move tree: qdx.core.SchemaTree, allowed: Option<str>) -> qdx.core.SchemaTree {
+    if allowed is .Some(keep) {
+        let name = keep.clone()
+        tree.namespaces.retain { ns => ns.kind != .Database || ns.name == name }
+    }
+    tree
+}
+
+/// The database a `schema` listing is kept to for `profile`, or `.None` when every namespace
+/// may be shown.
+///
+/// A profile that may browse other databases sees them all. One that may not, and whose
+/// driver groups objects under a database (MongoDB, Redis, ClickHouse, MySQL, MariaDB), is
+/// shown the database it is bound to only: the one it names, or the one its driver connects
+/// to by itself (`test`, `0`, `default`); a MySQL or MariaDB profile bound to no database has
+/// no default to keep. The drivers whose namespaces are schemas are confined by their SQL
+/// instead and list every schema of the profile database.
+pub fn schema_namespace_limit(profile: qdx.core.ConnectionProfile) -> Option<str> {
+    if profile.show_all_databases {
+        return .None
+    }
+    let named = normalized_database(profile.database.clone())
+    match profile.driver {
+        .Mongo => .Some(option_text(named, MONGO_DEFAULT_DATABASE)),
+        .Redis => .Some(option_text(named, REDIS_DEFAULT_DATABASE)),
+        .Clickhouse => .Some(option_text(named, CLICKHOUSE_DEFAULT_DATABASE)),
+        .Mysql | .Mariadb => named,
+        .Postgres | .Sqlite | .Duckdb => .None,
+    }
+}
+
+/// `value` when it holds text, else `fallback`.
+fn option_text(value: Option<str>, fallback: str) -> str {
+    if value is .Some(text) {
+        return text.clone()
+    }
+    fallback.clone()
 }
 
 /// The body a request of `action` decodes to.
@@ -947,9 +1033,12 @@ pub fn RemoteApiServer.handle(mut server: RemoteApiServer, request: HttpRequest,
     if routed is .Health {
         return .Response(HttpResponse.json(200, std.json.encode(HealthzResponse {})))
     }
+    // The throttle is keyed by the peer's bucket (its IPv4 address, its IPv6 `/64`, the IPv4
+    // behind an IPv4-mapped or NAT64 address), so the same client is one peer to it whichever
+    // form its address arrives in, and one `/64` cannot multiply its failures over its range.
     let peer_text = match peer {
         .None => "",
-        .Some(ip) => std.sys.IpAddr.text(ip),
+        .Some(ip) => peer_bucket(ip),
     }
     let raw_key = HttpRequest.api_key(request.clone())
     if raw_key is .None {
@@ -1102,7 +1191,9 @@ fn prepare(mut server: RemoteApiServer, name: str, action: str, body: str, key: 
 /// normalized and checked against the profile, and only the normalized value is handed on; so
 /// is the namespace of a browse. The policy is the request's narrowed to what the profile and
 /// the key allow, and the text of a query, and of an explain whether or not it runs the
-/// statement, is judged under that policy before any driver hears of it.
+/// statement, is judged under that policy before any driver hears of it. Unless the profile
+/// allows browsing other databases, every SQL text is confined to the profile's own before
+/// that: the query, the explain, and the filter and the order of a browse.
 fn prepare_inner(mut server: RemoteApiServer, name: str, action: str, body: str, key: qdx.core.ApiKeyRecord) -> PendingRequest needs { qdx.core.SecretStore, std.sys.Fs } fails { qdx.core.QdxError } {
     let decoded = decode_action(action.clone(), body)?
     match move decoded {
@@ -1110,7 +1201,8 @@ fn prepare_inner(mut server: RemoteApiServer, name: str, action: str, body: str,
             let database = normalized_database(target.database.clone())
             let profile = resolve_authorized_profile(mut server, key.clone(), name.clone(), database.clone())?
             let policy = intersect_policy(profile, key.clone(), server.config.clone(), PolicyJson.to_policy(PolicyJson {}))
-            let job = if action == "health" { RequestJob.Health } else { RequestJob.Schema }
+            // The driver browses exactly the namespace the boundary check looked at.
+            let job = if action == "health" { RequestJob.Health } else { RequestJob.Schema(schema_namespace_limit(profile.clone())) }
             PendingRequest { connection: name.clone(), database: database, policy: policy, job: job }
         },
         .Query(query) => {
@@ -1118,6 +1210,7 @@ fn prepare_inner(mut server: RemoteApiServer, name: str, action: str, body: str,
             let profile = resolve_authorized_profile(mut server, key.clone(), name.clone(), database.clone())?
             let policy = intersect_policy(profile.clone(), key.clone(), server.config.clone(), PolicyJson.to_policy(query.policy.clone()))
             let text = query.query.trim()
+            ensure_sql_confined(profile.clone(), text.clone())?
             ensure_query_readable(profile.driver, text.clone(), policy)?
             PendingRequest { connection: name.clone(), database: database, policy: policy, job: .Query(text) }
         },
@@ -1131,6 +1224,7 @@ fn prepare_inner(mut server: RemoteApiServer, name: str, action: str, body: str,
             }
             // The driver browses exactly the namespace the boundary check looked at.
             let ns = ensure_namespace_allowed(profile.clone(), browse.request.r#namespace.clone())?
+            ensure_filter_confined(profile.clone(), browse.request.filter.clone(), browse.request.order_by.clone())?
             let request = qdx.core.BrowseRequest {
                 r#namespace: ns,
                 container: container,
@@ -1146,6 +1240,9 @@ fn prepare_inner(mut server: RemoteApiServer, name: str, action: str, body: str,
             let profile = resolve_authorized_profile(mut server, key.clone(), name.clone(), database.clone())?
             let policy = intersect_policy(profile.clone(), key.clone(), server.config.clone(), PolicyJson.to_policy(explain.policy.clone()))
             let text = explain.query.trim()
+            // A plan names the tables and the indexes it walks, so the text is confined to the
+            // database of the profile whether or not `analyze` would run it.
+            ensure_sql_confined(profile.clone(), text.clone())?
             // `analyze = true` actually executes the statement, so the text is judged under
             // the policy whatever that policy's `readonly` flag says: the structural rules
             // that refuse a cross-database `$out` or `$merge` run under a write policy too.
@@ -1277,21 +1374,69 @@ fn not_found(name: str) -> qdx.core.QdxError {
     .NotFound("connection '${echoed(name)}' not found")
 }
 
-/// Judges `text` under `policy` before any driver hears of it. Under a readonly policy that
-/// refuses a statement that writes before it reaches a connection; under a write policy it
-/// still bounds the text and applies the structural rules, which refuse a MongoDB stage that
-/// leaves the connection's database whatever the policy says. Only PostgreSQL and MongoDB have
-/// a driver package in this build: for any other driver the policy judges the text all the same
-/// (`qdx.core.classify_query`), but none is run, since nothing here could run it.
+/// True for a driver whose queries are SQL, read with the grammar of its own dialect. A
+/// MongoDB command and a Redis batch are not SQL, and are checked by their own policy instead.
+pub fn is_sql_driver(driver: qdx.core.DriverKind) -> bool {
+    !(driver == .Mongo || driver == .Redis)
+}
+
+/// Judges `text` under `policy` before any driver hears of it, by the rules of its driver: a
+/// SQL text with the grammar of its own dialect (`validate_sql_statements_for_driver`), a
+/// MongoDB command through `parse_and_validate_mongo_command`, and a Redis batch through
+/// `parse_and_validate_redis_commands`. Under a readonly policy that refuses a statement that
+/// writes before it reaches a connection; under a write policy it still bounds the text and
+/// applies the structural rules, which refuse a stage, a statement or a command that leaves
+/// the connection's database or reaches its host whatever the policy says.
 pub fn ensure_query_readable(driver: qdx.core.DriverKind, text: str, policy: qdx.core.ExecutionPolicy) fails { qdx.core.QdxError } {
-    match driver {
-        .Postgres => {
-            let _ = qdx.core.validate_sql_statements(text, policy)?
-        },
-        .Mongo => {
-            let _ = qdx.core.parse_and_validate_mongo_command(text, policy)?
-        },
-        .Redis | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => fail .PolicyBlocked("queries are not available for ${qdx.core.DriverKind.display_name(driver)} connections: this build has no driver for it, so no text can be run"),
+    if driver == .Mongo {
+        let _ = qdx.core.parse_and_validate_mongo_command(text, policy)?
+        return
+    }
+    if driver == .Redis {
+        let _ = qdx.core.parse_and_validate_redis_commands(text, policy)?
+        return
+    }
+    let _ = qdx.core.validate_sql_statements_for_driver(driver, text, policy)?
+}
+
+/// Refuses SQL that is not confined to the database of a profile which does not allow
+/// browsing other ones.
+///
+/// `ensure_namespace_allowed` confines the namespace of the object a request names, but the
+/// text of a query could still name another database of the same server itself
+/// (`otherdb.table`, `ATTACH DATABASE`, a foreign-data wrapper, ...), which then ran with the
+/// credentials of the profile. So, unless `show_all_databases` is set, every SQL handed to a
+/// driver is confined to the database the profile is bound to. A profile bound to no database
+/// has no boundary to check against, except where its driver holds a single one by itself
+/// (`default` for ClickHouse, `main` for SQLite and DuckDB); and the commands of the drivers
+/// that are not SQL are checked by their own policy instead.
+pub fn ensure_sql_confined(profile: qdx.core.ConnectionProfile, sql: str) fails { qdx.core.QdxError } {
+    if profile.show_all_databases || !is_sql_driver(profile.driver) {
+        return
+    }
+    if qdx.core.confined_database(profile.driver, profile.database.clone()) is .Some(allowed) {
+        qdx.core.ensure_sql_confined_for_driver(profile.driver, sql, allowed)?
+    }
+}
+
+/// `ensure_sql_confined` for the `WHERE` filter and the `ORDER BY` of a browse: each is read
+/// as the clause of a probe query over a table of the profile's own, so a subquery, a
+/// `SELECT ... INTO` or a cross-database name inside either is refused like one in a query.
+pub fn ensure_filter_confined(profile: qdx.core.ConnectionProfile, filter: Option<str>, order_by: Option<str>) fails { qdx.core.QdxError } {
+    if profile.show_all_databases || !is_sql_driver(profile.driver) {
+        return
+    }
+    if filter is .Some(text) {
+        let predicate = qdx.core.normalize_sql_where_clause_for_driver(profile.driver, text)?
+        if !predicate.is_empty() {
+            ensure_sql_confined(profile.clone(), "SELECT 1 FROM _qdx_probe WHERE $predicate")?
+        }
+    }
+    if order_by is .Some(text) {
+        let order = text.trim()
+        if !order.is_empty() {
+            ensure_sql_confined(profile.clone(), "SELECT 1 FROM _qdx_probe ORDER BY $order")?
+        }
     }
 }
 

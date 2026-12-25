@@ -52,6 +52,185 @@ pub fn OutputFormat.parse(value: str) -> OutputFormat fails { qdx.core.QdxError 
     fail .InvalidInput("unknown output format '$value' (expected table, json, jsonl or csv)")
 }
 
+/// The layout a listing prints that has a YAML form too: the four output layouts, and one
+/// YAML document for a manifest a person reads or a pipeline keeps.
+@derive(Copy, Eq, Show)
+pub enum SimpleFormat {
+    Table
+    Json
+    Jsonl
+    Csv
+    Yaml
+}
+
+/// The name of `f`, as the `--format` option spells it.
+pub fn SimpleFormat.label(f: SimpleFormat) -> str {
+    match f {
+        .Table => "table"
+        .Json => "json"
+        .Jsonl => "jsonl"
+        .Csv => "csv"
+        .Yaml => "yaml"
+    }
+}
+
+/// The format `value` names, in any letter case: `table`, `json`, `jsonl`, `csv` or `yaml`.
+pub fn SimpleFormat.parse(value: str) -> SimpleFormat fails { qdx.core.QdxError } {
+    let lower = std.text.ascii_lower_str(value.trim())
+    if lower == "table" {
+        return .Table
+    }
+    if lower == "json" {
+        return .Json
+    }
+    if lower == "jsonl" {
+        return .Jsonl
+    }
+    if lower == "csv" {
+        return .Csv
+    }
+    if lower == "yaml" {
+        return .Yaml
+    }
+    fail .InvalidInput("unknown output format '$value' (expected table, json, jsonl, csv or yaml)")
+}
+
+/// The layout among the four of `OutputFormat` that `f` prints as; `.None` for YAML, which
+/// has a layout of its own.
+pub fn SimpleFormat.output(f: SimpleFormat) -> Option<OutputFormat> {
+    match f {
+        .Table => .Some(.Table)
+        .Json => .Some(.Json)
+        .Jsonl => .Some(.Jsonl)
+        .Csv => .Some(.Csv)
+        .Yaml => .None
+    }
+}
+
+/// `value` as one YAML document in block style: a mapping with a `key: value` per line, a
+/// sequence with a `- item` per line, each nested one level (two spaces) under its key, and an
+/// empty collection as `[]` or `{}`. A string is written bare when YAML reads it back as the
+/// same text (no blank at either end, no indicator character, not the spelling of a number, of
+/// a boolean or of `null`), and double-quoted the JSON way otherwise, which YAML reads alike.
+pub fn json_to_yaml(move value: std.json.Value) -> str {
+    yaml_block(move value, 0)
+}
+
+/// `items` as one YAML document, each item a mapping of the sequence.
+pub fn yaml_of<T: std.Json>(items: Vec<T>) -> str {
+    let parsed = try { std.json.Value.parse(std.json.encode(items))? } catch { std.json.Bad { .. } => .Null }
+    yaml_block(parsed, 0)
+}
+
+/// `value` at `indent` levels of two spaces, every line ended by a line break.
+fn yaml_block(move value: std.json.Value, indent: u64) -> str {
+    let pad = std.text.repeat("  ", indent)
+    let out = ""
+    match move value {
+        .Object { keys: keys, values: values } => {
+            if keys.len() == 0 {
+                return "$pad{}\n"
+            }
+            for i in 0..std.buf.len(keys) {
+                let key = yaml_scalar(std.json.Value.Str { value: std.buf.get(keys, i).clone() })
+                let item = std.buf.get(values, i).clone()
+                if item is .List { items } && items.len() == 0 {
+                    out.push("$pad$key: []\n")
+                } else if item is .Object { .. } && item.len() == 0 {
+                    out.push("$pad$key: {}\n")
+                } else if item is .List { .. } || item is .Object { .. } {
+                    out.push("$pad$key:\n")
+                    out.push(yaml_block(item, indent + 1))
+                } else {
+                    out.push("$pad$key: ${yaml_scalar(item)}\n")
+                }
+            }
+        },
+        .List { items } => {
+            if items.len() == 0 {
+                return "$pad[]\n"
+            }
+            for i in 0..std.buf.len(items) {
+                let inner = yaml_block(std.buf.get(items, i).clone(), indent + 1)
+                let lines = std.text.lines(inner)
+                // The first line sits behind the dash; the rest keep their indentation.
+                out.push("$pad- ${lines[0].trim_start()}\n")
+                for line in lines[1..] {
+                    out.push("$line\n")
+                }
+            }
+        },
+        other => out.push("$pad${yaml_scalar(other)}\n"),
+    }
+    out
+}
+
+/// A scalar as YAML writes it: `null`, `true`, `false`, a number as it was given, and a
+/// string bare or double-quoted as `yaml_needs_quotes` decides.
+fn yaml_scalar(move value: std.json.Value) -> str {
+    match move value {
+        .Null => "null",
+        .Bool { value: on } => if on { "true" } else { "false" },
+        .Number { value: number } => number.text.clone(),
+        .Str { value: text } => {
+            if yaml_needs_quotes(text.clone()) {
+                std.json.encode(std.json.Value.Str { value: text.clone() })
+            } else {
+                text.clone()
+            }
+        },
+        other => std.json.Value.encode(other),
+    }
+}
+
+/// The words YAML reads as a boolean or as nothing, in the spellings of YAML 1.1 and 1.2.
+const YAML_WORDS: [str; 14] = ["y", "yes", "no", "true", "false", "on", "off", "null", "~", "nan", "inf", "-inf", "+inf", ".nan"]
+
+/// True when a plain scalar would not read back as the text itself: an empty string, one with
+/// a blank at either end or a control character in it, one that begins with an indicator of
+/// the syntax (a dash, a bracket, a brace, a quote, `|`, `>`, and the like), one that holds
+/// `: ` or ` #` or a flow indicator, one that starts like a number, and one that spells a
+/// boolean or `null`.
+fn yaml_needs_quotes(text: str) -> bool {
+    if text.is_empty() {
+        return true
+    }
+    let first = text.byte(0)
+    if is_yaml_blank(first) || is_yaml_blank(text.byte(text.len() - 1)) {
+        return true
+    }
+    for word in YAML_WORDS {
+        if std.text.eq_ignore_ascii_case(text, word) {
+            return true
+        }
+    }
+    if std.text.is_ascii_digit(first) || first == '+' || first == '-' || first == '.' {
+        return true
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return true
+        }
+        // The indicators a plain scalar may not begin with, wherever they stand in the keys
+        // qdx writes, and the ones that end it anywhere.
+        if b == '"' || b == '\'' || b == '\\' || b == '[' || b == ']' || b == '{' || b == '}' || b == ',' || b == '#' || b == '&' || b == '*' || b == '!' || b == '|' || b == '>' || b == '%' || b == '@' || b == '`' || b == '?' {
+            return true
+        }
+        if i == 0 && (b == '-' || b == ':' || b == ' ') {
+            return true
+        }
+        if b == ':' && i + 1 < text.len() && is_yaml_blank(text.byte(i + 1)) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_yaml_blank(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
 /// Escapes terminal control characters (C0, C1 and DEL) in text that originates from a
 /// database, a remote host or an agent, so a value cannot smuggle escape sequences into the
 /// operator's terminal (hidden or forged rows, OSC 52 clipboard writes, OSC 8 links).
@@ -748,19 +927,22 @@ fn drafts_table(drafts: [qdx.core.QueryDraft]) -> str {
 /// The host API keys, as `format` lays them out. A raw key was only ever printed where it
 /// was created; here a key shows its preview, its scope and whether `now` (RFC 3339) finds
 /// it active, expired or disabled.
-pub fn format_api_keys(keys: [qdx.core.ApiKeyRecord], format: OutputFormat, now: str) -> str {
+pub fn format_api_keys(keys: [qdx.core.ApiKeyRecord], format: SimpleFormat, now: str) -> str {
     match format {
-        .Json => "${std.json.encode_pretty(std.slice.to_vec(keys))}\n"
-        .Jsonl => {
-            let out = ""
-            for k in keys {
-                out.push(std.json.encode(k.clone()))
-                out.push("\n")
-            }
-            out
-        }
-        .Csv => api_keys_csv(keys)
-        .Table => api_keys_table(keys, now)
+        .Yaml => yaml_of(std.slice.to_vec(keys)),
+        _ => match SimpleFormat.output(format) {
+            .Some(.Json) => "${std.json.encode_pretty(std.slice.to_vec(keys))}\n",
+            .Some(.Jsonl) => {
+                let out = ""
+                for k in keys {
+                    out.push(std.json.encode(k.clone()))
+                    out.push("\n")
+                }
+                out
+            },
+            .Some(.Csv) => api_keys_csv(keys),
+            _ => api_keys_table(keys, now),
+        },
     }
 }
 
@@ -822,20 +1004,267 @@ fn api_keys_table(keys: [qdx.core.ApiKeyRecord], now: str) -> str {
 
 /// The remote `qdx` hosts, as `format` lays them out. No secret is among them: a host names
 /// the environment variable or the vault entry that holds its key.
-pub fn format_remotes(remotes: [qdx.core.RemoteHostConfig], format: OutputFormat) -> str {
+pub fn format_remotes(remotes: [qdx.core.RemoteHostConfig], format: SimpleFormat) -> str {
     match format {
-        .Json => "${std.json.encode_pretty(json_array(remotes_json(remotes)))}\n"
-        .Jsonl => {
-            let out = ""
-            for r in remotes {
-                out.push(std.json.Value.encode(remote_json(r)))
-                out.push("\n")
+        .Yaml => yaml_block(json_array(remotes_json(remotes)), 0),
+        _ => match SimpleFormat.output(format) {
+            .Some(.Json) => "${std.json.encode_pretty(json_array(remotes_json(remotes)))}\n",
+            .Some(.Jsonl) => {
+                let out = ""
+                for r in remotes {
+                    out.push(std.json.Value.encode(remote_json(r)))
+                    out.push("\n")
+                }
+                out
+            },
+            .Some(.Csv) => remotes_csv(remotes),
+            _ => remotes_table(remotes),
+        },
+    }
+}
+
+/// The key that was just minted, as `format` lays it out. Its raw form is shown here, once:
+/// it is neither stored nor printed again.
+pub fn format_created_key(created: qdx.core.CreatedApiKey, format: SimpleFormat) -> str {
+    let record = created.record
+    let raw = qdx.crypto.SecretString.expose(created.raw_key).to_owned()
+    match format {
+        .Yaml => yaml_block(created_json(record.clone(), move raw), 0),
+        _ => match SimpleFormat.output(format) {
+            .Some(.Json) => "${std.json.encode_pretty(created_json(record, move raw))}\n",
+            .Some(.Jsonl) => "${std.json.Value.encode(created_json(record, move raw))}\n",
+            .Some(.Csv) => created_csv(record, move raw),
+            _ => created_table(record, move raw),
+        },
+    }
+}
+
+fn created_table(record: qdx.core.ApiKeyRecord, move raw: str) -> str {
+    let scope = if record.is_all_connections() { "* (all)" } else { std.text.join(record.connections.clone(), ", ") }
+    let access = if record.allow_write { "read/write (still bounded by host profile readonly)" } else { "read-only" }
+    let out = "Created API key '${record.id}' (${record.label}):\n"
+    out.push("  API Key (shown once): $raw\n")
+    out.push("  Connections:          $scope\n")
+    out.push("  Access:               $access\n")
+    out.push("\nConnect from another qdx instance:\n  printf '%s' '$raw' | qdx remotes add <name> --url https://<host>:${qdx.core.DEFAULT_REMOTE_API_PORT} --api-key-stdin\n")
+    out
+}
+
+fn created_json(record: qdx.core.ApiKeyRecord, move raw: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", jstr(record.id))
+    out.push("label", jstr(record.label))
+    out.push("api_key", .Str { value: raw })
+    out.push("key_sha256", jstr(record.key_sha256))
+    out.push("connections", json_strs(record.connections))
+    out.push("allow_write", jbool(record.allow_write))
+    out.push("max_rows", jopt_u64(record.max_rows))
+    out.push("timeout_ms", jopt_u64(record.timeout_ms))
+    out.push("expires_at", jopt_str(record.expires_at))
+    out.finish()
+}
+
+fn created_csv(record: qdx.core.ApiKeyRecord, move raw: str) -> str {
+    let scope = if record.is_all_connections() { "*" } else { std.text.join(record.connections.clone(), ",") }
+    let out = csv_record(["id", "label", "api_key", "key_sha256", "connections", "allow_write", "max_rows", "timeout_ms", "expires_at"])
+    out.push(csv_record([
+        record.id.clone(),
+        record.label.clone(),
+        raw,
+        record.key_sha256.clone(),
+        scope,
+        jbool_text(record.allow_write),
+        count_text(record.max_rows),
+        count_text(record.timeout_ms),
+        text_or(record.expires_at, ""),
+    ]))
+    out
+}
+
+/// What syncing with remote hosts found, as `format` lays them out. The names, the addresses
+/// and the errors come from the hosts, so each is escaped for the terminal.
+pub fn format_sync_results(results: [qdx.core.RemoteSyncResult], format: SimpleFormat) -> str {
+    match format {
+        .Yaml => yaml_block(json_array(sync_json(results)), 0),
+        _ => match SimpleFormat.output(format) {
+            .Some(.Json) => "${std.json.encode_pretty(json_array(sync_json(results)))}\n",
+            .Some(.Jsonl) => {
+                let out = ""
+                for res in results {
+                    out.push(std.json.Value.encode(sync_result_json(res)))
+                    out.push("\n")
+                }
+                out
+            },
+            .Some(.Csv) => sync_csv(results),
+            _ => sync_table(results),
+        },
+    }
+}
+
+fn sync_table(results: [qdx.core.RemoteSyncResult]) -> str {
+    if results.is_empty() {
+        return "No enabled remote hosts to sync.\n"
+    }
+    let out = ""
+    for res in results {
+        let name = sanitize_terminal_text(res.remote_name.clone())
+        let url = sanitize_terminal_text(res.url.clone())
+        if res.ok {
+            out.push("Remote '$name' ($url) — ${res.connections.len()} connection(s) discovered in ${res.latency_ms} ms:\n")
+            for c in res.connections {
+                out.push("  - $name/${sanitize_terminal_text(c.name.clone())} (${qdx.core.DriverKind.display_name(c.driver)}, env=${qdx.core.EnvironmentTag.label(c.env)}, readonly=${c.readonly})\n")
+            }
+        } else {
+            out.push("Remote '$name' ($url) — FAILED: ${sanitize_terminal_text(res.error.clone().unwrap_or("unknown error"))}\n")
+        }
+    }
+    out
+}
+
+fn sync_json(results: [qdx.core.RemoteSyncResult]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for res in results {
+        out.push(sync_result_json(res))
+    }
+    out
+}
+
+fn sync_csv(results: [qdx.core.RemoteSyncResult]) -> str {
+    let out = csv_record(["remote_name", "url", "ok", "connections", "latency_ms", "error"])
+    for res in results {
+        out.push(csv_record([
+            res.remote_name.clone(),
+            res.url.clone(),
+            jbool_text(res.ok),
+            std.text.join(sync_names(res.connections.clone()), ","),
+            "${res.latency_ms}",
+            text_or(res.error, ""),
+        ]))
+    }
+    out
+}
+
+fn sync_names(connections: Vec<qdx.core.RemoteConnectionInfo>) -> Vec<str> {
+    let names: Vec<str> = []
+    for c in connections {
+        names.push(c.name.clone())
+    }
+    names
+}
+
+/// One sync result as the JSON the other layouts are read from.
+fn sync_result_json(res: qdx.core.RemoteSyncResult) -> std.json.Value {
+    let connections = std.buf.new<std.json.Value>()
+    for c in res.connections {
+        connections.push(remote_connection_json(c))
+    }
+    let out = std.json.object()
+    out.push("remote_name", jstr(res.remote_name))
+    out.push("url", jstr(res.url))
+    out.push("ok", jbool(res.ok))
+    out.push("connections", .List { items: connections })
+    out.push("latency_ms", std.json.Value.from_u64(res.latency_ms))
+    out.push("error", jopt_str(res.error))
+    out.finish()
+}
+
+/// A connection a remote host exposes, as the host publishes it: no credential and no URI,
+/// and the driver, the environment and the TLS mode by their names.
+fn remote_connection_json(info: qdx.core.RemoteConnectionInfo) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", jstr(info.name))
+    out.push("driver", jstr(qdx.core.DriverKind.label(info.driver)))
+    out.push("env", jstr(qdx.core.EnvironmentTag.label(info.env)))
+    out.push("readonly", jbool(info.readonly))
+    out.push("show_all_databases", jbool(info.show_all_databases))
+    out.push("host", jstr(info.host))
+    out.push("port", jopt_u16(info.port))
+    out.push("database", jopt_str(info.database))
+    out.push("username", jopt_str(info.username))
+    out.push("tls_mode", jstr(qdx.core.TlsMode.label(info.tls_mode)))
+    out.push("capabilities", std.json.Value.from_u64(qdx.core.DriverCapabilities.bits(info.capabilities)))
+    out.finish()
+}
+
+/// The execution plan of one statement, as `format` lays it out: a tree of its nodes, each
+/// with the relation it walks, its costs and its rows, and what running it took under
+/// `ANALYZE`; or the plan as JSON.
+pub fn format_explain_plan(plan: qdx.core.ExplainPlan, format: OutputFormat) -> str {
+    match format {
+        .Json => "${std.json.encode_pretty(explain_plan_json(plan))}\n",
+        .Jsonl => "${std.json.Value.encode(explain_plan_json(plan))}\n",
+        .Csv | .Table => {
+            let out = explain_node_text(plan.root, 0)
+            if plan.execution_time_ms is .Some(ms) {
+                out.push("Execution time: ${std.text.fmt_f64_fixed(ms, 3)} ms\n")
             }
             out
-        }
-        .Csv => remotes_csv(remotes)
-        .Table => remotes_table(remotes)
+        },
     }
+}
+
+/// One node of a plan on a line, two spaces in per level of depth, its children under it.
+/// What the server says is escaped for the terminal.
+fn explain_node_text(node: qdx.core.ExplainNode, depth: u64) -> str {
+    let pad = std.text.repeat("  ", depth)
+    let out = "$pad-> ${sanitize_terminal_text(node.operation)}"
+    if node.relation is .Some(relation) {
+        out.push(" on ${sanitize_terminal_text(relation)}")
+    }
+    if node.startup_cost is .Some(startup) && node.total_cost is .Some(total) {
+        out.push(" (cost=${std.text.fmt_f64_fixed(startup, 2)}..${std.text.fmt_f64_fixed(total, 2)})")
+    }
+    if node.estimated_rows is .Some(rows) {
+        out.push(" rows=$rows")
+    }
+    if node.actual_time_ms is .Some(ms) {
+        out.push(" actual=${std.text.fmt_f64_fixed(ms, 3)}ms")
+    }
+    out.push("\n")
+    if node.detail is .Some(detail) {
+        out.push("$pad   ${sanitize_terminal_text(detail)}\n")
+    }
+    for child in node.children {
+        out.push(explain_node_text(child, depth + 1))
+    }
+    out
+}
+
+fn explain_node_json(n: qdx.core.ExplainNode) -> std.json.Value {
+    let children = std.buf.new<std.json.Value>()
+    for child in n.children {
+        children.push(explain_node_json(child))
+    }
+    let out = std.json.object()
+    out.push("operation", jstr(n.operation))
+    out.push("relation", jopt_str(n.relation))
+    out.push("startup_cost", jopt_f64(n.startup_cost))
+    out.push("total_cost", jopt_f64(n.total_cost))
+    out.push("estimated_rows", jopt_u64(n.estimated_rows))
+    out.push("actual_time_ms", jopt_f64(n.actual_time_ms))
+    out.push("actual_rows", jopt_u64(n.actual_rows))
+    out.push("detail", jopt_str(n.detail))
+    out.push("children", .List { items: children })
+    out.finish()
+}
+
+/// The plan as the JSON layout prints it: the tree, the cost of the whole, the time running
+/// it took, and the plan exactly as the server sent it.
+pub fn explain_plan_json(p: qdx.core.ExplainPlan) -> std.json.Value {
+    let out = std.json.object()
+    out.push("root", explain_node_json(p.root))
+    out.push("total_cost", jopt_f64(p.total_cost))
+    out.push("execution_time_ms", jopt_f64(p.execution_time_ms))
+    out.push("raw_json", p.raw_json)
+    out.finish()
+}
+
+fn jopt_f64(n: Option<f64>) -> std.json.Value {
+    if n is .Some(value) {
+        return std.json.Value.from_f64(value)
+    }
+    .Null
 }
 
 /// How a remote host's bearer key is found: `env:NAME`, the vault, or nothing.

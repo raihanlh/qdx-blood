@@ -105,6 +105,9 @@ pub struct AddConnectionArgs {
     pub env: qdx.core.EnvironmentTag = .Local
     pub tls: Option<qdx.core.TlsMode> = .None
     pub replace: bool = false
+    /// Let the connection reach the other databases of its server; off, every statement is
+    /// confined to the database the profile is bound to.
+    pub show_all_databases: bool = false
 }
 
 /// `qdx connections import dbeaver`.
@@ -127,12 +130,16 @@ pub struct SchemaArgs {
 /// `qdx query <connection> [sql_or_mql]`.
 pub struct QueryArgs {
     pub profile: str
-    /// The SQL or the MongoDB command; `.None` reads it from stdin.
+    /// The SQL, the MongoDB command or the Redis batch; `.None` reads it from stdin.
     pub query: Option<str> = .None
     pub database: Option<str> = .None
     pub format: OutputFormat = .Table
     pub limit: Option<u64> = .None
     pub timeout_ms: Option<u64> = .None
+    /// Show the execution plan of the statement instead of running it.
+    pub explain: bool = false
+    /// With `explain`: run the statement for its plan (`EXPLAIN ANALYZE`).
+    pub analyze: bool = false
     pub allow_write: bool = false
 }
 
@@ -140,7 +147,7 @@ pub struct QueryArgs {
 pub struct ExportArgs {
     pub profile: str
     pub object: str
-    /// A `WHERE` clause or a MongoDB filter, without the keyword.
+    /// A `WHERE` clause, a MongoDB filter or a Redis key pattern, without the keyword.
     pub filter: Option<str> = .None
     pub limit: u64 = DEFAULT_EXPORT_LIMIT
     pub format: OutputFormat = .Csv
@@ -191,7 +198,7 @@ pub enum ApiKeysCommand {
 
 /// `qdx api-keys list`.
 pub struct ApiKeysListArgs {
-    pub format: OutputFormat = .Table
+    pub format: SimpleFormat = .Table
 }
 
 /// `qdx api-keys create`.
@@ -204,7 +211,7 @@ pub struct CreateApiKeyArgs {
     pub timeout_ms: Option<u64> = .None
     /// RFC 3339 text, when the key stops working.
     pub expires_at: Option<str> = .None
-    pub format: OutputFormat = .Table
+    pub format: SimpleFormat = .Table
 }
 
 /// `qdx api-keys revoke <id>`.
@@ -217,12 +224,15 @@ pub enum RemotesCommand {
     List(RemotesListArgs)
     Add(AddRemoteArgs)
     Remove(RemoteNameArgs)
+    Test(RemoteNameArgs)
     Sync(RemotesSyncArgs)
+    Import(RemotesImportArgs)
+    Export(RemotesExportArgs)
 }
 
 /// `qdx remotes list`.
 pub struct RemotesListArgs {
-    pub format: OutputFormat = .Table
+    pub format: SimpleFormat = .Table
 }
 
 /// `qdx remotes add <name>`.
@@ -232,6 +242,11 @@ pub struct AddRemoteArgs {
     pub url: str
     /// The bearer key is to be read from stdin.
     pub api_key_stdin: bool = false
+    /// The environment variable that holds the bearer key at run time, for CI and headless
+    /// runs; `QDX_REMOTE_...` only.
+    pub api_key_env: Option<str> = .None
+    /// A PEM file with the certificate of a self-signed host to trust.
+    pub ca_cert: Option<str> = .None
     /// The explicit opt-in to skip certificate verification, the only thing that lets the
     /// key travel over plaintext `http://`.
     pub insecure_skip_verify: bool = false
@@ -247,7 +262,21 @@ pub struct RemoteNameArgs {
 pub struct RemotesSyncArgs {
     /// One host, or every enabled host when omitted.
     pub name: Option<str> = .None
-    pub format: OutputFormat = .Table
+    pub format: SimpleFormat = .Table
+}
+
+/// `qdx remotes import <file>`.
+pub struct RemotesImportArgs {
+    /// The YAML manifest of remote hosts, without their keys.
+    pub file: str
+    /// Overwrite a host of the same name that came from the same address.
+    pub replace: bool = false
+}
+
+/// `qdx remotes export`.
+pub struct RemotesExportArgs {
+    /// The file to write; stdout when omitted.
+    pub output: Option<str> = .None
 }
 
 /// The transport a client reaches the MCP server over.
@@ -352,6 +381,8 @@ pub enum ServeCommand {
     Run(ServeArgs)
     /// Print or write a starter configuration.
     Init(ServeInitArgs)
+    /// Probe a running `qdx serve` `/healthz` endpoint; exits 0 when it answers.
+    Healthcheck(ServeHealthcheckArgs)
 }
 
 /// `qdx serve`.
@@ -368,6 +399,24 @@ pub struct ServeArgs {
 /// `qdx serve init`.
 pub struct ServeInitArgs {
     pub output: Option<str> = .None
+}
+
+/// The `/healthz` endpoint `qdx serve healthcheck` probes by default.
+pub const DEFAULT_HEALTHCHECK_URL: str = "http://127.0.0.1:${qdx.core.DEFAULT_REMOTE_API_PORT}/healthz"
+
+/// Milliseconds `qdx serve healthcheck` waits for an answer by default.
+pub const DEFAULT_HEALTHCHECK_TIMEOUT_MS: u64 = 2_000
+
+/// `qdx serve healthcheck`.
+pub struct ServeHealthcheckArgs {
+    /// The `/healthz` URL of the running server.
+    pub url: str = DEFAULT_HEALTHCHECK_URL
+    /// A PEM file with the certificate of a self-signed host to trust.
+    pub ca_cert: Option<str> = .None
+    /// Skip certificate verification.
+    pub insecure_skip_verify: bool = false
+    /// How long to wait for the answer, in milliseconds.
+    pub timeout_ms: u64 = DEFAULT_HEALTHCHECK_TIMEOUT_MS
 }
 
 /// Where a listener takes connections: a host and a port.
@@ -403,32 +452,90 @@ pub fn BindAddr.parse(value: str) -> BindAddr fails { qdx.core.QdxError } {
     fail .InvalidInput("invalid address '$value' for --bind: expected <host>:<port>")
 }
 
-/// The driver `value` names, in any letter case: PostgreSQL (`postgres`, `postgresql` or
-/// `pg`) or MongoDB (`mongo` or `mongodb`). This build speaks to no other.
-pub fn parse_driver(value: str) -> qdx.core.DriverKind fails { qdx.core.QdxError } {
-    let lower = std.text.ascii_lower_str(value.trim())
-    if lower == "postgres" || lower == "postgresql" || lower == "pg" {
-        return .Postgres
-    }
-    if lower == "mongo" || lower == "mongodb" {
-        return .Mongo
-    }
-    fail .InvalidInput("unsupported driver '$value': this build connects to postgres and mongo")
+/// Every driver `qdx` speaks to, by the names the command line spells them: the lower-case
+/// name of a profile file, and the short forms a person types. A name is matched in any letter
+/// case, with surrounding whitespace ignored.
+pub fn driver_aliases() -> Vec<(qdx.core.DriverKind, Vec<str>)> {
+    [
+        (.Postgres, ["postgres", "postgresql", "pg"]),
+        (.Mongo, ["mongo", "mongodb"]),
+        (.Redis, ["redis", "valkey", "dragonfly"]),
+        (.Sqlite, ["sqlite", "sqlite3"]),
+        (.Clickhouse, ["clickhouse", "ch"]),
+        (.Mysql, ["mysql"]),
+        (.Mariadb, ["mariadb", "maria"]),
+        (.Duckdb, ["duckdb", "duck"]),
+    ]
 }
 
-/// Splits `schema.table` or `db.collection` into its namespace and its object. A name with a
-/// dot is `namespace.object`; without one, PostgreSQL uses the `public` schema and MongoDB
-/// `default_db`, or `test` when the profile names no database. A driver this build does not
-/// speak to gets no namespace.
+/// The driver `value` names, in any letter case: one of the eight drivers `qdx` speaks to,
+/// PostgreSQL (`postgres`, `postgresql` or `pg`), MongoDB (`mongo` or `mongodb`), Redis
+/// (`redis`, `valkey` or `dragonfly`), SQLite (`sqlite` or `sqlite3`), ClickHouse
+/// (`clickhouse` or `ch`), MySQL (`mysql`), MariaDB (`mariadb` or `maria`) and DuckDB
+/// (`duckdb` or `duck`). Anything else is a usage error that names them all.
+pub fn parse_driver(value: str) -> qdx.core.DriverKind fails { qdx.core.QdxError } {
+    let lower = std.text.ascii_lower_str(value.trim())
+    for (driver, names) in driver_aliases() {
+        for name in names {
+            if lower == name {
+                return driver
+            }
+        }
+    }
+    fail .InvalidInput("unsupported driver '$value': expected ${driver_choices()}")
+}
+
+/// The drivers `--driver` takes, as a refusal and the help list them.
+pub fn driver_choices() -> str {
+    let out: Vec<str> = []
+    for (driver, _) in driver_aliases() {
+        out.push(qdx.core.DriverKind.label(driver))
+    }
+    std.text.join(out, ", ")
+}
+
+/// True when `head`, the text before the first dot of an object name, is a namespace at all
+/// for `driver`. A Redis connection is bound to one numbered database, so only a number is its
+/// namespace: a key prefix may hold dots of its own (`cache.user`) and stays whole. A SQLite
+/// file has the one schema `main`; a dot after any other word belongs to the name.
+fn namespace_head(driver: qdx.core.DriverKind, head: str) -> bool {
+    if driver == .Redis {
+        if head.is_empty() {
+            return false
+        }
+        for i in 0..head.len() {
+            if !std.text.is_ascii_digit(head.byte(i)) {
+                return false
+            }
+        }
+        return true
+    }
+    if driver == .Sqlite {
+        return std.text.eq_ignore_ascii_case(head, "main")
+    }
+    true
+}
+
+/// Splits `schema.table`, `db.collection` or `<db>.<key prefix>` into its namespace and its
+/// object. A name whose part before the dot is a namespace of `driver` is `namespace.object`;
+/// without one, PostgreSQL uses the `public` schema, MongoDB `default_db` or `test`, Redis the
+/// database the profile names or `0`, ClickHouse the database the profile names or `default`,
+/// SQLite and DuckDB `main`, and MySQL and MariaDB the database the profile names or none.
 pub fn split_object_name(object: str, driver: qdx.core.DriverKind, default_db: Option<str>) -> (str, str) {
     let split = try { std.text.split_once(object, ".")? }
     if split is .Ok(pair) {
-        return (pair.before.clone(), pair.after.clone())
+        if namespace_head(driver, pair.before) {
+            return (pair.before.clone(), pair.after.clone())
+        }
     }
     let default_namespace = match driver {
         .Postgres => "public",
         .Mongo => text_or(default_db, "test"),
-        _ => "",
+        .Redis => text_or(default_db, "0"),
+        .Sqlite => "main",
+        .Duckdb => "main",
+        .Clickhouse => text_or(default_db, "default"),
+        .Mysql | .Mariadb => text_or(default_db, ""),
     }
     (default_namespace.clone(), object.clone())
 }
@@ -647,8 +754,8 @@ fn parse_connections(rest: [str]) -> ParsedCli fails { qdx.core.QdxError } {
     fail unrecognized(.Connections, action)
 }
 
-/// `qdx connections add`: a name the keychain can hold, a driver this build speaks, and a
-/// URI that driver accepts, given exactly once and never together with `--uri-stdin`.
+/// `qdx connections add`: a name the keychain can hold, one of the eight drivers, and a URI
+/// that driver accepts, given exactly once and never together with `--uri-stdin`.
 fn parse_connection_add(tail: [str]) -> AddConnectionArgs fails { qdx.core.QdxError } {
     let scan = scan("connections add", tail, connections_add_options())?
     let pos = positionals(scan, "connections add", 1, 1, ["<NAME>"])?
@@ -656,7 +763,7 @@ fn parse_connection_add(tail: [str]) -> AddConnectionArgs fails { qdx.core.QdxEr
     qdx.core.validate_profile_name(name)?
     let driver = match scan.text("driver") {
         .Some(value) => parse_driver(value)?,
-        .None => fail .InvalidInput("qdx connections add needs --driver <postgres|mongo>"),
+        .None => fail .InvalidInput("qdx connections add needs --driver <${driver_choices()}>"),
     }
     let uri_stdin = scan.on("uri-stdin")
     let uri = scan.text("uri")
@@ -684,6 +791,7 @@ fn parse_connection_add(tail: [str]) -> AddConnectionArgs fails { qdx.core.QdxEr
         env: env,
         tls: tls,
         replace: scan.on("replace"),
+        show_all_databases: scan.on("show-all-databases"),
     }
 }
 
@@ -705,8 +813,6 @@ fn read_schema(rest: [str]) -> SchemaArgs fails { qdx.core.QdxError } {
     }
 }
 
-/// `qdx query`: the statement is the second positional argument, or stdin when it is
-/// omitted or given as `-`.
 fn parse_query(rest: [str]) -> ParsedCli fails { qdx.core.QdxError } {
     if asks_for_help(rest) {
         return .Help(command_help(.Query))
@@ -714,11 +820,19 @@ fn parse_query(rest: [str]) -> ParsedCli fails { qdx.core.QdxError } {
     .Run(.Query(read_query(rest)?))
 }
 
+/// `qdx query`: the statement is the second positional argument, or stdin when it is
+/// omitted or given as `-`. `--explain` shows the plan of the statement instead of running
+/// it, and `--analyze` runs it for that plan; on its own, `--analyze` runs nothing and is a
+/// usage error rather than silently ignored.
 fn read_query(rest: [str]) -> QueryArgs fails { qdx.core.QdxError } {
     let scan = scan("query", rest, query_options())?
     let pos = positionals(scan, "query", 1, 2, ["<CONNECTION>", "[SQL_OR_MQL]"])?
     let text = second_or_none(pos)
     let query: Option<str> = if text is .Some(statement) && statement != "-" { .Some(statement.clone()) } else { .None }
+    let analyze = scan.on("analyze")
+    if analyze && !scan.on("explain") {
+        fail .InvalidInput("--analyze only applies with --explain: it runs the statement for the plan qdx shows")
+    }
     QueryArgs {
         profile: pos[0].clone(),
         query: query,
@@ -726,6 +840,8 @@ fn read_query(rest: [str]) -> QueryArgs fails { qdx.core.QdxError } {
         format: scan.format()?,
         limit: scan.count("limit")?,
         timeout_ms: scan.count("timeout-ms")?,
+        explain: scan.on("explain"),
+        analyze: analyze,
         allow_write: scan.on("allow-write"),
     }
 }
@@ -798,7 +914,7 @@ fn parse_api_keys(rest: [str]) -> ParsedCli fails { qdx.core.QdxError } {
     if action == "list" {
         let scan = scan("api-keys list", tail, api_keys_list_options())?
         nothing_positional(scan, "api-keys list")?
-        return .Run(.ApiKeys(.List(ApiKeysListArgs { format: scan.format()? })))
+        return .Run(.ApiKeys(.List(ApiKeysListArgs { format: scan.simple_format()? })))
     }
     if action == "create" {
         return .Run(.ApiKeys(.Create(parse_api_key_create(tail)?)))
@@ -830,12 +946,12 @@ fn parse_api_key_create(tail: [str]) -> CreateApiKeyArgs fails { qdx.core.QdxErr
         max_rows: scan.count("max-rows")?,
         timeout_ms: scan.count("timeout-ms")?,
         expires_at: scan.text("expires-at"),
-        format: scan.format()?,
+        format: scan.simple_format()?,
     }
 }
 
 fn parse_remotes(rest: [str]) -> ParsedCli fails { qdx.core.QdxError } {
-    let action = action_of(.Remotes, "list, add, remove or sync", rest)?
+    let action = action_of(.Remotes, "list, add, remove, test, sync, import or export", rest)?
     let tail = rest[1..]
     if asks_for_help(rest) {
         return .Help(child_help(.Remotes, action))
@@ -843,28 +959,40 @@ fn parse_remotes(rest: [str]) -> ParsedCli fails { qdx.core.QdxError } {
     if action == "list" {
         let scan = scan("remotes list", tail, remotes_list_options())?
         nothing_positional(scan, "remotes list")?
-        return .Run(.Remotes(.List(RemotesListArgs { format: scan.format()? })))
+        return .Run(.Remotes(.List(RemotesListArgs { format: scan.simple_format()? })))
     }
     if action == "add" {
         return .Run(.Remotes(.Add(parse_remote_add(tail)?)))
     }
-    if action == "remove" {
-        let scan = scan("remotes remove", tail, [])?
-        let pos = positionals(scan, "remotes remove", 1, 1, ["<NAME>"])?
+    if action == "remove" || action == "test" {
+        let scan = scan("remotes $action", tail, [])?
+        let pos = positionals(scan, "remotes $action", 1, 1, ["<NAME>"])?
         qdx.core.validate_profile_name(pos[0])?
-        return .Run(.Remotes(.Remove(RemoteNameArgs { name: pos[0].clone() })))
+        let named = RemoteNameArgs { name: pos[0].clone() }
+        return .Run(if action == "remove" { .Remotes(.Remove(named)) } else { .Remotes(.Test(named)) })
     }
     if action == "sync" {
         let scan = scan("remotes sync", tail, remotes_sync_options())?
         let pos = positionals(scan, "remotes sync", 0, 1, ["[NAME]"])?
-        return .Run(.Remotes(.Sync(RemotesSyncArgs { name: first_or_none(pos), format: scan.format()? })))
+        return .Run(.Remotes(.Sync(RemotesSyncArgs { name: first_or_none(pos), format: scan.simple_format()? })))
+    }
+    if action == "import" {
+        let scan = scan("remotes import", tail, remotes_import_options())?
+        let pos = positionals(scan, "remotes import", 1, 1, ["<FILE>"])?
+        return .Run(.Remotes(.Import(RemotesImportArgs { file: pos[0].clone(), replace: scan.on("replace") })))
+    }
+    if action == "export" {
+        let scan = scan("remotes export", tail, remotes_export_options())?
+        nothing_positional(scan, "remotes export")?
+        return .Run(.Remotes(.Export(RemotesExportArgs { output: scan.text("output") })))
     }
     fail unrecognized(.Remotes, action)
 }
 
 /// `qdx remotes add`: the URL is normalised, and a plaintext host is refused here, before
 /// anything is stored, by the rule `qdx.core` applies to every request, since each one
-/// carries the host's bearer key.
+/// carries the host's bearer key. The key comes from stdin or from a `QDX_REMOTE_...`
+/// variable, and the variable's name is checked by the rule `qdx.core` keeps for it.
 fn parse_remote_add(tail: [str]) -> AddRemoteArgs fails { qdx.core.QdxError } {
     let scan = scan("remotes add", tail, remote_add_options())?
     let pos = positionals(scan, "remotes add", 1, 1, ["<NAME>"])?
@@ -873,6 +1001,10 @@ fn parse_remote_add(tail: [str]) -> AddRemoteArgs fails { qdx.core.QdxError } {
     let url = match scan.text("url") {
         .Some(value) => qdx.core.normalize_remote_url(value)?,
         .None => fail .InvalidInput("qdx remotes add needs --url <URL>"),
+    }
+    let api_key_env = scan.text("api-key-env")
+    if api_key_env is .Some(env_name) {
+        qdx.core.validate_api_key_env_name(env_name)?
     }
     let insecure_skip_verify = scan.on("insecure-skip-verify")
     let _ = qdx.core.validate_remote_transport(qdx.core.RemoteHostConfig {
@@ -886,6 +1018,8 @@ fn parse_remote_add(tail: [str]) -> AddRemoteArgs fails { qdx.core.QdxError } {
         name: name,
         url: url,
         api_key_stdin: scan.on("api-key-stdin"),
+        api_key_env: api_key_env,
+        ca_cert: scan.text("ca-cert"),
         insecure_skip_verify: insecure_skip_verify,
         replace: scan.on("replace"),
     }
@@ -927,10 +1061,16 @@ fn parse_mcp(rest: [str]) -> ParsedCli fails { qdx.core.QdxError } {
 }
 
 fn parse_serve(rest: [str]) -> ParsedCli fails { qdx.core.QdxError } {
-    if rest.len() > 0 && rest[0] == "init" {
+    if rest.len() > 0 && (rest[0] == "init" || rest[0] == "healthcheck") {
+        let action = rest[0]
         let tail = rest[1..]
         if asks_for_help(tail) {
-            return .Help(command_help(.ServeInit))
+            return .Help(if action == "init" { command_help(.ServeInit) } else { command_help(.ServeHealthcheck) })
+        }
+        if action == "healthcheck" {
+            let scan = scan("serve healthcheck", tail, serve_healthcheck_options())?
+            nothing_positional(scan, "serve healthcheck")?
+            return .Run(.Serve(.Healthcheck(read_healthcheck(scan)?)))
         }
         let scan = scan("serve init", tail, serve_init_options())?
         nothing_positional(scan, "serve init")?
@@ -950,6 +1090,25 @@ fn parse_serve(rest: [str]) -> ParsedCli fails { qdx.core.QdxError } {
         connections: scan.list("connections"),
     }
     .Run(.Serve(.Run(args)))
+}
+
+/// `qdx serve healthcheck`: the URL of a `/healthz` endpoint, the certificate to trust or
+/// skip, and a timeout of at least one millisecond.
+fn read_healthcheck(scan: Scan) -> ServeHealthcheckArgs fails { qdx.core.QdxError } {
+    let url = if scan.text("url") is .Some(value) { value.trim() } else { DEFAULT_HEALTHCHECK_URL }
+    if url.is_empty() {
+        fail .InvalidInput("--url of 'qdx serve healthcheck' must not be blank")
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        fail .InvalidInput("invalid --url '$url' for 'qdx serve healthcheck': expected an http:// or https:// address")
+    }
+    let timeout_ms = if scan.text("timeout-ms") is .Some(value) { parse_count("timeout-ms", value)? } else { DEFAULT_HEALTHCHECK_TIMEOUT_MS }
+    ServeHealthcheckArgs {
+        url: url,
+        ca_cert: scan.text("ca-cert"),
+        insecure_skip_verify: scan.on("insecure-skip-verify"),
+        timeout_ms: timeout_ms,
+    }
 }
 
 fn transport_of(scan: Scan) -> McpTransport fails { qdx.core.QdxError } {
@@ -1172,6 +1331,15 @@ fn Scan.format(s: Scan) -> OutputFormat fails { qdx.core.QdxError } {
     .Table
 }
 
+/// The layout `--format` names for a listing that also prints as YAML, `table` when it is
+/// not given.
+fn Scan.simple_format(s: Scan) -> SimpleFormat fails { qdx.core.QdxError } {
+    if s.text("format") is .Some(value) {
+        return SimpleFormat.parse(value)?
+    }
+    .Table
+}
+
 /// The whole number `--name` was given with, when it was.
 fn Scan.count(s: Scan, name: str) -> Option<u64> fails { qdx.core.QdxError } {
     if s.text(name) is .Some(value) {
@@ -1221,6 +1389,11 @@ fn format_option() -> FlagSpec {
     opt("format", "FORMAT", "Output format: table, json, jsonl or csv", "table")
 }
 
+/// The format option of a listing that also prints as YAML.
+fn simple_format_option() -> FlagSpec {
+    opt("format", "FORMAT", "Output format: table, json, jsonl, csv or yaml", "table")
+}
+
 /// How the help writes `flag`: `-o, --output <FILE>`, `    --limit <LIMIT>` or `    --tls`.
 fn FlagSpec.usage(f: FlagSpec) -> str {
     let long = if f.value is .Some(placeholder) { "--${f.name} <$placeholder>" } else { "--${f.name}" }
@@ -1240,7 +1413,7 @@ fn connections_list_options() -> Vec<FlagSpec> {
 
 fn connections_add_options() -> Vec<FlagSpec> {
     [
-        opt("driver", "DRIVER", "The database: postgres or mongo", ""),
+        opt("driver", "DRIVER", "The database: ${driver_choices()}", ""),
         opt("uri", "URI", "The connection URI, with its credential", ""),
         switch("uri-stdin", "Read the connection URI from stdin, keeping it out of the shell history"),
         switch("read-only", "Enforce readonly mode on the profile"),
@@ -1248,6 +1421,7 @@ fn connections_add_options() -> Vec<FlagSpec> {
         opt("env", "ENV", "Environment tag: local, staging or prod", "local"),
         opt("tls", "TLS", "TLS mode: prefer, require, disable or verify-full", "the environment's default"),
         switch("replace", "Replace an existing profile with the same name"),
+        switch("show-all-databases", "Let the connection reach every database of its server; off, its SQL is confined to the profile's own database"),
     ]
 }
 
@@ -1273,13 +1447,15 @@ fn query_options() -> Vec<FlagSpec> {
         opt("database", "DATABASE", "A database of the connection's server, when it is not the profile's own", ""),
         opt("limit", "LIMIT", "The most rows or documents to return", "the profile's setting"),
         opt("timeout-ms", "TIMEOUT_MS", "How long one statement may run, in milliseconds", "the profile's setting"),
+        switch("explain", "Show the execution plan of the statement instead of running it"),
+        switch("analyze", "With --explain: run the statement for its plan (EXPLAIN ANALYZE)"),
         switch("allow-write", "Allow write statements on a profile that is not readonly"),
     ]
 }
 
 fn export_options() -> Vec<FlagSpec> {
     [
-        opt("where", "WHERE", "A SQL WHERE clause or a MongoDB filter, without the keyword", ""),
+        opt("where", "WHERE", "A SQL WHERE clause, a MongoDB filter or a Redis key pattern, without the keyword", ""),
         opt("limit", "LIMIT", "The most rows or documents to export", "10000"),
         opt("format", "FORMAT", "File format: csv, json or jsonl", "csv"),
         opt_short("output", "o", "FILE", "The file to write; stdout when omitted", ""),
@@ -1305,7 +1481,7 @@ fn draft_run_options() -> Vec<FlagSpec> {
 }
 
 fn api_keys_list_options() -> Vec<FlagSpec> {
-    [format_option()]
+    [simple_format_option()]
 }
 
 fn api_key_create_options() -> Vec<FlagSpec> {
@@ -1317,25 +1493,35 @@ fn api_key_create_options() -> Vec<FlagSpec> {
         opt("max-rows", "MAX_ROWS", "The most rows the key gets from one query", ""),
         opt("timeout-ms", "TIMEOUT_MS", "How long one query of the key may run, in milliseconds", ""),
         opt("expires-at", "EXPIRES_AT", "When the key stops working, as an RFC 3339 timestamp", ""),
-        format_option(),
+        simple_format_option(),
     ]
 }
 
 fn remotes_list_options() -> Vec<FlagSpec> {
-    [format_option()]
+    [simple_format_option()]
 }
 
 fn remote_add_options() -> Vec<FlagSpec> {
     [
         opt("url", "URL", "The base URL of the remote host", ""),
         switch("api-key-stdin", "Read the API key from stdin"),
+        opt("api-key-env", "ENV", "The QDX_REMOTE_... environment variable that holds the API key at run time", ""),
+        opt("ca-cert", "FILE", "A PEM file with the certificate of a self-signed host to trust", ""),
         switch("insecure-skip-verify", "Skip certificate verification, and allow a plaintext http:// host"),
         switch("replace", "Replace a remote host with the same name"),
     ]
 }
 
 fn remotes_sync_options() -> Vec<FlagSpec> {
-    [format_option()]
+    [simple_format_option()]
+}
+
+fn remotes_import_options() -> Vec<FlagSpec> {
+    [switch("replace", "Overwrite a host of the same name that came from the same address")]
+}
+
+fn remotes_export_options() -> Vec<FlagSpec> {
+    [opt_short("output", "o", "FILE", "The file to write; stdout when omitted", "")]
 }
 
 fn mcp_options() -> Vec<FlagSpec> {
@@ -1373,6 +1559,15 @@ fn serve_init_options() -> Vec<FlagSpec> {
     [opt_short("output", "o", "FILE", "The file to write; stdout when omitted", "")]
 }
 
+fn serve_healthcheck_options() -> Vec<FlagSpec> {
+    [
+        opt("url", "URL", "The /healthz endpoint of a running qdx serve", DEFAULT_HEALTHCHECK_URL.clone()),
+        opt("ca-cert", "FILE", "A PEM file with the certificate of a self-signed host to trust", ""),
+        switch("insecure-skip-verify", "Skip certificate verification"),
+        opt("timeout-ms", "TIMEOUT_MS", "How long to wait for the answer, in milliseconds", "$DEFAULT_HEALTHCHECK_TIMEOUT_MS"),
+    ]
+}
+
 /// A command `--help` can describe, by the path it is typed as.
 @derive(Copy, Eq)
 pub enum Topic {
@@ -1397,11 +1592,15 @@ pub enum Topic {
     RemotesList
     RemotesAdd
     RemotesRemove
+    RemotesTest
     RemotesSync
+    RemotesImport
+    RemotesExport
     Mcp
     McpInstall
     Serve
     ServeInit
+    ServeHealthcheck
 }
 
 /// The path of `t` as it is typed after `qdx`, with a space between a command and its subcommand.
@@ -1428,11 +1627,15 @@ pub fn Topic.path(t: Topic) -> str {
         .RemotesList => "remotes list"
         .RemotesAdd => "remotes add"
         .RemotesRemove => "remotes remove"
+        .RemotesTest => "remotes test"
         .RemotesSync => "remotes sync"
+        .RemotesImport => "remotes import"
+        .RemotesExport => "remotes export"
         .Mcp => "mcp"
         .McpInstall => "mcp install"
         .Serve => "serve"
         .ServeInit => "serve init"
+        .ServeHealthcheck => "serve healthcheck"
     }
 }
 
@@ -1458,9 +1661,9 @@ pub fn Topic.about(t: Topic) -> str {
         .ConnectionsAdd => "Add a connection profile, or replace one with the same name"
         .ConnectionsRemove => "Remove a connection profile and its keychain secret"
         .ConnectionsImportDbeaver => "Import connections from a DBeaver workspace"
-        .Schema => "Inspect the schema of a connection, or of one table or collection"
-        .Query => "Run SQL or a MongoDB command, from the argument or from stdin"
-        .Export => "Export a table or a collection, as CSV, JSON or JSON lines"
+        .Schema => "Inspect the schema of a connection, or of one table, collection or key prefix"
+        .Query => "Run SQL, a MongoDB command or Redis commands, from the argument or from stdin"
+        .Export => "Export a table, collection or key prefix, as CSV, JSON or JSON lines"
         .Draft => "Inspect and run the query drafts an agent left for review"
         .DraftList => "List the query drafts waiting for review"
         .DraftShow => "Print one query draft"
@@ -1474,11 +1677,15 @@ pub fn Topic.about(t: Topic) -> str {
         .RemotesList => "List the remote hosts"
         .RemotesAdd => "Add a remote host, or replace one with the same name"
         .RemotesRemove => "Remove a remote host and its key"
+        .RemotesTest => "Ask a remote host for its connections, to see that it is reachable"
         .RemotesSync => "Discover the connections a remote host exposes"
+        .RemotesImport => "Import remote hosts from a remotes.yaml manifest, without their keys"
+        .RemotesExport => "Print the remote hosts as a remotes.yaml manifest, without their keys"
         .Mcp => "Start the MCP server over the chosen connections"
         .McpInstall => "Write the MCP server entry into a coding agent's configuration, or remove it"
         .Serve => "Serve the local connections over the HTTP API for other qdx instances"
         .ServeInit => "Print or write a starter server configuration"
+        .ServeHealthcheck => "Probe a running qdx serve /healthz endpoint; exits 0 when it answers"
     }
 }
 
@@ -1488,9 +1695,9 @@ fn child_topics(t: Topic) -> Vec<Topic> {
         .Connections => [.ConnectionsList, .ConnectionsAdd, .ConnectionsRemove, .ConnectionsImportDbeaver]
         .Draft => [.DraftList, .DraftShow, .DraftRun, .DraftDelete]
         .ApiKeys => [.ApiKeysList, .ApiKeysCreate, .ApiKeysRevoke]
-        .Remotes => [.RemotesList, .RemotesAdd, .RemotesRemove, .RemotesSync]
+        .Remotes => [.RemotesList, .RemotesAdd, .RemotesRemove, .RemotesTest, .RemotesSync, .RemotesImport, .RemotesExport]
         .Mcp => [.McpInstall]
-        .Serve => [.ServeInit]
+        .Serve => [.ServeInit, .ServeHealthcheck]
         _ => []
     }
 }
@@ -1523,8 +1730,13 @@ fn usage_of(t: Topic) -> str {
         .ApiKeysRevoke => "$path <ID>"
         .RemotesAdd => "$path <NAME> --url <URL> [OPTIONS]"
         .RemotesRemove => "$path <NAME>"
+        .RemotesTest => "$path <NAME>"
         .RemotesSync => "$path [NAME] [OPTIONS]"
+        .RemotesImport => "$path <FILE> [OPTIONS]"
+        .RemotesExport => "$path [OPTIONS]"
         .McpInstall => "$path <CLIENT> [OPTIONS]"
+        .ServeInit => "$path [OPTIONS]"
+        .ServeHealthcheck => "$path [OPTIONS]"
         _ => "$path [OPTIONS]"
     }
 }
@@ -1536,15 +1748,15 @@ fn arguments_of(t: Topic) -> Vec<(str, str)> {
         .ConnectionsRemove => [("<NAME>", "The profile to remove")]
         .Schema => [
             ("<CONNECTION>", "Connection profile name"),
-            ("[OBJECT]", "A table (schema.table) or a collection (db.collection); the whole schema when omitted"),
+            ("[OBJECT]", "A table (schema.table), a collection (db.collection) or a key prefix (<db>.<prefix>); the whole schema when omitted"),
         ]
         .Query => [
             ("<CONNECTION>", "Connection profile name"),
-            ("[SQL_OR_MQL]", "SQL or a MongoDB JSON command; omit it, or pass `-`, to read from stdin"),
+            ("[SQL_OR_MQL]", "SQL, a MongoDB JSON command or Redis commands, one per line; omit it, or pass `-`, to read from stdin"),
         ]
         .Export => [
             ("<CONNECTION>", "Connection profile name"),
-            ("<OBJECT>", "A table (schema.table) or a collection (db.collection)"),
+            ("<OBJECT>", "A table (schema.table), a collection (db.collection) or a key prefix (<db>.<prefix>)"),
         ]
         .DraftShow => [("<ID>", "The draft, e.g. draft-a1b2c3d4")]
         .DraftRun => [("<ID>", "The draft, e.g. draft-a1b2c3d4")]
@@ -1552,7 +1764,9 @@ fn arguments_of(t: Topic) -> Vec<(str, str)> {
         .ApiKeysRevoke => [("<ID>", "The key to revoke")]
         .RemotesAdd => [("<NAME>", "The local name of the host, used as <name>/<connection>")]
         .RemotesRemove => [("<NAME>", "The remote host to remove")]
+        .RemotesTest => [("<NAME>", "The remote host to ask")]
         .RemotesSync => [("[NAME]", "One remote host; every enabled host when omitted")]
+        .RemotesImport => [("<FILE>", "A remotes.yaml manifest of remote hosts, without their keys")]
         .McpInstall => [("<CLIENT>", "The coding agent: claude-code, codex, cursor or antigravity")]
         _ => []
     }
@@ -1575,10 +1789,13 @@ fn options_of(t: Topic) -> Vec<FlagSpec> {
         .RemotesList => remotes_list_options()
         .RemotesAdd => remote_add_options()
         .RemotesSync => remotes_sync_options()
+        .RemotesImport => remotes_import_options()
+        .RemotesExport => remotes_export_options()
         .Mcp => mcp_options()
         .McpInstall => mcp_install_options()
         .Serve => serve_options()
         .ServeInit => serve_init_options()
+        .ServeHealthcheck => serve_healthcheck_options()
         _ => []
     }
 }
@@ -1606,7 +1823,7 @@ pub fn root_help() -> str {
         children.push((topic.path(), topic.about()))
     }
     render_help(HelpPage {
-        heading: "qdx $VERSION — Fast, safe universal database connector for PostgreSQL and MongoDB",
+        heading: "qdx $VERSION — Fast, safe universal database connector (PostgreSQL, MongoDB, SQLite, MySQL, MariaDB, Redis, ClickHouse & DuckDB)",
         usage: "qdx [COMMAND]",
         children: children,
         version: true,

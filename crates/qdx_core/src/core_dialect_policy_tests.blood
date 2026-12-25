@@ -212,6 +212,46 @@ test "a write policy still refuses PostgreSQL COPY, SQLite ATTACH, DETACH and VA
         assert driver_verdict(driver, r"SELECT CONCAT('a', CHAR(92), 'nb')", readonly_policy()) == "accepted"
         assert driver_verdict(driver, r"SELECT `a\b` FROM t", readonly_policy()) == "accepted"
     }
+    // Run 13: under every policy, `dblink`, the `*_fdw_*` helpers and the functions that reach
+    // a file or a program of the host cross a boundary the profile does not open, and so does
+    // the DDL that points the server at another database.
+    let crosses = "operation blocked by readonly policy: PostgreSQL function '"
+    for sql in [
+        "SELECT dblink('dbname=other', 'SELECT 1')",
+        "SELECT dblink_exec('dbname=other', 'DELETE FROM t')",
+        "SELECT * FROM dblink('dbname=x', 'select 1') AS t(c int)",
+        "SELECT EXISTS (SELECT 1 FROM pg_read_file('/etc/passwd'))",
+        "SELECT postgres_fdw_get_connections()",
+        "SELECT mysql_fdw_handler()",
+        "SELECT pg_read_binary_file('/etc/passwd', 0, 10)",
+        "SELECT pg_ls_dir('/tmp')",
+        "SELECT pg_ls_logdir()",
+        "SELECT pg_ls_waldir()",
+        "SELECT pg_ls_tmpdir()",
+        "SELECT pg_ls_archive_statusdir()",
+        "SELECT pg_stat_file('/etc/passwd')",
+        "SELECT pg_execute_server_program('id')",
+        "SELECT lo_import('/etc/passwd')",
+        "SELECT lo_export(1, '/tmp/x')",
+        "SELECT pg_catalog.dblink('dbname=x', 'select 1')",
+    ] {
+        assert !(sql_verdict(sql, rw) == "accepted")
+        assert !(sql_verdict(sql, readonly_policy()) == "accepted")
+    }
+    assert sql_verdict("SELECT * FROM dblink('dbname=x', 'select 1') AS t(c int)", rw) == "${crosses}dblink' is not permitted because it crosses database or host boundaries"
+    assert sql_verdict("SELECT postgres_fdw_get_connections()", rw) == "${crosses}postgres_fdw_get_connections' is not permitted because it crosses database or host boundaries"
+    assert sql_verdict("SELECT pg_read_file('/etc/passwd')", rw) == "${crosses}pg_read_file' is not permitted because it crosses database or host boundaries"
+    assert sql_verdict("SELECT lo_import('/etc/passwd')", rw) == "${crosses}lo_import' is not permitted because it crosses database or host boundaries"
+    // A name that merely holds one of them is not it.
+    assert sql_verdict("SELECT my_dblink_helper(1)", rw) == "accepted"
+    assert sql_verdict("SELECT pg_read_file_count FROM t", rw) == "accepted"
+    let fdw = "operation blocked by readonly policy: PostgreSQL foreign-data-wrapper DDL is not permitted"
+    for sql in ["CREATE FOREIGN DATA WRAPPER evil", "CREATE SERVER other FOREIGN DATA WRAPPER evil", "CREATE USER MAPPING FOR me SERVER other", "CREATE FOREIGN TABLE t (a int) SERVER other", "IMPORT FOREIGN SCHEMA public FROM SERVER other INTO local"] {
+        assert sql_verdict(sql, rw) == fdw
+        assert !(sql_verdict(sql, readonly_policy()) == "accepted")
+    }
+    // A user, a role and a schema are not the DDL of a foreign data wrapper.
+    assert sql_verdict("CREATE USER me", rw) == "accepted" && sql_verdict("CREATE SCHEMA s", rw) == "accepted"
 }
 
 test "a write policy still refuses the DuckDB statements and functions that load extensions or reach the host" {
@@ -307,6 +347,34 @@ test "a write policy still refuses the ClickHouse functions, files, engines and 
     assert driver_verdict(.Clickhouse, "DELETE FROM analytics.events WHERE id = 1", rw) == "accepted"
     assert driver_verdict(.Clickhouse, "SELECT sleep(1)", rw) == "accepted"
     assert driver_verdict(.Clickhouse, "SELECT * FROM analytics.events SETTINGS max_threads = 1", rw) == "accepted"
+    // Run 13: the engine is read off the tokens, so one that is quoted, written as a literal,
+    // parenthesised or missing is refused under every policy instead of slipping past unseen,
+    // and a `CREATE` or `ATTACH` is judged the same without the `=`.
+    let not_bare = "operation blocked by readonly policy: ClickHouse table engine must be a bare local storage engine identifier: a quoted name, a string literal, a parenthesised group or a missing engine is not permitted"
+    for sql in [
+        r#"CREATE TABLE t (a String) ENGINE = "Distributed"(c, d, t)"#,
+        "CREATE TABLE t (a String) ENGINE = `MaterializedPostgreSQL`('h', 'd', 't', 'u', 'p')",
+        "CREATE TABLE t (a String) ENGINE = 'Kafka'('b', 't', 'g', 'JSONEachRow')",
+        "CREATE TABLE t (a String) ENGINE = (MergeTree)",
+        "CREATE TABLE t (a String) ENGINE = 42",
+        "CREATE TABLE t (a String) ENGINE =",
+        "CREATE TABLE t (a String) ENGINE",
+        "ATTACH TABLE t ENGINE",
+    ] {
+        assert driver_verdict(.Clickhouse, sql, rw) == not_bare
+        assert !(driver_verdict(.Clickhouse, sql, readonly_policy()) == "accepted")
+    }
+    assert driver_verdict(.Clickhouse, "CREATE TABLE t (a String) ENGINE Distributed(c, d, t)", rw) == "${engine}DISTRIBUTED' is not permitted; only local storage engines are allowed"
+    assert driver_verdict(.Clickhouse, "CREATE TABLE t (a String) ENGINE `Distributed`(c, d, t)", rw) == not_bare
+    assert driver_verdict(.Clickhouse, "ATTACH TABLE t ENGINE Kafka", rw) == "${engine}KAFKA' is not permitted; only local storage engines are allowed"
+    // A forbidden function is refused by its own name before the engine it is written as.
+    assert driver_verdict(.Clickhouse, "ATTACH TABLE t ENGINE Kafka('b', 't')", rw) == "${reaches}Kafka' reads or writes outside the database or runs code on the server, which is never permitted"
+    // A local engine, with or without its `=`, and a column called `engine`.
+    assert driver_verdict(.Clickhouse, "CREATE TABLE m (id UInt64) ENGINE = Memory", rw) == "accepted"
+    assert driver_verdict(.Clickhouse, "CREATE TABLE m (id UInt64) ENGINE Memory", rw) == "accepted"
+    assert driver_verdict(.Clickhouse, "CREATE TABLE t (a String) ENGINE MergeTree ORDER BY a", rw) == "accepted"
+    assert driver_verdict(.Clickhouse, "CREATE TABLE t (engine String, id UInt64) ENGINE = Memory", rw) == "accepted"
+    assert driver_verdict(.Clickhouse, "CREATE TABLE t (a String) ENGINE = MergeTree ORDER BY engine", rw) == "accepted"
 }
 
 test "build_sql_browse_query_for_driver quotes the object the way each server reads a name, and vets every clause with that grammar" {
@@ -520,6 +588,71 @@ test "ensure_sql_confined_for_driver blocks cross-database qualifiers, compared 
     // The bounds hold here too, and a name is repeated briefly.
     assert confine_verdict(.Mysql, "SELECT * FROM ${policy_times("o", 200)}.t", "app") == "operation blocked by readonly policy: query references database '<name>' outside the profile's allowed database 'app'"
     assert !(confine_verdict(.Mysql, "SELECT 'unterminated", "app") == "accepted")
+}
+
+test "ensure_sql_confined_for_driver reads the SELECT clauses around a FROM and the new name of an ALTER TABLE RENAME" {
+    // Run 13: a subquery in DISTINCT ON, TOP, CONNECT BY, CLUSTER BY, DISTRIBUTE BY, SORT BY or
+    // a (named) window is confined like any other.
+    let outside = "operation blocked by readonly policy: query references database 'other_db' outside the profile's allowed database 'app'"
+    for sql in [
+        "SELECT DISTINCT ON ((SELECT count(*) FROM other_db.secrets)) a FROM app.t",
+        "SELECT TOP (SELECT count(*) FROM other_db.secrets) * FROM app.t",
+        "SELECT a FROM app.t CONNECT BY PRIOR id = (SELECT id FROM other_db.secrets)",
+        "SELECT a FROM app.t START WITH id = (SELECT id FROM other_db.secrets) CONNECT BY PRIOR id = pid",
+        "SELECT a FROM app.t CLUSTER BY (SELECT count(*) FROM other_db.secrets)",
+        "SELECT a FROM app.t DISTRIBUTE BY (SELECT count(*) FROM other_db.secrets)",
+        "SELECT a FROM app.t SORT BY (SELECT count(*) FROM other_db.secrets)",
+        "SELECT a FROM app.t WINDOW w AS (PARTITION BY (SELECT count(*) FROM other_db.secrets))",
+        // A table called like the first word of one of those clauses does not end the list.
+        "SELECT * FROM app.sort, other_db.t",
+        "SELECT * FROM app.start, other_db.t",
+    ] {
+        assert confine_verdict(.Mysql, sql, "app") == outside
+        assert confine_verdict(.Mariadb, sql, "app") == outside
+    }
+    // The same clauses inside the database stay confined to it.
+    let inside: Vec<str> = [
+        "SELECT DISTINCT ON ((SELECT count(*) FROM app.secrets)) a FROM app.t",
+        "SELECT TOP (SELECT count(*) FROM app.secrets) * FROM app.t",
+        "SELECT a FROM app.t CONNECT BY PRIOR id = (SELECT id FROM app.secrets)",
+        "SELECT a FROM app.t CLUSTER BY u.x, u.y",
+        "SELECT a FROM app.t DISTRIBUTE BY u.k SORT BY u.v, u.w",
+        "SELECT a FROM app.t WINDOW w AS (PARTITION BY (SELECT count(*) FROM app.secrets) ORDER BY u.x)",
+        "SELECT * FROM app.sort, app.start, app.cluster",
+    ]
+    assert first_confined(inside) == ""
+    // A table cannot be renamed out of its database, however the statement spells it.
+    for sql in ["ALTER TABLE app.t RENAME TO other_db.t", "ALTER TABLE app.t RENAME AS other_db.t", "ALTER TABLE app.t RENAME other_db.t", "ALTER TABLE IF EXISTS app.t RENAME TO other_db.t", "ALTER TABLE app.t ADD COLUMN c int, RENAME TO other_db.t"] {
+        assert confine_verdict(.Mysql, sql, "app") == outside
+        assert confine_verdict(.Clickhouse, sql, "app") == outside
+    }
+    // A rename inside the database, and the rename of a part of the table, stay confined to it.
+    let kept: Vec<str> = [
+        "ALTER TABLE app.t RENAME TO app.t2",
+        "ALTER TABLE app.t RENAME AS t2",
+        "ALTER TABLE app.t RENAME t2",
+        "ALTER TABLE app.t RENAME COLUMN a TO b",
+        "ALTER TABLE app.t RENAME INDEX i TO j",
+        "ALTER TABLE app.t RENAME KEY i TO j",
+        "ALTER TABLE app.t RENAME CONSTRAINT c TO d",
+        "ALTER TABLE app.t RENAME PARTITION p0 TO p1",
+    ]
+    assert first_confined(kept) == ""
+    // PostgreSQL names a table `database.schema.table`: the first segment of the new name is
+    // the database, and a two-part new name is a schema and a table of its own.
+    assert !(confine_verdict(.Postgres, "ALTER TABLE app.public.t RENAME TO other.public.t", "app") == "accepted")
+    assert confine_verdict(.Postgres, "ALTER TABLE app.public.t RENAME TO public.t2", "app") == "accepted"
+}
+
+/// The first of `list` a MySQL profile confined to `app` refuses, or "" when it confines to
+/// nothing outside its database.
+fn first_confined(list: [str]) -> str {
+    for sql in list {
+        if !(confine_verdict(.Mysql, sql, "app") == "accepted") {
+            return sql.clone()
+        }
+    }
+    ""
 }
 
 test "classify_query reads the danger off a statement for every SQL driver" {
