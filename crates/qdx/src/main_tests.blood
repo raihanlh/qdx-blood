@@ -1,0 +1,323 @@
+/// The root binary's own tests: the status and the text of `run` for the arguments it is
+/// given, the refusal of a driver this build does not speak to, the MCP loop over stdio, and
+/// the text the commands print that `qdx.cli` lays out no other way.
+namespace qdx
+
+priv const INITIALIZE: str = r#"{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}"#
+priv const TOOLS_LIST: str = r#"{"jsonrpc": "2.0", "id": 2, "method": "tools/list"}"#
+
+/// An app over stores that touch no disk and no keychain.
+priv fn test_app() -> App {
+    let app = App {
+        store: qdx.core.ProfileStore.in_memory(),
+        remotes: qdx.core.RemoteHostStore.with_path("unused-remotes.yaml"),
+        registry: qdx.core.DriverRegistry.new<Factory>(),
+        interactive: false,
+    }
+    app.registry.register(.Postgres)
+    app.registry.register(.Mongo)
+    app
+}
+
+test "the status of a failure is 0, 1, 2 or 3 by its kind, and it is reported on stderr" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exit_with_error(.NotFound("profile 'wh'")) == 2
+        assert exit_with_error(.Config("a setting")) == 2
+        assert exit_with_error(.InvalidInput("an argument")) == 2
+        assert exit_with_error(.PolicyBlocked("drop")) == 3
+        assert exit_with_error(.ReadOnlyViolation("write")) == 3
+        assert exit_with_error(.Connection("refused")) == 1
+        assert exit_with_error(.Timeout(10)) == 1
+        assert exit_with_error(.Auth("no")) == 1
+        assert exit_with_error(.Cancelled) == 1
+        let reported = std.sys.Stdio.Capture.stderr_text()?
+        assert reported.lines().len() == 9
+        assert reported.contains("error: not found: profile 'wh'\n") && reported.contains("error: query timed out after 10 ms\n")
+        assert reported.contains("error: operation blocked by policy: drop\n") && !reported.contains("blood failure")
+    }
+}
+
+test "qdx --version prints the version, and an unknown command is a usage error" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
+            std.sys.Env.Test.push_arg("--version")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run() == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "qdx ${qdx.cli.VERSION}\n"
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+            std.sys.Env.Test.clear_args()
+            std.sys.Env.Test.push_arg("--help")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run() == 0
+            let help = std.sys.Stdio.Capture.stdout_text()?
+            assert help.starts_with("qdx ${qdx.cli.VERSION} — ") && help.contains("Usage: qdx [COMMAND]")
+            assert help.contains("  connections ") && help.contains("  mcp ") && help.contains("  serve ")
+
+            // Nothing of a command that cannot run reaches stdout, and its status is the usage one.
+            std.sys.Env.Test.clear_args()
+            std.sys.Env.Test.push_arg("bogus")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run() == 2
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            assert std.sys.Stdio.Capture.stderr_text()? == "error: invalid input: unrecognized command 'bogus'; try 'qdx --help'\n"
+
+            std.sys.Env.Test.clear_args()
+            std.sys.Env.Test.push_arg("query")
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run() == 2
+            assert std.sys.Stdio.Capture.stderr_text()? == "error: invalid input: qdx query is missing <CONNECTION>; try 'qdx query --help'\n"
+        }
+    }
+}
+
+test "a profile of a driver this build does not speak to is refused before a credential is read" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        provide { qdx.core.SecretStore.Memory(mem) } {
+            let app = test_app()
+            assert Factory.Postgres.kind() == .Postgres && Factory.Mongo.kind() == .Mongo
+            assert Factory.Postgres.capabilities().contains(.SQL) && Factory.Mongo.capabilities().contains(.DOCUMENT)
+            let profile = qdx.core.ConnectionProfile {
+                name: "cache",
+                driver: .Redis,
+                env: .Local,
+                readonly: true,
+                host: "h",
+                port: .None,
+                database: .None,
+                username: .None,
+                tls_mode: .Disable,
+                secret_key: "profile:cache:x",
+                created_at: "",
+                updated_at: "",
+            }
+            // No credential is stored for the profile: reading one would fail another way.
+            let opened = try { open_local(mut app.store, app.registry, profile, .None)? }
+            match move opened {
+                .Ok(conn) => {
+                    Conn.close(move conn)
+                    assert false
+                },
+                .Err(e) => assert qdx.core.QdxError.display(e) == "invalid input: unsupported driver 'redis'",
+            }
+            assert unsupported(.Sqlite).exit_code() == qdx.cli.EXIT_USAGE_ERROR
+        }
+    }
+}
+
+test "connections list over an empty config dir says so, and a missing profile is not found" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        let dir = std.test.TempDir.with_prefix("qdx-root")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
+            std.sys.Env.Test.set("QDX_CONFIG_DIR", std.test.TempDir.path(dir))
+            for arg in ["connections", "list"] {
+                std.sys.Env.Test.push_arg(arg.clone())
+            }
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run() == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "No connection profiles configured.\n"
+
+            std.sys.Env.Test.clear_args()
+            for arg in ["connections", "list", "--local-only", "--format", "json"] {
+                std.sys.Env.Test.push_arg(arg.clone())
+            }
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run() == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "[]\n"
+
+            std.sys.Env.Test.clear_args()
+            std.sys.Env.Test.push_arg("schema")
+            std.sys.Env.Test.push_arg("nope")
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run() == 2
+            assert std.sys.Stdio.Capture.stderr_text()? == "error: not found: profile 'nope'\n"
+
+            std.sys.Env.Test.clear_args()
+            std.sys.Env.Test.push_arg("draft")
+            std.sys.Env.Test.push_arg("delete")
+            std.sys.Env.Test.push_arg("draft-00000000")
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run() == 2
+            assert std.sys.Stdio.Capture.stderr_text()? == "error: not found: draft 'draft-00000000'\n"
+
+            std.sys.Env.Test.clear_args()
+            std.sys.Env.Test.push_arg("remotes")
+            std.sys.Env.Test.push_arg("sync")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run() == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "No enabled remote hosts to sync.\n"
+        }
+    }
+}
+
+test "an API key is minted with its raw form shown once, then listed without it" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        let dir = std.test.TempDir.with_prefix("qdx-root-keys")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
+            std.sys.Env.Test.set("QDX_CONFIG_DIR", std.test.TempDir.path(dir))
+            for arg in ["api-keys", "create", "--label", "ci", "--expires-at", "2030-01-01T00:00:00Z"] {
+                std.sys.Env.Test.push_arg(arg.clone())
+            }
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run() == 0
+            let created = std.sys.Stdio.Capture.stdout_text()?
+            assert created.starts_with("Created API key 'ci' (ci):\n  API Key (shown once): qdx_ak_")
+            assert created.contains("  Connections:          * (all)\n  Access:               read-only\n")
+            assert created.contains("qdx remotes add <name> --url https://<host>:${qdx.core.DEFAULT_REMOTE_API_PORT} --api-key-stdin")
+
+            std.sys.Env.Test.clear_args()
+            for arg in ["api-keys", "list", "--format", "csv"] {
+                std.sys.Env.Test.push_arg(arg.clone())
+            }
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run() == 0
+            let listed = std.sys.Stdio.Capture.stdout_text()?
+            assert listed.starts_with("id,label,key_prefix,connections,allow_write,enabled,expires_at\nci,ci,qdx_ak_")
+            assert listed.ends_with("*,false,true,2030-01-01T00:00:00Z\n")
+            // The raw key is in no listing: only its preview is.
+            let raw = created.split("qdx_ak_").get(1)?.split("\n").get(0)?
+            assert raw.len() == 64 && !listed.contains(raw)
+
+            // An expiry that is no timestamp is refused before anything is minted.
+            std.sys.Env.Test.clear_args()
+            for arg in ["api-keys", "create", "--label", "ci", "--expires-at", "tomorrow"] {
+                std.sys.Env.Test.push_arg(arg.clone())
+            }
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run() == 2
+            assert std.sys.Stdio.Capture.stderr_text()? == "error: configuration error: invalid --expires-at RFC 3339 timestamp 'tomorrow'\n"
+        }
+    }
+}
+
+test "the MCP loop answers initialize and tools/list over stdio with fifteen tools" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        provide { std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
+            let app = test_app()
+            // Line endings may be CRLF or LF, the last line may have none, and a notification gets no answer.
+            std.sys.Stdio.Capture.feed_text("$INITIALIZE\r\n")
+            std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc": "2.0", "method": "notifications/initialized"}"#)
+            std.sys.Stdio.Capture.feed_text("\n$TOOLS_LIST")
+            std.sys.Stdio.Capture.clear_stdout()
+            app.mcp_stdio(qdx.mcp.McpServerConfig.default())?
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let lines = out.lines()
+            assert lines.len() == 2
+            assert lines[0].contains("\"id\":1") && lines[0].contains("\"protocolVersion\":\"${qdx.mcp.PROTOCOL_VERSION}\"") && lines[0].contains("\"name\":\"${qdx.mcp.SERVER_NAME}\"")
+            assert lines[1].contains("\"id\":2") && lines[1].contains("\"tools\":[")
+            assert occurrences(lines[1], "\"inputSchema\"") == 15 && occurrences(lines[1], "\"name\":\"run_query\"") == 1
+        }
+    }
+}
+
+test "a waiting MCP tool whose connection cannot be opened is answered, never left hanging" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        provide { std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
+            let app = test_app()
+            // A profile nothing listens behind: port 1 of the loopback refuses every connection.
+            app.store.add_profile(qdx.core.AddProfileRequest {
+                name: "ghost-pg",
+                driver: .Postgres,
+                uri: qdx.crypto.SecretString.new("postgres://u:pw@127.0.0.1:1/db"),
+                env: .Local,
+                readonly: .Some(true),
+                tls_mode: .Some(.Disable),
+            })?
+            std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "list_schemas", "arguments": {"connection": "ghost-pg"}}}"#)
+            std.sys.Stdio.Capture.feed_text("\n")
+            std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "list_schemas", "arguments": {"connection": "missing"}}}"#)
+            std.sys.Stdio.Capture.feed_text("\n")
+            std.sys.Stdio.Capture.clear_stdout()
+            app.mcp_stdio(qdx.mcp.McpServerConfig.default())?
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let lines = out.lines()
+            assert lines.len() == 2
+            // The profile is there but cannot be reached: the root answers with an internal error
+            // under a null id, since the request's own id is held by the tool that waited.
+            assert lines[0].starts_with("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"could not reach the connection: ")
+            // A profile that does not exist is refused by the server itself, before any driver is asked for.
+            assert lines[1].contains("\"id\":8") && lines[1].contains("\"isError\":true") && lines[1].contains("missing")
+        }
+    }
+}
+
+test "what a sync found, a minted key and an internal error are laid out in every format" {
+    let orders = qdx.core.RemoteConnectionInfo {
+        name: "orders",
+        driver: .Mongo,
+        env: .Local,
+        readonly: true,
+        host: "h",
+        port: .Some(27017),
+        database: .Some("shop"),
+        username: .None,
+        tls_mode: .Require,
+        capabilities: qdx.mongo.mongo_capabilities(),
+    }
+    let found = qdx.core.RemoteSyncResult { remote_name: "ci", url: "https://ci/", ok: true, connections: [orders], latency_ms: 12 }
+    let failed = unsynced("old", "http://old/", "connection refused")
+    let table = format_sync_results([found.clone(), failed.clone()], .Table)
+    assert table == "Remote 'ci' (https://ci/) — 1 connection(s) discovered in 12 ms:\n  - ci/orders (MongoDB, env=local, readonly=true)\nRemote 'old' (http://old/) — FAILED: connection refused\n"
+    assert format_sync_results([], .Table) == "No enabled remote hosts to sync.\n"
+    let json = format_sync_results([found.clone()], .Json)
+    assert json.contains("\"remote_name\": \"ci\"")
+    assert json.contains("\"driver\": \"mongo\"")
+    assert json.contains("\"latency_ms\": 12")
+    assert json.ends_with("]\n")
+    let jsonl = format_sync_results([failed.clone()], .Jsonl)
+    assert jsonl == "{\"remote_name\":\"old\",\"url\":\"http://old/\",\"ok\":false,\"connections\":[],\"latency_ms\":0,\"error\":\"connection refused\"}\n"
+    assert format_sync_results([failed.clone()], .Csv) == "remote_name,url,ok,connections,latency_ms,error\nold,http://old/,false,,0,connection refused\n"
+
+    let record = qdx.core.ApiKeyRecord {
+        id: "ci",
+        label: "CI, runner",
+        key_prefix: "qdx_ak_abcd12…",
+        key_sha256: "00",
+        connections: ["app-pg"],
+        allow_write: true,
+        max_rows: .Some(10),
+        timeout_ms: .None,
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z",
+        expires_at: .None,
+        last_used_at: .None,
+    }
+    let created = qdx.core.CreatedApiKey { record: record.clone(), raw_key: qdx.crypto.SecretString.new("qdx_ak_raw") }
+    assert format_created_key(created.clone(), .Jsonl) == "{\"id\":\"ci\",\"label\":\"CI, runner\",\"api_key\":\"qdx_ak_raw\",\"key_sha256\":\"00\",\"connections\":[\"app-pg\"],\"allow_write\":true,\"max_rows\":10,\"timeout_ms\":null,\"expires_at\":null}\n"
+    assert format_created_key(created.clone(), .Csv) == "id,label,api_key,key_sha256,connections,allow_write,max_rows,timeout_ms,expires_at\nci,\"CI, runner\",qdx_ak_raw,00,app-pg,true,10,,\n"
+    let shown = format_created_key(created, .Table)
+    assert shown.contains("  Access:               read/write (still bounded by host profile readonly)\n") && shown.contains("  Connections:          app-pg\n")
+
+    let fault = std.json.Value.parse(rpc_internal_error("cannot connect"))?
+    assert std.json.Value.encode(fault) == "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"cannot connect\"}}"
+
+    let addr = socket_addr(qdx.cli.BindAddr.loopback(28431))?
+    assert std.sys.SocketAddr.text(addr) == "127.0.0.1:28431"
+    let refused = try { socket_addr(qdx.cli.BindAddr { host: "localhost", port: 28431 })?; "" } catch { e => qdx.core.QdxError.display(e) }
+    assert refused == "invalid input: cannot listen on 'localhost:28431': give an IP address and a port, as 127.0.0.1:28431"
+
+    assert client_target(.ClaudeCode) == .ClaudeCode && client_target(.Antigravity) == .Antigravity
+}
+
+/// How many times `part` occurs in `text`.
+priv fn occurrences(text: str, part: str) -> u64 {
+    text.split(part).len() - 1
+}

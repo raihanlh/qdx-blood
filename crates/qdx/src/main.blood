@@ -1,0 +1,1400 @@
+/// `qdx`: the program. It reads the command line through `qdx.cli`, opens the stores of the
+/// config directory, and runs the command that was asked for: a headless command, the MCP
+/// server, or the remote API. Nothing is decided here that a package decides: a statement is
+/// judged by the policy of `qdx.core` before a driver hears of it, a result is laid out by
+/// `qdx.cli`, and a request is answered by `qdx.mcp` or `qdx.remote`. The root lends what only
+/// a program can.
+///
+/// A driver is a service in Blood, so a live connection is lent to the code that needs it:
+/// `Conn` holds one connection of any driver this build links, and `lend` runs a job on it under
+/// the layer of its driver. A connection is opened for the one request that needs it and closed
+/// when that request is answered, and nothing is recycled across requests: a session a
+/// timed-out call left mid-statement never reaches the next caller, and a map in Blood holds
+/// only values it may copy, which a driver holding a socket is not.
+///
+/// The services are wired once, in `main`: the host services, libcrypto and libssl through their
+/// shims, the OS keychain under the secret store, and the policy behind the classifier. A
+/// failure is reported on stderr and becomes the status `qdx.cli.exit_code_for_error` gives.
+namespace qdx
+
+/// Largest stdin read for a query, a connection URI or a key, in bytes.
+pub const MAX_STDIN_BYTES: u64 = 1024 * 1024
+
+/// Milliseconds a daemon waits for a connection before it looks again for a stop signal.
+pub const DAEMON_WAIT_MS: u64 = 1_000
+
+/// What a driver package offers before any connection is open: one variant per package this
+/// build links, as `qdx.core.DriverRegistry` keeps one factory per kind.
+@derive(Copy, Eq, Show)
+pub enum Factory {
+    Postgres
+    Mongo
+}
+
+impl qdx.core.DriverFactory for Factory {
+    fn kind(f: Factory) -> qdx.core.DriverKind {
+        match f {
+            .Postgres => .Postgres
+            .Mongo => .Mongo
+        }
+    }
+
+    fn capabilities(f: Factory) -> qdx.core.DriverCapabilities {
+        match f {
+            .Postgres => qdx.pg.pg_capabilities()
+            .Mongo => qdx.mongo.mongo_capabilities()
+        }
+    }
+}
+
+/// A live connection of any driver this build links.
+pub enum Conn {
+    Pg(qdx.pg.PgDriver)
+    Mongo(qdx.mongo.MongoDriver)
+    /// A federated connection: every operation is forwarded to a remote `qdx` host.
+    Remote(qdx.remote.HttpRemoteDriver)
+}
+
+/// Closes the connection. A federated one holds no socket, so there is nothing to close.
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    match move c {
+        .Pg(driver) => qdx.pg.PgDriver.close(move driver),
+        .Mongo(driver) => qdx.mongo.MongoDriver.close(move driver),
+        .Remote(_) => (),
+    }
+}
+
+/// What a caller wants done on a live connection.
+priv enum Job {
+    Schema
+    Describe(str, str)
+    Browse(qdx.core.BrowseRequest, qdx.core.ExecutionPolicy)
+    Query(str, qdx.core.ExecutionPolicy)
+    /// An MCP tool that waited for its driver, answered on stdio.
+    Tool(qdx.mcp.PendingTool)
+    /// An MCP tool that waited for its driver, answered on its HTTP connection.
+    ToolOnHttp(qdx.mcp.HttpExchange, qdx.mcp.PendingTool)
+    /// A remote API request that waited for its driver, answered on its connection.
+    RequestOnHttp(qdx.remote.RemoteExchange, qdx.remote.PendingRequest)
+}
+
+/// What a job came back with.
+priv enum Reply {
+    /// The job answered the request itself, on its connection.
+    Done
+    /// The reply of an MCP tool, as the text written to stdio.
+    Text(str)
+    Schema(qdx.core.SchemaTree)
+    Object(qdx.core.ObjectSchema)
+    Rows(qdx.core.QueryResult)
+    Results(Vec<qdx.core.QueryResult>)
+}
+
+/// Runs `job` on the driver that is provided.
+priv fn perform(move job: Job) -> Reply needs { qdx.core.DatabaseDriver, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    match move job {
+        .Schema => .Schema(qdx.core.DatabaseDriver.introspect_schema()?),
+        .Describe(ns, name) => .Object(qdx.core.DatabaseDriver.describe_object(ns, name)?),
+        .Browse(request, policy) => .Rows(qdx.core.DatabaseDriver.browse_object(request, policy)?),
+        .Query(query, policy) => .Results(qdx.core.DatabaseDriver.execute_query(query, policy)?),
+        .Tool(pending) => .Text(qdx.mcp.PendingTool.finish(move pending)),
+        .ToolOnHttp(exchange, pending) => {
+            qdx.mcp.HttpExchange.finish(move exchange, move pending)
+            .Done
+        },
+        .RequestOnHttp(exchange, pending) => {
+            qdx.remote.RemoteExchange.finish(move exchange, move pending)
+            .Done
+        },
+    }
+}
+
+/// Lends `conn` as the driver and runs `job` on it, under the layer of its driver.
+pub fn lend(move job: Job, conn: view Conn) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    match conn {
+        .Pg(driver) => provide { qdx.core.DatabaseDriver.Pg(driver) } { perform(move job)? },
+        .Mongo(driver) => provide { qdx.core.DatabaseDriver.Mongo(driver) } { perform(move job)? },
+        .Remote(driver) => provide { qdx.core.DatabaseDriver.HttpRemote(driver) } { perform(move job)? },
+    }
+}
+
+/// The schema of the connection: every namespace with the objects it holds.
+pub fn schema_tree(conn: view Conn) -> qdx.core.SchemaTree needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let reply = lend(.Schema, conn)?
+    match move reply {
+        .Schema(tree) => tree,
+        _ => fail .Other("the driver answered another job"),
+    }
+}
+
+/// The columns, keys and indexes of one object.
+pub fn object_schema(conn: view Conn, ns: str, name: str) -> qdx.core.ObjectSchema needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let reply = lend(.Describe(ns.clone(), name.clone()), conn)?
+    match move reply {
+        .Object(schema) => schema,
+        _ => fail .Other("the driver answered another job"),
+    }
+}
+
+/// The first rows or documents of one object that match the filter of `request`.
+pub fn browse(conn: view Conn, request: qdx.core.BrowseRequest, policy: qdx.core.ExecutionPolicy) -> qdx.core.QueryResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let reply = lend(.Browse(request.clone(), policy), conn)?
+    match move reply {
+        .Rows(result) => result,
+        _ => fail .Other("the driver answered another job"),
+    }
+}
+
+/// Runs one or more statements under `policy`, one result per statement.
+pub fn query(conn: view Conn, text: str, policy: qdx.core.ExecutionPolicy) -> Vec<qdx.core.QueryResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let reply = lend(.Query(text.clone(), policy), conn)?
+    match move reply {
+        .Results(results) => results,
+        _ => fail .Other("the driver answered another job"),
+    }
+}
+
+/// Everything one run of `qdx` shares.
+pub struct App {
+    /// The local profiles and, through the secret store, their credentials.
+    pub store: qdx.core.ProfileStore
+    /// The remote hosts this instance reaches.
+    pub remotes: qdx.core.RemoteHostStore
+    /// The drivers this build links, one factory per kind it can open.
+    pub registry: qdx.core.DriverRegistry<Factory>
+    /// The federated profiles the remote hosts have exposed in this run.
+    pub federated: Vec<qdx.core.ConnectionProfile> = []
+    /// True when stdin is a terminal somebody can type a confirmation into.
+    pub interactive: bool = false
+}
+
+/// The program over the stores of the config directory: `QDX_CONFIG_DIR` when it is set, else
+/// the platform's.
+pub fn App.open(interactive: bool) -> App needs { std.sys.Env, std.sys.Fs } fails { qdx.core.QdxError } {
+    let app = App {
+        store: qdx.core.ProfileStore.default_store()?,
+        remotes: qdx.core.RemoteHostStore.default_store()?,
+        registry: qdx.core.DriverRegistry.new<Factory>(),
+        interactive: interactive,
+    }
+    app.registry.register(.Postgres)
+    app.registry.register(.Mongo)
+    app
+}
+
+/// Runs the command `command` names.
+pub fn App.run(mut app: App, command: qdx.cli.CliCommand) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
+    match command {
+        .Connections(cmd) => app.connections(cmd)?,
+        .Schema(args) => app.schema(args)?,
+        .Query(args) => app.query(args)?,
+        .Export(args) => app.export(args)?,
+        .Draft(cmd) => app.drafts(cmd)?,
+        .ApiKeys(cmd) => app.api_keys(cmd)?,
+        .Remotes(cmd) => app.remote_hosts(cmd)?,
+        .Mcp(cmd) => app.mcp(cmd)?,
+        .Serve(cmd) => app.serve_command(cmd)?,
+    }
+}
+
+/// The profile `name` names: a local one, or one a remote host exposes and this run has
+/// discovered. A federated name that is not known yet asks its host first.
+pub fn App.profile(mut app: App, name: str) -> qdx.core.ConnectionProfile needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let split = qdx.core.split_federated_name(name.clone())
+    if split is .Some(pair) {
+        let remote_name = pair.0.clone()
+        let connection_name = pair.1.clone()
+        let known = app.federated_named(name.clone())
+        if known is .None {
+            let result = app.sync(remote_name.clone())?
+            if !result.ok {
+                fail .Remote("remote host '$remote_name' could not be asked for its connections: ${result.error.unwrap_or("unknown error")}")
+            }
+        }
+        let found = app.federated_named(name.clone())
+        return match move found {
+            .Some(profile) => profile,
+            .None => fail .NotFound("connection '$connection_name' on remote host '$remote_name'"),
+        }
+    }
+    app.store.get_profile(name)?
+}
+
+/// The federated profile called exactly `name`, when this run has discovered it.
+pub fn App.federated_named(app: App, name: str) -> Option<qdx.core.ConnectionProfile> {
+    for profile in app.federated {
+        if profile.name == name {
+            return .Some(profile.clone())
+        }
+    }
+    .None
+}
+
+/// The federated profiles discovered from `remote_name`, or every one when it names none.
+pub fn App.federated_profiles(app: App, remote_name: Option<str>) -> Vec<qdx.core.ConnectionProfile> {
+    let out: Vec<qdx.core.ConnectionProfile> = []
+    for profile in app.federated {
+        let wanted = if remote_name is .Some(host) { from_host(profile.clone(), host) } else { true }
+        if wanted {
+            out.push(profile.clone())
+        }
+    }
+    out
+}
+
+/// True when `profile` was discovered from the remote host `host`.
+pub fn from_host(profile: qdx.core.ConnectionProfile, host: str) -> bool {
+    if profile.remote is .Some(origin) {
+        origin.remote_name == host
+    } else {
+        false
+    }
+}
+
+/// True when `profile` was not discovered from the remote host `host`.
+pub fn from_another_host(profile: qdx.core.ConnectionProfile, host: str) -> bool {
+    !from_host(profile, host)
+}
+
+/// Asks the remote host `name` what it exposes, keeps what it found as federated profiles, and
+/// says how it went. A host that cannot be asked is reported in the result, not raised.
+pub fn App.sync(mut app: App, remote_name: str) -> qdx.core.RemoteSyncResult needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let looked = try { app.remotes.get_remote(remote_name.clone())? }
+    let remote = match move looked {
+        .Err(e) => return unsynced(remote_name.clone(), "", qdx.core.QdxError.display(e)),
+        .Ok(remote) => remote,
+    }
+    let resolved = try { app.remotes.resolve_api_key(remote.clone())? }
+    let key = match move resolved {
+        .Err(e) => return unsynced(remote_name.clone(), remote.url.clone(), qdx.core.QdxError.display(e)),
+        .Ok(key) => key,
+    }
+    defer qdx.crypto.SecretString.wipe(mut key)
+    let discovered = try { qdx.remote.discover(remote.clone(), key)? }
+    let pair = match move discovered {
+        .Err(e) => return unsynced(remote_name.clone(), remote.url.clone(), qdx.core.QdxError.display(e)),
+        .Ok(pair) => pair,
+    }
+    // What the host exposes now replaces what it exposed before.
+    app.federated.retain { p => from_another_host(p, remote_name.clone()) }
+    for info in pair.0 {
+        app.federated.push(info.to_federated_profile(remote.clone()))
+    }
+    qdx.core.RemoteSyncResult { remote_name: remote_name.clone(), url: remote.url.clone(), ok: true, connections: pair.0, latency_ms: pair.1, error: .None }
+}
+
+/// The result of a sync that could not ask its host.
+pub fn unsynced(move remote_name: str, move url: str, move error: str) -> qdx.core.RemoteSyncResult {
+    qdx.core.RemoteSyncResult { remote_name: remote_name, url: url, ok: false, error: .Some(error) }
+}
+
+/// Asks every enabled remote host what it exposes.
+pub fn App.sync_every(mut app: App) -> Vec<qdx.core.RemoteSyncResult> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let hosts = app.remotes.list_remotes()?
+    let results: Vec<qdx.core.RemoteSyncResult> = []
+    for host in hosts {
+        if host.enabled {
+            results.push(app.sync(host.name.clone())?)
+        }
+    }
+    results
+}
+
+/// The connection of `profile`, for `database` when that is not the profile's own. The
+/// credential never leaves the secret store for longer than the call that opens the connection.
+pub fn App.connect(mut app: App, profile: qdx.core.ConnectionProfile, database: Option<str>) -> Conn needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    if profile.is_remote() {
+        return open_remote(mut app, profile, database)?
+    }
+    open_local(mut app.store, app.registry, profile, database)?
+}
+
+/// The connection of the profile `name`, for `database`.
+pub fn App.connect_named(mut app: App, name: str, database: Option<str>) -> Conn needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let profile = app.profile(name)?
+    app.connect(profile, database)?
+}
+
+/// Opens the local connection of `profile` out of `store`. A driver this build does not speak
+/// to is refused by the registry before a credential is read.
+pub fn open_local(mut store: qdx.core.ProfileStore, registry: qdx.core.DriverRegistry<Factory>, profile: qdx.core.ConnectionProfile, database: Option<str>) -> Conn needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let _ = qdx.core.DriverRegistry.get(registry, profile.driver)?
+    let stored = store.resolve_secret(profile.name.clone())?
+    let secret = if database is .Some(wanted) && !is_own_database(profile.database.clone(), wanted) {
+        let rewritten = qdx.core.with_uri_database(profile.driver, qdx.crypto.SecretString.expose(stored), wanted)?
+        qdx.crypto.SecretString.wipe(mut stored)
+        rewritten
+    } else {
+        stored
+    }
+    defer qdx.crypto.SecretString.wipe(mut secret)
+    match profile.driver {
+        .Postgres => .Pg(qdx.pg.PgDriver.open(profile.tls_mode, secret)?),
+        .Mongo => .Mongo(qdx.mongo.MongoDriver.open(profile.tls_mode, secret, profile.database)?),
+        .Redis | .Sqlite => fail unsupported(profile.driver),
+    }
+}
+
+/// The local connection of the profile `name` of `store`, for `database`.
+pub fn open_profile_of(mut store: qdx.core.ProfileStore, registry: qdx.core.DriverRegistry<Factory>, name: str, database: Option<str>) -> Conn needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let profile = store.get_profile(name)?
+    open_local(mut store, registry, profile, database)?
+}
+
+/// True when the database a request names is the profile's own, so no override is needed.
+pub fn is_own_database(own: Option<str>, wanted: str) -> bool {
+    if own is .Some(name) {
+        name == wanted
+    } else {
+        false
+    }
+}
+
+/// The refusal of a driver this build does not link.
+pub fn unsupported(kind: qdx.core.DriverKind) -> qdx.core.QdxError {
+    .InvalidInput("unsupported driver '${qdx.core.DriverKind.label(kind)}': this build connects to postgres and mongo")
+}
+
+/// The proxy for the federated profile `profile`: every operation is forwarded to one
+/// connection of its remote host, with that host's bearer key.
+pub fn open_remote(mut app: App, profile: qdx.core.ConnectionProfile, database: Option<str>) -> Conn needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let origin = if profile.remote is .Some(origin) { origin.clone() } else { fail .NotFound("the remote host of profile '${profile.name}'") }
+    let remote = app.remotes.get_remote(origin.remote_name.clone())?
+    // The proxy owns the key from here on: every request it forwards carries it.
+    let key = app.remotes.resolve_api_key(remote.clone())?
+    let connector = qdx.remote.HttpRemoteConnector.new(remote.clone())?
+    let target: Option<str> = if database is .Some(wanted) && !is_own_database(profile.database.clone(), wanted) { database } else { .None }
+    .Remote(qdx.remote.HttpRemoteConnector.connect_for(connector, key, origin.connection_name, profile.driver, qdx.remote.default_capabilities_for_driver(profile.driver), target))
+}
+
+/// Writes a run to the query history. A history that cannot be written is no failure of the query.
+pub fn App.remember(app: App, profile: qdx.core.ConnectionProfile, text: str, results: Vec<qdx.core.QueryResult>) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, qdx.core.QueryClassifier } {
+    if results.get_view(0) is .Some(first) {
+        let rows = qdx.core.QueryResult.to_json_records(first).len()
+        let _ = try { qdx.core.HistoryStore.with_dir(app.store.config_dir()).record(profile.name.clone(), profile.driver, text.clone(), rows, first.elapsed_ms)? }
+    }
+}
+
+/// `qdx connections ...`.
+pub fn App.connections(mut app: App, command: qdx.cli.ConnectionsCommand) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    match command {
+        .List(args) => {
+            let all: Vec<qdx.core.ConnectionProfile> = if args.local_only {
+                app.store.list_profiles()?
+            } else if args.remote is .Some(remote_name) {
+                let result = app.sync(remote_name.clone())?
+                if !result.ok {
+                    fail .Remote("remote host '$remote_name' could not be asked for its connections: ${result.error.unwrap_or("unknown error")}")
+                }
+                app.federated_profiles(.Some(remote_name.clone()))
+            } else {
+                let _ = try { app.sync_every()? }
+                let every = app.store.list_profiles()?
+                let discovered = app.federated_profiles(.None)
+                for profile in discovered {
+                    every.push(profile.clone())
+                }
+                every
+            }
+            let sanitized: Vec<qdx.core.SanitizedProfile> = []
+            for profile in all {
+                sanitized.push(profile.sanitized())
+            }
+            print(qdx.cli.format_profiles(sanitized, args.format))?
+        },
+        .Add(args) => {
+            let uri = if args.uri_stdin {
+                let typed = read_stdin()?
+                let trimmed = typed.trim()
+                if trimmed.is_empty() {
+                    fail .InvalidInput("no connection URI provided on stdin for --uri-stdin")
+                }
+                trimmed
+            } else if args.uri is .Some(text) {
+                text.clone()
+            } else {
+                fail .InvalidInput("provide --uri <URI> or --uri-stdin when adding a connection")
+            }
+            let readonly: Option<bool> = if args.read_only { .Some(true) } else if args.allow_write { .Some(false) } else { .None }
+            let profile = app.store.add_profile(qdx.core.AddProfileRequest { name: args.name.clone(), driver: args.driver, uri: qdx.crypto.SecretString.new(uri), env: args.env, readonly: readonly, tls_mode: args.tls, replace: args.replace })?
+            print("Saved profile '${profile.name}' (${qdx.core.DriverKind.display_name(profile.driver)}, env=${qdx.core.EnvironmentTag.label(profile.env)}, readonly=${profile.readonly}). Secret stored in OS keychain.\n")?
+        },
+        .Remove(args) => {
+            let removed = app.store.remove_profile(args.name.clone())?
+            print("Removed profile '${removed.name}'.\n")?
+        },
+        .ImportDbeaver(args) => {
+            let discovery = qdx.core.discover_dbeaver_workspace(args.path.clone())?
+            if args.dry_run {
+                print(format_dbeaver_discovery(discovery))?
+                return
+            }
+            let selected: Vec<str> = []
+            for candidate in discovery.candidates {
+                if candidate.driver_kind is .Some(_) {
+                    selected.push(candidate.id.clone())
+                }
+            }
+            let report = qdx.core.import_dbeaver_candidates(mut app.store, discovery, selected, !args.no_passwords, args.replace)?
+            print(format_dbeaver_import_report(report))?
+        },
+    }
+}
+
+/// What a DBeaver workspace holds, as `qdx connections import dbeaver --dry-run` prints it.
+/// Everything shown is read from a workspace another party may have authored, so each piece of
+/// text is escaped before it reaches the terminal.
+pub fn format_dbeaver_discovery(discovery: qdx.core.DbeaverDiscoveryResult) -> str {
+    let out = "DBeaver workspace: ${qdx.cli.sanitize_terminal_text(discovery.workspace_dir.clone())}\n"
+    if discovery.credentials_note is .Some(note) {
+        out.push("Note: ${qdx.cli.sanitize_terminal_text(note.clone())}\n")
+    }
+    if discovery.candidates.is_empty() {
+        out.push("No connections found in data-sources.json.\n")
+        return out
+    }
+    let table = qdx.cli.Table.with_headers(["Profile", "Driver", "Status", "Env", "Endpoint", "Saved PW"])
+    for candidate in discovery.candidates {
+        let status = if candidate.driver_kind is .Some(_) { "supported" } else { "coming soon" }
+        let endpoint = if candidate.port is .Some(port) { "${candidate.host}:$port" } else { candidate.host.clone() }
+        let saved = if candidate.has_saved_password { "yes" } else { "no" }
+        table.add_row([
+            qdx.cli.TableCell.of(qdx.cli.sanitize_terminal_text(candidate.suggested_profile_name.clone())),
+            qdx.cli.TableCell.of(qdx.cli.sanitize_terminal_text(candidate.raw_driver.clone())),
+            qdx.cli.TableCell.of(status),
+            qdx.cli.TableCell.of(qdx.core.EnvironmentTag.label(candidate.env)),
+            qdx.cli.TableCell.of(qdx.cli.sanitize_terminal_text(endpoint)),
+            qdx.cli.TableCell.of(saved),
+        ])
+    }
+    out.push(table.render())
+    out
+}
+
+/// The outcome of a DBeaver import, as `qdx connections import dbeaver` prints it.
+pub fn format_dbeaver_import_report(report: qdx.core.DbeaverImportReport) -> str {
+    let out = "Imported ${report.imported.len()} connection(s) from DBeaver (${report.skipped.len()} skipped).\n"
+    for name in report.imported {
+        out.push("  + ${qdx.cli.sanitize_terminal_text(name.clone())}\n")
+    }
+    for pair in report.skipped {
+        out.push("  - ${qdx.cli.sanitize_terminal_text(pair.0.clone())}: ${qdx.cli.sanitize_terminal_text(pair.1.clone())}\n")
+    }
+    for warning in report.warnings {
+        out.push("Warning: ${qdx.cli.sanitize_terminal_text(warning.clone())}\n")
+    }
+    out
+}
+
+/// `qdx schema <connection> [object]`: the whole schema, or one table or collection.
+pub fn App.schema(mut app: App, args: qdx.cli.SchemaArgs) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let profile = app.profile(args.profile.clone())?
+    let conn = app.connect(profile.clone(), args.database.clone())?
+    defer Conn.close(move conn)
+    let text = if args.object is .Some(object) {
+        let default_db = if args.database is .Some(db) { args.database.clone() } else { profile.database.clone() }
+        let target = qdx.cli.split_object_name(object, profile.driver, default_db)
+        let schema = object_schema(conn, target.0, target.1)?
+        qdx.cli.format_object_schema(schema, args.format)
+    } else {
+        let tree = schema_tree(conn)?
+        qdx.cli.format_schema_tree(tree, args.format)
+    }
+    print(text)?
+}
+
+/// `qdx query <connection> [sql_or_mql]`: the statement runs under the policy of the profile,
+/// and a destructive statement, or a mutation of a production profile, only after the operator
+/// typed the profile's name.
+pub fn App.query(mut app: App, args: qdx.cli.QueryArgs) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
+    let profile = app.profile(args.profile.clone())?
+    let text = if args.query is .Some(statement) { statement.clone() } else { read_stdin()? }
+    let policy = qdx.core.ExecutionPolicy.for_profile(profile, args.allow_write, args.limit, args.timeout_ms)
+    let classification = qdx.core.QueryClassifier.classify(profile.driver, text.clone(), profile.env)
+    if classification.requires_typed_confirmation {
+        if !app.interactive {
+            fail .PolicyBlocked("this statement is ${qdx.core.QueryRiskLevel.label(classification.risk)} and changes data on '${profile.name}'; run it from a terminal to type the confirmation")
+        }
+        confirm(profile.name.clone())?
+    }
+    let conn = app.connect(profile.clone(), args.database.clone())?
+    defer Conn.close(move conn)
+    let results = query(conn, text.clone(), policy)?
+    app.remember(profile.clone(), text.clone(), results.clone())
+    print(qdx.cli.format_query_result(results, args.format))?
+}
+
+/// `qdx export <connection> <object>`: a table or a collection as CSV, JSON or JSON lines, to
+/// stdout or to the file `--output` names.
+pub fn App.export(mut app: App, args: qdx.cli.ExportArgs) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let profile = app.profile(args.profile.clone())?
+    let conn = app.connect(profile.clone(), .None)?
+    defer Conn.close(move conn)
+    let target = qdx.cli.split_object_name(args.object.clone(), profile.driver, profile.database.clone())
+    let policy = qdx.core.ExecutionPolicy.for_profile(profile, false, .Some(args.limit), .None)
+    let result = browse(conn, qdx.core.BrowseRequest { r#namespace: target.0, container: target.1, filter: args.filter.clone(), limit: args.limit }, policy)?
+    let text = qdx.cli.format_query_result([result], args.format)?
+    if args.output is .Some(path) {
+        write_file(path.clone(), text)?
+    } else {
+        print(text)?
+    }
+}
+
+/// `qdx draft ...`: the queries an agent left for review.
+pub fn App.drafts(mut app: App, command: qdx.cli.DraftCommand) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
+    let drafts = qdx.core.DraftStore.with_dir(app.store.config_dir())
+    match command {
+        .List(args) => print(qdx.cli.format_drafts(drafts.list(!args.all)?, args.format))?,
+        .Show(args) => {
+            let draft = drafts.get(args.id.clone())?
+            print(qdx.cli.format_drafts([draft], args.format))?
+        },
+        .Run(args) => app.run_draft(drafts, args)?,
+        .Delete(args) => {
+            let removed = drafts.delete(args.id.clone())?
+            if removed is .None {
+                fail .NotFound("draft '${args.id}'")
+            }
+            print("Deleted draft '${args.id}'.\n")?
+        },
+    }
+}
+
+/// `qdx draft run <id>`: the statement is shown as it will run, confirmed when it is not a
+/// read, and run. A read runs in a read-only transaction, exactly as `qdx query` without
+/// `--allow-write` runs it, so a `SELECT` with side effects cannot commit unconfirmed.
+pub fn App.run_draft(mut app: App, drafts: qdx.core.DraftStore, args: qdx.cli.DraftRunArgs) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
+    let draft = drafts.get(args.id.clone())?
+    let profile = app.profile(draft.connection.clone())?
+    if profile.readonly {
+        fail .ReadOnlyViolation("connection '${profile.name}' is readonly; unlock it first before running draft '${draft.id}'")
+    }
+    let rendered = render_draft(draft.clone())?
+    let classification = qdx.core.QueryClassifier.classify(profile.driver, rendered.clone(), profile.env)
+    let safe = classification.risk == .SafeRead
+    let policy = qdx.core.ExecutionPolicy.for_profile(profile, !safe, .None, .None)
+    let expected = if classification.requires_typed_confirmation { profile.name.clone() } else { "yes" }
+    if !safe && !args.yes {
+        if !app.interactive {
+            fail .ReadOnlyViolation("draft '${draft.id}' is classified as ${qdx.core.QueryRiskLevel.label(classification.risk)} and requires interactive confirmation (re-run in a terminal or pass --yes)")
+        }
+        print(draft_preview(draft.clone(), profile.clone(), rendered.clone()))?
+        let warning = "Warning: draft '${draft.id}' targets '${profile.name}' (${qdx.core.EnvironmentTag.label(profile.env)}) [${qdx.core.QueryRiskLevel.label(classification.risk)}]\n"
+        for hazard in classification.hazards {
+            warning.push("  - ${qdx.cli.sanitize_terminal_text(hazard.message.clone())}\n")
+        }
+        print(warning)?
+        confirm(expected)?
+    } else if args.format == .Table {
+        // Nothing to confirm, but the text still records which statement ran.
+        print(draft_preview(draft.clone(), profile.clone(), rendered.clone()))?
+    }
+    let conn = app.connect(profile.clone(), .None)?
+    defer Conn.close(move conn)
+    let results = query(conn, rendered.clone(), policy)?
+    let _ = try { qdx.core.DraftStore.update_status(drafts, draft.id.clone(), .Executed)? }
+    app.remember(profile.clone(), rendered.clone(), results.clone())
+    print(qdx.cli.format_query_result(results, args.format))?
+}
+
+/// The query of `draft` with its parameters put in their place, within the bounds the policy
+/// puts on a rendered statement.
+pub fn render_draft(draft: qdx.core.QueryDraft) -> str fails { qdx.core.QdxError } {
+    let params = Map.new<str, str>()
+    for pair in draft.params {
+        params.insert(pair.0.clone(), pair.1.clone())
+    }
+    qdx.core.substitute_named_params_bounded(draft.query, params, qdx.core.MAX_PARAMS, qdx.core.MAX_PARAMS_TOTAL_BYTES, qdx.core.MAX_SQL_INPUT_BYTES)?
+}
+
+/// The statement a draft will run, with its parameters, so the confirmation that follows is an
+/// informed one. Text that came from an agent is escaped.
+pub fn draft_preview(draft: qdx.core.QueryDraft, profile: qdx.core.ConnectionProfile, rendered: str) -> str {
+    let out = "Draft '${draft.id}' (\"${qdx.cli.sanitize_terminal_text(draft.title.clone())}\") will run on '${profile.name}' (${qdx.core.EnvironmentTag.label(profile.env)}):\n"
+    out.push("  --- statement ---\n")
+    let statement = qdx.cli.sanitize_terminal_text(rendered)
+    for line in statement.lines() {
+        out.push("  | $line\n")
+    }
+    out.push("  --- end of statement ---\n")
+    if !draft.params.is_empty() {
+        out.push("  Parameters:\n")
+        for pair in draft.params {
+            out.push("    ${qdx.cli.sanitize_terminal_text(pair.0.clone())} = ${qdx.cli.sanitize_terminal_text(pair.1.clone())}\n")
+        }
+    }
+    out
+}
+
+/// `qdx api-keys ...`: the keys `qdx serve` accepts.
+pub fn App.api_keys(mut app: App, command: qdx.cli.ApiKeysCommand) -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, qdx.crypto.Openssl } fails { qdx.core.QdxError } {
+    let keys = qdx.core.ApiKeyStore.with_dir(app.store.config_dir())
+    match command {
+        .List(args) => print(qdx.cli.format_api_keys(keys.list()?, args.format, qdx.core.now_rfc3339()))?,
+        .Create(args) => {
+            if args.expires_at is .Some(raw) {
+                try { std.time.parse_rfc3339(raw.trim())? } catch { std.Malformed { .. } => fail .Config("invalid --expires-at RFC 3339 timestamp '$raw'") }
+            }
+            let created = keys.create(qdx.core.CreateApiKeyRequest { id: args.id.clone(), label: args.label.clone(), connections: args.connections.clone(), allow_write: args.allow_write, max_rows: args.max_rows, timeout_ms: args.timeout_ms, expires_at: args.expires_at.clone() })?
+            print(format_created_key(created, args.format))?
+        },
+        .Revoke(args) => {
+            let revoked = keys.revoke(args.id.clone())?
+            print("Revoked API key '${revoked.id}'.\n")?
+        },
+    }
+}
+
+/// `qdx remotes ...`: the remote `qdx` hosts this instance reaches.
+pub fn App.remote_hosts(mut app: App, command: qdx.cli.RemotesCommand) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    match command {
+        .List(args) => print(qdx.cli.format_remotes(app.remotes.list_remotes()?, args.format))?,
+        .Add(args) => {
+            if !args.api_key_stdin {
+                fail .Config("qdx remotes add reads the bearer key from stdin: pass --api-key-stdin")
+            }
+            let typed = read_stdin()?
+            let trimmed = typed.trim()
+            if trimmed.is_empty() {
+                fail .Config("no API key provided on stdin for --api-key-stdin")
+            }
+            let added = app.remotes.add_remote(qdx.core.AddRemoteHostRequest { name: args.name.clone(), url: args.url.clone(), api_key: .Some(qdx.crypto.SecretString.new(trimmed)), insecure_skip_verify: args.insecure_skip_verify, replace: args.replace })?
+            print("Saved remote host '${added.name}' (${qdx.cli.sanitize_terminal_text(added.url.clone())}).\n")?
+            // The names and the error below come from the remote host, so both are escaped.
+            let result = app.sync(added.name.clone())?
+            if result.ok {
+                print("Discovered ${result.connections.len()} connection(s) in ${result.latency_ms} ms:\n")?
+                for connection in result.connections {
+                    print("  - ${added.name}/${qdx.cli.sanitize_terminal_text(connection.name.clone())} (${qdx.core.DriverKind.display_name(connection.driver)}, env=${qdx.core.EnvironmentTag.label(connection.env)}, readonly=${connection.readonly})\n")?
+                }
+            } else {
+                print("Warning: remote saved, but initial discovery failed: ${qdx.cli.sanitize_terminal_text(result.error.unwrap_or("unknown error"))}\n")?
+            }
+        },
+        .Remove(args) => {
+            let removed = app.remotes.remove_remote(args.name.clone())?
+            app.federated.retain { p => from_another_host(p, removed.name.clone()) }
+            print("Removed remote host '${removed.name}'.\n")?
+        },
+        .Sync(args) => {
+            let results: Vec<qdx.core.RemoteSyncResult> = if args.name is .Some(name) {
+                let one: Vec<qdx.core.RemoteSyncResult> = [app.sync(name.clone())?]
+                one
+            } else {
+                app.sync_every()?
+            }
+            print(format_sync_results(results, args.format))?
+        },
+    }
+}
+
+/// What syncing with remote hosts found, as `format` lays it out. The names, the addresses and
+/// the errors come from the hosts, so each is escaped for the terminal.
+pub fn format_sync_results(results: [qdx.core.RemoteSyncResult], format: qdx.cli.OutputFormat) -> str {
+    match format {
+        .Table => sync_table(results),
+        .Json => "${std.json.encode_pretty(json_array(sync_json(results)))}\n",
+        .Jsonl => sync_jsonl(results),
+        .Csv => sync_csv(results),
+    }
+}
+
+fn sync_table(results: [qdx.core.RemoteSyncResult]) -> str {
+    if results.is_empty() {
+        return "No enabled remote hosts to sync.\n"
+    }
+    let out = ""
+    for res in results {
+        let name = qdx.cli.sanitize_terminal_text(res.remote_name.clone())
+        let url = qdx.cli.sanitize_terminal_text(res.url.clone())
+        if res.ok {
+            out.push("Remote '$name' ($url) — ${res.connections.len()} connection(s) discovered in ${res.latency_ms} ms:\n")
+            for c in res.connections {
+                out.push("  - $name/${qdx.cli.sanitize_terminal_text(c.name.clone())} (${qdx.core.DriverKind.display_name(c.driver)}, env=${qdx.core.EnvironmentTag.label(c.env)}, readonly=${c.readonly})\n")
+            }
+        } else {
+            out.push("Remote '$name' ($url) — FAILED: ${qdx.cli.sanitize_terminal_text(res.error.clone().unwrap_or("unknown error"))}\n")
+        }
+    }
+    out
+}
+
+fn sync_json(results: [qdx.core.RemoteSyncResult]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for res in results {
+        out.push(sync_result_json(res))
+    }
+    out
+}
+
+fn sync_jsonl(results: [qdx.core.RemoteSyncResult]) -> str {
+    let out = ""
+    for res in results {
+        out.push(std.json.Value.encode(sync_result_json(res)))
+        out.push("\n")
+    }
+    out
+}
+
+fn sync_csv(results: [qdx.core.RemoteSyncResult]) -> str {
+    let out = csv_row(["remote_name", "url", "ok", "connections", "latency_ms", "error"])
+    for res in results {
+        let names: Vec<str> = []
+        for c in res.connections {
+            names.push(c.name.clone())
+        }
+        out.push(csv_row([
+            res.remote_name.clone(),
+            res.url.clone(),
+            jbool_text(res.ok),
+            std.text.join(names, ","),
+            "${res.latency_ms}",
+            text_or(res.error.clone(), ""),
+        ]))
+    }
+    out
+}
+
+/// One sync result as the JSON the other layouts are read from.
+fn sync_result_json(res: qdx.core.RemoteSyncResult) -> std.json.Value {
+    let connections = std.buf.new<std.json.Value>()
+    for c in res.connections {
+        connections.push(std.json.Value.parse(std.json.encode(qdx.remote.ConnectionInfo.from(c))) ?? .Null)
+    }
+    let out = std.json.object()
+    out.push("remote_name", .Str { value: res.remote_name.clone() })
+    out.push("url", .Str { value: res.url.clone() })
+    out.push("ok", .Bool { value: res.ok })
+    out.push("connections", .List { items: connections })
+    out.push("latency_ms", std.json.Value.from_u64(res.latency_ms))
+    out.push("error", optional_text(res.error.clone()))
+    out.finish()
+}
+
+/// The key that was just minted, as `format` lays it out. Its raw form is shown here, once:
+/// it is neither stored nor printed again.
+pub fn format_created_key(created: qdx.core.CreatedApiKey, format: qdx.cli.OutputFormat) -> str {
+    let record = created.record
+    let raw = qdx.crypto.SecretString.expose(created.raw_key).to_owned()
+    match format {
+        .Table => created_table(record, raw),
+        .Json => "${std.json.encode_pretty(created_json(record, raw))}\n",
+        .Jsonl => "${std.json.Value.encode(created_json(record, raw))}\n",
+        .Csv => created_csv(record, raw),
+    }
+}
+
+fn created_table(record: qdx.core.ApiKeyRecord, raw: str) -> str {
+    let scope = if record.is_all_connections() { "* (all)" } else { std.text.join(record.connections.clone(), ", ") }
+    let access = if record.allow_write { "read/write (still bounded by host profile readonly)" } else { "read-only" }
+    let out = "Created API key '${record.id}' (${record.label}):\n"
+    out.push("  API Key (shown once): $raw\n")
+    out.push("  Connections:          $scope\n")
+    out.push("  Access:               $access\n")
+    out.push("\nConnect from another qdx instance:\n  printf '%s' '$raw' | qdx remotes add <name> --url https://<host>:${qdx.core.DEFAULT_REMOTE_API_PORT} --api-key-stdin\n")
+    out
+}
+
+fn created_json(record: qdx.core.ApiKeyRecord, move raw: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", .Str { value: record.id.clone() })
+    out.push("label", .Str { value: record.label.clone() })
+    out.push("api_key", .Str { value: raw })
+    out.push("key_sha256", .Str { value: record.key_sha256.clone() })
+    out.push("connections", text_array(record.connections.clone()))
+    out.push("allow_write", .Bool { value: record.allow_write })
+    out.push("max_rows", optional_number(record.max_rows))
+    out.push("timeout_ms", optional_number(record.timeout_ms))
+    out.push("expires_at", optional_text(record.expires_at.clone()))
+    out.finish()
+}
+
+fn created_csv(record: qdx.core.ApiKeyRecord, move raw: str) -> str {
+    let scope = if record.is_all_connections() { "*" } else { std.text.join(record.connections.clone(), ",") }
+    let out = csv_row(["id", "label", "api_key", "key_sha256", "connections", "allow_write", "max_rows", "timeout_ms", "expires_at"])
+    out.push(csv_row([
+        record.id.clone(),
+        record.label.clone(),
+        raw,
+        record.key_sha256.clone(),
+        scope,
+        jbool_text(record.allow_write),
+        number_or(record.max_rows, ""),
+        number_or(record.timeout_ms, ""),
+        text_or(record.expires_at.clone(), ""),
+    ]))
+    out
+}
+
+/// `qdx mcp`: the MCP server over stdio, or the entry a coding agent starts it from.
+pub fn App.mcp(mut app: App, command: qdx.cli.McpCommand) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
+    match command {
+        .Install(args) => app.install_mcp(args)?,
+        .Run(args) => {
+            let config = qdx.mcp.McpServerConfig { connections: args.connections.clone(), default_max_rows: .None, default_timeout_ms: args.timeout_ms.clone() }
+            if args.transport == .Http {
+                app.mcp_http(args, config)?
+            } else {
+                app.mcp_stdio(config)?
+            }
+        },
+    }
+}
+
+/// Serves line-delimited JSON-RPC 2.0 on stdin and stdout until the input ends. Stdout carries
+/// nothing but responses, so a client can parse it.
+pub fn App.mcp_stdio(mut app: App, move config: qdx.mcp.McpServerConfig) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
+    let server = qdx.mcp.McpServer.new(app.store.clone(), move config)
+    let reader = qdx.mcp.StdioReader.new()
+    loop {
+        let next = try { qdx.mcp.StdioReader.next_line(mut reader)? }
+        let .Ok(.Some(text)) = next else { break }
+        let outcome = qdx.mcp.McpServer.handle(mut server, text)
+        let reply = match move outcome {
+            .Reply(reply) => reply,
+            .NeedsDriver(pending) => app.finish_tool(move pending)?,
+        }
+        if !reply.is_empty() {
+            qdx.mcp.write_stdio_response(reply)?
+        }
+    }
+}
+
+/// Lends the driver a waiting MCP tool needs and gives its reply, as the text for stdio. A
+/// connection that cannot be opened is answered as an internal error, never left hanging.
+pub fn App.finish_tool(mut app: App, move pending: qdx.mcp.PendingTool) -> str needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let name = qdx.mcp.PendingTool.connection(pending).to_owned()
+    let opened = try { app.connect_named(name, .None)? }
+    match move opened {
+        .Err(e) => rpc_internal_error("could not reach the connection: ${qdx.core.QdxError.display(e)}"),
+        .Ok(conn) => {
+            defer Conn.close(move conn)
+            let reply = lend(.Tool(move pending), conn)?
+            match move reply {
+                .Text(text) => text,
+                _ => "",
+            }
+        },
+    }
+}
+
+/// The JSON-RPC error answered when a tool's connection could not be opened. The id of the
+/// request is held by the tool that waits, so the error is sent with a null id.
+pub fn rpc_internal_error(move message: str) -> str {
+    let error = std.json.object()
+    error.push("code", std.json.Value.from_i64(qdx.mcp.INTERNAL_ERROR))
+    error.push("message", .Str { value: message })
+    let out = std.json.object()
+    out.push("jsonrpc", .Str { value: "2.0" })
+    out.push("id", .Null)
+    out.push("error", error.finish())
+    std.json.Value.encode(out.finish())
+}
+
+/// Serves the Streamable HTTP endpoint of the MCP server until the process is asked to stop.
+/// Every request carries the bearer token the secret store holds for the daemon.
+pub fn App.mcp_http(mut app: App, args: qdx.cli.McpArgs, move config: qdx.mcp.McpServerConfig) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
+    let addr = socket_addr(args.bind.clone())?
+    let tls: Option<qdx.tls.TlsServerConfig> = if args.tls { .Some(qdx.mcp.daemon_tls(app.store.config_dir(), addr, [])?) } else { .None }
+    let token = mcp_token()?
+    let server = qdx.mcp.McpServer.new(app.store.clone(), move config)
+    let http = qdx.mcp.HttpServerConfig { expected_token: token.clone(), tls: tls }
+    let daemon = qdx.mcp.HttpDaemon.bind(addr, false, move http)?
+    // The listener is released on every exit, the early ones of a failed start included.
+    defer qdx.mcp.HttpDaemon.close(move daemon)
+    let failures = qdx.mcp.AuthFailureTracker.new()?
+    let scheme = if args.tls { "https" } else { "http" }
+    std.sys.Stdio.eprintln("MCP server listening on $scheme://${qdx.cli.BindAddr.label(args.bind)}${qdx.mcp.MCP_HTTP_PATH}")
+    let signals = open_signals()?
+    defer release_signals(move signals)
+    let stopping = false
+    while !stopping {
+        stopping = signal_received(signals)?
+        if !stopping {
+            let arrived = qdx.mcp.HttpDaemon.next(mut daemon, DAEMON_WAIT_MS)
+            match move arrived {
+                .Some(exchange) => app.answer_mcp_http(mut failures, mut server, move exchange, token.clone())?,
+                .None => (),
+            }
+        }
+    }
+}
+
+/// Answers one connection of the MCP daemon: what needs no driver is answered where it stands,
+/// and a tool that waits for one gets it lent.
+pub fn App.answer_mcp_http(mut app: App, mut failures: qdx.mcp.AuthFailureTracker, mut server: qdx.mcp.McpServer, move exchange: qdx.mcp.HttpExchange, token: Option<qdx.crypto.SecretString>) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
+    let served = qdx.mcp.handle_http_request(mut failures, mut server, exchange.request, exchange.peer, token)
+    match move served {
+        .Response(response) => qdx.mcp.HttpExchange.respond(move exchange, move response),
+        .NeedsDriver(pending) => app.lend_http_tool(move exchange, move pending)?,
+    }
+}
+
+/// Lends the driver a waiting MCP tool needs and answers its HTTP connection. A connection that
+/// cannot be opened is the answer, so the client is never left waiting.
+pub fn App.lend_http_tool(mut app: App, move exchange: qdx.mcp.HttpExchange, move pending: qdx.mcp.PendingTool) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let name = qdx.mcp.PendingTool.connection(pending).to_owned()
+    let opened = try { app.connect_named(name, .None)? }
+    match move opened {
+        .Err(e) => qdx.mcp.HttpExchange.respond(move exchange, qdx.mcp.HttpResponse.error(502, "could not reach the connection: ${qdx.core.QdxError.display(e)}")),
+        .Ok(conn) => {
+            defer Conn.close(move conn)
+            let _ = lend(.ToolOnHttp(move exchange, move pending), conn)?
+        },
+    }
+}
+
+/// The token the HTTP transport of the MCP daemon is guarded by: the one the secret store
+/// holds for it, or a fresh one stored now.
+pub fn mcp_token() -> Option<qdx.crypto.SecretString> needs { qdx.crypto.Openssl, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let stored = qdx.core.SecretStore.get_secret(qdx.mcp.MCP_TOKEN_KEY)?
+    if stored is .Some(token) {
+        if !qdx.crypto.SecretString.is_empty(token) {
+            return .Some(token)
+        }
+    }
+    let fresh = qdx.mcp.generate_mcp_token()?
+    qdx.core.SecretStore.set_secret(qdx.mcp.MCP_TOKEN_KEY, fresh.clone())?
+    .Some(fresh)
+}
+
+/// The token an HTTP entry embeds, when the secret store holds one; none is minted here, since
+/// an install must not create key material for a daemon that may not be running at all.
+pub fn stored_mcp_token() -> Option<qdx.crypto.SecretString> needs { qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let stored = qdx.core.SecretStore.get_secret(qdx.mcp.MCP_TOKEN_KEY)?
+    if stored is .Some(token) {
+        if !qdx.crypto.SecretString.is_empty(token) {
+            return .Some(token)
+        }
+    }
+    .None
+}
+
+/// The installer's name for the client the command line names.
+pub fn client_target(client: qdx.cli.McpClient) -> qdx.mcp.McpClientTarget {
+    match client {
+        .ClaudeCode => .ClaudeCode
+        .Codex => .Codex
+        .Cursor => .Cursor
+        .Antigravity => .Antigravity
+    }
+}
+
+/// The command an installed stdio entry starts: this program when it was started as `qdx` by
+/// a path, else `qdx` from the client's own path.
+pub fn resolve_qdx_command() -> str needs { std.sys.Env, std.sys.Fs } {
+    let raw = std.os.argv0_bytes()
+    if raw is .Some(bytes) {
+        let text = bytes.to_str() ?? ""
+        let name = if std.path.file_name_view(text.clone()) is .Some(file) { file.to_owned() } else { "" }
+        let stem = if name.ends_with(".exe") { name[..name.len() - 4].clone() } else { name.clone() }
+        if std.text.eq_ignore_ascii_case(stem, "qdx") && text.contains("/") {
+            return try { std.path.resolve(text.clone())? } catch { std.sys.IoError { .. } => text.clone() }
+        }
+    }
+    "qdx"
+}
+
+/// `qdx mcp install <client>`: the server's entry in a coding agent's configuration, or its
+/// removal. The guards stay on unless the operator opts out of them.
+pub fn App.install_mcp(mut app: App, args: qdx.cli.McpInstallArgs) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let target = client_target(args.client)
+    let home = qdx.mcp.client_config_path(target)
+    let path = match move home {
+        .None => fail .Config("could not find the home directory of this user"),
+        .Some(path) => path,
+    }
+    let shown = qdx.mcp.McpClientTarget.display_name(target)
+    if args.remove {
+        let removed = qdx.mcp.remove_client_at_path(target, path.clone())?
+        if removed {
+            print("Removed qdx MCP configuration from $shown.\n")?
+        } else {
+            print("qdx MCP was not configured in $shown.\n")?
+        }
+        return
+    }
+    let options = qdx.mcp.InstallOptions { allow_insecure_http: args.allow_insecure_http }
+    let endpoint: qdx.mcp.McpClientEndpoint = if args.transport == .Http {
+        .Http { url: qdx.cli.mcp_endpoint_url(args.tls, args.port), bearer_token: stored_mcp_token()? }
+    } else {
+        .Stdio { command: resolve_qdx_command(), args: ["mcp"] }
+    }
+    // Purely local refusals come first, before anything is read or written.
+    qdx.mcp.check_http_token_install(endpoint.clone(), options)?
+    if args.transport == .Http && args.tls && !args.allow_insecure_http {
+        // An https endpoint is verified against the daemon's own certificate, which only exists
+        // once the daemon has served with --tls; an install never generates one itself.
+        let cert = std.path.join(std.path.join(app.store.config_dir(), qdx.mcp.TLS_DIR_NAME), qdx.mcp.TLS_CERT_FILE)
+        if !exists(cert.clone())? {
+            fail .Config("cannot verify the HTTPS MCP endpoint: the qdx MCP certificate '$cert' does not exist yet, so the daemon has not served with --tls; start it first (`qdx mcp --transport http --tls`), or pass --allow-insecure-http to install without verifying the endpoint")
+        }
+    }
+    let outcome = qdx.mcp.install_client_at_path(target, path, endpoint, options)?
+    print("Installed qdx MCP configuration for $shown at ${outcome.path}\n")?
+    if args.allow_insecure_http && args.transport == .Http {
+        std.sys.Stdio.eprintln("warning: the HTTP endpoint was installed without checking that the qdx MCP daemon answers at it (--allow-insecure-http)")
+    }
+    // Warnings go to stderr so stdout stays parseable.
+    for notice in outcome.notices {
+        std.sys.Stdio.eprintln("warning: $notice")
+    }
+}
+
+/// `qdx serve ...`: the remote API.
+pub fn App.serve_command(mut app: App, command: qdx.cli.ServeCommand) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    match command {
+        .Init(args) => {
+            let template = qdx.remote.starter_server_yaml()
+            if args.output is .Some(path) {
+                let parent = std.path.parent_view(path.clone())
+                if parent is .Some(dir) && !dir.is_empty() {
+                    make_dirs(dir.to_owned())?
+                }
+                write_file(path.clone(), template)?
+                print("Wrote starter server config to $path\n")?
+            } else {
+                print(template)?
+            }
+        },
+        .Run(args) => app.serve(args)?,
+    }
+}
+
+/// `qdx serve`: the remote API over the connections a file names, or over the local profiles.
+/// `--check` judges the configuration, prints what it came to and listens nowhere.
+pub fn App.serve(mut app: App, args: qdx.cli.ServeArgs) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    if args.config is .Some(path) {
+        let document = qdx.remote.load_server_yaml(path.clone())?
+        if args.check {
+            report_check(qdx.remote.check_server_yaml(document, .None)?)?
+            return
+        }
+        let prepared = qdx.remote.build_runtime_from_yaml(document, .None)?
+        app.serve_store(prepared.store.clone(), prepared.server_config.clone())?
+        return
+    }
+    let bind = socket_addr(args.bind.clone())?
+    // Everything `--check` reports is read before the configuration takes its values.
+    let bind_text = std.sys.SocketAddr.text(bind)
+    let loopback = qdx.remote.is_loopback(std.sys.SocketAddr.ip(bind))
+    let config_dir = app.store.config_dir()
+    let keys = qdx.core.ApiKeyStore.with_dir(config_dir.clone())
+    let dynamic = keys.list()?.len()
+    let local = app.store.list_profiles()?
+    let exposed: u64 = 0
+    for profile in local {
+        if !profile.is_remote() && qdx.remote.allows_connection(args.connections.clone(), profile.name.clone()) {
+            exposed += 1
+        }
+    }
+    if args.check {
+        if !args.tls && !loopback && !args.allow_insecure_http {
+            fail .Config("non-loopback bind requires --tls or explicit --allow-insecure-http")
+        }
+        let tls = if args.tls { "self-signed" } else { "disabled" }
+        print("Configuration valid: bind=$bind_text, tls=$tls, exposed_connections=$exposed, api_keys=$dynamic\n")?
+        return
+    }
+    let tls: qdx.remote.TlsConfig = if args.tls { .AutoSelfSigned { extra_sans: [] } } else { .Disabled }
+    let config = qdx.remote.RemoteServerConfig {
+        bind: bind,
+        tls: tls,
+        allow_insecure_http: args.allow_insecure_http,
+        exposed_connections: args.connections.clone(),
+        dynamic_key_store: .Some(keys),
+        config_dir: .Some(config_dir),
+    }
+    app.serve_store(app.store.clone(), move config)?
+}
+
+/// What `--check` prints about a server file, with its warnings on stderr.
+pub fn report_check(checked: qdx.remote.ConfigCheck) -> () needs { std.sys.Stdio } fails { qdx.core.QdxError } {
+    let dynamic = if checked.dynamic_api_keys { " (+ the keys of api_keys.json)" } else { "" }
+    print("Configuration valid: bind=${checked.bind}, tls=${checked.tls}, exposed_connections=${checked.exposed_connections}, api_keys=${checked.static_api_keys}$dynamic\n")?
+    for warning in checked.warnings {
+        std.sys.Stdio.eprintln("warning: $warning")
+    }
+}
+
+/// Serves the remote API over the profiles of `store` until `SIGINT` or `SIGTERM`.
+pub fn App.serve_store(mut app: App, move store: qdx.core.ProfileStore, move config: qdx.remote.RemoteServerConfig) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let bind = std.sys.SocketAddr.text(config.bind)
+    let scheme = if config.tls is .Disabled { "http" } else { "https" }
+    let server = qdx.remote.RemoteApiServer.new(store.clone(), config.clone())?
+    let daemon = qdx.remote.RemoteApiDaemon.bind(move config, qdx.remote.ConnectionLimits.server())?
+    // The listener is released on every exit, the early ones of a failed start included.
+    defer qdx.remote.RemoteApiDaemon.close(move daemon)
+    std.sys.Stdio.eprintln("Remote API listening on $scheme://$bind")
+    let signals = open_signals()?
+    defer release_signals(move signals)
+    let stopping = false
+    while !stopping {
+        stopping = signal_received(signals)?
+        if !stopping {
+            let arrived = qdx.remote.RemoteApiDaemon.next(mut daemon, DAEMON_WAIT_MS)
+            match move arrived {
+                .Some(exchange) => app.answer_api(mut store, mut server, move exchange)?,
+                .None => (),
+            }
+        }
+    }
+}
+
+/// Answers one connection of the remote API: what needs no driver is answered where it stands,
+/// and a request that waits for one gets it lent.
+pub fn App.answer_api(mut app: App, mut store: qdx.core.ProfileStore, mut server: qdx.remote.RemoteApiServer, move exchange: qdx.remote.RemoteExchange) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let served = qdx.remote.RemoteApiServer.handle(mut server, exchange.request, .Some(exchange.peer))
+    match move served {
+        .Response(response) => qdx.remote.RemoteExchange.respond(move exchange, move response),
+        .NeedsDriver(pending) => app.lend_api_request(mut store, move exchange, move pending)?,
+    }
+}
+
+/// Lends the driver a waiting request needs and answers its connection. The request has
+/// already checked everything but the driver: the connection exists, is exposed and allowed to
+/// the key, and its statement passed the policy. A connection that cannot be opened is the answer.
+pub fn App.lend_api_request(mut app: App, mut store: qdx.core.ProfileStore, move exchange: qdx.remote.RemoteExchange, move pending: qdx.remote.PendingRequest) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+    let name = qdx.remote.PendingRequest.connection(pending).to_owned()
+    let database = qdx.remote.PendingRequest.database(pending)
+    let opened = try { open_profile_of(mut store, app.registry, name, database)? }
+    match move opened {
+        .Err(e) => qdx.remote.RemoteExchange.respond(move exchange, qdx.remote.HttpResponse.api_error(e)),
+        .Ok(conn) => {
+            defer Conn.close(move conn)
+            let _ = lend(.RequestOnHttp(move exchange, move pending), conn)?
+        },
+    }
+}
+
+/// Where a listener takes connections, from the `host:port` the command line named. Only an IP
+/// address is taken: a name would have to be resolved before anything could listen on it.
+pub fn socket_addr(bind: qdx.cli.BindAddr) -> std.sys.SocketAddr fails { qdx.core.QdxError } {
+    let label = qdx.cli.BindAddr.label(bind)
+    try { std.sys.SocketAddr.parse(label.clone())? } catch { std.Malformed { .. } => fail .InvalidInput("cannot listen on '$label': give an IP address and a port, as 127.0.0.1:${qdx.core.DEFAULT_REMOTE_API_PORT}") }
+}
+
+/// Watches `SIGINT` and `SIGTERM`, so a daemon stops on them between two requests instead of
+/// dying in the middle of one.
+pub fn open_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { qdx.core.QdxError } {
+    try { std.sys.Signals.open([.Int, .Term])? } catch { e => fail .Io("could not watch for stop signals: ${std.text.show(e)}") }
+}
+
+/// Stops watching. A watcher that cannot be closed is let go of when the process ends.
+pub fn release_signals(move watcher: std.sys.SignalWatcher) -> () needs { std.sys.Signals } {
+    let _ = try { std.sys.Signals.close(move watcher)? }
+}
+
+/// True when a stop signal has arrived.
+pub fn signal_received(watcher: view std.sys.SignalWatcher) -> bool needs { std.sys.Signals } fails { qdx.core.QdxError } {
+    let received = try { std.sys.Signals.try_recv(watcher)? } catch { e => fail .Io("could not read the stop signals: ${std.text.show(e)}") }
+    received is .Some(_)
+}
+
+/// Writes `text` to stdout. A reader that closed its pipe is not a failure of the command.
+pub fn print(text: str) -> () needs { std.sys.Stdio } fails { qdx.core.QdxError } {
+    let _ = try { std.sys.Stdio.write_out_or_broken_pipe(text)? } catch { e => fail .Io("could not write to stdout: ${std.text.show(e)}") }
+}
+
+/// Writes `text` to the file at `path`, replacing what was there.
+pub fn write_file(path: str, text: str) -> () needs { std.sys.Fs } fails { qdx.core.QdxError } {
+    try { std.sys.Fs.write(path.clone(), std.bytes.of_str(text))? } catch { e => fail .Io("could not write '$path': ${std.text.show(e)}") }
+}
+
+/// Makes the directory `path` and every directory above it that is missing.
+pub fn make_dirs(path: str) -> () needs { std.sys.Fs } fails { qdx.core.QdxError } {
+    try { std.sys.Fs.make_dir_all(path.clone())? } catch { e => fail .Io("could not create the directory '$path': ${std.text.show(e)}") }
+}
+
+/// True when a file is there.
+pub fn exists(path: str) -> bool needs { std.sys.Fs } fails { qdx.core.QdxError } {
+    try { std.sys.Fs.exists(path.clone())? } catch { e => fail .Io("could not look for '$path': ${std.text.show(e)}") }
+}
+
+/// All of stdin as text, cut at `MAX_STDIN_BYTES`.
+pub fn read_stdin() -> str needs { std.sys.Stdio } fails { qdx.core.QdxError } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let more = true
+    while more {
+        let got = try { std.sys.Stdio.read_in(mut buf)? } catch { e => fail .Io("could not read stdin: ${std.text.show(e)}") }
+        if got == 0 {
+            more = false
+        } else if buf.len() > MAX_STDIN_BYTES {
+            fail .InvalidInput("stdin is larger than $MAX_STDIN_BYTES bytes")
+        }
+    }
+    try { buf.to_str()? } catch { std.Malformed { .. } => fail .InvalidInput("stdin is not UTF-8 text") }
+}
+
+/// The line the operator typed, without its line break, or `.None` at the end of stdin.
+pub fn read_line() -> Option<str> needs { std.sys.Stdio } fails { qdx.core.QdxError } {
+    let line = std.bytes.Bytes.with_capacity(80)
+    let one = std.bytes.Bytes.with_capacity(1)
+    let ended = false
+    // True when the input ended before any line break did: there is no line to answer with.
+    let at_end = false
+    while !ended {
+        let got = try { std.sys.Stdio.read_in_max(mut one, 1)? } catch { e => fail .Io("could not read stdin: ${std.text.show(e)}") }
+        if got == 0 {
+            ended = true
+            at_end = line.is_empty()
+        } else {
+            let byte = one.view_of()[0]
+            one.clear()
+            if byte == '\n' {
+                ended = true
+            } else {
+                line.push_byte(byte)
+            }
+        }
+    }
+    let text = try { line.to_str()? } catch { std.Malformed { .. } => fail .InvalidInput("the confirmation is not UTF-8 text") }
+    let typed = if text.ends_with("\r") { text[..text.len() - 1].clone() } else { text }
+    if at_end {
+        .None
+    } else {
+        .Some(typed)
+    }
+}
+
+/// Asks the operator to type `expected` before something that changes data runs. Without a
+/// terminal there is nobody to ask, so nothing is confirmed.
+pub fn confirm(expected: str) -> () needs { std.sys.Stdio } fails { qdx.core.QdxError } {
+    print(qdx.cli.confirmation_prompt(expected.clone()))?
+    let typed = read_line()?
+    let refusal = qdx.cli.confirm_typed_name(true, expected, typed).refusal()
+    match move refusal {
+        .Some(e) => fail e,
+        .None => (),
+    }
+}
+
+/// `cells` as one CSV record, by the rule `qdx.cli` writes a table with: every cell made
+/// literal for a spreadsheet, and quoted when it needs it.
+fn csv_row(cells: [str]) -> str {
+    let out = ""
+    for i in 0..cells.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let cell = qdx.core.neutralize_spreadsheet_cell(cells[i].clone())
+        if cell.contains("\"") || cell.contains(",") || cell.contains("\n") || cell.contains("\r") {
+            out.push("\"")
+            out.push(cell.replace("\"", "\"\""))
+            out.push("\"")
+        } else {
+            out.push(cell)
+        }
+    }
+    out.push("\n")
+    out
+}
+
+/// `values` as a JSON array.
+fn json_array(move values: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for value in move values {
+        out.push(value)
+    }
+    .List { items: out }
+}
+
+/// `values` as a JSON array of strings.
+fn text_array(move values: Vec<str>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for value in move values {
+        out.push(.Str { value: value })
+    }
+    .List { items: out }
+}
+
+fn optional_text(move text: Option<str>) -> std.json.Value {
+    match move text {
+        .Some(value) => .Str { value: value },
+        .None => .Null,
+    }
+}
+
+fn optional_number(n: Option<u64>) -> std.json.Value {
+    if n is .Some(value) {
+        std.json.Value.from_u64(value)
+    } else {
+        .Null
+    }
+}
+
+fn number_or(n: Option<u64>, fallback: str) -> str {
+    if n is .Some(value) {
+        "${value}"
+    } else {
+        fallback.clone()
+    }
+}
+
+fn text_or(move text: Option<str>, fallback: str) -> str {
+    match move text {
+        .Some(value) => value,
+        .None => fallback.clone(),
+    }
+}
+
+fn jbool_text(value: bool) -> str {
+    if value {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+/// The program. The services are wired here, once; the status is the exit code.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.keychain.Security, qdx.tls.OpensslTls, qdx.core.SecretStore.OsKeychain(qdx.core.OsKeychainStore.new()), qdx.core.QueryClassifier.Policy } {
+        run()
+    }
+}
+
+/// Reads the command line and runs the command it names. A failure is reported the way the CLI
+/// reports one and becomes the status `qdx.cli.exit_code_for_error` gives.
+pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } {
+    try {
+        dispatch()?
+    } catch {
+        e => exit_with_error(e),
+    }
+}
+
+/// Reads the arguments and runs the command they name. Help and the version are printed without
+/// a store being opened.
+pub fn dispatch() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
+    let parsed = qdx.cli.parse_args(std.os.args())?
+    match parsed {
+        .Help(text) => {
+            print(text)?
+            qdx.cli.EXIT_OK.to_u8()
+        },
+        .Version(text) => {
+            // The page of help ends with a line break; the version is bare text.
+            print("$text\n")?
+            qdx.cli.EXIT_OK.to_u8()
+        },
+        .Run(command) => {
+            let app = App.open(std.sys.Stdio.is_tty(0))?
+            app.run(command)?
+            qdx.cli.EXIT_OK.to_u8()
+        },
+    }
+}
+
+/// Reports `e` on stderr, with terminal control characters escaped, since text chosen by a
+/// remote host or a database server can be embedded in a message, and gives the status the
+/// command ends with.
+pub fn exit_with_error(e: qdx.core.QdxError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: ${qdx.cli.sanitize_terminal_text(qdx.cli.error_message(e))}")
+    let code = qdx.cli.exit_code_for_error(e)
+    if code < 0 || code > 255 {
+        qdx.cli.EXIT_RUNTIME_ERROR.to_u8()
+    } else {
+        code.to_u8()
+    }
+}
