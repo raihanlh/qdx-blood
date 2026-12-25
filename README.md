@@ -8,7 +8,7 @@ A Blood (`0.0.21`) rewrite of [`qdx`](../qdx) — universal database connector f
 | --- | --- | --- |
 | `qdx.crypto` | `deps/crypto` | OpenSSL FFI (`SecretString`, `constant_time_eq`, `random_bytes`, `sha256`, `aes256_gcm`, `aes128_cbc_decrypt`, self-signed ECDSA P-256 SAN certs) |
 | `qdx.keychain` | `deps/keychain` | macOS `Security.framework` shim (`com.qdx.credentials`) + `MemorySecretStore` |
-| `qdx.sql_parser` | `deps/sql_parser` | Pure-Blood PostgreSQL lexer, backslash-quote differential scanner, dollar-quote validator, classifier, and readonly walker |
+| `qdx.sql_parser` | `deps/sql_parser` | Pure-Blood SQL scanner and lexer (PostgreSQL, SQLite, ClickHouse, MySQL/MariaDB, DuckDB), backslash-quote differential and dollar-quote checks, per-dialect readonly walker and function allow-lists, every-policy host-escape refusals, database confinement, and classifier |
 | `qdx.mongo_wire` | `deps/mongo_wire` | 14-type BSON codec, `OP_MSG` framing, URI parser, `SCRAM-SHA-256` helpers |
 | `qdx.tls` | `deps/tls` | Audited OpenSSL TLS 1.2/1.3 client & server socket shim (`linear struct TlsConn`) |
 | `qdx.core` | `crates/qdx_core` | Core model, `DatabaseDriver` service, policy enforcement, profiles, settings, vault, API keys, exports, DBeaver importer, drafts/history/activity/saved queries, remote store |

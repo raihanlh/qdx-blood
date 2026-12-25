@@ -390,16 +390,16 @@ test "build_sql_browse_query_for_driver quotes the object, clamps the rows and s
         .Ok(_) => "accepted",
     }
     assert shown == "operation blocked by readonly policy: statement 'DROP' is not permitted in readonly mode"
-    // A driver without a dialect is refused, not read with the PostgreSQL grammar.
+    // A driver that is not SQL is refused, not read with somebody else's grammar.
     let plain = BrowseRequest { r#namespace: "db", container: "users", limit: 10 }
-    let others: Vec<DriverKind> = [.Mongo, .Sqlite, .Redis]
+    let others: Vec<DriverKind> = [.Mongo, .Redis]
     for driver in others {
         let refused = try build_sql_browse_query_for_driver(driver, plain.clone(), write_policy())
         let shown = match move refused {
             .Err(e) => QdxError.display(e),
             .Ok(_) => "accepted",
         }
-        assert shown == "invalid input: ${DriverKind.display_name(driver)} is not a SQL driver the browse query is built for"
+        assert shown == "invalid input: ${DriverKind.display_name(driver)} is not a SQL driver"
     }
 }
 
@@ -750,11 +750,18 @@ test "classify_query fails closed for SQL it cannot verify as a read" {
     assert classify_query(.Postgres, "SELECT '$huge'", .Local).risk == .Mutating
     let hidden = classify_query(.Postgres, r"SELECT 'a\' ; DROP TABLE users; --'", .Local)
     assert hidden.risk == .Destructive && hidden.verb == "DROP"
-    // A driver without rules is never a safe read, whatever the text says.
-    let sqlite = classify_query(.Sqlite, "SELECT 1", .Local)
-    assert sqlite.risk == .Mutating && sqlite.verb == "sqlite" && policy_hazard_text(sqlite.hazards) == "unverified_driver"
-    let redis = classify_query(.Redis, "GET key", .Local)
-    assert redis.risk == .Mutating && redis.verb == "redis" && policy_hazard_text(redis.hazards) == "unverified_driver"
+    // Every driver has rules now: a plain read is a safe read for each of them, and a read
+    // that calls what its dialect refuses is not, wherever the dialect reads it its own way.
+    assert classify_query(.Sqlite, "SELECT 1", .Local).risk == .SafeRead
+    assert classify_query(.Clickhouse, "SELECT 1", .Local).risk == .SafeRead
+    assert classify_query(.Duckdb, "SELECT 1", .Local).risk == .SafeRead
+    assert classify_query(.Mysql, "SELECT 1", .Local).risk == .SafeRead
+    assert classify_query(.Mariadb, "SELECT 1", .Local).risk == .SafeRead
+    assert classify_query(.Redis, "GET key", .Local).risk == .SafeRead
+    let sqlite = classify_query(.Sqlite, "SELECT load_extension('x')", .Local)
+    assert sqlite.risk == .Mutating && sqlite.verb == "SELECT (UNVERIFIED)" && policy_hazard_text(sqlite.hazards) == "unverified_read"
+    let redis = classify_query(.Redis, "KEYS *", .Local)
+    assert redis.risk == .Mutating && redis.verb == "KEYS" && policy_hazard_text(redis.hazards) == "redis_blocking_scan"
 }
 
 test "classify_query reports the risk of a statement, takes the highest over a batch and adds the hazard of production" {
@@ -882,7 +889,8 @@ test "QueryClassifier.Policy files drafts and history by the policy itself" {
         let all = history.list(.None, 10)?
         assert all.len() == 7
         // Newest first.
-        assert all[0].driver == .Redis && all[0].is_safe_read == .Some(false)
+        // A Redis read is a safe read now that the policy has rules for it, so it is kept as written.
+        assert all[0].driver == .Redis && all[0].is_safe_read == .Some(true) && all[0].query == "GET theme"
         assert all[1].driver == .Mongo && all[1].query == "db.orders.drop()" && all[1].is_safe_read == .Some(false)
         assert all[2].is_safe_read == .Some(false) && all[2].query.contains("\"name\":\"alice\"") && all[2].query.contains("\"password\":\"<redacted>\"")
         assert all[3].query == r#"{"find":"orders"}"# && all[3].is_safe_read == .Some(true) && all[3].row_count == 3

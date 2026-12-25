@@ -135,6 +135,8 @@ priv fn kind_name(k: TokenKind) -> str {
         .Semi => "Semi"
         .Dot => "Dot"
         .Comment => "Comment"
+        .Hint => "Hint"
+        .ExecComment => "ExecComment"
         .Eof => "Eof"
     }
 }
@@ -1233,7 +1235,7 @@ test "every table that is searched by bisection is sorted and finds each of its 
     for head in MUTATING_HEADS {
         assert find_word(KEYWORDS, head)
     }
-    for head in CLAUSE_ENDS {
+    for head in COMMON_CLAUSE_ENDS {
         assert find_word(KEYWORDS, head)
     }
     assert KEYWORDS.len() == 112

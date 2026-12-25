@@ -1,0 +1,988 @@
+/// Tests for what each dialect lets a policy run: the reads a readonly policy may pass through
+/// under the allow-list of the dialect, the calls and statements it refuses, and what no policy
+/// allows, the statements that make the server reach its host, load code, or leave the profile.
+///
+/// SQL text that holds a `$` or a backslash is written as a raw string, so what the lexer reads is
+/// exactly what is on the page.
+namespace qdx.sql_parser
+
+/// The first of `list` that is accepted under the policy, or "" when every one is refused. Named
+/// in an assertion so a failure shows the text that went through.
+fn first_accepted(list: [str], d: SqlDialect, readonly: bool) -> str {
+    for sql in list {
+        if for_refusal(sql, d, readonly) == .RenderMismatch {
+            return sql.clone()
+        }
+    }
+    ""
+}
+
+/// The first of `list` that is refused under the policy, or "" when every one is accepted.
+fn first_refused(list: [str], d: SqlDialect, readonly: bool) -> str {
+    for sql in list {
+        if !(for_refusal(sql, d, readonly) == .RenderMismatch) {
+            return sql.clone()
+        }
+    }
+    ""
+}
+
+/// The first of `list` that is not refused with exactly `expected`, or "" when every one is.
+fn first_not_refused_as(list: [str], d: SqlDialect, readonly: bool, expected: Error) -> str {
+    for sql in list {
+        if !(for_refusal(sql, d, readonly) == expected) {
+            return sql.clone()
+        }
+    }
+    ""
+}
+
+test "a readonly policy passes reads through in SQLite syntax, judged by the SQLite allow-list" {
+    // The quoting of SQLite is read as such: a keyword or a quote inside a name hides nothing,
+    // and `GLOB` is an operator.
+    let logs = "select id, json_extract(payload, '$.a'), strftime('%Y', at), row_number() over (order by id) from [logs] where `type` glob 'x*' and [it's] is not null"
+    assert for_yields(logs, .Sqlite, true, logs)
+    assert for_yields("SELECT 1; SELECT changes(); EXPLAIN QUERY PLAN SELECT * FROM t", .Sqlite, true, "SELECT 1|SELECT changes()|EXPLAIN QUERY PLAN SELECT * FROM t")
+    // Each statement is handed back as written: what runs is what was checked, hex integers and
+    // parameters included.
+    let reads: Vec<str> = [
+        "SELECT iif(x, 1, 0), ifnull(y, ''), coalesce(z, 'none') FROM t",
+        "SELECT group_concat(name, ','), total(amount), string_agg(name) FROM t",
+        "SELECT lag(x) OVER (ORDER BY at), lead(x) OVER (ORDER BY at), first_value(x) OVER () FROM t",
+        "SELECT value, key FROM json_each('[{\"a\": 1}]')",
+        "SELECT printf('%d', x), typeof(x), unicode(name), unhex('FF'), zeroblob(4), hex(x)",
+        "SELECT date('now'), time('now'), strftime('%Y-%m', 'now'), julianday('now'), unixepoch(), timediff('2020', '2021')",
+        "SELECT sqlite_version()",
+        r"SELECT :name, @at, $dollar, ?1",
+        "SELECT * FROM t WHERE x = 0x1F",
+        r"SELECT 'a\nb'",
+        "SELECT [it's], `type`, \"name\" FROM [logs]",
+        "SELECT * FROM t WHERE name GLOB 'a*' AND note MATCH 'b' ESCAPE '\\'",
+        "SELECT a FROM t ORDER BY b COLLATE NOCASE LIMIT 5 OFFSET 2",
+    ]
+    assert first_refused(reads, .Sqlite, true) == ""
+    // `last_insert_rowid()` and friends that read the connection's state stay off the list.
+    for call in ["last_insert_rowid", "sqlite_offset", "load_extension", "sqlite_lsdir", "sqlite_compileoption_get"] {
+        assert for_refused("SELECT $call(1)", .Sqlite, true, .FunctionDenied { name: call.clone() })
+    }
+}
+
+test "a readonly policy refuses every SQLite function that reaches past the rows, wherever it hides" {
+    // They load native code, read or overwrite host files, allocate by argument, or are build
+    // details of the engine.
+    for call in [
+        "load_extension('/tmp/evil')", "fts3_tokenizer('simple')", "readfile('/etc/hosts')",
+        "writefile('/tmp/qdx', 'x')", "edit('/etc/hosts')", "sqlite_compileoption_get(1)",
+        "sqlite_compileoption_used('DEBUG')", "sqlite_source_id()", "randomblob(1000000000)", "random()",
+    ] {
+        let parts = call.split("(")
+        let leaf = parts[0].clone()
+        for sql in [
+            "SELECT $call",
+            "SELECT 1 FROM t WHERE x IN (SELECT $call)",
+            "WITH c AS (SELECT $call) SELECT * FROM c",
+            "SELECT * FROM t ORDER BY $call",
+            "SELECT * FROM (SELECT 1 UNION ALL SELECT $call) x",
+            "EXPLAIN QUERY PLAN SELECT $call",
+        ] {
+            assert for_refused(sql, .Sqlite, true, .FunctionDenied { name: leaf.clone() })
+        }
+    }
+    // A quoted or qualified spelling of a refused name is refused by the name it spells.
+    assert for_refused("SELECT \"LOAD_EXTENSION\"('/x')", .Sqlite, true, .FunctionDenied { name: "\"LOAD_EXTENSION\"" })
+    assert for_refused("SELECT `load_extension`('/x')", .Sqlite, true, .FunctionDenied { name: "`load_extension`" })
+    // SQLite resolves no qualified call to a builtin, so no qualifier is accepted, even one
+    // naming the builtin's own schema on PostgreSQL.
+    let qualified: Vec<str> = ["SELECT temp.count(*)", "SELECT \"main\".\"abs\"(-1)", "SELECT evil.sqlite_version()", "SELECT pg_catalog.length(x) FROM t", "SELECT main.load_extension('/x')"]
+    assert first_accepted(qualified, .Sqlite, true) == ""
+    assert for_refused("SELECT temp.count(*)", .Sqlite, true, .FunctionSchemaQualified { name: "temp.count" })
+    assert for_refused("SELECT \"main\".\"abs\"(-1)", .Sqlite, true, .FunctionSchemaQualified { name: "\"main\".\"abs\"" })
+    assert for_refused("SELECT evil.sqlite_version()", .Sqlite, true, .FunctionSchemaQualified { name: "evil.sqlite_version" })
+    assert for_refused("SELECT pg_catalog.length(x) FROM t", .Sqlite, true, .FunctionSchemaQualified { name: "pg_catalog.length" })
+    // A denied leaf is refused before its qualifier is looked at.
+    assert for_refused("SELECT main.load_extension('/x')", .Sqlite, true, .FunctionDenied { name: "main.load_extension" })
+    // The allow-list is the readonly rule: a policy that may write calls anything.
+    assert for_yields("SELECT load_extension('/tmp/evil')", .Sqlite, false, "SELECT load_extension('/tmp/evil')")
+}
+
+test "a readonly policy refuses every SQLite statement but a query" {
+    let statements: Vec<str> = [
+        "INSERT INTO t VALUES (1)",
+        "REPLACE INTO t VALUES (1)",
+        "UPDATE t SET x = 1 WHERE id = 1",
+        "DELETE FROM t WHERE id = 1",
+        "CREATE TABLE t (x)",
+        "CREATE INDEX i ON t(x)",
+        "CREATE VIEW v AS SELECT 1",
+        "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO u VALUES (1); END",
+        "DROP TABLE t",
+        "DROP VIEW v",
+        "DROP INDEX i",
+        "DROP TRIGGER tr",
+        "ALTER TABLE t ADD COLUMN y TEXT",
+        "ALTER TABLE t RENAME TO u",
+        "ALTER TABLE t DROP COLUMN y",
+        "ATTACH DATABASE '/tmp/other.db' AS other",
+        "ATTACH ':memory:' AS other",
+        "DETACH DATABASE other",
+        "DETACH other",
+        "VACUUM",
+        "VACUUM main",
+        "VACUUM INTO '/tmp/copy.db'",
+        "VACUUM main INTO '/tmp/copy.db'",
+        "PRAGMA user_version = 7",
+        "PRAGMA journal_mode = OFF",
+        "PRAGMA table_info(t)",
+        "PRAGMA user_version",
+        "REINDEX",
+        "REINDEX t",
+        "ANALYZE",
+        "ANALYZE t",
+        "SAVEPOINT sp",
+        "RELEASE SAVEPOINT sp",
+        "RELEASE sp",
+        "ROLLBACK TO SAVEPOINT sp",
+        "ROLLBACK",
+        "BEGIN",
+        "BEGIN IMMEDIATE",
+        "START TRANSACTION",
+        "COMMIT",
+        "END",
+        "SHOW TABLES",
+        "EXPLAIN TABLE t",
+        "DESCRIBE t",
+        "USE main",
+        "SELECT 1 FOR UPDATE",
+        "SELECT * INTO t2 FROM t",
+    ]
+    assert first_accepted(statements, .Sqlite, true) == ""
+    // The statement is named in the refusal.
+    assert for_refused("REPLACE INTO t VALUES (1)", .Sqlite, true, .NotPermitted { verb: "REPLACE" })
+    assert for_refused("ATTACH DATABASE '/tmp/other.db' AS other", .Sqlite, true, .NotPermitted { verb: "ATTACH" })
+    assert for_refused("PRAGMA user_version = 7", .Sqlite, true, .NotPermitted { verb: "PRAGMA" })
+    assert for_refused("END", .Sqlite, true, .NotPermitted { verb: "END" })
+    // SQLite has no `SHOW` and no `EXPLAIN TABLE`: nothing of them is a verified read.
+    assert for_refused("SHOW TABLES", .Sqlite, true, .NotPermitted { verb: "SHOW" })
+    assert for_refused("EXPLAIN TABLE t", .Sqlite, true, .NotPermitted { verb: "EXPLAIN" })
+}
+
+test "SQLite ATTACH, DETACH and VACUUM INTO are refused under every policy" {
+    // The same statements are ordinary writes under a policy that allows them.
+    let writes: Vec<str> = [
+        "INSERT INTO t VALUES (1)", "REPLACE INTO t VALUES (1)", "DELETE FROM t", "PRAGMA user_version = 7", "VACUUM",
+        "VACUUM main", "ANALYZE", "BEGIN", "COMMIT", "ROLLBACK", "CREATE TABLE t (x)", "DROP TABLE t",
+        "SELECT load_extension('/tmp/evil')",
+    ]
+    assert first_refused(writes, .Sqlite, false) == ""
+    // A write key still may not read or write files outside the profile's single database file.
+    let attach = Error.SqliteHostAccess { what: "ATTACH" }
+    let detach = Error.SqliteHostAccess { what: "DETACH" }
+    let into = Error.SqliteHostAccess { what: "VACUUM INTO" }
+    for sql in ["ATTACH DATABASE '/tmp/other.db' AS other", "ATTACH ':memory:' AS other", "attach database '/tmp/x.db' as x"] {
+        assert for_refused(sql, .Sqlite, false, attach)
+    }
+    for sql in ["DETACH DATABASE other", "DETACH other", "detach database x"] {
+        assert for_refused(sql, .Sqlite, false, detach)
+    }
+    for sql in ["VACUUM INTO '/tmp/copy.db'", "VACUUM main INTO '/tmp/copy.db'", "vacuum into '/tmp/copy.db'"] {
+        assert for_refused(sql, .Sqlite, false, into)
+    }
+    // A comment cannot push the `INTO` out of the words that are looked at.
+    assert for_refused("VACUUM /* a b c d e f g h i j */ main /* k l m n o p */ INTO '/tmp/copy.db'", .Sqlite, false, into)
+    assert for_refused("ATTACH /* x */ DATABASE '/tmp/other.db' AS other", .Sqlite, false, attach)
+    // A plain `VACUUM` rebuilds the file and is a write, not a file reached.
+    assert for_ok("VACUUM", .Sqlite, false) && for_ok("VACUUM temp", .Sqlite, false)
+    // Under a readonly policy the readonly rule refuses them first, by their head.
+    assert for_refused("ATTACH DATABASE '/tmp/other.db' AS other", .Sqlite, true, .NotPermitted { verb: "ATTACH" })
+    assert for_refused("VACUUM INTO '/tmp/copy.db'", .Sqlite, true, .NotPermitted { verb: "VACUUM" })
+}
+
+test "SQLite filters are read with the SQLite grammar and the SQLite allow-list" {
+    assert where_for_yields("WHERE [type] GLOB 'x*'", .Sqlite, "[type] GLOB 'x*'")
+    assert where_for_yields("AND `id` = 1", .Sqlite, "`id` = 1")
+    assert where_for_yields("name = 'a''b OR 1=1 --'", .Sqlite, "name = 'a''b OR 1=1 --'")
+    assert where_for_refusal("x = 0x1F", .Sqlite) == .RenderMismatch
+    for clause in ["x = 1; DROP TABLE t", "x = 1 --", "x = 1 /* */ OR 1 = 1", "load_extension('x') IS NOT NULL", "x = 1 FOR UPDATE", "SELECT 1"] {
+        assert !(where_for_refusal(clause, .Sqlite) == .RenderMismatch)
+    }
+    assert where_for_refusal("x = 1; DROP TABLE t", .Sqlite) == .SemicolonNotAllowed
+    assert where_for_refusal("x = 1 --", .Sqlite) == .CommentsNotAllowed { token: "--" }
+    assert where_for_refusal("x = 1 /* */ OR 1 = 1", .Sqlite) == .CommentsNotAllowed { token: "/*" }
+    assert where_for_refusal("load_extension('x') IS NOT NULL", .Sqlite) == .FunctionDenied { name: "load_extension" }
+    // A word that merely starts like a statement word is a column.
+    assert where_for_yields("lock = 1 AND (analyze_x = 2 OR end_y)", .Sqlite, "lock = 1 AND (analyze_x = 2 OR end_y)")
+}
+
+test "a readonly policy passes verified reads through in MySQL and MariaDB syntax" {
+    let tables = "SELECT `select`, `from` FROM `db`.`order` WHERE a = 'it''s' ORDER BY 1 LIMIT 5"
+    assert for_yields(tables, .Mysql, true, tables)
+    assert for_yields("select `db`.`t`.`a`, b from `db`.`t` where c = 'it''s' limit 5", .Mysql, true, "select `db`.`t`.`a`, b from `db`.`t` where c = 'it''s' limit 5")
+    // Only the statement the policy hands back runs: its own text, comments around it dropped
+    // and the ones inside kept, a `#` comment dropped with the rest of its line.
+    assert for_yields("SELECT 1 # hide this", .Mysql, true, "SELECT 1")
+    assert for_yields("SELECT 1 --1", .Mysql, true, "SELECT 1 --1")
+    assert for_yields("SELECT 1 -- trailing comment\n", .Mysql, true, "SELECT 1")
+    assert for_yields("show tables from shop like 'a%'", .Mysql, true, "show tables from shop like 'a%'")
+    let reads: Vec<str> = [
+        "SELECT 1",
+        "SELECT VERSION(), DATABASE(), CURRENT_USER(), USER(), CONNECTION_ID(), ROW_COUNT()",
+        "SELECT COUNT(*) FROM shop.orders",
+        "SELECT a, CHAR_LENGTH(b), CONCAT(a, CHAR(92)), IFNULL(c, 0) FROM t",
+        "SELECT NOW() + INTERVAL 1 DAY, DATE_ADD(d, INTERVAL 1 DAY), EXTRACT(YEAR FROM d)",
+        "SELECT IF(a, b, c), CASE WHEN a THEN b ELSE c END FROM t",
+        "WITH c AS (SELECT 1 AS x) SELECT x FROM c",
+        "SELECT ROW_NUMBER() OVER (PARTITION BY a ORDER BY b) FROM t",
+        "SELECT CAST(a AS CHAR(10)), CONVERT(a USING utf8mb4), BINARY 'a'",
+        "SELECT JSON_EXTRACT(a, '$.x'), JSON_OBJECT('k', 1) FROM t",
+        "SELECT (SELECT MAX(b) FROM u), EXISTS (SELECT 1) FROM t",
+        "SELECT a FROM t WHERE b IN (SELECT c FROM u) AND d = ANY (SELECT 1)",
+        "SELECT 0x1F + 0, X'1F', b'0101'",
+        "SELECT DATE '2020-01-01', TIME '10:00:00', TIMESTAMP '2020-01-01 10:00:00'",
+        "SELECT * FROM t WHERE MATCH(a) AGAINST ('x' IN BOOLEAN MODE)",
+        "SELECT * FROM t WHERE MATCH(a, b) AGAINST ('x' IN NATURAL LANGUAGE MODE WITH QUERY EXPANSION)",
+        "SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (x INT PATH '$')) jt",
+        "SELECT a FROM t GROUP BY a HAVING COUNT(*) > 1",
+        "SELECT SUM(a) OVER w FROM t WINDOW w AS (PARTITION BY b)",
+        "SELECT @@version, @@SESSION.sql_mode, @v",
+        "SELECT \"it's\", \"a string\" FROM t",
+        "SELECT `a``b` FROM t",
+        "SELECT 1 --1\nUNION SELECT 2",
+        "SELECT /*!50700 version() */",
+        "EXPLAIN SELECT 1",
+        "EXPLAIN FORMAT=JSON SELECT * FROM t WHERE a = 1",
+        "EXPLAIN ANALYZE SELECT version()",
+        "DESCRIBE SELECT 1",
+        "DESCRIBE shop.t",
+        "DESC shop.t",
+        "EXPLAIN t",
+        "SHOW TABLES",
+        "SHOW FULL TABLES FROM shop LIKE 'a%'",
+        "SHOW TABLES IN shop",
+        "SHOW COLUMNS FROM shop.t",
+        "SHOW FULL COLUMNS FROM t IN shop LIKE 'id%'",
+        "SHOW CREATE TABLE shop.t",
+        "SHOW CREATE VIEW v",
+        "SHOW CREATE PROCEDURE shop.p",
+        "SHOW VARIABLES LIKE 'version%'",
+        "SHOW @@version",
+        "SHOW @@session.sql_mode",
+        "SHOW ENGINES",
+        "SHOW PLUGINS",
+        "SHOW PRIVILEGES",
+        "SHOW GRANTS",
+        "SHOW WARNINGS",
+        "SHOW ERRORS",
+        "SHOW TRIGGERS",
+        "SHOW PROCEDURE STATUS",
+        "SHOW FUNCTION STATUS",
+        "SHOW OPEN TABLES",
+        "SHOW PROFILES",
+    ]
+    assert first_refused(reads, .Mysql, true) == ""
+    // The expressions a `SHOW` carries are judged like any expression of a query.
+    assert for_refused("SHOW COLUMNS FROM t WHERE Field = sleep(1)", .Mysql, true, .FunctionDenied { name: "sleep" })
+    assert for_refused("SHOW TABLES WHERE Tables_in_shop = load_file('/x')", .Mysql, true, .FunctionDenied { name: "load_file" })
+    assert for_refused("SHOW VARIABLES WHERE Value = (SELECT sleep(1))", .Mysql, true, .FunctionDenied { name: "sleep" })
+    assert for_refused("SHOW FULL COLUMNS FROM t WHERE Field = public.lower(x)", .Mysql, true, .FunctionSchemaQualified { name: "public.lower" })
+    assert for_ok("SHOW COLUMNS FROM t WHERE Field = 'id' AND Type LIKE 'int%'", .Mysql, true)
+}
+
+test "a readonly policy refuses every MySQL and MariaDB call that reaches past the rows, however deep the call hides" {
+    let refused_calls: Vec<str> = [
+        "SELECT LOAD_FILE('/etc/passwd')",
+        "SELECT load_file('/etc/passwd') FROM t",
+        "SELECT `load_file`('/etc/passwd')",
+        "SELECT mysql.load_file('/etc/passwd')",
+        "SELECT public.lower(a) FROM t",
+        "SELECT SLEEP(10)",
+        "SELECT BENCHMARK(1000000, MD5('x'))",
+        "SELECT GET_LOCK('a', 10)",
+        "SELECT RELEASE_LOCK('a')",
+        "SELECT RELEASE_ALL_LOCKS()",
+        "SELECT IS_FREE_LOCK('a')",
+        "SELECT IS_USED_LOCK('a')",
+        "SELECT SYS_EXEC('id')",
+        "SELECT sys_exec('id')",
+        "SELECT SYS_EVAL('id')",
+        "SELECT MASTER_POS_WAIT('a', 1)",
+        "SELECT SOURCE_POS_WAIT('a', 1)",
+        "SELECT WAIT_FOR_EXECUTED_GTIM_SET('a')",
+        "SELECT NAME_CONST('a', 1)",
+        "SELECT RAND(), UUID(), UUID_SHORT()",
+        "SELECT LAST_INSERT_ID(1), FOUND_ROWS()",
+        "SELECT PASSWORD('x')",
+        "SELECT REPEAT('x', 1 << 40), SPACE(1 << 40)",
+        "SELECT my_function(a) FROM t",
+        "SELECT (SELECT load_file('/x'))",
+        "SELECT a FROM t WHERE b = (SELECT sleep(1))",
+        "SELECT @v := sleep(1)",
+        "SELECT @v := load_file('/x')",
+        "SELECT GROUP_CONCAT(load_file('/x')) FROM t",
+        "SELECT MAX(a) OVER () FROM t ORDER BY sleep(1)",
+        "SELECT CASE WHEN a THEN load_file('/x') ELSE b END FROM t",
+        "SELECT * FROM t1 JOIN t2 ON t1.a = get_lock('x', 1)",
+        "SELECT * FROM t WHERE MATCH(a) AGAINST ('x' OR sleep(1))",
+        "SELECT * FROM t WHERE MATCH(a) AGAINST (sleep(1))",
+        "SELECT * FROM t WHERE MATCH(a) AGAINST ('x') OR sleep(1)",
+        "WITH c AS (SELECT sleep(1) AS x) SELECT x FROM c",
+        "SELECT * FROM JSON_TABLE('[]', '$' COLUMNS (x INT PATH '$')) jt WHERE sleep(1)",
+        "SELECT /*! SLEEP(1) */",
+        "SELECT pg_sleep(1)",
+        "SELECT * FROM JSON_TABLE('[]', '$' COLUMNS (x INT PATH '$')) jt WHERE load_file('/x')",
+        "SELECT * FROM JSON_TABLE(JSON_ARRAY(load_file('/x')), '$' COLUMNS (x INT PATH '$')) jt",
+    ]
+    assert first_accepted(refused_calls, .Mysql, true) == ""
+    // The refusal names the function.
+    assert for_refused("SELECT load_file('/etc/passwd')", .Mysql, true, .FunctionDenied { name: "load_file" })
+    assert for_refused("SELECT mysql.count(*)", .Mysql, true, .FunctionSchemaQualified { name: "mysql.count" })
+    assert for_refused("SELECT pg_catalog.count(*)", .Mysql, true, .FunctionSchemaQualified { name: "pg_catalog.count" })
+    // `MATCH ... AGAINST` is walked: its column list and match value are operands, so a call in
+    // the value is judged, and the construct itself is never mistaken for one.
+    assert for_refused("SELECT * FROM t WHERE MATCH(a) AGAINST (sleep(1))", .Mysql, true, .FunctionDenied { name: "sleep" })
+    // A hint could change the limits a readonly query runs under.
+    let hints: Vec<str> = ["SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM t", "SELECT /*+ SET_VAR(max_execution_time = 0) */ * FROM t"]
+    assert first_not_refused_as(hints, .Mysql, true, .OptimizerHints) == ""
+    // Not a builtin of both servers: a server could resolve it to a stored function.
+    for call in ["lcase(a)", "ucase(a)", "any_value(a)", "json_value(a, '$.x')"] {
+        assert !(for_refusal("SELECT $call FROM t", .Mysql, true) == .RenderMismatch)
+    }
+    // The allow-list is the readonly rule.
+    assert for_ok("SELECT LOAD_FILE('/etc/passwd')", .Mysql, false)
+    assert for_ok("SELECT SLEEP(1)", .Mysql, false)
+}
+
+test "a readonly policy refuses every MySQL and MariaDB statement that is not a read" {
+    let statements: Vec<str> = [
+        "SELECT * FROM t INTO OUTFILE '/tmp/out.csv'",
+        "SELECT * FROM t INTO DUMPFILE '/tmp/out.csv'",
+        "SELECT a INTO @v FROM t",
+        "SELECT 1 INTO OUTFILE 'x'",
+        "LOAD DATA INFILE '/etc/passwd' INTO TABLE t",
+        "LOAD DATA LOCAL INFILE '/etc/passwd' INTO TABLE t",
+        "HANDLER t OPEN",
+        "HANDLER t READ FIRST",
+        "CALL p()",
+        "CALL p",
+        "PREPARE s FROM 'SELECT 1'",
+        "PREPARE s AS SELECT 1",
+        "EXECUTE s",
+        "EXECUTE s USING @a",
+        "DEALLOCATE PREPARE s",
+        "LOCK TABLES t READ",
+        "LOCK TABLES t WRITE",
+        "UNLOCK TABLES",
+        "FLUSH TABLES",
+        "FLUSH TABLES WITH READ LOCK",
+        "FLUSH PRIVILEGES",
+        "RESET MASTER",
+        "PURGE BINARY LOGS TO 'bin.001'",
+        "KILL 5",
+        "KILL QUERY 5",
+        "GRANT ALL ON *.* TO 'a'@'b'",
+        "REVOKE ALL ON *.* FROM 'a'@'b'",
+        "SET @v = 1",
+        "SET SESSION max_execution_time = 0",
+        "SET GLOBAL max_connections = 1",
+        "SET NAMES utf8mb4",
+        "USE shop",
+        "CREATE TABLE t (a INT)",
+        "CREATE TEMPORARY TABLE t (a INT)",
+        "DROP TABLE t",
+        "DROP DATABASE shop",
+        "ALTER TABLE t ADD COLUMN b INT",
+        "TRUNCATE TABLE t",
+        "TRUNCATE t",
+        "INSERT INTO t VALUES (1)",
+        "INSERT INTO t SET a = 1",
+        "UPDATE t SET a = 1 WHERE id = 1",
+        "DELETE FROM t WHERE id = 1",
+        "REPLACE INTO t VALUES (1)",
+        "SELECT * FROM t FOR UPDATE",
+        "SELECT * FROM t FOR UPDATE SKIP LOCKED",
+        "SELECT * FROM t FOR SHARE",
+        "SELECT * FROM t FOR SHARE NOWAIT",
+        "SELECT * FROM t LOCK IN SHARE MODE",
+        "START TRANSACTION",
+        "START TRANSACTION READ ONLY",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT s",
+        "ANALYZE TABLE t",
+        "SHOW PROCESSLIST",
+        "SHOW FULL PROCESSLIST",
+        "SHOW BINARY LOGS",
+        "SHOW BINLOG EVENTS",
+        "SHOW MASTER STATUS",
+        "SHOW BINARY LOG STATUS",
+        "SHOW SLAVE STATUS",
+        "SHOW REPLICA STATUS",
+        "SHOW ALL SLAVES STATUS",
+        "SHOW ENGINE INNODB STATUS",
+        "EXPLAIN ANALYZE UPDATE t SET a = 1",
+        "EXPLAIN DELETE FROM t",
+        "EXPLAIN FORMAT=JSON FOR CONNECTION 5",
+        "SELECT * FROM t PROCEDURE ANALYSE()",
+        "SELECT * FROM information_schema.TABLES WHERE TABLE_NAME = load_file('/x')",
+        "SELECT 1; DROP TABLE t",
+        "SELECT 1; SET max_threads = 1",
+    ]
+    assert first_accepted(statements, .Mysql, true) == ""
+    // The refusal says what was refused.
+    assert for_refused("SELECT a INTO @v FROM t", .Mysql, true, .SelectInto)
+    assert for_refused("SELECT * FROM t FOR UPDATE", .Mysql, true, .RowLocking)
+    assert for_refused("SELECT * FROM t LOCK IN SHARE MODE", .Mysql, true, .RowLocking)
+    assert for_refused("KILL QUERY 5", .Mysql, true, .NotPermitted { verb: "KILL" })
+    assert for_refused("SET SESSION max_execution_time = 0", .Mysql, true, .NotPermitted { verb: "SET" })
+    assert for_refused("USE shop", .Mysql, true, .NotPermitted { verb: "USE" })
+    // The `SHOW` forms that list what every other session runs, or the replication log, are
+    // no reads here, though the grammar knows them.
+    assert for_refused("SHOW PROCESSLIST", .Mysql, true, .NotPermitted { verb: "SHOW" })
+    assert for_refused("SHOW BINARY LOG STATUS", .Mysql, true, .NotPermitted { verb: "SHOW" })
+    assert for_refused("EXPLAIN FORMAT=JSON FOR CONNECTION 5", .Mysql, true, .NotPermitted { verb: "FOR" })
+    assert for_refused("SELECT * FROM t PROCEDURE ANALYSE()", .Mysql, true, .MysqlProcedure)
+    // Neither server has the clause any more: refused under a policy that may write as well.
+    assert for_refused("SELECT * FROM t PROCEDURE ANALYSE()", .Mysql, false, .MysqlProcedure)
+    // A column is free to be named `procedure_analysed`.
+    assert for_ok("SELECT procedure_analysed FROM t", .Mysql, true)
+    assert for_refused("EXPLAIN ANALYZE UPDATE t SET a = 1", .Mysql, true, .NotPermitted { verb: "UPDATE" })
+    assert for_refused("EXPLAIN DELETE FROM t", .Mysql, true, .NotPermitted { verb: "DELETE" })
+    // A column named `lock` is a column; only `LOCK IN SHARE MODE` is a lock.
+    assert for_ok("SELECT lock FROM t WHERE lock = 1", .Mysql, true)
+    // Readonly bounds a batch by its statement count.
+    let batch = times("SELECT 1; ", MAX_READONLY_STATEMENTS + 1)
+    assert for_refused(batch, .Mysql, true, .TooManyStatements { count: MAX_READONLY_STATEMENTS + 1 })
+}
+
+test "MySQL and MariaDB never run what no policy allows, and a write policy runs the rest" {
+    // `INTO OUTFILE` / `INTO DUMPFILE` writes files on the database host, in a variable
+    // assignment it does not.
+    let outfile = Error.MysqlOutfile
+    for sql in [
+        "SELECT * FROM t INTO OUTFILE '/tmp/out.csv'",
+        "SELECT * FROM t INTO DUMPFILE '/tmp/out.csv'",
+        "SELECT 1 INTO OUTFILE '/tmp/x'",
+        "SELECT 1 INTO DUMPFILE '/tmp/x'",
+        "select 1 into  outfile '/tmp/x'",
+        "SELECT /*! INTO OUTFILE '/tmp/x' */ 1",
+        "SELECT * FROM (SELECT 1 INTO OUTFILE '/tmp/x') x",
+        "SELECT 1 /* INTO OUTFILE */ INTO DUMPFILE '/tmp/y'",
+    ] {
+        assert for_refused(sql, .Mysql, false, outfile)
+    }
+    // A call that may change data may also change the session, hold locks, and call what a
+    // readonly call may not.
+    let writes: Vec<str> = [
+        "SELECT SLEEP(1)",
+        "SELECT LOAD_FILE('/etc/passwd')",
+        "SELECT /*+ SET_VAR(max_execution_time = 0) */ * FROM t",
+        "SELECT a INTO @v FROM t",
+        "SELECT @v := 1",
+        "SELECT 'INTO OUTFILE'",
+        "SET SESSION max_execution_time = DEFAULT",
+        "SET NAMES utf8mb4",
+        "USE shop",
+        "INSERT INTO t VALUES (1), (2)",
+        "INSERT INTO t SET a = 1",
+        "REPLACE INTO t VALUES (1)",
+        "UPDATE t SET a = 1 WHERE id < 10",
+        "DELETE FROM t WHERE id < 10",
+        "CREATE TABLE t (a INT)",
+        "ALTER TABLE t ADD COLUMN b INT",
+        "DROP TABLE t",
+        "TRUNCATE TABLE t",
+        "CALL p()",
+        "EXECUTE s",
+        "DEALLOCATE PREPARE s",
+        "LOCK TABLES t WRITE",
+        "UNLOCK TABLES",
+        "FLUSH TABLES",
+        "KILL QUERY 5",
+        "GRANT SELECT ON shop.* TO 'a'@'b'",
+        "REVOKE SELECT ON shop.* FROM 'a'@'b'",
+        "ANALYZE TABLE t",
+        "START TRANSACTION READ ONLY",
+        "SHOW PROCESSLIST",
+        "SHOW BINARY LOGS",
+        "SHOW SLAVE STATUS",
+        "SELECT * FROM t FOR UPDATE",
+    ]
+    assert first_refused(writes, .Mysql, false) == ""
+    // The bounds hold for a write as well.
+    assert for_refused("SELECT (1", .Mysql, false, .UnclosedParen)
+}
+
+test "MySQL and MariaDB filters are read with their grammar: a hash or a double-dash comment, a refused call and a backslash are refused" {
+    assert where_for_yields("WHERE status = 'active'", .Mysql, "status = 'active'")
+    assert where_for_yields("AND `id` = 1", .Mysql, "`id` = 1")
+    assert where_for_refusal("id = 0x1F", .Mysql) == .RenderMismatch
+    for clause in [
+        "status = 'a'); DROP TABLE t", "1 = 1 #", "1 = 1 # LIMIT 1", "1 = 1 --", "1 = 1 -- ", "1 = 1 /* x */",
+        "id IN (SELECT sleep(1))", "id = GET_LOCK('x', 1)", r"id = '\nb'", "id = 1 FOR UPDATE", "id = 1 LOCK IN SHARE MODE",
+    ] {
+        assert !(where_for_refusal(clause, .Mysql) == .RenderMismatch)
+    }
+    assert where_for_refusal("status = 'a'); DROP TABLE t", .Mysql) == .SemicolonNotAllowed
+    assert where_for_refusal("1 = 1 #", .Mysql) == .CommentsNotAllowed { token: "#" }
+    assert where_for_refusal("1 = 1 --", .Mysql) == .CommentsNotAllowed { token: "--" }
+    assert where_for_refusal("id IN (SELECT sleep(1))", .Mysql) == .FunctionDenied { name: "sleep" }
+    assert where_for_refusal("id = GET_LOCK('x', 1)", .Mysql) == .FunctionDenied { name: "GET_LOCK" }
+}
+
+test "PostgreSQL COPY is refused under every policy" {
+    let copy = Error.PostgresCopy
+    for sql in ["COPY t TO PROGRAM 'id'", "COPY t TO '/tmp/x.csv'", "COPY (SELECT 1) TO '/tmp/x.csv'", "COPY t FROM '/tmp/x.csv'", "copy /* x */ t to '/tmp/x'"] {
+        assert for_refused(sql, .Postgres, false, copy)
+    }
+    // Under a readonly policy the readonly rule refuses it first, by its head.
+    assert for_refused("COPY t TO '/tmp/x.csv'", .Postgres, true, .NotPermitted { verb: "COPY" })
+    // A column or a literal named `copy` is neither.
+    assert for_ok("SELECT copy FROM t", .Postgres, true) && for_ok("SELECT 'COPY t TO /x'", .Postgres, true)
+    assert for_ok("CREATE TABLE t (a int)", .Postgres, false) && for_ok("INSERT INTO t VALUES (1)", .Postgres, false)
+}
+
+test "a readonly policy passes verified reads through in DuckDB syntax" {
+    let reads: Vec<str> = [
+        "SELECT [1, 2, 3] AS l, {'a': 1, 'b': 'x'} AS s, MAP {'k': 1} AS m",
+        "SELECT list_transform([1, 2], x -> x * 2) AS doubled",
+        "SELECT l -> 1 AS first, s.a AS a, m['k'] AS v",
+        "SELECT id::VARCHAR, CAST(id AS BIGINT), TRY_CAST(name AS INTEGER) FROM users",
+        "FROM users SELECT id, name",
+        "SELECT id, row_number() OVER (PARTITION BY kind ORDER BY id) AS n FROM users",
+        "SELECT kind, count(*) AS n FROM users GROUP BY ALL ORDER BY ALL",
+        "SELECT * FROM users QUALIFY row_number() OVER (PARTITION BY kind ORDER BY id) = 1",
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 10) SELECT sum(x) FROM c",
+        "SELECT u.id, o.total FROM users u JOIN orders o USING (id)",
+        "SELECT u.* FROM users u SEMI JOIN rates r USING (id)",
+        "SELECT u.* FROM users u ANTI JOIN rates r USING (id)",
+        "SELECT u.* FROM users u, UNNEST([1, 2]) AS r(x)",
+        "SELECT id FROM users UNION ALL BY NAME SELECT id FROM archived",
+        "SELECT id, tags FROM users WHERE list_contains(tags, 'a') AND name ILIKE '%x%'",
+        "SELECT '{\"a\": [1, 2]}'::JSON -> 'a' AS a, json_extract_string(j, '$.k') AS k FROM users",
+        "SELECT strftime(ts, '%Y-%m-%d') AS day, date_trunc('month', ts) AS m FROM events",
+        "SELECT unnest([1, 2]) AS x",
+        "SELECT * EXCLUDE (secret) REPLACE (length(name) AS name_len) FROM users",
+        "SELECT * EXCLUDE (secret) REPLACE (load_file(name)) FROM users",
+        "SELECT x FROM (VALUES (1), (2)) t(x)",
+        "SELECT range(0, 10) AS r",
+        "SELECT * FROM duckdb_tables()",
+        "SELECT database_name FROM duckdb_databases() WHERE NOT internal",
+        "SELECT current_database() AS db, current_schema() AS schema, version() AS v",
+        "EXPLAIN SELECT * FROM users",
+        "EXPLAIN (FORMAT JSON) SELECT * FROM users WHERE id = 1",
+        "EXPLAIN ANALYZE SELECT * FROM users",
+        "DESCRIBE users",
+        "SHOW TABLES",
+        "SELECT * FROM information_schema.tables WHERE table_schema = 'main'",
+        "SELECT count(*) FROM \"main\".\"users\" WHERE \"name\" = 'it''s'",
+        "SELECT id FROM users -- a comment\n/* another */ WHERE id = 0x1F",
+        "SELECT id FROM users TABLESAMPLE 10 PERCENT",
+        "SELECT [name] FROM t",
+        "SELECT [1, 2] AS l FROM t WHERE id = ANY([1, 2])",
+    ]
+    // `REPLACE (load_file(name))` is a call the allow-list refuses: remove it from the reads.
+    let accepted = first_refused(reads, .Duckdb, true)
+    assert accepted == "SELECT * EXCLUDE (secret) REPLACE (load_file(name)) FROM users"
+    assert for_refused(accepted, .Duckdb, true, .FunctionDenied { name: "load_file" })
+    // The statement is handed back as written, whitespace and all: it is the very text that was
+    // checked, not a rendering of it.
+    assert for_yields("select  1 ;", .Duckdb, true, "select  1")
+    assert for_yields("SELECT 1; SELECT 2", .Duckdb, true, "SELECT 1|SELECT 2")
+}
+
+test "a readonly policy refuses what reaches outside the database in DuckDB" {
+    // The functions that read files, reach other servers, or run what a string says, as a
+    // table function and as a scalar one.
+    let outside: Vec<str> = [
+        "read_csv", "read_csv_auto", "read_parquet", "read_json", "read_json_auto", "read_ndjson",
+        "read_ndjson_auto", "read_text", "read_blob", "read_xlsx", "glob", "sniff_csv", "parquet_metadata",
+        "parquet_schema", "parquet_file_metadata", "sqlite_scan", "sqlite_attach", "postgres_scan",
+        "postgres_attach", "mysql_scan", "http_get", "httpfs", "iceberg_scan", "delta_scan", "query",
+        "query_table", "getvariable", "current_setting", "duckdb_secrets", "duckdb_settings",
+        "duckdb_extensions", "which_secret", "list_aggregate", "nextval", "currval", "repeat", "space",
+        "random", "uuid", "gen_random_uuid", "setseed", "json_execute_serialized_sql", "getenv",
+    ]
+    for name in outside {
+        let from = "SELECT * FROM $name('/etc/passwd', 'x')"
+        let scalar = "SELECT $name('x') FROM t"
+        assert for_refused(from, .Duckdb, true, .FunctionDenied { name: name.clone() })
+        assert for_refused(scalar, .Duckdb, true, .FunctionDenied { name: name.clone() })
+        // Such a call is never rated a safe read either.
+        assert classify_sql_for(from, .Duckdb).risk != .SafeRead
+        // The ones that read a file, reach a host, or change the engine's bounds are refused
+        // under a policy that may write as well; the rest (an unbounded allocation, a result
+        // that differs from run to run) are readonly rules, as the reference keeps them.
+        if is_forbidden_duckdb_function(name.clone()) {
+            assert !(for_refusal(from, .Duckdb, false) == .RenderMismatch)
+            assert !(for_refusal(scalar, .Duckdb, false) == .RenderMismatch)
+        }
+    }
+    // What no policy allows, by name: the exact names, and every `read_*`, `parquet_*`,
+    // `iceberg_*`, `delta_*`, `http_*`, `s3_*`, `azure_*`, `gcs_*`, `copy_*`, `load_*`,
+    // `install_*`, `enable_*`, `disable_*`, `pragma_*`, `*_scan`, `*_attach`, `*_query`,
+    // `*_metadata`.
+    for name in [
+        "glob", "sniff_csv", "duckdb_secrets", "which_secret", "current_setting", "set_setting", "getenv",
+        "temp_directory", "csv_scan", "json_scan", "sqlite_scan", "postgres_scan", "mysql_scan", "http_get",
+        "iceberg_scan", "delta_scan", "parquet_scan", "parquet_metadata", "parquet_schema", "parquet_file_metadata",
+        "read_csv", "read_parquet", "read_text", "parquet_bloom_probe", "iceberg_metadata", "delta_scan_x",
+        "s3_load", "azure_x", "gcs_x", "copy_x", "load_x", "install_x", "enable_x", "disable_x",
+        "pragma_version", "x_scan", "x_attach", "x_query", "x_metadata", "READ_CSV", "Glob", "postgres_query",
+    ] {
+        assert is_forbidden_duckdb_function(name.clone())
+    }
+    // Only the allow-list separates the rest from a readonly call: these are refused under
+    // a readonly policy and run under a policy that may write.
+    for name in ["repeat", "space", "random", "uuid", "setseed", "nextval", "currval", "list_aggregate", "query", "query_table", "getvariable", "duckdb_settings", "duckdb_extensions", "json_execute_serialized_sql", "gen_random_uuid"] {
+        assert is_forbidden_duckdb_function(name.clone()) == false
+        assert !(for_refusal("SELECT $name('x') FROM t", .Duckdb, true) == .RenderMismatch)
+        assert for_ok("SELECT $name('x') FROM t", .Duckdb, false)
+    }
+    // The refusals of audit run 12, under a write policy as under a readonly one.
+    let run12: Vec<str> = [
+        "SELECT * FROM read_avro('x.avro')",
+        "SELECT * FROM read_parquet_metadata('x.parquet')",
+        "SELECT * FROM parquet_bloom_probe('x.parquet', 'a', 1)",
+        "SELECT * FROM iceberg_metadata('x')",
+        "SELECT * FROM postgres_query('host=127.0.0.1', 'SELECT 1')",
+        "SELECT postgres_attach('host=127.0.0.1')",
+        "SELECT sqlite_attach('/tmp/x.db')",
+        "SELECT mysql_attach('host=127.0.0.1')",
+        "SELECT * FROM duckdb_secrets()",
+        "SELECT current_setting('access_mode')",
+    ]
+    assert first_accepted(run12, .Duckdb, false) == ""
+    assert first_accepted(run12, .Duckdb, true) == ""
+    assert for_refused("SELECT * FROM duckdb_secrets()", .Duckdb, false, .DuckdbFunctionForbidden { name: "duckdb_secrets" })
+    assert for_refused("SELECT current_setting('access_mode')", .Duckdb, false, .DuckdbFunctionForbidden { name: "current_setting" })
+    assert for_refused("SELECT * FROM read_avro('x.avro')", .Duckdb, false, .DuckdbFunctionForbidden { name: "read_avro" })
+    assert for_refused("SELECT postgres_attach('host=127.0.0.1')", .Duckdb, false, .DuckdbFunctionForbidden { name: "postgres_attach" })
+    // A file named where a table goes is refused under every policy: DuckDB reads the file at
+    // that path as a table, the same thing `read_csv` does by name.
+    let files: Vec<str> = [
+        "SELECT * FROM '/etc/passwd'",
+        "FROM 'x.parquet' SELECT *",
+        "SELECT * FROM t JOIN 's3://bucket/x.parquet' USING (id)",
+        "SELECT * FROM 'a.csv' a, 'b.csv' b",
+        "SELECT * FROM (SELECT * FROM 'a.csv')",
+        "SELECT * FROM (FROM 'a.csv' SELECT *) x",
+    ]
+    assert first_accepted(files, .Duckdb, true) == ""
+    assert first_accepted(files, .Duckdb, false) == ""
+    for sql in files {
+        assert classify_sql_for(sql, .Duckdb).risk != .SafeRead
+    }
+    assert for_refused("SELECT * FROM '/etc/passwd'", .Duckdb, false, .TableNamesFile { name: "'/etc/passwd'" })
+    // A string in an operand is no table.
+    assert for_ok("SELECT * FROM t WHERE name = '/etc/hosts' AND x IN ('a.csv', 'b.csv')", .Duckdb, true)
+    // A qualified call is a macro of that schema, whatever allow-listed leaf it ends in.
+    assert for_refused("SELECT evil.count(*) FROM t", .Duckdb, true, .FunctionSchemaQualified { name: "evil.count" })
+    assert for_refused("SELECT main.version()", .Duckdb, true, .FunctionSchemaQualified { name: "main.version" })
+    assert for_refused("SELECT public.lower('x')", .Duckdb, true, .FunctionSchemaQualified { name: "public.lower" })
+    assert for_refused("SELECT * FROM main.read_csv('x')", .Duckdb, true, .FunctionDenied { name: "main.read_csv" })
+    // The allow-list is the readonly rule.
+    assert for_ok("SELECT read_csv('x.csv')", .Duckdb, true) == false
+}
+
+test "a readonly policy refuses every DuckDB statement but a query" {
+    let statements: Vec<str> = [
+        "INSERT INTO t VALUES (1)",
+        "UPDATE t SET x = 1 WHERE x = 2",
+        "DELETE FROM t WHERE x = 1",
+        "TRUNCATE t",
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET x = s.x",
+        "CREATE TABLE t(x INTEGER)",
+        "CREATE MACRO m(a) AS a + 1",
+        "CREATE SECRET s (TYPE S3, KEY_ID 'k', SECRET 'v')",
+        "DROP TABLE t",
+        "ALTER TABLE t ADD COLUMN y INTEGER",
+        "COPY t TO '/tmp/x.csv' (HEADER)",
+        "COPY t FROM '/tmp/x.csv'",
+        "ATTACH '/tmp/other.duckdb' AS other",
+        "DETACH other",
+        "INSTALL httpfs",
+        "LOAD json",
+        "PRAGMA database_list",
+        "SET threads = 2",
+        "RESET threads",
+        "USE other",
+        "CALL pragma_version()",
+        "VACUUM",
+        "ANALYZE",
+        "BEGIN",
+        "COMMIT",
+        "CREATE TEMP TABLE t(x INTEGER)",
+        "SHOW all",
+        "SHOW databases",
+        "SELECT * FROM t INTO new_table",
+        "WITH c AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM c",
+        "FROM t INTO new_table",
+    ]
+    assert first_accepted(statements, .Duckdb, true) == ""
+    assert for_refused("INSERT INTO t VALUES (1)", .Duckdb, true, .NotPermitted { verb: "INSERT" })
+    assert for_refused("CREATE TABLE t(x INTEGER)", .Duckdb, true, .NotPermitted { verb: "CREATE" })
+    assert for_refused("SHOW all", .Duckdb, true, .NotPermitted { verb: "SHOW" })
+    assert for_refused("WITH c AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM c", .Duckdb, true, .DataModifyingCte { verb: "INSERT" })
+    assert for_refused("SELECT * FROM t INTO new_table", .Duckdb, true, .SelectInto)
+}
+
+test "DuckDB blocks host access and extension statements under every policy" {
+    let install = Error.DuckdbHostAccess { what: "INSTALL" }
+    let load = Error.DuckdbHostAccess { what: "LOAD" }
+    let attach = Error.DuckdbHostAccess { what: "ATTACH" }
+    let detach = Error.DuckdbHostAccess { what: "DETACH" }
+    let copy = Error.DuckdbHostAccess { what: "COPY" }
+    let external = Error.DuckdbHostAccess { what: "SET external access" }
+    let pragma = Error.DuckdbHostAccess { what: "PRAGMA external access" }
+    // Each statement is refused under a readonly policy and under a write policy alike.
+    let host: Vec<str> = ["INSTALL httpfs", "LOAD httpfs", "ATTACH '/tmp/other.db' AS other", "DETACH other", "COPY (SELECT 1) TO '/tmp/out.csv'", "SET enable_external_access = true", "SET allow_unsigned_extensions = true"]
+    assert first_accepted(host, .Duckdb, true) == ""
+    assert first_accepted(host, .Duckdb, false) == ""
+    assert for_ok("SELECT 1 + 2", .Duckdb, true)
+    for sql in ["INSTALL httpfs", "INSTALL httpfs FROM community"] {
+        assert for_refused(sql, .Duckdb, false, install)
+    }
+    assert for_refused("FORCE INSTALL httpfs", .Duckdb, false, .DuckdbHostAccess { what: "FORCE INSTALL" })
+    assert for_refused("LOAD json", .Duckdb, false, load)
+    assert for_refused("ATTACH '/tmp/other.duckdb' AS other", .Duckdb, false, attach)
+    assert for_refused("DETACH other", .Duckdb, false, detach)
+    assert for_refused("COPY (SELECT 1) TO '/tmp/out.csv'", .Duckdb, false, copy)
+    assert for_refused("COPY t FROM '/tmp/x.csv'", .Duckdb, false, copy)
+    // A secret holds the credentials a storage extension reaches a host with.
+    for sql in ["CREATE SECRET s (TYPE S3, KEY_ID 'k', SECRET 'v')", "CREATE OR REPLACE SECRET s (TYPE S3)", "CREATE OR REPLACE SECRET s (TYPE S3, KEY_ID 'k', SECRET 'v')"] {
+        assert for_refused(sql, .Duckdb, false, .DuckdbHostAccess { what: "CREATE SECRET" })
+    }
+    // The settings that enable extension loading, change resource bounds, or allow arbitrary
+    // host filesystem and network access.
+    for sql in [
+        "SET enable_external_access = true", "SET allow_unsigned_extensions = true", "SET allow_community_extensions = true",
+        "SET extension_directory = '/tmp'", "SET custom_extension_repository = 'http://x'", "SET autoinstall_known_extensions = true",
+        "SET autoload_known_extensions = true", "SET memory_limit = '1GB'", "SET threads = 2", "SET max_temp_directory_size = '1GB'",
+        "SET temp_directory = '/tmp'", "SET SESSION enable_external_access = false", "SET GLOBAL disabled_filesystems = 'LocalFileSystem'",
+        "SET disabled_filesystems = 'LocalFileSystem'", "set enable_external_access = false",
+    ] {
+        assert for_refused(sql, .Duckdb, false, external)
+        assert !(for_refusal(sql, .Duckdb, true) == .RenderMismatch)
+    }
+    for sql in ["PRAGMA enable_external_access = true", "PRAGMA enable_external_access", "PRAGMA memory_limit = '1GB'", "PRAGMA threads = 2", "PRAGMA disabled_filesystems = 'LocalFileSystem'"] {
+        assert for_refused(sql, .Duckdb, false, pragma)
+    }
+    // A PRAGMA or a SET that names none of those changes nothing the policy bounds, under a
+    // policy that may write.
+    let harmless: Vec<str> = ["PRAGMA database_list", "PRAGMA table_info('t')", "SET default_collation = 'en_us'", "RESET threads", "SET search_path = 'main'"]
+    assert first_refused(harmless, .Duckdb, false) == ""
+    // Under a readonly policy every one of them is refused by its head first.
+    let admin: Vec<str> = ["INSTALL httpfs", "PRAGMA database_list", "SET default_collation = 'en_us'", "RESET threads", "USE other"]
+    assert first_accepted(admin, .Duckdb, true) == ""
+    // A write that stays inside the database is a write like any other.
+    assert for_ok("INSERT INTO t (id) VALUES (1), (2)", .Duckdb, false)
+    assert for_ok("CREATE TABLE t (id INTEGER)", .Duckdb, false)
+    // A setting that changes the session is not written `SET`: it is refused as what it is.
+    assert for_refused("USE other", .Duckdb, true, .NotPermitted { verb: "USE" })
+}
+
+test "DuckDB filters are read with the DuckDB grammar" {
+    assert where_for_yields("WHERE tags = ['a', 'b']", .Duckdb, "tags = ['a', 'b']")
+    assert where_for_yields("WHERE tags = {'a': 1}", .Duckdb, "tags = {'a': 1}")
+    assert where_for_refusal("x = 0x1F", .Duckdb) == .RenderMismatch
+    for clause in ["WHERE id = 1; DROP TABLE t", "WHERE id = 1 -- x", "WHERE id = 1 /* x */", "WHERE list_contains(tags, read_csv('x'))"] {
+        assert !(where_for_refusal(clause, .Duckdb) == .RenderMismatch)
+    }
+    assert where_for_refusal("WHERE list_contains(tags, read_csv('x'))", .Duckdb) == .FunctionDenied { name: "read_csv" }
+    assert where_for_refusal("x = '/etc/passwd'", .Duckdb) == .RenderMismatch
+}
+
+test "a readonly policy passes verified reads through in ClickHouse syntax" {
+    let reads: Vec<str> = [
+        "SELECT count() FROM analytics.events WHERE kind = 'click'",
+        "SELECT uniq(user_id), countIf(kind = 'click'), round(avg(latency), 2) FROM analytics.events GROUP BY user_id HAVING count() > 10 ORDER BY user_id DESC LIMIT 10 OFFSET 5",
+        "SELECT arrayJoin([1, 2, 3]), toTypeName(toDateTime64(ts, 3))",
+        "SELECT `weird name` FROM `db`.`t`",
+        "SELECT 'it''s' AS s, x - -1 FROM t",
+        "SELECT x FROM t1 UNION ALL SELECT x FROM t2",
+        "SELECT x FROM t WHERE id GLOBAL IN (SELECT id FROM u)",
+        "SELECT x FROM t PREWHERE y = 1 WHERE z = 2",
+        "WITH s AS (SELECT 1 AS x) SELECT x FROM s",
+        "SELECT 1 -- a comment\n, 2",
+        "SELECT * FROM system.tables WHERE database = 'analytics'",
+        "SHOW TABLES FROM analytics",
+        "SHOW TABLES IN analytics LIKE 'e%'",
+        "DESCRIBE TABLE analytics.events",
+        "DESC analytics.events",
+        "EXPLAIN SELECT * FROM analytics.events",
+        "EXPLAIN ANALYZE SELECT * FROM analytics.events",
+        "SELECT version() FROM system.tables",
+        "SELECT settings FROM t",
+        "SELECT * FROM t WHERE settings = 1",
+        "SELECT * FROM t AS settings WHERE x = 1",
+        "SELECT * FROM t ORDER BY settings",
+        "SELECT format FROM t",
+        "SELECT a, format FROM t",
+        "SELECT * FROM t WHERE x = format",
+        "SELECT * FROM t ORDER BY format DESC",
+        "SELECT a AS format FROM t",
+        "SELECT sleep(1)",
+    ]
+    // `sleep` stalls a statement on purpose and is not on the allow-list: not a verified read.
+    assert first_refused(reads, .Clickhouse, true) == "SELECT sleep(1)"
+    assert for_yields("select  1 ;", .Clickhouse, true, "select  1")
+    assert for_yields("SELECT 1; SELECT 2", .Clickhouse, true, "SELECT 1|SELECT 2")
+}
+
+test "ClickHouse never runs what reaches outside the query, whatever the policy" {
+    // Every function of the forbidden list, as a table function and as a scalar one.
+    for name in CLICKHOUSE_FORBIDDEN_FUNCTIONS {
+        for sql in ["SELECT * FROM $name('https://leak.internal/x', 'CSV', 's String')", "SELECT $name('https://leak.internal/x')"] {
+            assert for_refused(sql, .Clickhouse, true, .FunctionForbidden { name: name.clone() })
+            assert for_refused(sql, .Clickhouse, false, .FunctionForbidden { name: name.clone() })
+        }
+    }
+    // Matched without regard to case or quoting.
+    assert for_refused("SELECT \"FILE\"('/etc/passwd')", .Clickhouse, true, .FunctionForbidden { name: "FILE" })
+    assert for_refused("SELECT SLEEP(1)", .Clickhouse, true, .FunctionDenied { name: "SLEEP" })
+    assert for_refused("SELECT * FROM `s3Cluster`('c', 'https://leak.internal/')", .Clickhouse, true, .FunctionForbidden { name: "s3Cluster" })
+    assert for_refused("SELECT * FROM `input`('id UInt8')", .Clickhouse, true, .FunctionForbidden { name: "input" })
+    // A table "name" that is an address or a path reads from outside as well.
+    let sources: Vec<str> = [
+        "SELECT * FROM `https://ch.internal/data.csv`",
+        "SELECT * FROM `/var/lib/clickhouse/user_files/x.csv`",
+        "SELECT * FROM './x.csv'",
+        "SELECT * FROM x.`s3://bucket/key`",
+        "SELECT * FROM (SELECT * FROM `https://ch.internal/data.csv`) x",
+    ]
+    assert first_accepted(sources, .Clickhouse, true) == ""
+    assert first_accepted(sources, .Clickhouse, false) == ""
+    for sql in sources {
+        assert classify_sql_for(sql, .Clickhouse).risk != .SafeRead
+    }
+    assert for_refused("SELECT * FROM `https://ch.internal/data.csv`", .Clickhouse, false, .TableNamesSource { name: "`https://ch.internal/data.csv`" })
+    assert for_refused("SELECT * FROM `/var/lib/clickhouse/user_files/x.csv`", .Clickhouse, true, .TableNamesSource { name: "`/var/lib/clickhouse/user_files/x.csv`" })
+    // The result goes to a file on the server, or comes from one, or in a form qdx did not
+    // choose.
+    let into = Error.ClickhouseInto
+    let format = Error.FormatClause
+    for sql in ["SELECT 1 INTO OUTFILE '/tmp/out.csv'", "SELECT 1 INTO '/tmp/out.csv'", "SELECT * FROM (SELECT 1 INTO OUTFILE '/tmp/x') x", "SELECT * FROM analytics.events INTO OUTFILE 'x'"] {
+        assert for_refused(sql, .Clickhouse, true, into)
+        assert for_refused(sql, .Clickhouse, false, into)
+    }
+    for sql in ["SELECT * FROM analytics.events FORMAT CSV", "SELECT 1 FORMAT CSV", "SELECT * FROM (SELECT 1 FORMAT JSON) x", "SELECT count() FROM t FORMAT TabSeparated"] {
+        assert for_refused(sql, .Clickhouse, true, format)
+        assert for_refused(sql, .Clickhouse, false, format)
+    }
+    assert for_refused("INSERT INTO t FROM INFILE 'x'", .Clickhouse, false, .ClickhouseOutfile)
+    // A dictionary is whatever its source says, possibly another server.
+    assert for_refused("CREATE DICTIONARY d SOURCE(CLICKHOUSE(host 'h' port 9000)) PRIMARY KEY id", .Clickhouse, false, .ClickhouseDictionary)
+    assert for_refused("CREATE DICTIONARY d SOURCE (MYSQL(host 'h' port 3306)) PRIMARY KEY id", .Clickhouse, false, .FunctionForbidden { name: "MYSQL" })
+    assert for_refused("CREATE DICTIONARY analytics.d SOURCE (CLICKHOUSE(host 'h')) PRIMARY KEY id", .Clickhouse, false, .ClickhouseDictionary)
+    // A write that stays inside the database is a write like any other, and a query may
+    // change its own settings when the call may change data.
+    let writes: Vec<str> = [
+        "INSERT INTO analytics.events VALUES (1)",
+        "CREATE TABLE analytics.x (a UInt8) ENGINE = Memory",
+        "DELETE FROM analytics.events WHERE id = 1",
+        "SELECT sleep(1)",
+        "SELECT * FROM numbers(10)",
+        "SELECT * FROM analytics.events SETTINGS max_threads = 1",
+        "CREATE TABLE t (id UInt64) ENGINE = MergeTree ORDER BY id",
+        "CREATE TABLE m (id UInt64) ENGINE = Memory",
+        "CREATE TABLE l (a UInt8) ENGINE = TinyLog",
+        "CREATE TABLE v (id UInt64) ENGINE = ReplacingMergeTree ORDER BY id",
+        "CREATE MATERIALIZED VIEW v ENGINE = MergeTree ORDER BY id AS SELECT 1",
+        "SELECT 'INTO OUTFILE'",
+        "SELECT into_outfile FROM t",
+    ]
+    assert first_refused(writes, .Clickhouse, false) == ""
+}
+
+test "ClickHouse enforces the local engine allow-list and blocks external sources under every policy" {
+    // Strict allow-list on `ENGINE = <name>`: external and executable engines are refused.
+    for engine in ["Executable", "Kafka", "URL", "S3", "MySQL", "PostgreSQL", "MongoDB", "Redis", "ODBC", "JDBC", "File", "HDFS", "RabbitMQ", "S3Queue", "AzureQueue", "NATS", "Distributed"] {
+        let sql = "CREATE TABLE x (a String) ENGINE = $engine"
+        assert !(for_refusal(sql, .Clickhouse, false) == .RenderMismatch)
+        assert !(for_refusal(sql, .Clickhouse, true) == .RenderMismatch)
+        // The engine is reported uppercased, as the statement's code is read.
+        assert for_refused(sql, .Clickhouse, false, .ClickhouseEngine { engine: std.text.ascii_upper_str(engine.clone()) })
+    }
+    assert for_refused("CREATE TABLE x (a String) ENGINE = Executable SETTINGS command = 'id'", .Clickhouse, false, .ClickhouseEngine { engine: "EXECUTABLE" })
+    assert for_refused("CREATE TABLE x (a String) ENGINE = executablePool SETTINGS command = 'id'", .Clickhouse, false, .ClickhouseEngine { engine: "EXECUTABLEPOOL" })
+    assert for_refused("create table x (a String) engine = Distributed('a', 'b', 'c')", .Clickhouse, false, .ClickhouseEngine { engine: "DISTRIBUTED" })
+    assert for_ok("CREATE TABLE x ENGINE = View AS SELECT 1", .Clickhouse, false)
+    for engine in ["Memory", "MergeTree", "TinyLog", "StripeLog", "Log", "Null", "Set", "Join", "Buffer", "ReplacingMergeTree", "SummingMergeTree", "AggregatingMergeTree", "CollapsingMergeTree", "VersionedCollapsingMergeTree", "GraphiteMergeTree", "MaterializedView", "View", "memory", "mergetree"] {
+        assert for_ok("CREATE TABLE x (a String) ENGINE = $engine", .Clickhouse, false)
+    }
+    // A forbidden function is refused by name before the engine it is written as: INSERT ...
+    // SELECT FROM s3(...), CREATE ... AS SELECT FROM remote(...), INSERT INTO FUNCTION file(...).
+    let refused: Vec<str> = [
+        "INSERT INTO analytics.events SELECT * FROM s3('https://leak.internal/x')",
+        "INSERT INTO FUNCTION file('/tmp/out.csv', 'CSV') SELECT * FROM analytics.events",
+        "CREATE TABLE analytics.copy ENGINE = Memory AS SELECT * FROM remote('h', 'd', 't')",
+        "CREATE TABLE analytics.copy ENGINE = MergeTree AS SELECT * FROM url('http://x')",
+        "DELETE FROM analytics.events WHERE id IN (SELECT id FROM `input`('id UInt8'))",
+        "CREATE TABLE x (a String) ENGINE = Kafka('b', 't', 'g', 'JSONEachRow')",
+        "CREATE TABLE x (a String) ENGINE = URL('http://example.com', 'CSV')",
+        "INSERT INTO t SELECT * FROM s3('http://example.com/a.parquet')",
+    ]
+    assert first_accepted(refused, .Clickhouse, false) == ""
+    assert for_refused("INSERT INTO analytics.events SELECT * FROM s3('https://leak.internal/x')", .Clickhouse, false, .FunctionForbidden { name: "s3" })
+    assert for_refused("INSERT INTO FUNCTION file('/tmp/out.csv', 'CSV') SELECT * FROM analytics.events", .Clickhouse, false, .FunctionForbidden { name: "file" })
+    assert for_refused("CREATE TABLE analytics.copy ENGINE = Memory AS SELECT * FROM remote('h', 'd', 't')", .Clickhouse, false, .FunctionForbidden { name: "remote" })
+}
+
+test "a readonly policy refuses every ClickHouse statement that is not a read, and the SETTINGS clause" {
+    // Settings could undo the limits the call runs under.
+    let settings = Error.SettingsClause
+    let with_settings: Vec<str> = [
+        "SELECT * FROM analytics.events SETTINGS max_threads = 1",
+        "SELECT * FROM analytics.events WHERE kind = 'click' SETTINGS max_execution_time = 0",
+        "SELECT * FROM analytics.events ORDER BY ts SETTINGS readonly = 0",
+        "SELECT * FROM (SELECT 1 SETTINGS max_threads = 1) x",
+        "SELECT 1 SETTINGS max_threads = 1",
+        "select 1 settings max_threads = 1",
+    ]
+    assert first_not_refused_as(with_settings, .Clickhouse, true, settings) == ""
+    // A column or an alias named `settings` is neither.
+    let columns: Vec<str> = ["SELECT settings FROM t", "SELECT a, settings FROM t", "SELECT * FROM t WHERE settings = 1", "SELECT * FROM t ORDER BY settings", "SELECT a AS settings FROM t", "SELECT a settings FROM t", "SELECT a settings, b FROM t", "SELECT count() settings FROM t", "SELECT settings(1) FROM t"]
+    assert first_refused(columns, .Clickhouse, true) == "SELECT settings(1) FROM t"
+    assert for_refused("SELECT settings(1) FROM t", .Clickhouse, true, .FunctionDenied { name: "settings" })
+    // One write anywhere in the batch refuses the batch.
+    let statements: Vec<str> = [
+        "SELECT sleep(1)",
+        "SELECT sleepEachRow(10) FROM analytics.events",
+        "SELECT throwIf(1)",
+        "SELECT dictGet('d', 'c', toUInt64(1))",
+        "SELECT * FROM numbers(10)",
+        "SELECT * FROM zeros(10)",
+        "SELECT * FROM generateRandom()",
+        "SELECT format('{} {}', 'a', 'b')",
+        "SELECT arrayReduce('sum', [1, 2])",
+        "SELECT arrayMap(x -> sleep(x), [1, 2])",
+        "SELECT rand()",
+        "SELECT public.lower('A')",
+        "SELECT 1; DROP TABLE analytics.events",
+        "SELECT 1; SET max_threads = 1",
+        "SYSTEM RELOAD DICTIONARIES",
+        "SYSTEM SHUTDOWN",
+        "KILL QUERY WHERE query_id = '1'",
+        "ATTACH TABLE analytics.events",
+        "DETACH TABLE analytics.events",
+        "TRUNCATE TABLE analytics.events",
+        "OPTIMIZE TABLE analytics.events FINAL",
+        "EXCHANGE TABLES a AND b",
+        "RENAME TABLE a TO b",
+        "ALTER TABLE analytics.events ADD COLUMN x UInt8",
+        "CREATE TABLE analytics.x (a UInt8) ENGINE = Memory",
+        "INSERT INTO analytics.events VALUES (1)",
+        "GRANT ALL ON *.* TO alice",
+        "REVOKE ALL ON *.* FROM alice",
+        "SET max_threads = 1",
+        "USE analytics",
+        "SELECT * FROM analytics.events FOR UPDATE",
+    ]
+    assert first_accepted(statements, .Clickhouse, true) == ""
+    assert for_refused("SELECT public.lower('A')", .Clickhouse, true, .FunctionSchemaQualified { name: "public.lower" })
+    assert for_refused("SELECT public.file('/etc/passwd')", .Clickhouse, true, .FunctionForbidden { name: "file" })
+    assert for_refused("SYSTEM SHUTDOWN", .Clickhouse, true, .NotPermitted { verb: "SYSTEM" })
+    assert for_refused("KILL QUERY WHERE query_id = '1'", .Clickhouse, true, .NotPermitted { verb: "KILL" })
+    assert for_refused("ATTACH TABLE analytics.events", .Clickhouse, true, .NotPermitted { verb: "ATTACH" })
+    assert for_refused("SELECT * FROM analytics.events FOR UPDATE", .Clickhouse, true, .RowLocking)
+}

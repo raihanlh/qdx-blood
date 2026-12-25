@@ -1465,7 +1465,7 @@ test "the object tools keep to their caps and their namespaces, and explain neve
         assert resource is .Reply(_) && resource_text_of(result_of(reply_text(move resource))?).contains("outside the database 'shop'")
         let joins = McpServer.handle(mut server, call("suggest_joins", r#"{"connection": "shop-mongo", "namespace": "admin"}"#))
         assert joins is .Reply(_) && text_of(result_of(reply_text(move joins))?).contains("outside the database 'shop'")
-        // A driver the policy has no rules for lists its objects but runs no query.
+        // A driver this build has no package for lists its objects but runs no query.
         let no_rules = McpServer.handle(mut server, call("run_query", r#"{"connection": "app-sqlite", "query": "SELECT 1"}"#))
         assert no_rules is .Reply(_) && text_of(result_of(reply_text(move no_rules))?).contains("queries are not available for SQLite")
         let no_filter = McpServer.handle(mut server, call("count_rows", r#"{"connection": "app-sqlite", "object": "users", "filter": "1 = 1"}"#))

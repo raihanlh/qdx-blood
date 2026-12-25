@@ -88,8 +88,9 @@ pub struct QueryClassification {
 /// classifier a program provides, and an agent never gets to pick the risk of its own draft.
 /// `policy.blood` gives the layer, `QueryClassifier.Policy`, over `classify_query`. A layer
 /// answers for every driver and fails closed: SQL that does not scan or calls a function
-/// outside the allow-list, a MongoDB command that is not a recognised read, and any text for a
-/// driver the policy has no rules for are never `SafeRead`, so history redacts them. A root
+/// outside the allow-list of its dialect, a MongoDB command that is not a recognised read, and
+/// a Redis batch holding a command that is not a permitted read are never `SafeRead`, so
+/// history redacts them. A root
 /// wires the layer, as in `provide { QueryClassifier.Policy }`.
 pub service QueryClassifier {
     /// Classifies a SQL, MongoDB or Redis query into `SafeRead`, `Mutating` or `Destructive`

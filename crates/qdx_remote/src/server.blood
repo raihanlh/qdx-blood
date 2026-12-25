@@ -1281,7 +1281,8 @@ fn not_found(name: str) -> qdx.core.QdxError {
 /// refuses a statement that writes before it reaches a connection; under a write policy it
 /// still bounds the text and applies the structural rules, which refuse a MongoDB stage that
 /// leaves the connection's database whatever the policy says. Only PostgreSQL and MongoDB have
-/// rules: for any other driver no text can be verified, so none is run.
+/// a driver package in this build: for any other driver the policy judges the text all the same
+/// (`qdx.core.classify_query`), but none is run, since nothing here could run it.
 pub fn ensure_query_readable(driver: qdx.core.DriverKind, text: str, policy: qdx.core.ExecutionPolicy) fails { qdx.core.QdxError } {
     match driver {
         .Postgres => {
@@ -1290,7 +1291,7 @@ pub fn ensure_query_readable(driver: qdx.core.DriverKind, text: str, policy: qdx
         .Mongo => {
             let _ = qdx.core.parse_and_validate_mongo_command(text, policy)?
         },
-        .Redis | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => fail .PolicyBlocked("queries are not available for ${qdx.core.DriverKind.display_name(driver)} connections: the policy has no rules for its commands, so no text can be verified"),
+        .Redis | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => fail .PolicyBlocked("queries are not available for ${qdx.core.DriverKind.display_name(driver)} connections: this build has no driver for it, so no text can be run"),
     }
 }
 

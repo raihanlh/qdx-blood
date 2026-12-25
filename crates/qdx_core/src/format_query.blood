@@ -44,6 +44,9 @@ priv const SQL_CLAUSES: [str; 20] = [
 /// written back as one command per line, its arguments quoted only where the command-line
 /// parser needs it, and a line that does not parse is reported. An empty query is refused.
 ///
+/// The parser of a Redis command line and its inverse live in `policy.blood`, beside the policy
+/// that validates a batch for the executor, so the two share one parser.
+///
 /// A query longer than `MAX_SQL_INPUT_BYTES` is handed back exactly as it came, for every
 /// driver and without being looked at: it is more than any driver accepts, and checking that
 /// first keeps the work above bounded.
@@ -80,7 +83,8 @@ pub fn format_query(driver: DriverKind, query: str) -> str fails { QdxError } {
 /// Formats a Redis command batch: one command per line, arguments separated by a single space
 /// and quoted only where the parser needs it, with line endings and blank lines normalized
 /// away. Comment lines are kept as written. Every command line is parsed and rendered again by
-/// `parse_redis_command_line` and `redis_quote_arg`, which are one parser and its inverse, so
+/// `parse_redis_command_line` and `redis_quote_arg` of `policy.blood`, which are one parser and
+/// its inverse, so
 /// the formatted batch runs exactly the commands the original did; a line that does not parse
 /// is reported instead of being reformatted.
 priv fn format_redis_commands(query: str) -> str fails { QdxError } {
@@ -120,198 +124,6 @@ priv fn format_redis_commands(query: str) -> str fails { QdxError } {
         fail .Query("Redis command batch must not be empty")
     }
     out
-}
-
-/// Whitespace that separates the arguments of a Redis command line: the ASCII set `redis-cli`
-/// splits on. Any other whitespace (a non-breaking space, for one) belongs to the argument.
-priv fn is_redis_space(c: std.text.Char) -> bool {
-    c == ' ' || c == '\t' || c == '\n' || c == 0x0B || c == 0x0C || c == '\r'
-}
-
-/// Whether byte `b` is one of the ASCII whitespace bytes `is_redis_space` names.
-priv fn is_redis_space_byte(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\n' || b == 0x0B || b == 0x0C || b == '\r'
-}
-
-/// Whether a line of a Redis command batch carries no command: blank, or a comment, which
-/// starts with `#` or `//` once leading whitespace is removed (as in `redis-cli`; a `#` in the
-/// middle of a line is part of an argument).
-///
-/// Only the ASCII whitespace of `is_redis_space` is skipped in front, exactly as much as the
-/// parser treats as a separator, so a line that opens with any other blank-looking character is
-/// an argument and not a comment.
-pub fn is_redis_comment_line(line: str) -> bool {
-    let at = std.text.skip_bytes(line, 0) { b => is_redis_space_byte(b) }
-    let rest = line[at..]
-    rest.is_empty() || rest.starts_with("#") || rest.starts_with("//")
-}
-
-/// The refusal for a quote that does not close before the end of its line.
-priv fn redis_unterminated_quote(quote: str) -> QdxError {
-    .Query("invalid Redis command: unterminated $quote quote (a quoted argument must close on the same line)")
-}
-
-/// Parses one line of a Redis command batch into its arguments, the way `redis-cli` splits
-/// them: arguments are separated by ASCII whitespace, `'...'` is taken literally with no
-/// escapes, and inside `"..."` a backslash escapes `"` and `\`, is `\n`, `\r`, `\t`, `\b`,
-/// `\a`, or `\xHH` for an ASCII byte, and is otherwise dropped. Text that touches, quoted or
-/// not, forms one argument. A quote that does not close before the end of the line is refused,
-/// so a command can never run on past the line it was read from.
-pub fn parse_redis_command_line(line: str) -> Vec<str> fails { QdxError } {
-    let args: Vec<str> = []
-    let current = ""
-    // Whether an argument is open: an empty pair of quotes is an argument of its own.
-    let open = false
-    let i: u64 = 0
-    while i < line.len() {
-        let decoded = std.text.decode_char(line, i)
-        let c = decoded.c
-        i += decoded.len
-        if is_redis_space(c) {
-            if open {
-                args.push(move current)
-                current = ""
-                open = false
-            }
-        } else if c == '\'' {
-            open = true
-            loop {
-                if i >= line.len() {
-                    fail redis_unterminated_quote("'")
-                }
-                let next = std.text.decode_char(line, i)
-                i += next.len
-                if next.c == '\'' {
-                    break
-                }
-                current.push_char(next.c)
-            }
-        } else if c == '"' {
-            open = true
-            loop {
-                if i >= line.len() {
-                    fail redis_unterminated_quote("\"")
-                }
-                let next = std.text.decode_char(line, i)
-                i += next.len
-                if next.c == '"' {
-                    break
-                }
-                let escaped = if next.c == '\\' {
-                    if i >= line.len() {
-                        fail redis_unterminated_quote("\"")
-                    }
-                    let after = std.text.decode_char(line, i)
-                    i += after.len
-                    after.c
-                } else {
-                    // Anything but a backslash is an ordinary character of the argument.
-                    current.push_char(next.c)
-                    continue
-                }
-                if escaped == 'n' {
-                    current.push("\n")
-                } else if escaped == 'r' {
-                    current.push("\r")
-                } else if escaped == 't' {
-                    current.push("\t")
-                } else if escaped == 'b' {
-                    current.push_byte(0x08)
-                } else if escaped == 'a' {
-                    current.push_byte(0x07)
-                } else if escaped == 'x' {
-                    current.push(redis_hex_escape(line, mut i)?)
-                } else {
-                    current.push_char(escaped)
-                }
-            }
-        } else {
-            open = true
-            current.push_char(c)
-        }
-    }
-    if open {
-        args.push(current)
-    }
-    args
-}
-
-/// The ASCII byte of the `\xHH` escape whose two characters follow `i` in `line`, which is
-/// moved past them. Both have to be hex digits, and the byte has to stay below `0x80`: an
-/// escape only covers ASCII, and anything else is written as UTF-8 text.
-priv fn redis_hex_escape(line: str, mut i: u64) -> str fails { QdxError } {
-    let high = redis_hex_digit_at(line, i)
-    i += 1
-    let low = redis_hex_digit_at(line, i)
-    i += 1
-    if high is .Some(h) && low is .Some(l) {
-        let byte = h * 16 + l
-        if byte >= 0x80 {
-            fail .Query("invalid Redis command: '\\xHH' escapes only cover ASCII bytes; write other characters as UTF-8 text")
-        }
-        return std.text.from_scalar(byte.to_u32())
-    }
-    fail .Query("invalid Redis command: '\\x' must be followed by two hex digits")
-}
-
-/// The value of the hex digit at byte `i` of `line`, or `.None` when there is no character
-/// there or it is not an ASCII hex digit.
-priv fn redis_hex_digit_at(line: str, i: u64) -> Option<u8> {
-    if i >= line.len() {
-        return .None
-    }
-    let c = std.text.decode_char(line, i).c
-    if c > 255 {
-        return .None
-    }
-    std.enc.hex_nibble(c.to_u8())
-}
-
-/// Renders `arg` so that `parse_redis_command_line` reads it back as exactly one argument
-/// holding `arg` again: bare when nothing in it needs quoting, otherwise `"..."` with
-/// backslash escapes. This is the parser's inverse, and the only way `qdx` puts a
-/// server-supplied name (a key prefix from the schema tree) into a command, so such a name can
-/// never end its argument and append a command of its own.
-pub fn redis_quote_arg(arg: str) -> str {
-    // Whitespace of any kind is quoted, although only the ASCII set separates arguments: the
-    // ends of a batch are trimmed of ASCII whitespace, and a line that starts with `#` or `//`
-    // is a comment, so both would otherwise change what the argument means.
-    let needs_quoting = arg.is_empty() || arg.starts_with("#") || arg.starts_with("//") || redis_arg_needs_quoting(arg)
-    if !needs_quoting {
-        return arg.clone()
-    }
-    let out = "\""
-    for c in arg.chars() {
-        if c == '\\' {
-            out.push("\\\\")
-        } else if c == '"' {
-            out.push("\\\"")
-        } else if c == '\n' {
-            out.push("\\n")
-        } else if c == '\r' {
-            out.push("\\r")
-        } else if c == '\t' {
-            out.push("\\t")
-        } else if c < 0x20 || c == 0x7f {
-            out.push("\\x")
-            out.push(std.text.fmt_hex_u64(c.to_u64(), 2))
-        } else {
-            out.push_char(c)
-        }
-    }
-    out.push("\"")
-    out
-}
-
-/// Whether any character of `arg` has to be quoted: whitespace of any kind, a quote of either
-/// kind, or an ASCII control character.
-priv fn redis_arg_needs_quoting(arg: str) -> bool {
-    for c in arg.chars() {
-        if std.text.is_whitespace(c) || c == '"' || c == '\'' || c < 0x20 || c == 0x7f {
-            return true
-        }
-    }
-    false
 }
 
 /// Re-flows the clauses of `sql` onto lines of their own. `sqlite_quotes` also keeps a

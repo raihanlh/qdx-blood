@@ -1,11 +1,15 @@
-/// PostgreSQL SQL text as `qdx` checks it before running it: bounds, a lexer, a structural
-/// readonly validator and a risk classifier, in pure Blood.
+/// SQL text as `qdx` checks it before running it: bounds, a lexer, a structural readonly
+/// validator, the refusals that hold under every policy, a confinement to one database, and a
+/// risk classifier, in pure Blood, for each SQL dialect `qdx` speaks.
 ///
 /// Nothing here talks to a database, and nothing here parses expressions. A statement is judged
 /// by its keyword structure: which keyword heads it, which clauses it has, what each
 /// parenthesised group introduces, and which names are called as functions. That is enough to
 /// refuse everything a readonly statement must never do, and it fails closed: a construct the
 /// validator does not recognise as a plain read is refused, never waved through.
+///
+/// Every entry point reads its text as one dialect (`SqlDialect`), and the names without a
+/// dialect read it as PostgreSQL, which is how `qdx` always read it.
 namespace qdx.sql_parser
 
 /// Hard ceiling on the size of SQL text, in bytes. Checked before anything else reads it, so
@@ -94,6 +98,45 @@ pub enum Error {
     FunctionSchemaQualified { name: str }
     /// A statement text handed back for execution did not lex to the tokens that were walked.
     RenderMismatch
+    /// A string literal holds a backslash under a dialect that reads it as an escape (`reason`
+    /// says which), so its meaning depends on a setting or an engine the scanner cannot see.
+    StringBackslash { reason: str }
+    /// ClickHouse `SELECT ... INTO` writes the result to a file on the server.
+    ClickhouseInto
+    /// A ClickHouse `SETTINGS` clause in a readonly statement.
+    SettingsClause
+    /// A MySQL optimizer hint (`/*+ ... */`) in a readonly statement.
+    OptimizerHints
+    /// A ClickHouse `FORMAT` clause, which changes the form of the result.
+    FormatClause
+    /// A ClickHouse table name that is a URL or a file path: `name`.
+    TableNamesSource { name: str }
+    /// A DuckDB table name written as a string literal: `name`.
+    TableNamesFile { name: str }
+    /// A ClickHouse function that reads or writes outside the database or runs code on the
+    /// server: `name`.
+    FunctionForbidden { name: str }
+    /// A DuckDB function that reaches the host filesystem or the network: `name`.
+    DuckdbFunctionForbidden { name: str }
+    /// A DuckDB statement that loads an extension or reaches the host: `what` names it
+    /// (`INSTALL`, `ATTACH`, `CREATE SECRET`, `SET external access`, ...).
+    DuckdbHostAccess { what: str }
+    /// PostgreSQL `COPY`, which accesses files or programs on the database host.
+    PostgresCopy
+    /// SQLite `ATTACH`, `DETACH` or `VACUUM ... INTO`: `what` names it.
+    SqliteHostAccess { what: str }
+    /// MySQL `SELECT ... INTO OUTFILE` or `INTO DUMPFILE`.
+    MysqlOutfile
+    /// MySQL `SELECT ... PROCEDURE name(...)`, which neither MySQL 8 nor MariaDB has any more.
+    MysqlProcedure
+    /// ClickHouse `INTO OUTFILE` / `FROM INFILE`.
+    ClickhouseOutfile
+    /// ClickHouse `CREATE DICTIONARY` with an external `SOURCE(...)`.
+    ClickhouseDictionary
+    /// ClickHouse table engine `engine`, which is outside the local storage engines.
+    ClickhouseEngine { engine: str }
+    /// The text is not confined to the database of its profile; `message` says what it names.
+    NotConfined { message: str }
 }
 
 /// Risk assigned to a query before it runs. Ordered: `SafeRead` is below `Mutating`, which is
@@ -136,14 +179,15 @@ pub struct Classification {
     pub requires_typed_confirmation: bool
 }
 
-/// The statements of `sql`, split on `;` outside parentheses, string literals and comments.
-/// Each one is the exact text from its first token to its last, without the `;`, the whitespace
-/// around it and the comments before and after it; empty statements are dropped. Fails like `lex` and
-/// `check_sql_input_limits`, and when parentheses do not balance.
-pub fn split_statements(sql: str) -> Vec<str> fails { Error } {
-    check_sql_input_limits(sql)?
-    ensure_no_backslash_quote_differential(sql)?
-    let toks = without_comments(lex(sql)?)
+/// The statements of `sql` under `d`, split on `;` outside parentheses, string literals and
+/// comments. Each one is the exact text from its first token to its last, without the `;`, the
+/// whitespace around it and the comments before and after it; empty statements are dropped.
+/// Fails like `lex_dialect` and `check_sql_input_limits_for`, and when parentheses do not
+/// balance.
+pub fn split_statements_for(sql: str, d: SqlDialect) -> Vec<str> fails { Error } {
+    check_sql_input_limits_for(sql, d)?
+    ensure_no_backslash_quote_differential_for(sql, d)?
+    let toks = without_comments(lex_dialect(sql, d)?)
     let out: Vec<str> = []
     for r in statement_ranges(toks)? {
         out.push(statement_text(sql, toks[r.0..r.1]))
@@ -151,64 +195,93 @@ pub fn split_statements(sql: str) -> Vec<str> fails { Error } {
     out
 }
 
-/// Parses `sql` into statements and enforces the readonly rules on each. Returns the exact
-/// text of every statement, ready to be run in a READ ONLY transaction.
+/// `split_statements_for` with the lexicon of PostgreSQL.
+pub fn split_statements(sql: str) -> Vec<str> fails { Error } {
+    split_statements_for(sql, .Postgres)?
+}
+
+/// True when `sql` holds only the whitespace SQL skips.
+fn is_blank(sql: str) -> bool {
+    for i in 0..sql.len() {
+        if !is_space(sql.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses `sql` into statements for the dialect `d`, bounds them, and hands back the exact text
+/// of every statement, ready to be run.
 ///
 /// Runs in this order, and stops at the first refusal:
-/// - the bounds (`check_sql_input_limits`) and the backslash-quote check, on the raw input;
+/// - the bounds (`check_sql_input_limits_for`) and the backslash-quote check, on the raw input,
+///   so padding cannot keep an oversized query under the byte cap;
 /// - the lexer, which also refuses dollar-quote tags two lexers could split differently;
-/// - the split on `;`, and `MAX_READONLY_STATEMENTS`, before any statement is walked;
-/// - the readonly rules on each statement: only a query, `SHOW` or `EXPLAIN` of one; no
-///   `SELECT ... INTO`, no data-modifying CTE, no row-locking clause, at any depth; every
-///   called function on the allow-list and unqualified or `pg_catalog`-qualified.
+/// - the split on `;`, and (readonly) `MAX_READONLY_STATEMENTS`, before any statement is walked;
+/// - under `readonly`, the readonly rules of the dialect on each statement: only a query, an
+///   `EXPLAIN` of one, a `SHOW` the dialect answers and a `DESCRIBE` may pass; no
+///   `SELECT ... INTO`, no data-modifying CTE, no row-locking clause, no `SETTINGS` clause and
+///   no optimizer hint, at any depth; every called function on the allow-list of the dialect and
+///   unqualified, or qualified through `pg_catalog` under PostgreSQL;
+/// - under every policy, what no policy allows: the ClickHouse `INTO`, `FORMAT` clause, table
+///   "name" that is a file and function that reaches another host; the DuckDB table "name"
+///   written as a string; and, on the text handed back, `ensure_statement_stays_home`;
+/// - under a policy that may write, the nesting of a query is bounded all the same.
 ///
 /// The text returned for a statement is a slice of the very input that was walked (from its
 /// first token to its last, so without the comments around it), and it is lexed once more to
 /// prove it is still that statement, so the string that is run is the one the rules were
 /// checked on.
-pub fn validate_sql_readonly(sql: str) -> Vec<str> fails { Error } {
+pub fn validate_sql_statements_for(sql: str, d: SqlDialect, readonly: bool) -> Vec<str> fails { Error } {
     // Checked on the raw input: nothing is trimmed first, so padding cannot keep an oversized
     // query under the byte cap.
-    check_sql_input_limits(sql)?
-    ensure_no_backslash_quote_differential(sql)?
+    check_sql_input_limits_for(sql, d)?
+    ensure_no_backslash_quote_differential_for(sql, d)?
     if is_blank(sql) {
         fail .Empty
     }
-    let toks = without_comments(lex(sql)?)
+    let toks = without_comments(lex_dialect(sql, d)?)
     let ranges = statement_ranges(toks)?
     if ranges.is_empty() {
         fail .NoStatements
     }
-    if ranges.len() > MAX_READONLY_STATEMENTS {
+    if readonly && ranges.len() > MAX_READONLY_STATEMENTS {
         fail .TooManyStatements { count: ranges.len() }
     }
+    let rules = WalkRules { dialect: d, readonly }
     let out: Vec<str> = Vec.with_capacity(ranges.len())
     for r in ranges {
         let stmt = toks[r.0..r.1]
-        walk_statement(sql, stmt)?
+        walk_statement(sql, stmt, rules)?
         let rendered = statement_text(sql, stmt)
-        verify_rendered(rendered, sql, stmt)?
+        verify_rendered(rendered, sql, stmt, d)?
+        ensure_statement_stays_home(rendered, d)?
         out.push(rendered)
     }
     out
 }
 
-/// Validates a WHERE predicate for the browse and count filters, with or without a leading
-/// `WHERE`, `AND` or `OR`, and returns the predicate without them. An empty clause is allowed
-/// and comes back empty.
+/// `validate_sql_statements_for` under a readonly policy, read as PostgreSQL.
+pub fn validate_sql_readonly(sql: str) -> Vec<str> fails { Error } {
+    validate_sql_statements_for(sql, .Postgres, true)?
+}
+
+/// Validates a WHERE predicate for the dialect `d`, with or without a leading `WHERE`, `AND`
+/// or `OR`, and returns the predicate without them. An empty clause is allowed and comes back
+/// empty.
 ///
 /// The browse bar splices the predicate into a query as raw text, so it must be one expression
 /// and nothing that changes what the rest of the query means: a `;` stacks a statement, a
-/// trailing `--` or `/*` comments out the `LIMIT` appended after it, a backslash before a quote
-/// hides code from one reading, and a `SELECT`, a set operator or a statement keyword at the
-/// top turns the clause into something else. Inside, the predicate meets the same readonly
-/// rules as a statement: it is validated as the `WHERE` clause of a query built around it, on
-/// the exact text that is returned, so a subquery in it cannot select into a table, modify
-/// data, take a row lock or call a refused function.
-pub fn validate_sql_where_clause(clause: str) -> str fails { Error } {
-    check_sql_input_limits(clause)?
-    ensure_no_backslash_quote_differential(clause)?
-    let toks = lex(clause)?
+/// trailing `--`, `#` or `/*` comments out the `LIMIT` appended after it, a backslash before a
+/// quote hides code from one reading, and a `SELECT`, a set operator or a statement keyword at
+/// the top turns the clause into something else. Inside, the predicate meets the readonly rules
+/// of the dialect as a statement: it is validated as the `WHERE` clause of a query built around
+/// it, on the exact text that is returned, so a subquery in it cannot select into a table,
+/// modify data, take a row lock or call a refused function.
+pub fn validate_sql_where_clause_for(clause: str, d: SqlDialect) -> str fails { Error } {
+    check_sql_input_limits_for(clause, d)?
+    ensure_no_backslash_quote_differential_for(clause, d)?
+    let toks = lex_dialect(clause, d)?
     let body = toks[0..toks.len() - 1]
     for t in body {
         if t.kind == .Semi {
@@ -233,6 +306,20 @@ pub fn validate_sql_where_clause(clause: str) -> str fails { Error } {
     let span: view str = clause[rest[0].start..rest[rest.len() - 1].end]
     let predicate = span.to_owned()
     let synthetic = "SELECT 1 FROM _qdx_filter_probe WHERE $predicate"
-    validate_single(synthetic)?
+    validate_single(synthetic, d)?
     predicate
+}
+
+/// `validate_sql_where_clause_for` with the lexicon of PostgreSQL.
+pub fn validate_sql_where_clause(clause: str) -> str fails { Error } {
+    validate_sql_where_clause_for(clause, .Postgres)?
+}
+
+/// One statement and nothing else: exactly one statement, and it passes every rule a readonly
+/// statement of `d` has to pass.
+fn validate_single(sql: str, d: SqlDialect) fails { Error } {
+    let statements = validate_sql_statements_for(sql, d, true)?
+    if statements.len() != 1 {
+        fail .Invalid { message: "expected exactly one statement" }
+    }
 }

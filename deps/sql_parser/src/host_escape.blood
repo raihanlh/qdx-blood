@@ -1,0 +1,301 @@
+/// What no policy allows a statement to do: reach the host of the server, or load code into it.
+///
+/// Readonly rules are one thing and these are another: a profile that may write still may not
+/// make the server read or write a file it names, run a program, bring an extension in, attach
+/// another database, or talk to another host. Each is a way past the boundary the profile sets,
+/// which write access to its tables does not imply. So these refusals run on every statement a
+/// policy hands back, readonly or not, and they are read off the statement's code: the bytes
+/// outside string literals and comments, so that a literal cannot spell a keyword and a comment
+/// cannot push one out of the window that is looked at.
+namespace qdx.sql_parser
+
+/// DuckDB file-reading, network and configuration functions refused under every policy
+/// (readonly and read-write), so a remote API key cannot read host files or probe external
+/// services even where writes are allowed. Matched on the lowercased name, exactly for the
+/// first group and by prefix or suffix for the rest.
+fn is_forbidden_duckdb_function(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if lower == "glob" || lower == "sniff_csv" || lower == "duckdb_secrets" || lower == "which_secret" || lower == "current_setting" || lower == "set_setting" || lower == "getenv" || lower == "temp_directory" || lower == "csv_scan" || lower == "json_scan" || lower == "sqlite_scan" || lower == "postgres_scan" || lower == "mysql_scan" || lower == "http_get" || lower == "iceberg_scan" || lower == "delta_scan" || lower == "parquet_scan" || lower == "parquet_metadata" || lower == "parquet_schema" || lower == "parquet_file_metadata" {
+        return true
+    }
+    let PREFIXES: [str; 14] = [
+        "read_", "parquet_", "iceberg_", "delta_", "http_", "s3_", "azure_", "gcs_", "copy_", "load_", "install_",
+        "enable_", "disable_", "pragma_",
+    ]
+    let SUFFIXES: [str; 4] = ["_scan", "_attach", "_query", "_metadata"]
+    for p in PREFIXES {
+        if lower.starts_with(p) {
+            return true
+        }
+    }
+    for s in SUFFIXES {
+        if lower.ends_with(s) {
+            return true
+        }
+    }
+    false
+}
+
+/// DuckDB settings that enable extension loading, change resource bounds, or allow arbitrary
+/// host filesystem / network access. Lowercase.
+pub const DUCKDB_FORBIDDEN_SETTINGS: [str; 12] = [
+    "enable_external_access", "disabled_filesystems", "allow_unsigned_extensions",
+    "allow_community_extensions", "extension_directory", "custom_extension_repository",
+    "autoinstall_known_extensions", "autoload_known_extensions", "memory_limit", "threads",
+    "max_temp_directory_size", "temp_directory",
+]
+
+/// Purely local ClickHouse table engines allowed under read-write policies.
+/// External and executable engines (`Executable`, `ExecutablePool`, `URL`, `S3`, `Kafka`,
+/// `RabbitMQ`, `MySQL`, `PostgreSQL`, `MongoDB`, `Redis`, `ODBC`, `JDBC`, `File`, `Remote`,
+/// ...) are refused under every policy. Lowercase.
+pub const CLICKHOUSE_ALLOWED_ENGINES: [str; 17] = [
+    "memory", "tinylog", "stripelog", "log", "mergetree", "replacingmergetree", "summingmergetree",
+    "aggregatingmergetree", "collapsingmergetree", "versionedcollapsingmergetree", "graphitemergetree",
+    "null", "set", "join", "buffer", "view", "materializedview",
+]
+
+/// True when `name` (lowercased) is one of `CLICKHOUSE_ALLOWED_ENGINES`.
+fn is_allowed_clickhouse_engine(engine: str) -> bool {
+    let lower = std.text.ascii_lower_str(engine)
+    for allowed in CLICKHOUSE_ALLOWED_ENGINES {
+        if lower == allowed {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `name`, compared ASCII-case-insensitively, is one of
+/// `CLICKHOUSE_FORBIDDEN_FUNCTIONS`.
+fn is_forbidden_clickhouse_function(name: str) -> bool {
+    find_word(CLICKHOUSE_FORBIDDEN_FUNCTIONS, name)
+}
+
+/// First occurrence of the uppercased word `ENGINE` in `code` at or after `from`: a plain
+/// byte search, so a name that merely contains the word (`x_engine`) counts as well, which can
+/// only refuse more.
+fn find_engine(code: [u8], from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i + 6 <= code.len() {
+        if code[i] == 'E' && code[i + 1] == 'N' && code[i + 2] == 'G' && code[i + 3] == 'I' && code[i + 4] == 'N' && code[i + 5] == 'E' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The runs of ASCII letters, digits and `_` in `code`, uppercased: the words a statement is
+/// made of once its literals and comments are gone.
+fn upper_words(code: [u8]) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    for b in code {
+        if std.text.is_ascii_alnum(b) || b == '_' {
+            word.push_byte(std.text.ascii_upper(b))
+        } else {
+            if !word.is_empty() {
+                words.push(word.clone())
+                word = ""
+            }
+        }
+    }
+    if !word.is_empty() {
+        words.push(word)
+    }
+    words
+}
+
+/// True when `words` holds `a` directly followed by `b`.
+fn has_adjacent(words: [str], a: str, b: str) -> bool {
+    let i: u64 = 0
+    while i + 1 < words.len() {
+        if words[i] == a && words[i + 1] == b {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// True when any of `words` equals `wanted`.
+fn has_word(words: [str], wanted: str) -> bool {
+    for w in words {
+        if w == wanted {
+            return true
+        }
+    }
+    false
+}
+
+/// The code of `sql` under `d`, uppercased: its bytes outside string literals and comments,
+/// with the bodies of executable comments and optimizer hints among them.
+fn upper_code(sql: str, d: SqlDialect) -> Vec<u8> {
+    let code = scan_sql(sql, true, false, d).code
+    let out: Vec<u8> = Vec.with_capacity(code.len())
+    for i in 0..code.len() {
+        out.push_byte(std.text.ascii_upper(code[i]))
+    }
+    out
+}
+
+/// The words of the statement `sql` under `d`, outside string literals and comments, uppercased.
+fn statement_words(sql: str, d: SqlDialect) -> Vec<str> {
+    upper_words(scan_sql(sql, true, false, d).code.view_of())
+}
+
+/// Names called as functions in `sql`: every name outside string literals and comments, bare or
+/// quoted with `"`, a backtick or brackets, that is directly followed by `(`. The leaf of a
+/// dotted name is what is reported, as a call reaches whatever the leaf names.
+fn called_function_names(sql: str, d: SqlDialect) -> Vec<str> fails { Error } {
+    let toks = without_comments(lex_dialect(sql, d)?)
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i + 1 < toks.len() {
+        let t = toks[i]
+        if is_name(t) && toks[i + 1].kind == .LParen {
+            names.push(name_value(sql, t))
+        }
+        i += 1
+    }
+    names
+}
+
+/// Refuses the DuckDB statements that load extensions or access the host outside the profile
+/// file, and the functions that do the same, under every policy: `INSTALL`, `LOAD`, `ATTACH`,
+/// `DETACH`, `COPY`, `CREATE SECRET` (also `FORCE INSTALL`), a `SET` or `PRAGMA` that names a
+/// setting able to unlock the host, and any call of `is_forbidden_duckdb_function`. The first
+/// four words are looked at for the statements, since the forms the engine accepts vary and a
+/// statement is known by how it begins.
+fn ensure_duckdb_statement_stays_home(sql: str, d: SqlDialect) fails { Error } {
+    let words = statement_words(sql, d)
+    if words.is_empty() {
+        return
+    }
+    let first = words[0].clone()
+    if first == "INSTALL" || first == "LOAD" || first == "ATTACH" || first == "DETACH" || first == "COPY" {
+        fail .DuckdbHostAccess { what: first }
+    }
+    if first == "FORCE" && words.len() > 1 && words[1] == "INSTALL" {
+        fail .DuckdbHostAccess { what: "FORCE INSTALL" }
+    }
+    if first == "CREATE" && ((words.len() > 1 && words[1] == "SECRET") || (words.len() > 3 && words[1] == "OR" && words[2] == "REPLACE" && words[3] == "SECRET")) {
+        fail .DuckdbHostAccess { what: "CREATE SECRET" }
+    }
+    if first == "SET" || first == "PRAGMA" {
+        // `SET SESSION enable_external_access = ...`, `SET GLOBAL ...`: the setting stands
+        // within the two words after the verb.
+        let window_end = std.num.min(words.len(), 3)
+        let i: u64 = 1
+        while i < window_end {
+            if has_word(DUCKDB_FORBIDDEN_SETTINGS, std.text.ascii_lower_str(words[i].clone())) {
+                if first == "PRAGMA" {
+                    fail .DuckdbHostAccess { what: "PRAGMA external access" }
+                }
+                fail .DuckdbHostAccess { what: "SET external access" }
+            }
+            i += 1
+        }
+    }
+    for name in called_function_names(sql, d)? {
+        if is_forbidden_duckdb_function(name.clone()) {
+            fail .DuckdbFunctionForbidden { name: name.clone() }
+        }
+    }
+}
+
+/// Refuses, under every policy, the ClickHouse statements and calls that reach outside the
+/// database: a call of `CLICKHOUSE_FORBIDDEN_FUNCTIONS`, `INTO OUTFILE` / `FROM INFILE`, a
+/// `CREATE DICTIONARY` with an external `SOURCE(...)`, and a table engine outside
+/// `CLICKHOUSE_ALLOWED_ENGINES` (so `ENGINE = Executable`, `Kafka`, `URL`, `S3`, ... are refused
+/// in a `CREATE TABLE`, and `INSERT ... SELECT FROM s3(...)` through its call). Read off the
+/// statement text, so a write the readonly walker never looks at is covered as well.
+fn ensure_clickhouse_statement_stays_home(sql: str, d: SqlDialect) fails { Error } {
+    for name in called_function_names(sql, d)? {
+        if is_forbidden_clickhouse_function(name.clone()) {
+            fail .FunctionForbidden { name: name.clone() }
+        }
+    }
+    let code = upper_code(sql, d)
+    let words = upper_words(code.view_of())
+    if has_adjacent(words, "INTO", "OUTFILE") || has_adjacent(words, "FROM", "INFILE") {
+        fail .ClickhouseOutfile
+    }
+    if has_word(words, "CREATE") && has_word(words, "DICTIONARY") && has_word(words, "SOURCE") {
+        fail .ClickhouseDictionary
+    }
+    // Strict allow-list on `ENGINE = <name>`, wherever it is written in the statement.
+    let rest: u64 = 0
+    loop {
+        let found = find_engine(code.view_of(), rest)
+        if found is .None {
+            break
+        }
+        let pos = found.unwrap_or(0)
+        let after_kw = pos + 6
+        let trimmed = skip_spaces(code.view_of(), after_kw)
+        if trimmed < code.len() && code[trimmed] == '=' {
+            let eng_start = skip_spaces(code.view_of(), trimmed + 1)
+            let eng_len = word_len(code[eng_start..])
+            if eng_len > 0 {
+                let engine = std.text.from_utf8_lossy(code[eng_start..eng_start + eng_len])
+                if !is_allowed_clickhouse_engine(engine.clone()) {
+                    fail .ClickhouseEngine { engine: engine }
+                }
+            }
+            rest = eng_start
+        } else {
+            rest = after_kw
+        }
+    }
+}
+
+/// Index of the first byte at or after `from` that is not one of the whitespaces SQL skips.
+fn skip_spaces(code: [u8], from: u64) -> u64 {
+    let i = from
+    while i < code.len() && is_space(code[i]) {
+        i += 1
+    }
+    i
+}
+
+/// Refuses, under every policy, what the statement `sql` of dialect `d` would make the server
+/// do outside the database the profile is bound to. The statement is the exact text a policy
+/// hands back for execution, so what is refused here is what would have run.
+pub fn ensure_statement_stays_home(sql: str, d: SqlDialect) fails { Error } {
+    let words = statement_words(sql, d)
+    if words.is_empty() {
+        return
+    }
+    let first = words[0].clone()
+    match d {
+        // PostgreSQL: `COPY` reads or writes files, and runs a program, on the database host.
+        .Postgres => {
+            if first == "COPY" {
+                fail .PostgresCopy
+            }
+        }
+        // SQLite: `ATTACH` and `DETACH` move the boundaries of what the connection can reach,
+        // and `VACUUM ... INTO` writes a copy of the database to a file the caller names, so a
+        // write key cannot read or write files outside the profile's single database file.
+        .Sqlite => {
+            if first == "ATTACH" || first == "DETACH" {
+                fail .SqliteHostAccess { what: first }
+            }
+            if first == "VACUUM" && has_word(words, "INTO") {
+                fail .SqliteHostAccess { what: "VACUUM INTO" }
+            }
+        }
+        // MySQL and MariaDB: `SELECT ... INTO OUTFILE` / `INTO DUMPFILE` writes files on the
+        // database host. The bodies of executable comments are code here, as they are to the
+        // server.
+        .Mysql => {
+            if has_adjacent(words, "INTO", "OUTFILE") || has_adjacent(words, "INTO", "DUMPFILE") {
+                fail .MysqlOutfile
+            }
+        }
+        .Duckdb => ensure_duckdb_statement_stays_home(sql, d)?
+        .Clickhouse => ensure_clickhouse_statement_stays_home(sql, d)?
+    }
+}

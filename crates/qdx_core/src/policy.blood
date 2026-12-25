@@ -5,11 +5,13 @@
 ///
 /// Everything here fails closed. SQL is judged by `qdx.sql_parser`, which refuses a construct
 /// it does not recognise as a plain read, so text that does not scan, a call outside the
-/// allow-list and a statement that writes are all refused. A MongoDB command is refused unless
-/// it is one the validator knows, and its pipeline is walked under every policy, so no stage
-/// reaches the server that never ends, exposes server-wide state, or leaves the database the
-/// connection is bound to. Only PostgreSQL and MongoDB have rules: text meant for any other
-/// driver is never a safe read.
+/// allow-list of its dialect and a statement that writes are all refused. Every SQL dialect
+/// `qdx` speaks has its own allow-list and its own way of reading literals, and what no policy
+/// allows (a server file reached, an extension loaded, another database attached) is refused
+/// for a write as well. A MongoDB command is refused unless it is one the validator knows, and
+/// its pipeline is walked under every policy, so no stage reaches the server that never ends,
+/// exposes server-wide state, or leaves the database the connection is bound to. A Redis batch
+/// is refused unless each of its commands is a read, whatever the case of its name.
 namespace qdx.core
 
 /// Default row cap for MCP `run_query`.
@@ -45,6 +47,10 @@ pub const MAX_MONGO_INPUT_BYTES: u64 = 131072
 /// Text is bounded once more before that by the JSON parser, which reads at most 128 levels of
 /// nesting; a pipeline nested through `$lookup`, `$unionWith` or `$facet` costs three per level.
 pub const MAX_MONGO_WALK_DEPTH: u64 = 64
+
+/// Hard ceiling on the size of a Redis command batch handed to the command parser, matching the
+/// SQL cap: the parse and the argument lists it builds all scale with the text.
+pub const MAX_REDIS_INPUT_BYTES: u64 = MAX_SQL_INPUT_BYTES
 
 /// The most a refusal repeats of a name taken from untrusted text.
 priv const MAX_ECHOED_NAME_BYTES: u64 = 64
@@ -88,23 +94,48 @@ priv fn echoed(name: str) -> str {
     name.clone()
 }
 
+/// The SQL dialect `driver` speaks. A driver that is not SQL is refused rather than read with
+/// somebody else's grammar.
+pub fn sql_dialect(driver: DriverKind) -> qdx.sql_parser.SqlDialect fails { QdxError } {
+    match driver {
+        .Postgres => .Postgres
+        .Sqlite => .Sqlite
+        .Clickhouse => .Clickhouse
+        // MariaDB speaks the same grammar, and reads literals the same way, as MySQL.
+        .Mysql | .Mariadb => .Mysql
+        .Duckdb => .Duckdb
+        .Mongo | .Redis => fail .InvalidInput("${DriverKind.display_name(driver)} is not a SQL driver")
+    }
+}
+
 /// `e`, the refusal of the SQL validator, in the one error type of `qdx`: malformed text and
 /// a text over its bounds are a query error, a readonly rule a readonly violation, and a
-/// construct refused under every policy a policy block.
-priv fn sql_refusal(e: qdx.sql_parser.Error) -> QdxError {
+/// construct refused under every policy a policy block. `d` is the dialect the text was read
+/// as, which the refusals of what two lexers could read differently name, and `readonly`
+/// whether a readonly policy asked for the check, which decides how too deep a nesting is
+/// reported.
+fn sql_refusal(e: qdx.sql_parser.Error, d: qdx.sql_parser.SqlDialect, readonly: bool) -> QdxError {
+    // The reading the refusal names: the engine that would run the text.
+    let reader = d.lexicon().reader
     match e {
         .TooLarge { len } => .Query("SQL query exceeds the input limit of $MAX_SQL_INPUT_BYTES bytes (found $len)")
         .TooDeep { depth } => .Query("SQL query nesting exceeds the limit of ${qdx.sql_parser.MAX_SQL_NESTING_DEPTH} levels (found $depth)")
         .TooManyOperators { count } => .Query("SQL query exceeds the operator limit of ${qdx.sql_parser.MAX_SQL_OPERATORS} tokens (found $count)")
         .TooManyStatements { count } => .ReadOnlyViolation("readonly mode permits at most $MAX_READONLY_STATEMENTS statements per query (found $count)")
-        .WalkTooDeep => .ReadOnlyViolation("query nesting exceeds the readonly limit of ${qdx.sql_parser.MAX_READONLY_WALK_DEPTH} levels")
-        .NulByte => .Query("SQL query contains a NUL byte, which PostgreSQL cannot parse")
+        .WalkTooDeep => {
+            if readonly {
+                return .ReadOnlyViolation("query nesting exceeds the readonly limit of ${qdx.sql_parser.MAX_READONLY_WALK_DEPTH} levels")
+            }
+            .Query("SQL query nesting exceeds the limit of ${qdx.sql_parser.MAX_READONLY_WALK_DEPTH} levels")
+        }
+        .NulByte => .Query("SQL query contains a NUL byte, which ${d.display_name()} cannot parse")
         .UnclosedQuote => .Query("SQL query contains a string literal or a quoted name that never ends")
         .UnclosedDollarQuote => .Query("SQL query contains a dollar-quoted string that never ends")
         .UnclosedBlockComment => .Query("SQL query contains a block comment that never ends")
         .UnexpectedCommentEnd => .Query("SQL query contains */ that closes no comment")
         .InvalidDollarTag { tag } => .Query("SQL query contains a dollar-quoted string whose tag PostgreSQL could lex differently ('${echoed(tag)}'): the tag must be empty or contain only letters, digits, and underscores, with no `$$` in it")
-        .BackslashQuoteDifferential => .PolicyBlocked("SQL contains a backslash-quote sequence (\\') inside a quoted literal that the SQL parser and PostgreSQL (standard_conforming_strings = on) could lex differently; escape the quote by doubling it ('') instead")
+        .BackslashQuoteDifferential => .PolicyBlocked("SQL contains a backslash-quote sequence (\\') inside a quoted literal that the SQL parser and $reader could lex differently; escape the quote by doubling it ('') instead")
+        .StringBackslash { reason } => .PolicyBlocked("SQL contains a backslash inside a string literal: $reason")
         .UnbalancedParen => .Query("SQL query contains ) that closes nothing")
         .UnclosedParen => .Query("SQL query contains ( that is never closed")
         .Empty => .Query("SQL query must not be empty")
@@ -119,59 +150,68 @@ priv fn sql_refusal(e: qdx.sql_parser.Error) -> QdxError {
         .RowLocking => .ReadOnlyViolation("row-locking clauses (FOR UPDATE / FOR SHARE / FOR NO KEY UPDATE / FOR KEY SHARE) are not permitted in readonly mode")
         .NestedStatement { verb } => .ReadOnlyViolation("statement '${echoed(verb)}' is not permitted in readonly mode: it is nested where only a query may appear")
         .FunctionDenied { name } => .ReadOnlyViolation("function '${echoed(name)}' is not on the readonly allow-list and is not permitted in readonly mode")
-        .FunctionSchemaQualified { name } => .ReadOnlyViolation("function '${echoed(name)}' is schema-qualified; readonly mode permits only unqualified calls or calls qualified through pg_catalog")
+        // PostgreSQL resolves every builtin in `pg_catalog`; nowhere else does a qualifier
+        // still reach a builtin.
+        .FunctionSchemaQualified { name } => .ReadOnlyViolation("function '${echoed(name)}' is schema-qualified; readonly mode permits only unqualified calls${if d.allows_catalog_qualifier() { " or calls qualified through pg_catalog" } else { "" }}")
         .RenderMismatch => .PolicyBlocked("rendered SQL cannot be re-verified as the validated statement")
-    }
-}
-
-/// True when `sql` holds only the whitespace PostgreSQL skips.
-priv fn sql_is_blank(sql: str) -> bool {
-    for i in 0..sql.len() {
-        if !is_ascii_whitespace(sql.byte(i)) {
-            return false
+        // What no policy allows, read while the statement was walked.
+        .ClickhouseInto => .Query("SELECT ... INTO writes the result to a file on the server and is never permitted")
+        .SettingsClause => .ReadOnlyViolation("SETTINGS clauses are not permitted in readonly mode: they could change the limits the query runs under")
+        .OptimizerHints => .ReadOnlyViolation("optimizer hints (/*+ ... */) are not permitted in readonly mode: they could change the limits the query runs under")
+        .FormatClause => .Query("a FORMAT clause changes the form of the result and is not permitted: qdx chooses the format it decodes")
+        .TableNamesSource { name } => .Query("table '${echoed(name)}' names a URL or file path: ClickHouse would read it from outside the database, which is never permitted")
+        .TableNamesFile { name } => .Query("table '${echoed(name)}' is written as a string literal: DuckDB would read it as a file from outside the database, which is never permitted through a table name")
+        .FunctionForbidden { name } => .Query("function '${echoed(name)}' reads or writes outside the database or runs code on the server, which is never permitted")
+        // What no policy allows, read off the text handed back for execution.
+        .DuckdbFunctionForbidden { name } => .ReadOnlyViolation("DuckDB function '${echoed(name)}' is not permitted because it accesses the host filesystem or network")
+        .DuckdbHostAccess { what } => .ReadOnlyViolation("DuckDB statement '${echoed(what)}' is not permitted because it accesses the host filesystem or loads extensions")
+        .PostgresCopy => .ReadOnlyViolation("PostgreSQL COPY is not permitted because it accesses files or programs on the database host")
+        .SqliteHostAccess { what } => {
+            if what == "VACUUM INTO" {
+                return .ReadOnlyViolation("SQLite VACUUM INTO is not permitted because it writes files outside the profile database")
+            }
+            .ReadOnlyViolation("SQLite statement '${echoed(what)}' is not permitted because it accesses files outside the profile database")
         }
+        .MysqlOutfile => .ReadOnlyViolation("MySQL INTO OUTFILE / DUMPFILE is not permitted because it writes files on the database host")
+        .MysqlProcedure => .Query("the PROCEDURE clause of a SELECT is not supported by MySQL 8 and MariaDB and is never permitted")
+        .ClickhouseOutfile => .ReadOnlyViolation("ClickHouse INTO OUTFILE / FROM INFILE is not permitted")
+        .ClickhouseDictionary => .ReadOnlyViolation("ClickHouse CREATE DICTIONARY with external SOURCE() is not permitted")
+        .ClickhouseEngine { engine } => .ReadOnlyViolation("ClickHouse table engine '${echoed(engine)}' is not permitted; only local storage engines are allowed")
+        .NotConfined { message } => .ReadOnlyViolation(message.clone())
     }
-    true
 }
 
-/// The statements of `sql` under a write policy: the bounds, the backslash-quote check, the
-/// lexer and the split on `;`, and nothing else.
-priv fn split_sql(sql: str) -> Vec<str> fails { qdx.sql_parser.Error } {
-    let statements = qdx.sql_parser.split_statements(sql)?
-    if statements.is_empty() {
-        if sql_is_blank(sql) {
-            fail .Empty
-        }
-        fail .NoStatements
-    }
-    statements
-}
-
-/// Parses `sql` into statements and enforces `policy.readonly`, handing back the statement
-/// texts ready to be run.
+/// Parses `sql` into statements for the SQL dialect `driver` speaks and enforces
+/// `policy.readonly`, handing back the statement texts ready to be run.
 ///
 /// Each text is a slice of the very input (from its first token to its last, so without the
-/// `;`, the whitespace around it and the comments before and after it) that was checked, and
-/// under a readonly policy it is lexed once more to prove it is still that statement. The
-/// bounds run first on the raw input, so padding cannot keep an oversized query under the byte
-/// cap, and a literal the two backslash readings lex differently is refused under every
-/// policy.
+/// `;`, the whitespace around it and the comments before and after it) that was checked, and it
+/// is lexed once more to prove it is still that statement. The bounds run first on the raw
+/// input, so padding cannot keep an oversized query under the byte cap, and a literal the two
+/// backslash readings lex differently is refused under every policy.
 ///
-/// Readonly, only a query, `SHOW` or `EXPLAIN` of one is a statement, at most
-/// `MAX_READONLY_STATEMENTS` of them, and nothing in them may write, take a row lock or call a
-/// function outside the allow-list, at any depth. A write policy applies no rule but the
-/// bounds: whatever scans is handed back, for a caller that has confirmed the risk with
-/// `classify_query`.
-pub fn validate_sql_statements(sql: str, policy: ExecutionPolicy) -> Vec<str> fails { QdxError } {
-    if policy.readonly {
-        try { qdx.sql_parser.validate_sql_readonly(sql)? } catch { e => fail sql_refusal(e) }
-    } else {
-        try { split_sql(sql)? } catch { e => fail sql_refusal(e) }
-    }
+/// Readonly, only a query, an `EXPLAIN` of one, and the `SHOW` and `DESCRIBE` forms the dialect
+/// answers without changing anything, are statements, at most `MAX_READONLY_STATEMENTS` of
+/// them, and nothing in them may write, take a row lock or call a function outside the
+/// allow-list of the dialect, at any depth. A write policy applies no readonly rule, but the
+/// same bounds, and what no policy allows: a PostgreSQL `COPY`, an SQLite `ATTACH`, `DETACH` or
+/// `VACUUM ... INTO`, a MySQL `INTO OUTFILE` / `INTO DUMPFILE`, the DuckDB statements and
+/// functions that load extensions or reach the host, and the ClickHouse functions, files and
+/// engines that reach outside the database are refused whatever the policy says. Whatever else
+/// scans is handed back, for a caller that has confirmed the risk with `classify_query`.
+pub fn validate_sql_statements_for_driver(driver: DriverKind, sql: str, policy: ExecutionPolicy) -> Vec<str> fails { QdxError } {
+    let d = sql_dialect(driver)?
+    try { qdx.sql_parser.validate_sql_statements_for(sql, d, policy.readonly)? } catch { e => fail sql_refusal(e, d, policy.readonly) }
 }
 
-/// Validates a `WHERE` predicate for the browse and count filters, with or without a leading
-/// `WHERE`, `AND` or `OR`, and returns the predicate without them; empty when there is none.
+/// [`validate_sql_statements_for_driver`] for PostgreSQL.
+pub fn validate_sql_statements(sql: str, policy: ExecutionPolicy) -> Vec<str> fails { QdxError } {
+    validate_sql_statements_for_driver(.Postgres, sql, policy)?
+}
+
+/// Validates a `WHERE` predicate for the SQL dialect `driver` speaks, for the browse and count
+/// filters, with or without a leading `WHERE`, `AND` or `OR`, and returns the predicate without
+/// them; empty when there is none.
 ///
 /// The predicate is only ever vetted as a fragment, on the exact text that is returned: a `;`
 /// stacks a statement, a comment would swallow the `LIMIT` appended after it, a backslash
@@ -179,19 +219,35 @@ pub fn validate_sql_statements(sql: str, policy: ExecutionPolicy) -> Vec<str> fa
 /// clause into something else. Inside, it meets the readonly rules of a statement, so a
 /// subquery in it cannot select into a table, modify data, take a row lock or call a refused
 /// function.
+pub fn validate_sql_where_clause_for_driver(driver: DriverKind, clause: str) -> str fails { QdxError } {
+    let d = sql_dialect(driver)?
+    try { qdx.sql_parser.validate_sql_where_clause_for(clause, d)? } catch { e => fail sql_refusal(e, d, true) }
+}
+
+/// [`validate_sql_where_clause_for_driver`] for PostgreSQL.
 pub fn validate_sql_where_clause(clause: str) -> str fails { QdxError } {
-    try { qdx.sql_parser.validate_sql_where_clause(clause)? } catch { e => fail sql_refusal(e) }
+    validate_sql_where_clause_for_driver(.Postgres, clause)?
 }
 
 /// `clause` without its trailing semicolons and a leading `WHERE`, `AND` or `OR`: what is
-/// spliced in after a `WHERE`.
+/// spliced in after a `WHERE`, read as the SQL dialect `driver` speaks.
 ///
 /// The bounds and the backslash-quote check run on the raw clause first, so an oversized text
 /// or a literal two lexers read differently is refused before any of it is normalised. Nothing
 /// else is judged here: the statement the predicate is spliced into is validated as a whole.
+pub fn normalize_sql_where_clause_for_driver(driver: DriverKind, clause: str) -> str fails { QdxError } {
+    normalize_where_clause(sql_dialect(driver)?, clause)?
+}
+
+/// [`normalize_sql_where_clause_for_driver`] for PostgreSQL.
 pub fn normalize_sql_where_clause(clause: str) -> str fails { QdxError } {
-    try { qdx.sql_parser.check_sql_input_limits(clause)? } catch { e => fail sql_refusal(e) }
-    try { qdx.sql_parser.ensure_no_backslash_quote_differential(clause)? } catch { e => fail sql_refusal(e) }
+    normalize_sql_where_clause_for_driver(.Postgres, clause)?
+}
+
+/// `normalize_sql_where_clause_for_driver` with the dialect already known.
+fn normalize_where_clause(d: qdx.sql_parser.SqlDialect, clause: str) -> str fails { QdxError } {
+    try { qdx.sql_parser.check_sql_input_limits_for(clause, d)? } catch { e => fail sql_refusal(e, d, true) }
+    try { qdx.sql_parser.ensure_no_backslash_quote_differential_for(clause, d)? } catch { e => fail sql_refusal(e, d, true) }
     let s = strip_trailing_semicolons(clause)
     if strip_leading_keyword(s, "WHERE") is .Some(rest) {
         s = rest
@@ -204,6 +260,12 @@ pub fn normalize_sql_where_clause(clause: str) -> str fails { QdxError } {
     s.trim()
 }
 
+/// The bounds of the SQL dialect `driver` speaks, on `sql`, and nothing else.
+pub fn check_sql_input_limits_for_driver(driver: DriverKind, sql: str) fails { QdxError } {
+    let d = sql_dialect(driver)?
+    try { qdx.sql_parser.check_sql_input_limits_for(sql, d)? } catch { e => fail sql_refusal(e, d, true) }
+}
+
 /// Result of building a validated read-only SQL browse query.
 @derive(Eq)
 pub struct BuiltSqlBrowseQuery {
@@ -214,7 +276,7 @@ pub struct BuiltSqlBrowseQuery {
     pub has_user_limit: bool
 }
 
-/// The whitespace that ends a keyword, as PostgreSQL skips it.
+/// The whitespace that ends a keyword, as every engine skips it.
 priv fn is_ascii_whitespace(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0c
 }
@@ -289,26 +351,22 @@ priv fn starts_with_full_query_keyword(s: str) -> bool {
         || starts_with_keyword(s, "VALUES")
 }
 
-/// Quotes an SQL identifier with double quotes, doubling any embedded quote, so a crafted
-/// name stays one identifier.
-priv fn quote_sql_ident(ident: str) -> str {
-    "\"${ident.replace("\"", "\"\"")}\""
-}
-
-/// Rejects an oversized, deeply nested or comment-bearing `clause` before it is spliced into
-/// a statement.
+/// Rejects an oversized, deeply nested or comment-bearing `clause` before it is spliced into a
+/// statement, reading it as the SQL dialect `d`.
 ///
 /// Comments are refused because the browse builder appends `LIMIT` / `OFFSET` as raw text: a
-/// trailing `--` or `/*` would otherwise comment the appended clause out and run the query
-/// unbounded. A literal the two backslash readings lex differently and a dollar-quote tag two
-/// lexers could split differently are refused here too, on the raw caller text.
-priv fn ensure_clause_safe(label: str, clause: str) fails { QdxError } {
-    try { qdx.sql_parser.check_sql_input_limits(clause)? } catch { e => fail sql_refusal(e) }
-    try { qdx.sql_parser.ensure_no_backslash_quote_differential(clause)? } catch { e => fail sql_refusal(e) }
-    let toks = try { qdx.sql_parser.lex(clause)? } catch { e => fail sql_refusal(e) }
+/// trailing `--`, `#` or `/*` would otherwise comment the appended clause out and run the query
+/// unbounded. A literal the two backslash readings lex differently, a backslash inside a string
+/// literal where the engine reads it as an escape, and a dollar-quote tag two lexers could split
+/// differently are refused here too, on the raw caller text.
+fn ensure_clause_safe(label: str, clause: str, d: qdx.sql_parser.SqlDialect) fails { QdxError } {
+    try { qdx.sql_parser.check_sql_input_limits_for(clause, d)? } catch { e => fail sql_refusal(e, d, true) }
+    try { qdx.sql_parser.ensure_no_backslash_quote_differential_for(clause, d)? } catch { e => fail sql_refusal(e, d, true) }
+    let toks = try { qdx.sql_parser.lex_dialect(clause, d)? } catch { e => fail sql_refusal(e, d, true) }
     for t in toks {
         if t.kind == .Comment {
-            fail .PolicyBlocked("SQL comments are not permitted in the $label clause (found '${clause[t.start..t.start + 2]}')")
+            let token = qdx.sql_parser.comment_introducer(clause, t).to_owned()
+            fail .PolicyBlocked("SQL comments are not permitted in the $label clause (found '$token')")
         }
     }
 }
@@ -325,7 +383,7 @@ priv struct TopClauses {
     offset: bool
 }
 
-/// Where a keyword sits in the order PostgreSQL accepts the clauses that bound a query: 0 for
+/// Where a keyword sits in the order every engine accepts the clauses that bound a query: 0 for
 /// any other word.
 priv fn clause_rank(word: str) -> u64 {
     if std.text.eq_ignore_ascii_case(word, "ORDER") {
@@ -342,14 +400,14 @@ priv fn clause_rank(word: str) -> u64 {
 
 /// The `ORDER BY`, `LIMIT`, `FETCH` and `OFFSET` clauses at the top of `sql`, refusing any
 /// that sits out of order: `ORDER BY` after `LIMIT` or `OFFSET`, `LIMIT` after `OFFSET`, or
-/// the same clause twice.
+/// the same clause twice. `sql` is read as the SQL dialect `d`.
 ///
 /// The browse builder appends these clauses as text, and the SQL validator here reads a
 /// statement by its keyword structure, not by a grammar that would reject what is assembled
 /// wrongly; this refuses it instead of sending the server a statement it cannot run. The four
-/// words are reserved in PostgreSQL, so outside a parenthesis and a literal each is the clause.
-priv fn browse_clauses(sql: str) -> TopClauses fails { QdxError } {
-    let toks = try { qdx.sql_parser.lex(sql)? } catch { e => fail sql_refusal(e) }
+/// words are reserved, so outside a parenthesis and a literal each is the clause.
+fn browse_clauses(sql: str, d: qdx.sql_parser.SqlDialect) -> TopClauses fails { QdxError } {
+    let toks = try { qdx.sql_parser.lex_dialect(sql, d)? } catch { e => fail sql_refusal(e, d, true) }
     let clauses = TopClauses { order_by: false, limit: false, fetch: false, offset: false }
     let depth: u64 = 0
     let last_rank: u64 = 0
@@ -362,7 +420,7 @@ priv fn browse_clauses(sql: str) -> TopClauses fails { QdxError } {
             }
         } else if depth == 0 && t.kind == .Keyword {
             let word: view str = sql[t.start..t.end]
-            let rank = clause_rank(word)
+            let rank = clause_rank(word.to_owned())
             if rank > 0 {
                 if rank <= last_rank {
                     fail .Query("invalid SQL browse query: ORDER BY must come before LIMIT and OFFSET, and LIMIT before OFFSET")
@@ -385,16 +443,16 @@ priv fn browse_clauses(sql: str) -> TopClauses fails { QdxError } {
     clauses
 }
 
-/// `sql` as the one statement it must be: validated through `validate_sql_statements` under
-/// the readonly `policy`, with the clauses at its top in order. The text handed back is the
-/// one the validator checked.
-priv fn browse_single(sql: str, policy: ExecutionPolicy) -> (str, TopClauses) fails { QdxError } {
-    let statements = validate_sql_statements(sql, policy)?
+/// `sql` as the one statement it must be: validated through `validate_sql_statements_for` under
+/// the readonly `policy`, with the clauses at its top in order. The text handed back is the one
+/// the validator checked.
+fn browse_single(sql: str, d: qdx.sql_parser.SqlDialect, policy: ExecutionPolicy) -> (str, TopClauses) fails { QdxError } {
+    let statements = try { qdx.sql_parser.validate_sql_statements_for(sql, d, policy.readonly)? } catch { e => fail sql_refusal(e, d, policy.readonly) }
     if statements.len() != 1 {
         fail .ReadOnlyViolation("browse query must contain a single SQL statement")
     }
     let statement = statements[0].clone()
-    let clauses = browse_clauses(statement.clone())?
+    let clauses = browse_clauses(statement.clone(), d)?
     (statement, clauses)
 }
 
@@ -421,8 +479,8 @@ priv fn stripped_order_by(order_by: Option<str>) -> Option<str> {
 }
 
 /// Builds a validated, single-statement, read-only SQL query for the browse bar over
-/// `target_sql`, under `policy` made readonly: the browse bar never writes, whatever the
-/// profile.
+/// `target_sql`, read as the SQL dialect `d`, under `policy` made readonly: the browse bar
+/// never writes, whatever the profile.
 ///
 /// `filter` may be a bare predicate (`status = 'active'`), one with a leading `WHERE` / `AND`
 /// / `OR`, standalone clauses (`ORDER BY id DESC`, `LIMIT 10`, `OFFSET 5`, `GROUP BY ...`),
@@ -430,18 +488,18 @@ priv fn stripped_order_by(order_by: Option<str>) -> Option<str> {
 /// `TABLE` / `VALUES` query. `order_by` is a column list with or without `ORDER BY`.
 ///
 /// Every statement assembled on the way, and the one returned, goes through
-/// `validate_sql_statements` under the readonly policy, so the caller runs exactly the text
+/// `validate_sql_statements_for` under the readonly policy, so the caller runs exactly the text
 /// that passed the rules: a `;` in a clause, a comment, a function outside the allow-list or
 /// a stacked `DROP` is refused before anything reaches the server. The result is bounded by
 /// `LIMIT limit + 1 OFFSET offset` unless the caller's own query already has a `LIMIT` or
 /// `FETCH` clause.
-priv fn build_sql_browse_query_under(target_sql: str, filter: Option<str>, order_by: Option<str>, limit: u64, offset: u64, policy: ExecutionPolicy) -> BuiltSqlBrowseQuery fails { QdxError } {
+fn build_sql_browse_query_under(d: qdx.sql_parser.SqlDialect, target_sql: str, filter: Option<str>, order_by: Option<str>, limit: u64, offset: u64, policy: ExecutionPolicy) -> BuiltSqlBrowseQuery fails { QdxError } {
     let readonly = ExecutionPolicy { readonly: true, ..policy }
     if filter is .Some(clause) {
-        ensure_clause_safe("filter", clause)?
+        ensure_clause_safe("filter", clause, d)?
     }
     if order_by is .Some(clause) {
-        ensure_clause_safe("order-by", clause)?
+        ensure_clause_safe("order-by", clause, d)?
     }
     let fetch_limit = if limit == std.u64.MAX { limit } else { limit + 1 }
     let cleaned = strip_trailing_semicolons(filter ?? "")
@@ -453,14 +511,14 @@ priv fn build_sql_browse_query_under(target_sql: str, filter: Option<str>, order
             sql.push(" ORDER BY $ord")
         }
         sql.push(" LIMIT $fetch_limit OFFSET $offset")
-        let (statement, _) = browse_single(sql, readonly)?
+        let (statement, _) = browse_single(sql, d, readonly)?
         return BuiltSqlBrowseQuery { sql: statement, has_user_limit: false }
     }
 
     let (first, clauses) = if starts_with_full_query_keyword(cleaned) {
-        browse_single(cleaned, readonly)?
+        browse_single(cleaned, d, readonly)?
     } else if starts_with_clause_keyword(cleaned) {
-        let attempted = try browse_single("SELECT * FROM $target_sql $cleaned", readonly)
+        let attempted = try browse_single("SELECT * FROM $target_sql $cleaned", d, readonly)
         match move attempted {
             .Ok(checked) => checked,
             .Err(e) => {
@@ -469,17 +527,17 @@ priv fn build_sql_browse_query_under(target_sql: str, filter: Option<str>, order
                 if e is .ReadOnlyViolation(_) || e is .PolicyBlocked(_) {
                     fail e
                 }
-                let predicate = normalize_sql_where_clause(cleaned)?
+                let predicate = normalize_where_clause(d, cleaned)?
                 if predicate.is_empty() {
-                    browse_single("SELECT * FROM $target_sql", readonly)?
+                    browse_single("SELECT * FROM $target_sql", d, readonly)?
                 } else {
-                    browse_single("SELECT * FROM $target_sql WHERE $predicate", readonly)?
+                    browse_single("SELECT * FROM $target_sql WHERE $predicate", d, readonly)?
                 }
             }
         }
     } else {
-        let predicate = normalize_sql_where_clause(cleaned)?
-        browse_single("SELECT * FROM $target_sql WHERE $predicate", readonly)?
+        let predicate = normalize_where_clause(d, cleaned)?
+        browse_single("SELECT * FROM $target_sql WHERE $predicate", d, readonly)?
     }
 
     let has_user_limit = clauses.limit || clauses.fetch
@@ -496,7 +554,7 @@ priv fn build_sql_browse_query_under(target_sql: str, filter: Option<str>, order
     // Appended clauses are raw caller text, so the assembled statement is validated again and
     // its text replaces the first one.
     if appended {
-        let (checked, _) = browse_single(sql, readonly)?
+        let (checked, _) = browse_single(sql, d, readonly)?
         sql = checked
     }
 
@@ -508,22 +566,55 @@ priv fn build_sql_browse_query_under(target_sql: str, filter: Option<str>, order
 /// See `build_sql_browse_query_under` for what a clause may be.
 pub fn build_sql_browse_query(target_sql: str, filter: Option<str>, order_by: Option<str>, limit: u64, offset: u64) -> BuiltSqlBrowseQuery fails { QdxError } {
     let policy = ExecutionPolicy { readonly: true, max_rows: DEFAULT_MAX_ROWS, timeout_ms: DEFAULT_TIMEOUT_MS }
-    build_sql_browse_query_under(target_sql, filter, order_by, limit, offset, policy)?
+    build_sql_browse_query_under(.Postgres, target_sql, filter, order_by, limit, offset, policy)?
 }
 
 /// Builds the validated, single-statement, read-only query that browses
-/// `request.container` of `request.namespace` under the SQL dialect `driver` speaks, bounded
-/// by `policy` (the row cap at most) and readonly whatever the policy says.
+/// `request.container` of `request.namespace` under the SQL dialect `driver` speaks, bounded by
+/// `policy` (the row cap at most) and readonly whatever the policy says.
 ///
-/// The object is named `"namespace"."container"` with every embedded quote doubled, so a
-/// crafted name stays one identifier. Only PostgreSQL has a dialect here: any other driver is
-/// refused rather than read with somebody else's grammar.
+/// The object is named `"namespace"."container"` with every embedded quote doubled, as
+/// `` `namespace`.`container` `` for MySQL and MariaDB, whose servers read a double-quoted name
+/// as a string literal unless `ANSI_QUOTES` is set; so a crafted name stays one identifier. Only
+/// a SQL driver has a dialect: any other is refused rather than read with somebody else's
+/// grammar.
 pub fn build_sql_browse_query_for_driver(driver: DriverKind, request: BrowseRequest, policy: ExecutionPolicy) -> BuiltSqlBrowseQuery fails { QdxError } {
-    if driver != .Postgres {
-        fail .InvalidInput("${DriverKind.display_name(driver)} is not a SQL driver the browse query is built for")
+    let d = sql_dialect(driver)?
+    let target = "${d.quote_ident(request.r#namespace)}.${d.quote_ident(request.container)}"
+    build_sql_browse_query_under(d, target, request.filter, request.order_by, std.num.min(request.limit, policy.max_rows), request.offset, policy)?
+}
+
+/// The database a profile on `driver` is confined to when it may not browse other databases:
+/// the one it is bound to, when it names one that is not blank; else the one its engine holds
+/// by itself, for a driver that has a single default (`default` for ClickHouse, `main` for
+/// SQLite and DuckDB); `.None` when there is no boundary to check against, the one a server
+/// driver defaults to not being known here.
+pub fn confined_database(driver: DriverKind, database: Option<str>) -> Option<str> {
+    if database is .Some(name) {
+        let named = name.trim()
+        if !named.is_empty() {
+            return .Some(named.clone())
+        }
     }
-    let target = "${quote_sql_ident(request.r#namespace)}.${quote_sql_ident(request.container)}"
-    build_sql_browse_query_under(target, request.filter, request.order_by, std.num.min(request.limit, policy.max_rows), request.offset, policy)?
+    match driver {
+        .Clickhouse => .Some("default")
+        .Sqlite | .Duckdb => .Some("main")
+        .Postgres | .Mongo | .Redis | .Mysql | .Mariadb => .None
+    }
+}
+
+/// Refuses SQL that is not confined to the database `allowed_database` of a profile that does
+/// not allow browsing other ones, reading it as the SQL dialect `driver` speaks.
+///
+/// The database a request selects and the namespace of the object it names are confined
+/// elsewhere, but the text of a query could still name another database of the same server
+/// itself (`otherdb.table`, `otherdb.schema.table`), which then ran with the credentials of the
+/// profile. So, unless a profile allows browsing other databases, its SQL is confined before any
+/// driver sees it, whatever the policy of the request. A blank `allowed_database` confines to
+/// nothing: there is no boundary to check against.
+pub fn ensure_sql_confined_for_driver(driver: DriverKind, sql: str, allowed_database: str) fails { QdxError } {
+    let d = sql_dialect(driver)?
+    try { qdx.sql_parser.ensure_sql_confined(sql, d, allowed_database)? } catch { e => fail sql_refusal(e, d, true) }
 }
 
 /// MongoDB query and aggregation operators that execute server-side JavaScript.
@@ -1275,10 +1366,10 @@ priv fn core_risk(r: qdx.sql_parser.RiskLevel) -> QueryRiskLevel {
     }
 }
 
-/// SQL as `qdx.sql_parser` classifies it: a query is a safe read only when it passes every
-/// readonly rule, and text that does not scan is never one.
-priv fn classify_sql(query: str, mut hazards: Vec<QueryHazard>) -> (QueryRiskLevel, str) {
-    let found = qdx.sql_parser.classify_sql(query)
+/// SQL as `qdx.sql_parser` classifies it for the dialect `d`: a query is a safe read only when
+/// it passes every readonly rule of its dialect, and text that does not scan is never one.
+fn classify_sql(query: str, d: qdx.sql_parser.SqlDialect, mut hazards: Vec<QueryHazard>) -> (QueryRiskLevel, str) {
+    let found = qdx.sql_parser.classify_sql_for(query, d)
     for h in found.hazards {
         hazards.push(QueryHazard { code: h.code.clone(), message: h.message.clone(), severity: core_risk(h.severity) })
     }
@@ -1289,7 +1380,7 @@ priv fn classify_sql(query: str, mut hazards: Vec<QueryHazard>) -> (QueryRiskLev
 /// (`MONGO_READ_COMMANDS`) naming a collection is a `SafeRead`. Text that is not JSON, JSON
 /// that is not an object, and every other command name are `Mutating` at least, because none
 /// of them can be verified as a read.
-priv fn classify_mongo(query: str, mut hazards: Vec<QueryHazard>) -> (QueryRiskLevel, str) {
+fn classify_mongo(query: str, mut hazards: Vec<QueryHazard>) -> (QueryRiskLevel, str) {
     let trimmed = query.trim()
     // An empty editor is no command at all (the validator refuses it), as for SQL.
     if trimmed.is_empty() {
@@ -1379,7 +1470,7 @@ priv fn classify_mongo(query: str, mut hazards: Vec<QueryHazard>) -> (QueryRiskL
 
 /// True when `doc` runs the read command `verb` against a named collection, which is what
 /// `parse_and_validate_mongo_command` dispatches on.
-priv fn names_collection(doc: std.json.Value, verb: str) -> bool {
+fn names_collection(doc: std.json.Value, verb: str) -> bool {
     if json_str_field(doc, verb) is .Some(collection) {
         return !collection.trim().is_empty()
     }
@@ -1388,7 +1479,7 @@ priv fn names_collection(doc: std.json.Value, verb: str) -> bool {
 
 /// True when the `filter` of `doc` is missing, is not an object, or is an empty one: the
 /// write it bounds then touches every document.
-priv fn filter_is_empty_or_missing(doc: std.json.Value) -> bool {
+fn filter_is_empty_or_missing(doc: std.json.Value) -> bool {
     if doc.get_view("filter") is .Some(filter) {
         if filter.is_object() {
             return filter.len() == 0
@@ -1398,16 +1489,551 @@ priv fn filter_is_empty_or_missing(doc: std.json.Value) -> bool {
     true
 }
 
-/// A driver the policy has no rules for: its text can never be verified as a read.
-priv fn classify_unsupported(driver: DriverKind, mut hazards: Vec<QueryHazard>) -> (QueryRiskLevel, str) {
-    push_hazard(mut hazards, "unverified_driver", "The policy has no rules for ${DriverKind.display_name(driver)}, so the command cannot be verified as a safe read", .Mutating)
-    (.Mutating, DriverKind.label(driver).clone())
+/// Redis commands a readonly policy may run, matched case-insensitively against the command
+/// name. `OBJECT` and `MEMORY` are reads only for some subcommands and are judged by those.
+///
+/// Every other command is refused under readonly and is never a `SafeRead`, known or not: a
+/// read that is missing here (`SORT`, `DUMP`, `GETDEL`, ...) only costs convenience, whereas a
+/// write that slipped in would run under a readonly profile. `KEYS` is left out on purpose: it
+/// walks the whole keyspace in one blocking step, so `SCAN` is the read offered instead.
+///
+/// `XINFO`, `JSON.GET` and `JSON.OBJKEYS` are on the table, and are refused all the same by
+/// `unbounded_redis_read`, whose reply cannot be bounded before it is fetched.
+pub const REDIS_READONLY_COMMANDS: [str; 60] = [
+    "PING", "ECHO", "INFO", "DBSIZE", "TIME", "TYPE", "TTL", "PTTL", "EXPIRETIME", "PEXPIRETIME",
+    "EXISTS", "GET", "MGET", "STRLEN", "GETRANGE", "SUBSTR", "HGET", "HMGET", "HGETALL", "HKEYS",
+    "HVALS", "HLEN", "HEXISTS", "HSCAN", "LRANGE", "LLEN", "LINDEX", "LPOS", "SMEMBERS", "SCARD",
+    "SISMEMBER", "SMISMEMBER", "SSCAN", "ZRANGE", "ZREVRANGE", "ZRANGEBYSCORE", "ZREVRANGEBYSCORE",
+    "ZCARD", "ZCOUNT", "ZSCORE", "ZRANK", "ZREVRANK", "ZSCAN", "XLEN", "XRANGE", "XREVRANGE", "XINFO",
+    "SCAN", "BITCOUNT", "GETBIT", "PFCOUNT", "GEOPOS", "GEODIST", "GEOSEARCH", "JSON.GET", "JSON.TYPE",
+    "JSON.OBJKEYS", "JSON.OBJLEN", "JSON.ARRLEN", "JSON.STRLEN",
+]
+
+/// The subcommands of `OBJECT` and of `MEMORY` that only read. Any other subcommand of the two
+/// is treated as a write.
+const REDIS_OBJECT_READONLY_SUBCOMMANDS: [str; 4] = ["ENCODING", "IDLETIME", "FREQ", "REFCOUNT"]
+
+const REDIS_MEMORY_READONLY_SUBCOMMANDS: [str; 3] = ["USAGE", "STATS", "DOCTOR"]
+
+/// Commands that delete every key, stop or reconfigure the server, or run server-side code.
+/// `FUNCTION` belongs with `SCRIPT` / `EVAL` / `FCALL`: loading a function runs its Lua.
+pub const REDIS_DESTRUCTIVE_COMMANDS: [str; 19] = [
+    "FLUSHDB", "FLUSHALL", "SHUTDOWN", "DEBUG", "SWAPDB", "MIGRATE", "RESTORE", "MODULE", "SCRIPT",
+    "FUNCTION", "EVAL", "EVALSHA", "EVAL_RO", "EVALSHA_RO", "FCALL", "FCALL_RO", "SLAVEOF", "REPLICAOF",
+    "FAILOVER",
+]
+
+/// The subcommands of `CONFIG` that change anything. Every `CONFIG` subcommand is still never a
+/// safe read: `CONFIG GET` hands out server settings.
+const REDIS_CONFIG_DESTRUCTIVE_SUBCOMMANDS: [str; 4] = ["GET", "SET", "RESETSTAT", "REWRITE"]
+
+/// The subcommands of `ACL` that are `Destructive`: `GETUSER`, `LIST` and `LOG` hand out
+/// credential hashes and the authentication log beside those that change the users.
+const REDIS_ACL_DESTRUCTIVE_SUBCOMMANDS: [str; 9] = [
+    "GETUSER", "LIST", "LOG", "SETUSER", "DELUSER", "SETPASS", "CREATEUSER", "LOAD", "SAVE",
+]
+
+/// The standard data writes. They are refused under readonly and rated `Mutating` exactly like
+/// an unrecognised command; the table only lets a known write be named in its hazard.
+pub const REDIS_WRITE_COMMANDS: [str; 28] = [
+    "SET", "MSET", "DEL", "UNLINK", "HSET", "HDEL", "LPUSH", "RPUSH", "LPOP", "RPOP", "SADD", "SREM",
+    "ZADD", "ZREM", "EXPIRE", "PEXPIRE", "PERSIST", "RENAME", "RENAMENX", "INCR", "DECR", "INCRBY",
+    "DECRBY", "APPEND", "XADD", "XDEL", "XTRIM", "SELECT",
+]
+
+/// Longest a command name is quoted in a hazard or error message. The name is caller text and
+/// may be arbitrarily long; the message that reports it stays short.
+const MAX_REDIS_COMMAND_LABEL_CHARS: u64 = 64
+
+/// True when the uppercased `name` is one of the uppercase `words`.
+fn redis_is_one_of(name: str, words: [str]) -> bool {
+    for w in words {
+        if name == w {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `command` is the uppercased `name` and its second word, uppercased, is one of the
+/// uppercase `subcommands`.
+fn redis_subcommand_of(name: str, subcommand: Option<str>, command: str, subcommands: [str]) -> bool {
+    if name != command {
+        return false
+    }
+    if subcommand is .Some(sub) {
+        return redis_is_one_of(sub, subcommands)
+    }
+    false
+}
+
+/// The refusal of a read whose reply cannot be bounded before it is fetched, when `command` is
+/// one. `qdx` bounds every Redis reply by measuring it first; these give it nothing to measure:
+///
+/// - `DUMP` replies with the value as the server stores it, which is as long as the value
+///   itself and holds nothing qdx can show;
+/// - `XINFO ... FULL` returns the entire stream;
+/// - `JSON.GET` and `JSON.OBJKEYS`: Redis provides no server-side size preflight for JSON reads.
+///
+/// They are refused under every policy, readonly or not: a profile that may write still may not
+/// fetch a reply that cannot be bounded.
+fn unbounded_redis_read(command: [str]) -> Option<str> {
+    if command.is_empty() {
+        return .None
+    }
+    let name = std.text.ascii_upper_str(command[0].clone())
+    if name == "DUMP" {
+        return .Some("DUMP was refused: its reply is the value as the server stores it, which is as long as the value itself and holds nothing qdx can show; read the value with the command for its type instead")
+    }
+    if name == "XINFO" {
+        for arg in command {
+            if std.text.eq_ignore_ascii_case(arg, "FULL") {
+                return .Some("XINFO ... FULL was refused because it returns the entire stream")
+            }
+        }
+    }
+    if name == "JSON.GET" || name == "JSON.OBJKEYS" {
+        return .Some("$name was refused: Redis provides no server-side size preflight for JSON reads")
+    }
+    .None
+}
+
+/// Risk of one parsed Redis command, judged by its name and, for `OBJECT`, `MEMORY`, `CONFIG`
+/// and `ACL`, by its subcommand.
+///
+/// `parse_and_validate_redis_commands` and `classify_redis` both go by this function, so a
+/// batch the classifier calls a read is exactly one the executor runs: a read that
+/// `unbounded_redis_read` refuses is never a `SafeRead`.
+pub fn redis_command_risk(command: [str]) -> QueryRiskLevel {
+    if command.is_empty() {
+        return .Mutating
+    }
+    let name = std.text.ascii_upper_str(command[0].clone())
+    let subcommand: Option<str> = if command.len() > 1 { .Some(std.text.ascii_upper_str(command[1].clone())) } else { .None }
+    let destructive = redis_is_one_of(name.clone(), REDIS_DESTRUCTIVE_COMMANDS)
+        || redis_subcommand_of(name.clone(), subcommand.clone(), "CONFIG", REDIS_CONFIG_DESTRUCTIVE_SUBCOMMANDS)
+        || redis_subcommand_of(name.clone(), subcommand.clone(), "ACL", REDIS_ACL_DESTRUCTIVE_SUBCOMMANDS)
+    if destructive {
+        return .Destructive
+    }
+    if unbounded_redis_read(command) is .Some(_) {
+        return .Mutating
+    }
+    let read = redis_subcommand_of(name.clone(), subcommand.clone(), "OBJECT", REDIS_OBJECT_READONLY_SUBCOMMANDS)
+        || redis_subcommand_of(name.clone(), subcommand.clone(), "MEMORY", REDIS_MEMORY_READONLY_SUBCOMMANDS)
+        || redis_is_one_of(name, REDIS_READONLY_COMMANDS)
+    if read {
+        return .SafeRead
+    }
+    .Mutating
+}
+
+/// The command `name` as it is quoted back to the caller: uppercased and cut to
+/// `MAX_REDIS_COMMAND_LABEL_CHARS`.
+fn redis_command_label(name: str) -> str {
+    let upper = std.text.ascii_upper_str(name)
+    let at: u64 = 0
+    let chars: u64 = 0
+    while at < upper.len() && chars < MAX_REDIS_COMMAND_LABEL_CHARS {
+        at += std.text.decode_char(upper, at).len
+        chars += 1
+    }
+    if at < upper.len() {
+        return "${upper[..at]}…"
+    }
+    upper
+}
+
+/// Whitespace that separates the arguments of a Redis command line: the ASCII set `redis-cli`
+/// splits on. Any other whitespace (a non-breaking space, for one) belongs to the argument.
+pub fn is_redis_space(c: std.text.Char) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == 0x0B || c == 0x0C || c == '\r'
+}
+
+/// Whether byte `b` is one of the ASCII whitespace bytes `is_redis_space` names.
+fn is_redis_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == 0x0B || b == 0x0C || b == '\r'
+}
+
+/// The text trimmed of the whitespace of a Redis command line, and of nothing else: an unquoted
+/// argument that ends in a non-breaking space keeps that character, as it does for `redis-cli`.
+fn redis_trim(query: str) -> str {
+    std.text.trim_bytes(query) { b => is_redis_space_byte(b) }
+}
+
+/// Whether a line of a Redis command batch carries no command: blank, or a comment, which
+/// starts with `#` or `//` once leading whitespace is removed (as in `redis-cli`; a `#` in the
+/// middle of a line is part of an argument).
+///
+/// Only the ASCII whitespace of `is_redis_space` is skipped in front, exactly as much as the
+/// parser treats as a separator, so a line that opens with any other blank-looking character is
+/// an argument and not a comment.
+pub fn is_redis_comment_line(line: str) -> bool {
+    let at = std.text.skip_bytes(line, 0) { b => is_redis_space_byte(b) }
+    let rest = line[at..]
+    rest.is_empty() || rest.starts_with("#") || rest.starts_with("//")
+}
+
+/// The refusal for a quote that does not close before the end of its line.
+fn redis_unterminated_quote(quote: str) -> QdxError {
+    .Query("invalid Redis command: unterminated $quote quote (a quoted argument must close on the same line)")
+}
+
+/// Parses one line of a Redis command batch into its arguments, the way `redis-cli` splits
+/// them: arguments are separated by ASCII whitespace, `'...'` is taken literally with no
+/// escapes, and inside `"..."` a backslash escapes `"` and `\`, is `\n`, `\r`, `\t`, `\b`,
+/// `\a`, or `\xHH` for an ASCII byte, and is otherwise dropped. Text that touches, quoted or
+/// not, forms one argument. A quote that does not close before the end of the line is refused,
+/// so a command can never run on past the line it was read from.
+///
+/// This is the one parser of Redis command lines: the executor validates a batch through it,
+/// and the formatter writes a batch back through its inverse `redis_quote_arg`, so the batch
+/// that is formatted runs exactly the commands the original did.
+pub fn parse_redis_command_line(line: str) -> Vec<str> fails { QdxError } {
+    let args: Vec<str> = []
+    let current = ""
+    // Whether an argument is open: an empty pair of quotes is an argument of its own.
+    let open = false
+    let i: u64 = 0
+    while i < line.len() {
+        let decoded = std.text.decode_char(line, i)
+        let c = decoded.c
+        i += decoded.len
+        if is_redis_space(c) {
+            if open {
+                args.push(move current)
+                current = ""
+                open = false
+            }
+        } else if c == '\'' {
+            open = true
+            loop {
+                if i >= line.len() {
+                    fail redis_unterminated_quote("'")
+                }
+                let next = std.text.decode_char(line, i)
+                i += next.len
+                if next.c == '\'' {
+                    break
+                }
+                current.push_char(next.c)
+            }
+        } else if c == '"' {
+            open = true
+            loop {
+                if i >= line.len() {
+                    fail redis_unterminated_quote("\"")
+                }
+                let next = std.text.decode_char(line, i)
+                i += next.len
+                if next.c == '"' {
+                    break
+                }
+                let escaped = if next.c == '\\' {
+                    if i >= line.len() {
+                        fail redis_unterminated_quote("\"")
+                    }
+                    let after = std.text.decode_char(line, i)
+                    i += after.len
+                    after.c
+                } else {
+                    // Anything but a backslash is an ordinary character of the argument.
+                    current.push_char(next.c)
+                    continue
+                }
+                if escaped == 'n' {
+                    current.push("\n")
+                } else if escaped == 'r' {
+                    current.push("\r")
+                } else if escaped == 't' {
+                    current.push("\t")
+                } else if escaped == 'b' {
+                    current.push_byte(0x08)
+                } else if escaped == 'a' {
+                    current.push_byte(0x07)
+                } else if escaped == 'x' {
+                    current.push(redis_hex_escape(line, mut i)?)
+                } else {
+                    current.push_char(escaped)
+                }
+            }
+        } else {
+            open = true
+            current.push_char(c)
+        }
+    }
+    if open {
+        args.push(current)
+    }
+    args
+}
+
+/// The ASCII byte of the `\xHH` escape whose two characters follow `i` in `line`, which is
+/// moved past them. Both have to be hex digits, and the byte has to stay below `0x80`: an
+/// escape only covers ASCII, and anything else is written as UTF-8 text.
+fn redis_hex_escape(line: str, mut i: u64) -> str fails { QdxError } {
+    let high = redis_hex_digit_at(line, i)
+    i += 1
+    let low = redis_hex_digit_at(line, i)
+    i += 1
+    if high is .Some(h) && low is .Some(l) {
+        let byte = h * 16 + l
+        if byte >= 0x80 {
+            fail .Query("invalid Redis command: '\\xHH' escapes only cover ASCII bytes; write other characters as UTF-8 text")
+        }
+        return std.text.from_scalar(byte.to_u32())
+    }
+    fail .Query("invalid Redis command: '\\x' must be followed by two hex digits")
+}
+
+/// The value of the hex digit at byte `i` of `line`, or `.None` when there is no character
+/// there or it is not an ASCII hex digit.
+fn redis_hex_digit_at(line: str, i: u64) -> Option<u8> {
+    if i >= line.len() {
+        return .None
+    }
+    let c = std.text.decode_char(line, i).c
+    if c > 255 {
+        return .None
+    }
+    std.enc.hex_nibble(c.to_u8())
+}
+
+/// Renders `arg` so that `parse_redis_command_line` reads it back as exactly one argument
+/// holding `arg` again: bare when nothing in it needs quoting, otherwise `"..."` with
+/// backslash escapes. This is the parser's inverse, and the only way `qdx` puts a
+/// server-supplied name (a key prefix from the schema tree) into a command, so such a name can
+/// never end its argument and append a command of its own.
+pub fn redis_quote_arg(arg: str) -> str {
+    // Whitespace of any kind is quoted, although only the ASCII set separates arguments: the
+    // ends of a batch are trimmed of ASCII whitespace, and a line that starts with `#` or `//`
+    // is a comment, so both would otherwise change what the argument means.
+    let needs_quoting = arg.is_empty() || arg.starts_with("#") || arg.starts_with("//") || redis_arg_needs_quoting(arg)
+    if !needs_quoting {
+        return arg.clone()
+    }
+    let out = "\""
+    for c in arg.chars() {
+        if c == '\\' {
+            out.push("\\\\")
+        } else if c == '"' {
+            out.push("\\\"")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c < 0x20 || c == 0x7f {
+            out.push("\\x")
+            out.push(std.text.fmt_hex_u64(c.to_u64(), 2))
+        } else {
+            out.push_char(c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// Whether any character of `arg` has to be quoted: whitespace of any kind, a quote of either
+/// kind, or an ASCII control character.
+fn redis_arg_needs_quoting(arg: str) -> bool {
+    for c in arg.chars() {
+        if std.text.is_whitespace(c) || c == '"' || c == '\'' || c < 0x20 || c == 0x7f {
+            return true
+        }
+    }
+    false
+}
+
+/// Escapes the glob metacharacters of `literal` (`\`, `*`, `?`, `[` and `]`), so that a key
+/// prefix used as the `MATCH` pattern of a `SCAN` is matched as itself and never as a pattern.
+pub fn redis_glob_escape(literal: str) -> str {
+    let out = ""
+    for c in literal.chars() {
+        if c == '\\' || c == '*' || c == '?' || c == '[' || c == ']' {
+            out.push("\\")
+        }
+        out.push_char(c)
+    }
+    out
+}
+
+/// Parses a batch of line-delimited Redis commands, one command per line, skipping blank and
+/// comment lines. Only the text's shape is checked here; see
+/// `parse_and_validate_redis_commands` for the policy.
+fn parse_redis_command_batch(query: str) -> Vec<Vec<str>> fails { QdxError } {
+    let commands: Vec<Vec<str>> = []
+    for line in std.text.lines(query) {
+        if is_redis_comment_line(line) {
+            continue
+        }
+        commands.push(parse_redis_command_line(line)?)
+    }
+    commands
+}
+
+/// Parses a batch of line-delimited Redis commands and enforces `policy.readonly`.
+/// Returns the argument list of each command, which is exactly what a driver sends.
+///
+/// Under a readonly policy at most `MAX_READONLY_STATEMENTS` commands may run and every one
+/// of them has to be a read (`REDIS_READONLY_COMMANDS`, or a reading subcommand of `OBJECT`
+/// or `MEMORY`). `KEYS` and `SELECT` are refused with a message that says what to do instead;
+/// any other command, known or not, is refused as well. Under every policy a read whose reply
+/// cannot be bounded before it is fetched is refused (`unbounded_redis_read`: `DUMP`,
+/// `XINFO ... FULL`, `JSON.GET`, `JSON.OBJKEYS`). Text longer than `MAX_REDIS_INPUT_BYTES`
+/// is refused before it is parsed.
+pub fn parse_and_validate_redis_commands(query: str, policy: ExecutionPolicy) -> Vec<Vec<str>> fails { QdxError } {
+    // Checked on the raw input and trimmed of argument whitespace only afterwards: padding
+    // cannot keep an oversized batch under the byte cap, and an unquoted argument that ends in
+    // a non-breaking space keeps that character, as it does for `redis-cli`.
+    if query.len() > MAX_REDIS_INPUT_BYTES {
+        fail .Query("Redis command batch exceeds the input limit of $MAX_REDIS_INPUT_BYTES bytes (found ${query.len()})")
+    }
+    let trimmed = redis_trim(query)
+    if trimmed.is_empty() {
+        fail .Query("Redis command batch must not be empty")
+    }
+
+    let commands = parse_redis_command_batch(trimmed)?
+    if commands.is_empty() {
+        fail .Query("Redis command batch contains no commands")
+    }
+
+    // Under every policy, and before the readonly rules: a reply that cannot be bounded before
+    // it is fetched is never asked for, and the refusal says which command and why.
+    for command in commands {
+        if unbounded_redis_read(command.view_of()) is .Some(reason) {
+            fail .PolicyBlocked(reason)
+        }
+    }
+
+    if policy.readonly {
+        if commands.len() > MAX_READONLY_STATEMENTS {
+            fail .ReadOnlyViolation("readonly mode permits at most $MAX_READONLY_STATEMENTS commands per query (found ${commands.len()})")
+        }
+        for command in commands {
+            if redis_command_risk(command.view_of()) == .SafeRead {
+                continue
+            }
+            let name = std.text.ascii_upper_str(command[0].clone())
+            if name == "KEYS" {
+                fail .ReadOnlyViolation("KEYS scans the whole keyspace in one blocking step and is not permitted in readonly mode; use SCAN instead, e.g. 'SCAN 0 MATCH <pattern> COUNT 100'")
+            }
+            if name == "SELECT" {
+                fail .ReadOnlyViolation("SELECT would move this connection to another database and is not permitted in readonly mode; open the connection on that database instead")
+            }
+            fail .ReadOnlyViolation("Redis command '${redis_command_label(name)}' is not a permitted read and is refused in readonly mode")
+        }
+    }
+
+    commands
+}
+
+/// Classifies a batch of line-delimited Redis commands.
+///
+/// Fails closed: only a command in `REDIS_READONLY_COMMANDS`, or a reading subcommand of
+/// `OBJECT` / `MEMORY`, is a `SafeRead`. `KEYS` is flagged as a blocking keyspace scan, the
+/// commands in `REDIS_DESTRUCTIVE_COMMANDS` are `Destructive` (as are `CONFIG GET`, which hands
+/// out server settings, and `ACL GETUSER` / `ACL LIST` / `ACL LOG`, which hand out credential
+/// hashes and the authentication log), and every other command, known or not, is `Mutating`. A
+/// batch that does not parse (or is too large to be parsed) is classified from the bare first
+/// word of each line, so a destructive command is still flagged, and is never a read.
+fn classify_redis(query: str, mut hazards: Vec<QueryHazard>) -> (QueryRiskLevel, str) {
+    // Trimmed of argument whitespace only, exactly as the executor trims the batch.
+    let trimmed = redis_trim(query)
+    // An empty editor is no command at all (the executor refuses it), as in `classify_sql`.
+    if trimmed.is_empty() {
+        return (.SafeRead, "GET".clone())
+    }
+
+    let too_large = trimmed.len() > MAX_REDIS_INPUT_BYTES
+    let parsed: Option<Vec<Vec<str>>> = if too_large {
+        Option.None
+    } else {
+        try { Option.Some(parse_redis_command_batch(trimmed)?) } catch { _ => Option.None }
+    }
+    // Not parsed: fall back to the first whitespace-delimited word of every command line.
+    let not_parsed = parsed is .None
+    let commands: Vec<Vec<str>> = match move parsed {
+        .Some(found) => found,
+        .None => redis_first_words(trimmed),
+    }
+
+    let max_risk: QueryRiskLevel = .SafeRead
+    let primary_verb = "GET".clone()
+    for command in commands {
+        let name = if command.is_empty() { "" } else { command[0].clone() }
+        let label = redis_command_label(name.clone())
+        let risk = redis_command_risk(command.view_of())
+        if risk == .SafeRead {
+            // A read carries no hazard.
+        } else if risk == .Destructive {
+            push_hazard(mut hazards, "redis_destructive", "Redis command '$label' deletes data server-wide, reconfigures the server, or runs server-side code", .Destructive)
+        } else {
+            let upper = std.text.ascii_upper_str(name)
+            let (code, message): (str, str) = if upper == "KEYS" {
+                ("redis_blocking_scan", "KEYS scans the whole keyspace in one blocking step and can stall the server; use SCAN instead")
+            } else if upper == "SELECT" {
+                ("redis_select", "SELECT moves this connection to another database")
+            } else if upper == "CONFIG" {
+                ("redis_admin_config", "CONFIG reads or changes server configuration and is never a safe read")
+            } else if upper == "ACL" {
+                ("redis_admin_acl", "ACL reads or changes user credentials and permissions and is never a safe read")
+            } else if unbounded_redis_read(command.view_of()) is .Some(reason) {
+                ("redis_unbounded_read", reason)
+            } else if redis_is_one_of(upper, REDIS_WRITE_COMMANDS) {
+                ("redis_write", "Redis write command '$label' modifies keys")
+            } else {
+                ("redis_unknown_command", "Unrecognized Redis command '$label': it cannot be verified as a safe read")
+            }
+            push_hazard(mut hazards, code, message, .Mutating)
+        }
+        if risk >= max_risk {
+            max_risk = risk
+            primary_verb = label
+        }
+    }
+
+    if not_parsed {
+        if max_risk == .SafeRead {
+            max_risk = .Mutating
+        }
+        let code = if too_large { "redis_input_too_large" } else { "unparsable_redis" }
+        let message = if too_large {
+            "Redis command batch is too large to be verified as a safe read"
+        } else {
+            "Redis command batch has a line that does not parse (an unterminated quote or a malformed escape), so it cannot be verified as a safe read"
+        }
+        push_hazard(mut hazards, code, message, .Mutating)
+    }
+
+    (max_risk, primary_verb)
+}
+
+/// The first word of every command line of a batch that could not be parsed: enough to read the
+/// risk of a command off its name, as `redis-cli` would split it.
+fn redis_first_words(trimmed: str) -> Vec<Vec<str>> {
+    let commands: Vec<Vec<str>> = []
+    for line in std.text.lines(trimmed) {
+        if is_redis_comment_line(line) {
+            continue
+        }
+        let start = std.text.skip_bytes(line, 0) { b => is_redis_space_byte(b) }
+        let end = start
+        while end < line.len() && !is_redis_space_byte(line.byte(end)) {
+            end += 1
+        }
+        let one: Vec<str> = [line[start..end].clone()]
+        commands.push(move one)
+    }
+    commands
 }
 
 /// The rules every driver shares: a production environment adds a hazard to everything that is
 /// not a safe read, and asks for a typed confirmation of a mutation; anywhere, a `Destructive`
 /// hazard raises the risk and asks for the typed confirmation.
-priv fn classified(risk: QueryRiskLevel, move verb: str, move hazards: Vec<QueryHazard>, env: EnvironmentTag) -> QueryClassification {
+fn classified(risk: QueryRiskLevel, move verb: str, move hazards: Vec<QueryHazard>, env: EnvironmentTag) -> QueryClassification {
     let risk = if env == .Prod && risk != .SafeRead {
         hazards.push(QueryHazard { code: "prod_mutation", message: "Targets a production (prod) connection profile", severity: risk })
         if risk == .Mutating {
@@ -1424,7 +2050,7 @@ priv fn classified(risk: QueryRiskLevel, move verb: str, move hazards: Vec<Query
 }
 
 /// True when at least one hazard is `Destructive`.
-priv fn has_destructive(hazards: Vec<QueryHazard>) -> bool {
+fn has_destructive(hazards: Vec<QueryHazard>) -> bool {
     for h in hazards {
         if h.severity == .Destructive {
             return true
@@ -1433,20 +2059,24 @@ priv fn has_destructive(hazards: Vec<QueryHazard>) -> bool {
     false
 }
 
-/// Classifies a SQL or MongoDB query into `SafeRead`, `Mutating` or `Destructive` and lists
-/// every hazard found in it, for the badges and the confirmation dialogs.
+/// Classifies a SQL, MongoDB or Redis query into `SafeRead`, `Mutating` or `Destructive` and
+/// lists every hazard found in it, for the badges and the confirmation dialogs.
 ///
-/// Fails closed: SQL that does not scan or whose `SELECT` calls a function outside the
-/// allow-list, a MongoDB command that is not a recognised read (`find` / `aggregate` /
-/// `count` / `distinct`), and any text at all meant for a driver without rules (Redis,
-/// SQLite, ClickHouse, DuckDB, MySQL, MariaDB) are never `SafeRead`, so history redacts them
-/// and MCP excludes them.
+/// Fails closed for every driver: SQL that does not scan or whose `SELECT` calls a function
+/// outside the allow-list of its dialect, a MongoDB command that is not a recognised read
+/// (`find` / `aggregate` / `count` / `distinct`), and a Redis batch holding anything but a
+/// command a readonly policy may run are never `SafeRead`, so history redacts them and MCP
+/// excludes them.
 pub fn classify_query(driver: DriverKind, query: str, env: EnvironmentTag) -> QueryClassification {
     let hazards: Vec<QueryHazard> = []
     let (risk, verb) = match driver {
-        .Postgres => classify_sql(query, mut hazards)
+        .Postgres => classify_sql(query, .Postgres, mut hazards)
+        .Sqlite => classify_sql(query, .Sqlite, mut hazards)
+        .Clickhouse => classify_sql(query, .Clickhouse, mut hazards)
+        .Mysql | .Mariadb => classify_sql(query, .Mysql, mut hazards)
+        .Duckdb => classify_sql(query, .Duckdb, mut hazards)
         .Mongo => classify_mongo(query, mut hazards)
-        .Redis | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => classify_unsupported(driver, mut hazards)
+        .Redis => classify_redis(query, mut hazards)
     }
     classified(risk, move verb, move hazards, env)
 }

@@ -1,0 +1,277 @@
+/// The readonly function allow-lists, one per SQL dialect, and the functions no policy may call.
+///
+/// Every table is the one `qdx-core`'s `policy.rs` checks against at `362bb5a`, in its order: strictly
+/// sorted and free of duplicates, so the table stays reviewable and `find_word` can bisect it.
+namespace qdx.sql_parser
+
+/// The only functions a readonly PostgreSQL statement may call. Matched ASCII-case-insensitively against
+/// the final, unquoted name segment, so `pg_catalog.pg_sleep` and `"PG_Sleep"` resolve to
+/// `pg_sleep`. The call itself must be unqualified or qualified through `pg_catalog`.
+///
+/// Every other function is refused: builtins that mutate server or session state, cancel or
+/// signal backends, reset statistics, write server files or make outbound requests, every
+/// extension function, and every user-defined function. The READ ONLY transaction that wraps
+/// execution blocks table writes, not the non-transactional side effects of a call, so an
+/// allow-list is the only safe default.
+pub const ALLOWED_READONLY_FUNCTIONS: [str; 197] = [
+    "abs", "age", "array_agg", "array_length", "array_position", "array_remove", "array_to_string",
+    "ascii", "avg", "bit_and", "bit_length", "bit_or", "bool_and", "bool_or", "btrim", "cardinality",
+    "ceil", "ceiling", "char_length", "character_length", "chr", "coalesce", "concat", "concat_ws",
+    "corr", "count", "covar_pop", "covar_samp", "current_catalog", "current_database",
+    "current_date", "current_schema", "current_schemas", "current_time", "current_timestamp",
+    "current_user", "date_bin", "date_part", "date_trunc", "decode", "dense_rank", "div", "encode",
+    "every", "exp", "extract", "first_value", "floor", "format", "generate_series",
+    "generate_subscripts", "greatest", "initcap", "isfinite", "json_agg", "json_array_elements",
+    "json_array_elements_text", "json_array_length", "json_build_array", "json_build_object",
+    "json_each", "json_each_text", "json_extract_path", "json_extract_path_text", "json_object_agg",
+    "json_object_keys", "json_typeof", "jsonb_agg", "jsonb_array_elements",
+    "jsonb_array_elements_text", "jsonb_array_length", "jsonb_build_array", "jsonb_build_object",
+    "jsonb_each", "jsonb_each_text", "jsonb_extract_path", "jsonb_extract_path_text",
+    "jsonb_object_agg", "jsonb_object_keys", "jsonb_path_exists", "jsonb_path_match",
+    "jsonb_path_query", "jsonb_path_query_array", "jsonb_path_query_first", "jsonb_pretty",
+    "jsonb_strip_nulls", "jsonb_typeof", "lag", "last_value", "lead", "least", "left", "length",
+    "ln", "localtime", "localtimestamp", "log", "log10", "lower", "lpad", "ltrim", "make_date",
+    "make_interval", "make_time", "make_timestamp", "make_timestamptz", "max", "md5", "min", "mod",
+    "now", "nth_value", "ntile", "nullif", "num_nonnulls", "num_nulls", "octet_length", "overlay",
+    "percent_rank", "percentile_cont", "percentile_disc", "pg_column_size", "pg_database_size",
+    "pg_encoding_to_char", "pg_get_constraintdef", "pg_get_expr", "pg_get_indexdef",
+    "pg_get_viewdef", "pg_indexes_size", "pg_is_in_recovery", "pg_relation_size", "pg_size_pretty",
+    "pg_table_is_visible", "pg_table_size", "pg_total_relation_size", "pg_typeof", "pi", "position",
+    "power", "quote_ident", "quote_literal", "quote_nullable", "radians", "rank", "regexp_count",
+    "regexp_instr", "regexp_like", "regexp_match", "regexp_matches", "regexp_replace",
+    "regexp_split_to_array", "regexp_split_to_table", "regexp_substr", "repeat", "replace",
+    "reverse", "right", "round", "row_number", "row_to_json", "rpad", "rtrim", "session_user",
+    "sha256", "sign", "split_part", "sqrt", "starts_with", "stddev", "stddev_pop", "stddev_samp",
+    "string_agg", "string_to_array", "string_to_table", "strpos", "substr", "substring", "sum",
+    "timezone", "to_char", "to_date", "to_hex", "to_json", "to_jsonb", "to_number", "to_timestamp",
+    "translate", "trim", "trunc", "unnest", "upper", "user", "var_pop", "var_samp", "variance",
+    "version", "width_bucket",
+]
+
+///
+/// The only functions a readonly SQLite statement may call. The call itself must be unqualified:
+/// in SQLite a qualified name never reaches a builtin, and `evil.load_extension(...)` must be
+/// refused as readily as `load_extension(...)`.
+///
+/// Deliberately excluded, besides every extension and application-defined function:
+/// `load_extension` and `fts3_tokenizer`, which load native code into the process; `readfile`,
+/// `writefile` and `edit`, which read or overwrite host files; `randomblob`, an argument-sized
+/// allocation with no bound but the argument; and the `sqlite_compileoption_*` /
+/// `sqlite_source_id` build details of the engine.
+pub const ALLOWED_SQLITE_READONLY_FUNCTIONS: [str; 113] = [
+    "abs", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "avg", "cast", "ceil",
+    "ceiling", "changes", "char", "coalesce", "concat", "concat_ws", "cos", "cosh", "count",
+    "current_date", "current_time", "current_timestamp", "date", "datetime", "degrees", "dense_rank",
+    "exp", "first_value", "floor", "format", "glob", "group_concat", "hex", "ifnull", "iif", "instr",
+    "json", "json_array", "json_array_length", "json_each", "json_error_position", "json_extract",
+    "json_group_array", "json_group_object", "json_insert", "json_object", "json_patch",
+    "json_quote", "json_remove", "json_replace", "json_set", "json_tree", "json_type", "json_valid",
+    "julianday", "lag", "last_value", "lead", "length", "like", "likelihood", "likely", "ln", "log",
+    "log10", "log2", "lower", "ltrim", "max", "min", "mod", "nth_value", "ntile", "nullif",
+    "octet_length", "percent_rank", "pi", "pow", "power", "printf", "quote", "radians", "rank",
+    "replace", "round", "row_number", "rtrim", "sign", "sin", "sinh", "soundex", "sqlite_version",
+    "sqrt", "strftime", "string_agg", "substr", "substring", "sum", "tan", "tanh", "time",
+    "timediff", "total", "trim", "trunc", "typeof", "unhex", "unicode", "unixepoch", "unlikely",
+    "upper", "zeroblob",
+]
+
+///
+/// The only functions a readonly ClickHouse statement may call. A table function in `FROM` is judged by
+/// the same list, because `FROM s3('...')` is a call. The call must be unqualified.
+///
+/// Every other function is refused, so that none of these slips through: the functions named in
+/// `CLICKHOUSE_FORBIDDEN_FUNCTIONS`, which reach beyond the query; `dictGet*`, a dictionary being
+/// whatever its source says; `sleep`, `sleepEachRow` and `throwIf`, which stall or fail a
+/// statement on purpose; `arrayReduce`, which invokes an aggregate function chosen by name while
+/// the query runs; `format`, `generateRandom`, `zeros` and `numbers`; and `rand*`, `random*` and
+/// `generateUUIDv4`, whose results differ from run to run.
+pub const ALLOWED_CLICKHOUSE_READONLY_FUNCTIONS: [str; 418] = [
+    "abs", "acos", "acosh", "age", "any", "anyif", "anylast", "anylastif", "anylastornull",
+    "anyornull", "appendtrailingcharifabsent", "argmax", "argmin", "argminif", "array", "arrayall",
+    "arrayavg", "arraycompact", "arrayconcat", "arraycumsum", "arraycumsumnonnegative",
+    "arraydifference", "arraydistinct", "arraydot", "arrayelement", "arrayenumerate",
+    "arrayenumerateuniq", "arrayexists", "arrayfill", "arrayfirst", "arrayfirstindex",
+    "arrayflatten", "arrayfold", "arrayjoin", "arraylast", "arraylastindex", "arraymap", "arraymax",
+    "arraymin", "arraypopback", "arraypopfront", "arrayprint", "arrayproduct", "arraypushback",
+    "arraypushfront", "arrayrange", "arrayresize", "arrayreverse", "arrayreversesort", "arrayslice",
+    "arraysort", "arraysplit", "arraystringconcat", "arraysum", "arrayuniq", "arrayzip", "avg",
+    "avgarray", "avgif", "avgornull", "avgweighted", "base64decode", "base64encode", "bin", "bitand",
+    "bitcount", "bithammingdistance", "bitnot", "bitor", "bitrotateleft", "bitrotateright",
+    "bitshiftleft", "bitshiftright", "bittest", "bittestall", "bittestany", "bitxor", "cast", "cbrt",
+    "ceil", "ceiling", "cityhash64", "coalesce", "concat", "concatwithseparator", "corr", "cos",
+    "cosh", "cot", "count", "countarray", "countequal", "countif", "countmatches", "countsubstrings",
+    "covarpop", "covarsamp", "cume_dist", "currentdatabase", "currentuser", "dateadd", "datediff",
+    "datename", "datesub", "datetrunc", "dayofmonth", "dayofweek", "dayofyear", "decodeurlcomponent",
+    "degrees", "dense_rank", "divide", "domain", "domainwithoutwww", "empty", "endswith", "entropy",
+    "equals", "exp", "extract", "extractall", "extracturlparameter", "extracturlparameternames",
+    "first_value", "firstornull", "floor", "formatdatetime", "fragment", "frommodifiedjulianday",
+    "greater", "greaterequals", "grouparray", "grouparrayif", "groupbitand", "groupbitor",
+    "groupbitxor", "groupuniqarray", "has", "hasall", "hasany", "hassubstr", "hex", "hmac_md5",
+    "hmac_sha1", "hmac_sha256", "hmac_sha512", "hour", "if", "ifnull", "ignore", "ilike", "indexof",
+    "inthash32", "inthash64", "ipv4cidrtorange", "ipv4numtostring", "ipv4stringtonum",
+    "ipv6cidrtorange", "ipv6numtostring", "ipv6stringtonum", "isfinite", "isinfinite",
+    "isipaddressinrange", "isnan", "isnotnull", "isnull", "isvalidjson", "isvalidutf8",
+    "jsonextract", "jsonextractarrayraw", "jsonextractbool", "jsonextractfloat", "jsonextractint",
+    "jsonextractkey", "jsonextractkeys", "jsonextractkeysandvalues", "jsonextractraw",
+    "jsonextractstring", "jsonextractstringraw", "jsonextractuint", "jsonhas", "jsonlength",
+    "jsontype", "jsonvalue", "kurtpop", "kurtsamp", "lag", "laginframe", "last_value", "lastornull",
+    "lead", "leadinframe", "least", "leftpad", "leftpadutf8", "length", "lengthutf8", "less",
+    "lessequals", "like", "ln", "log", "log10", "log1p", "log2", "lower", "lowerutf8", "makedate",
+    "makedate32", "makedatetime", "makedatetime64", "map", "mapadd", "mapapply", "mapconcat",
+    "mapcontains", "mapfilter", "mapkeys", "mapupdate", "mapvalues", "match", "materialize", "max",
+    "max2", "maxarray", "maxif", "maxmap", "maxordefault", "maxornull", "md5", "median", "min",
+    "min2", "minarray", "minif", "minmap", "minordefault", "minornull", "minute", "modulo",
+    "monthname", "multiif", "multiply", "negate", "normalizedqueryhash", "notempty", "notequals",
+    "notlike", "now", "nth_value", "ntile", "nullif", "path", "pathfull", "percent_rank", "pi",
+    "plus", "position", "positioncaseinsensitive", "positioncaseinsensitiveutf8", "positionutf8",
+    "pow", "power", "protocol", "quantile", "quantiledeterministic", "quantileexact",
+    "quantileexacthigh", "quantileexactinclusive", "quantileexactlow", "quantiletdigest",
+    "quantiletdigestweighted", "quantiletiming", "quantiletimingweighted", "querystring",
+    "querystringandfragment", "radians", "rank", "regexpquotemeta", "replaceall", "replaceone",
+    "replaceregexpall", "replaceregexpone", "reverse", "reverseutf8", "rightpad", "rightpadutf8",
+    "round", "roundbankers", "rounddown", "row_number", "runningdifference", "second",
+    "sequencecount", "sequencematch", "sha1", "sha224", "sha256", "sha384", "sha512", "sign",
+    "simplelinearregression", "siphash128", "siphash64", "skewpop", "skewsamp", "splitbychar",
+    "splitbyregexp", "splitbystring", "sqrt", "startswith", "stddevpop", "stddevsamp",
+    "stringjaccardindex", "substr", "substring", "sum", "sumarray", "sumcount", "sumif", "summap",
+    "sumordefault", "sumornull", "tan", "tanh", "timeslot", "timezone", "timezoneof", "timezones",
+    "tobool", "todate", "todate32", "todatetime", "todatetime64", "today", "todecimal128",
+    "todecimal256", "todecimal32", "todecimal64", "tofixedstring", "tofloat32", "tofloat64",
+    "tohour", "toint128", "toint16", "toint256", "toint32", "toint64", "toint8", "toisoweek",
+    "toisoyear", "tomicrosecond", "tomillisecond", "tomodifiedjulianday", "tomonth", "topk",
+    "topkweighted", "toquarter", "tosecond", "tostartofday", "tostartoffifteenminutes",
+    "tostartoffiveminutes", "tostartofhour", "tostartofinterval", "tostartofisoyear",
+    "tostartofminute", "tostartofmonth", "tostartofquarter", "tostartofsecond",
+    "tostartoftenminutes", "tostartofweek", "tostartofyear", "tostring", "tostringcuttozero",
+    "totime", "totypename", "touint128", "touint16", "touint256", "touint32", "touint64", "touint8",
+    "tounixtimestamp", "touuid", "tovalidutf8", "toweek", "toyear", "toyearweek", "transform",
+    "translate", "translateutf8", "trim", "trimboth", "trimleft", "trimright", "trunc", "tuple",
+    "tupleelement", "unbin", "unhex", "uniq", "uniqcombined", "uniqcombined64", "uniqcombined64if",
+    "uniqcombinedif", "uniqexact", "uniqexactif", "uniqhll12", "uniqif", "untuple", "upper",
+    "upperutf8", "urlhash", "urlpathhierarchy", "varpop", "varsamp", "version", "yesterday",
+]
+
+///
+/// ClickHouse functions that reach outside the query and are refused under *every* policy, readonly or
+/// not: they read files or URLs on the server (`file`, `url`, `s3`, `gcs`, `hdfs`,
+/// `azureBlobStorage`, `manifest`, ...), connect to other servers (`remote`, `cluster`, `jdbc`,
+/// `odbc`, `mysql`, `postgresql`, `mongodb`, `redis`, `sqlite`, the queue and log engines), run
+/// programs (`executable`), resolve dictionaries (`dictionary`) or invent the rows they return
+/// (`input`, `generateRandom`). Each is a way to make the server talk to a host the caller names
+/// or run code the caller controls, which write access to tables does not imply. Matched
+/// ASCII-case-insensitively on the final name segment, quoted or bare, so `FROM s3Cluster(...)`,
+/// `SELECT file(...)` and a backtick-quoted ``url(...)`` are all refused.
+pub const CLICKHOUSE_FORBIDDEN_FUNCTIONS: [str; 49] = [
+    "azureblobstorage", "azureblobstoragecluster", "azurequeue", "cluster", "clusterallreplicas",
+    "delta", "deltacluster", "dictionary", "executable", "executablecluster", "executablepool",
+    "file", "filecluster", "fuzzjson", "fuzzquery", "gcs", "generaterandom",
+    "generaterandomstructure", "hdfs", "hdfscluster", "hudi", "iceberg", "icebergcluster", "input",
+    "jdbc", "jdbcpool", "kafka", "kafkabytes", "manifest", "manifestjson", "meilisearch", "mongodb",
+    "mysql", "nats", "odbc", "paimon", "postgresql", "pulsar", "rabbitmq", "redis", "remote",
+    "remotesecure", "s3", "s3cluster", "s3queue", "sqlite", "timeseries", "url", "urlcluster",
+]
+
+///
+/// The only functions a readonly MySQL or MariaDB statement may call. The call must be unqualified:
+/// MySQL resolves a builtin only under its bare name, so any qualifier names a stored function.
+///
+/// Every other function is refused, so that none of these slips through: `load_file`, which reads
+/// a file on the server, and `sleep` and `benchmark`, which stall a statement on purpose; the
+/// `*lock*` functions, which take and hold named locks other sessions wait for; `master_pos_wait`,
+/// `source_pos_wait` and `wait_for_executed_gtid_set`, which block on replication; `name_const`
+/// and `last_insert_id`, which change session state; `repeat` and `space`, argument-sized
+/// allocations with no bound but the argument; `rand`, `uuid` and their kin, whose results differ
+/// from run to run; and every stored function and every user-defined function (`sys_eval`,
+/// `sys_exec`, ...), which run whatever their body says.
+///
+/// Only names that are builtins of MySQL 8.0 and of MariaDB are listed: where a listed name were
+/// not a builtin, the server would resolve it to a stored function of the connected database.
+pub const ALLOWED_MYSQL_READONLY_FUNCTIONS: [str; 260] = [
+    "abs", "acos", "adddate", "addtime", "ascii", "asin", "atan", "atan2", "avg", "bin", "bit_and",
+    "bit_count", "bit_length", "bit_or", "bit_xor", "cast", "ceil", "ceiling", "char", "char_length",
+    "character_length", "charset", "coalesce", "coercibility", "collation", "concat", "concat_ws",
+    "connection_id", "conv", "convert", "convert_tz", "cos", "cot", "count", "crc32", "cume_dist",
+    "curdate", "current_date", "current_time", "current_timestamp", "current_user", "curtime",
+    "database", "date", "date_add", "date_format", "date_sub", "datediff", "day", "dayname",
+    "dayofmonth", "dayofweek", "dayofyear", "degrees", "dense_rank", "elt", "exp", "extract",
+    "field", "find_in_set", "first_value", "floor", "format", "from_base64", "from_days",
+    "from_unixtime", "get_format", "greatest", "group_concat", "hex", "hour", "if", "ifnull",
+    "inet6_aton", "inet6_ntoa", "inet_aton", "inet_ntoa", "instr", "is_ipv4", "is_ipv4_compat",
+    "is_ipv4_mapped", "is_ipv6", "isnull", "json_array", "json_array_append", "json_array_insert",
+    "json_arrayagg", "json_contains", "json_contains_path", "json_depth", "json_extract",
+    "json_insert", "json_keys", "json_length", "json_merge_patch", "json_object", "json_objectagg",
+    "json_quote", "json_remove", "json_replace", "json_search", "json_set", "json_table",
+    "json_type", "json_unquote", "json_valid", "lag", "last_day", "last_value", "lead", "least",
+    "left", "length", "ln", "localtime", "localtimestamp", "locate", "log", "log10", "log2", "lower",
+    "lpad", "ltrim", "makedate", "maketime", "max", "md5", "microsecond", "mid", "min", "minute",
+    "mod", "month", "monthname", "now", "nth_value", "ntile", "nullif", "oct", "octet_length", "ord",
+    "percent_rank", "period_add", "period_diff", "pi", "position", "pow", "power", "quarter",
+    "quote", "radians", "rank", "regexp_instr", "regexp_like", "regexp_replace", "regexp_substr",
+    "reverse", "right", "round", "row_count", "row_number", "rpad", "rtrim", "schema", "sec_to_time",
+    "second", "session_user", "sha", "sha1", "sha2", "sign", "sin", "soundex", "sqrt", "st_area",
+    "st_asbinary", "st_astext", "st_aswkb", "st_aswkt", "st_centroid", "st_contains",
+    "st_convexhull", "st_crosses", "st_difference", "st_dimension", "st_disjoint", "st_distance",
+    "st_endpoint", "st_envelope", "st_equals", "st_exteriorring", "st_geometryfromtext",
+    "st_geometryn", "st_geometrytype", "st_geomfromtext", "st_interiorringn", "st_intersection",
+    "st_intersects", "st_isclosed", "st_isempty", "st_issimple", "st_isvalid", "st_length",
+    "st_numgeometries", "st_numinteriorrings", "st_numpoints", "st_overlaps", "st_pointfromtext",
+    "st_pointn", "st_polyfromtext", "st_srid", "st_startpoint", "st_symdifference", "st_touches",
+    "st_union", "st_within", "st_x", "st_y", "std", "stddev", "stddev_pop", "stddev_samp",
+    "str_to_date", "strcmp", "subdate", "substr", "substring", "substring_index", "subtime", "sum",
+    "sysdate", "system_user", "tan", "time", "time_format", "time_to_sec", "timediff", "timestamp",
+    "timestampadd", "timestampdiff", "to_base64", "to_days", "to_seconds", "trim", "unhex",
+    "unix_timestamp", "upper", "user", "utc_date", "utc_time", "utc_timestamp", "var_pop",
+    "var_samp", "variance", "version", "week", "weekday", "weekofyear", "year", "yearweek",
+]
+
+///
+/// The only functions a readonly DuckDB statement may call. The call must be unqualified: a qualified
+/// call is a macro of that schema, whatever allow-listed leaf it ends in.
+///
+/// Every other function is refused, so that none of these slips through: the file readers and
+/// the scans (`read_csv`, `read_parquet`, `*._scan`, ...), the attach functions, the functions
+/// that run what a string says (`query`, `json_execute_serialized_sql`), `getenv`, `getvariable`,
+/// `current_setting` and `duckdb_secrets`, `repeat` and `space`, argument-sized allocations with
+/// no bound but the argument, and `random`, `uuid` and `setseed`, whose results differ from run
+/// to run. What reaches the host is refused under every policy besides, in `host_escape.blood`.
+pub const ALLOWED_DUCKDB_READONLY_FUNCTIONS: [str; 282] = [
+    "abs", "acos", "acosh", "any_value", "approx_count_distinct", "approx_quantile", "arg_max",
+    "arg_min", "array_agg", "array_contains", "array_length", "array_position", "array_reverse_sort",
+    "array_sort", "ascii", "asin", "asinh", "atan", "atan2", "atanh", "avg", "bit_and", "bit_count",
+    "bit_length", "bit_or", "bit_xor", "blake3", "bool_and", "bool_or", "btrim", "cardinality",
+    "cast", "cbrt", "ceil", "ceiling", "char_length", "character_length", "chr", "coalesce",
+    "concat", "concat_ws", "contains", "corr", "cos", "cosh", "cot", "count", "count_if",
+    "covar_pop", "covar_samp", "cume_dist", "current_database", "current_date", "current_schema",
+    "current_schemas", "current_time", "current_timestamp", "damerau_levenshtein", "date_add",
+    "date_diff", "date_part", "date_sub", "date_trunc", "day", "dayname", "dayofmonth", "dayofweek",
+    "dayofyear", "dense_rank", "divide", "duckdb_columns", "duckdb_constraints", "duckdb_databases",
+    "duckdb_indexes", "duckdb_schemas", "duckdb_tables", "duckdb_views", "ends_with", "epoch",
+    "epoch_ms", "epoch_ns", "epoch_us", "even", "every", "exp", "factorial", "first", "first_value",
+    "flatten", "floor", "format", "from_base64", "from_binary", "from_hex", "gamma", "gcd",
+    "generate_series", "geomean", "get_current_timestamp", "greatest", "grouping", "hamming", "hash",
+    "hex", "hour", "if", "ifnull", "iif", "initcap", "instr", "isfinite", "isinf", "isnan", "isodow",
+    "isoyear", "jaccard", "json", "json_array", "json_array_length", "json_contains", "json_extract",
+    "json_extract_path", "json_extract_path_text", "json_extract_string", "json_group_array",
+    "json_group_object", "json_keys", "json_merge_patch", "json_object", "json_type", "json_valid",
+    "lag", "last", "last_day", "last_value", "lcm", "lead", "least", "left", "len", "length",
+    "levenshtein", "list_append", "list_concat", "list_contains", "list_distinct", "list_element",
+    "list_extract", "list_filter", "list_has", "list_intersect", "list_position", "list_prepend",
+    "list_reduce", "list_reverse", "list_reverse_sort", "list_sort", "list_transform", "list_unique",
+    "list_value", "list_zip", "ln", "log", "log10", "log2", "lower", "lpad", "ltrim", "mad",
+    "make_date", "make_time", "make_timestamp", "make_timestamptz", "map", "map_concat",
+    "map_entries", "map_extract", "map_extract_value", "map_from_entries", "map_keys", "map_values",
+    "max", "md5", "median", "microsecond", "millennium", "millisecond", "min", "minute", "mod",
+    "mode", "month", "monthname", "named_struct", "now", "nth_value", "ntile", "nullif",
+    "octet_length", "percent_rank", "pi", "position", "pow", "power", "pragma_version", "printf",
+    "product", "quantile_cont", "quantile_disc", "quarter", "radians", "range", "rank",
+    "regexp_extract", "regexp_extract_all", "regexp_full_match", "regexp_matches", "regexp_replace",
+    "regexp_split_to_array", "reverse", "right", "round", "row", "row_number", "rpad", "rtrim",
+    "second", "sha256", "sign", "signbit", "sin", "sinh", "skewness", "split_part", "sqrt",
+    "starts_with", "stddev", "stddev_pop", "stddev_samp", "str_split", "str_split_regex", "strftime",
+    "string_agg", "string_split", "string_to_array", "strpos", "strptime", "struct_concat",
+    "struct_extract", "struct_insert", "struct_pack", "substr", "substring", "substring_index",
+    "sum", "tan", "tanh", "time_bucket", "to_base64", "to_binary", "to_hex", "to_json",
+    "to_timestamp", "today", "transaction_timestamp", "trim", "trunc", "try_cast", "typeof", "unhex",
+    "unicode", "unnest", "upper", "var_pop", "var_samp", "variance", "version", "week", "weekday",
+    "weekofyear", "xor", "year",
+]

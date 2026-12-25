@@ -1,0 +1,746 @@
+/// Confining SQL to one database, for a profile that may not browse other ones.
+///
+/// A request may select only a database the profile allows, but the text of a query could still
+/// name another database of the same server itself (`otherdb.table`, `otherdb.schema.table`),
+/// which then ran with the credentials of the profile. So, unless a profile allows browsing
+/// other databases, its SQL is confined to the database it is bound to before any driver sees
+/// it, whatever the policy of the request.
+///
+/// The text is read by its tokens. Object names are found by where they stand: after the head
+/// of a statement that names objects (`INSERT INTO`, `UPDATE`, `DELETE FROM`, `CREATE TABLE`,
+/// `DROP`, `TRUNCATE`, `ALTER TABLE`, `DESCRIBE`, `SHOW ...`), and in the `FROM` clause of every
+/// query, at every nesting depth. Every parenthesised group is entered, so a subquery in a
+/// `WHERE`, in a `JOIN ... ON`, behind `IN`, `EXISTS` or `RLIKE`, or in a data-modifying CTE is
+/// read as the query it is. Anything else where an object should be is refused rather than
+/// guessed at, and so is any statement this walk does not know how to read.
+namespace qdx.sql_parser
+
+/// The boundary a walk checks names against.
+struct Confine {
+    /// The dialect the SQL is written in.
+    d: SqlDialect
+    /// The only database the text may name, trimmed.
+    allowed: str
+}
+
+/// A name from the text as a refusal may repeat it: at most 64 bytes of printable ASCII, and
+/// `<name>` for anything else, since a longer name or one with a control character or a byte
+/// outside ASCII could carry terminal control sequences.
+priv fn echoed_name(name: str) -> str {
+    if name.is_empty() || name.len() > 64 {
+        return "<name>"
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 0x20 || b > 0x7e {
+            return "<name>"
+        }
+    }
+    name.clone()
+}
+
+/// The refusal of a name whose first segment is another database.
+priv fn outside_database(first: str, c: Confine) -> Error {
+    .NotConfined { message: "query references database '${echoed_name(first)}' outside the profile's allowed database '${echoed_name(c.allowed)}'" }
+}
+
+/// True when `a` and `b` spell the same ASCII letters.
+priv fn same_word(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+/// True when the first segment of an object name is a database the text may name under the
+/// dialect. `parts` is how many segments the name has; a name of one segment is always its own.
+///
+/// MySQL, MariaDB and ClickHouse name a table `db.table`, and compare database names
+/// case-sensitively (a Linux MySQL with `lower_case_table_names = 0`). PostgreSQL and DuckDB name
+/// one `db.schema.table`, so a two-part name is a schema and a table and is never another
+/// database. SQLite and DuckDB hold `main` and `temp` beside the file, and fold the case of the
+/// name.
+priv fn first_segment_permitted(first: str, parts: u64, c: Confine) -> bool {
+    match c.d {
+        .Mysql | .Clickhouse => parts < 2 || first == c.allowed
+        .Postgres => parts < 3 || first == c.allowed
+        .Duckdb => parts < 3 || same_word(first, c.allowed.clone()) || same_word(first, "main") || same_word(first, "temp")
+        .Sqlite => same_word(first, "main") || same_word(first, "temp")
+    }
+}
+
+/// Judges the dotted name that starts at `i` of `toks`: `name`, `name.name` or
+/// `name.name.name`.
+priv fn check_name(sql: str, toks: [Token], i: u64, c: Confine) fails { Error } {
+    let (end, parts) = dotted_name(sql, toks, i)
+    let _ = end
+    if parts < 2 {
+        return
+    }
+    let first = name_value(sql, toks[i])
+    if !first_segment_permitted(first.clone(), parts, c) {
+        fail outside_database(first, c)
+    }
+}
+
+/// Judges a name that is known to be a database by itself, as the parent of `SHOW TABLES`.
+priv fn check_db_ident(first: str, c: Confine) fails { Error } {
+    let permitted = match c.d {
+        .Mysql | .Clickhouse | .Postgres => first == c.allowed
+        .Duckdb => same_word(first.clone(), c.allowed.clone()) || same_word(first.clone(), "main") || same_word(first.clone(), "temp")
+        .Sqlite => same_word(first.clone(), "main") || same_word(first.clone(), "temp")
+    }
+    if !permitted {
+        fail outside_database(first, c)
+    }
+}
+
+/// The words that may introduce a table factor of a `FROM` clause and are no table themselves.
+const TABLE_INTRODUCERS: [str; 14] = [
+    "lateral", "only", "left", "right", "full", "inner", "cross", "natural", "outer", "asof",
+    "semi", "anti", "straight_join", "any",
+]
+
+/// The words that may stand between `CREATE` and the type of the object it makes.
+const CREATE_MODIFIERS: [str; 11] = [
+    "or", "replace", "temp", "temporary", "unlogged", "local", "global", "materialized", "unique", "external", "dynamic",
+]
+
+/// The objects a `SHOW CREATE` can show.
+const SHOW_CREATE_TYPES: [str; 10] = [
+    "table", "view", "index", "database", "schema", "procedure", "function", "trigger", "event", "sequence",
+]
+
+/// The keywords that end a `FROM` clause besides those of the dialect: MySQL's `DELETE ... FROM
+/// ... USING`, an `UPDATE ... SET`, and a `RETURNING`.
+priv fn ends_from_clause(sql: str, toks: [Token], i: u64, d: SqlDialect) -> bool {
+    let t = toks[i]
+    if is_kw(sql, t, "SET") || is_kw(sql, t, "RETURNING") {
+        return true
+    }
+    // `USING` ends the clause where it starts another table list (`DELETE ... FROM t USING u`);
+    // after a join it names the columns of the join and is followed by `(`.
+    if is_kw(sql, t, "USING") && !(i + 1 < toks.len() && toks[i + 1].kind == .LParen) {
+        return true
+    }
+    (t.kind == .Keyword || t.kind == .Ident) && d.ends_from_clause(sql[t.start..t.end])
+}
+
+/// The refusal for what is not a table where a table should be.
+priv fn table_factor_refused() -> Error {
+    .NotConfined { message: "table factor is not permitted on a database-confined profile" }
+}
+
+/// The refusal for a statement the walk does not read.
+priv fn statement_refused(head: str, c: Confine) -> Error {
+    .NotConfined { message: "statement '${echoed_name(head)}' is not permitted on a profile confined to database '${echoed_name(c.allowed)}'" }
+}
+
+/// Walks every parenthesised group of `toks` at this level into, without reading the rest: a
+/// subquery, a derived table, the arguments of a function, an `IN (...)`, a `JOIN ... ON (...)`.
+priv fn confine_groups(sql: str, toks: [Token], depth: u64, c: Confine) fails { Error } {
+    if depth > MAX_READONLY_WALK_DEPTH {
+        fail .WalkTooDeep
+    }
+    let i: u64 = 0
+    while i < toks.len() {
+        if toks[i].kind == .LParen {
+            let close = match_paren(toks, i)?
+            confine_group(sql, toks[i + 1..close], depth + 1, c)?
+            i = close + 1
+            continue
+        }
+        i += 1
+    }
+}
+
+/// Judges the inside of a parenthesised group by what it introduces.
+priv fn confine_group(sql: str, inner: [Token], depth: u64, c: Confine) fails { Error } {
+    if inner.is_empty() {
+        return
+    }
+    if depth > MAX_READONLY_WALK_DEPTH {
+        fail .WalkTooDeep
+    }
+    let head = inner[0]
+    if head.kind == .LParen || is_kw_in_heads(sql, head) {
+        return confine_query(sql, inner, depth, c)?
+    }
+    if is_kw(sql, head, "INSERT") || is_kw(sql, head, "UPDATE") || is_kw(sql, head, "DELETE") || is_kw(sql, head, "MERGE") {
+        // A whole write in place of a query body: a data-modifying CTE.
+        return confine_statement(sql, inner, depth + 1, c)?
+    }
+    confine_groups(sql, inner, depth + 1, c)?
+}
+
+/// True when `t` heads a query: `SELECT`, `VALUES`, `TABLE` or `WITH`.
+priv fn is_kw_in_heads(sql: str, t: Token) -> bool {
+    is_kw(sql, t, "SELECT") || is_kw(sql, t, "VALUES") || is_kw(sql, t, "TABLE") || is_kw(sql, t, "WITH")
+}
+
+/// Walks the rest of a statement from `from` on: the query it ends in, if it ends in one
+/// (`INSERT ... SELECT`, `CREATE TABLE ... AS SELECT`), and otherwise every group in it.
+priv fn confine_tail(sql: str, toks: [Token], from: u64, depth: u64, c: Confine) fails { Error } {
+    if depth > MAX_READONLY_WALK_DEPTH {
+        fail .WalkTooDeep
+    }
+    let i = from
+    while i < toks.len() {
+        let t = toks[i]
+        if t.kind == .LParen || is_kw_in_heads(sql, t) {
+            return confine_query(sql, toks[i..], depth, c)?
+        }
+        i += 1
+    }
+}
+
+/// One query: an optional `WITH` clause, then a body that may be a chain of set operations.
+priv fn confine_query(sql: str, toks: [Token], depth: u64, c: Confine) fails { Error } {
+    if depth > MAX_READONLY_WALK_DEPTH {
+        fail .WalkTooDeep
+    }
+    if toks.is_empty() {
+        fail .Invalid { message: "expected a query" }
+    }
+    if is_kw(sql, toks[0], "WITH") {
+        let (bodies, body) = cte_bodies(sql, toks)?
+        for range in bodies {
+            confine_group(sql, toks[range.0..range.1], depth + 1, c)?
+        }
+        return confine_set(sql, toks[body..], depth, c)?
+    }
+    confine_set(sql, toks, depth, c)?
+}
+
+/// Every operand of a query body split at its top-level set operators.
+priv fn confine_set(sql: str, toks: [Token], depth: u64, c: Confine) fails { Error } {
+    let (branches, _) = split_set_operators(sql, toks)
+    for range in branches {
+        confine_branch(sql, toks[range.0..range.1], depth, c)?
+    }
+}
+
+/// One operand of a set operation: a `SELECT`, a `VALUES`, a `TABLE name`, a parenthesised
+/// query, or (DuckDB) a query that starts with its `FROM` clause.
+priv fn confine_branch(sql: str, b: [Token], depth: u64, c: Confine) fails { Error } {
+    if b.is_empty() {
+        fail .Invalid { message: "expected a query" }
+    }
+    let head = b[0]
+    if head.kind == .LParen {
+        let close = match_paren(b, 0)?
+        confine_group(sql, b[1..close], depth + 1, c)?
+        return confine_groups(sql, b[close + 1..], depth + 1, c)?
+    }
+    if is_kw(sql, head, "SELECT") || (c.d == .Duckdb && is_kw(sql, head, "FROM")) {
+        return confine_select(sql, b, depth, c)?
+    }
+    if is_kw(sql, head, "VALUES") {
+        return confine_groups(sql, b[1..], depth + 1, c)?
+    }
+    if is_kw(sql, head, "TABLE") {
+        // `TABLE [schema.]table [(column)]`: a name, and nothing else that reaches a table.
+        check_name(sql, b, 1, c)?
+        let (end, parts) = dotted_name(sql, b, 1)
+        if parts == 0 {
+            fail table_factor_refused()
+        }
+        return confine_groups(sql, b[end..], depth + 1, c)?
+    }
+    if is_kw(sql, head, "INSERT") || is_kw(sql, head, "UPDATE") || is_kw(sql, head, "DELETE") || is_kw(sql, head, "MERGE") {
+        return confine_statement(sql, b, depth + 1, c)?
+    }
+    fail .Invalid { message: "expected a query" }
+}
+
+/// One `SELECT`: its `FROM` clause names the tables, and everything else it carries is read
+/// through its parenthesised groups.
+priv fn confine_select(sql: str, b: [Token], depth: u64, c: Confine) fails { Error } {
+    // DuckDB lets the query start with `FROM`, so the clause begins one token earlier.
+    let start: u64 = if is_kw(sql, b[0], "FROM") { 0 } else { 1 }
+    let i = start
+    while i < b.len() {
+        let t = b[i]
+        if t.kind == .LParen {
+            i = match_paren(b, i)? + 1
+            continue
+        }
+        if is_kw(sql, t, "FROM") {
+            // What the query selects stands before its `FROM`; a subquery there is read too.
+            confine_groups(sql, b[start..i], depth + 1, c)?
+            let end = confine_from(sql, b, i + 1, depth, c)?
+            return confine_groups(sql, b[end..], depth + 1, c)?
+        }
+        i += 1
+    }
+    confine_groups(sql, b[start..], depth + 1, c)?
+}
+
+/// The `FROM` clause that starts just after the `FROM` at `i - 1` of `toks`: every table factor
+/// of it is judged, at this level only (what is inside a group is walked where the group is
+/// met). Returns the index of the keyword that ends the clause, or the end of `toks`.
+priv fn confine_from(sql: str, toks: [Token], from: u64, depth: u64, c: Confine) -> u64 fails { Error } {
+    if depth > MAX_READONLY_WALK_DEPTH {
+        fail .WalkTooDeep
+    }
+    let i = from
+    let expect_table = true
+    let more = true
+    while more && i < toks.len() {
+        let t = toks[i]
+        if ends_from_clause(sql, toks, i, c.d) {
+            more = false
+            continue
+        }
+        if expect_table {
+            if is_word_in(sql, t, TABLE_INTRODUCERS) {
+                i += 1
+                continue
+            }
+            if t.kind == .LParen {
+                // A derived table or a subquery is a query, and is read as one. Anything else in
+                // parentheses where a table goes is a parenthesised table or join (`(t)`,
+                // `(a JOIN b ON ...)`, `(t, u)`), which names its tables exactly as the clause
+                // does: the inside is read as a `FROM` clause of its own.
+                let close = match_paren(toks, i)?
+                let inner = toks[i + 1..close]
+                if !inner.is_empty() && (inner[0].kind == .LParen || is_kw_in_heads(sql, inner[0])) {
+                    confine_group(sql, inner, depth + 1, c)?
+                } else {
+                    confine_from(sql, inner, 0, depth + 1, c)?
+                }
+                i = close + 1
+                expect_table = false
+                continue
+            }
+            if t.kind == .Ident || t.kind == .QuotedIdent {
+                check_name(sql, toks, i, c)?
+                let (end, _) = dotted_name(sql, toks, i)
+                i = end
+                expect_table = false
+                continue
+            }
+            // A string where a table goes, an expression, a number: none of them names a table
+            // of this database.
+            fail table_factor_refused()
+        }
+        if t.kind == .Comma {
+            expect_table = true
+            i += 1
+            continue
+        }
+        if is_kw(sql, t, "JOIN") || (c.d == .Mysql && is_word(sql, t, "STRAIGHT_JOIN")) {
+            expect_table = true
+            i += 1
+            continue
+        }
+        if t.kind == .LParen {
+            // `USING (a, b)`, a table function's arguments, an alias column list, an index hint.
+            let close = match_paren(toks, i)?
+            confine_group(sql, toks[i + 1..close], depth + 1, c)?
+            i = close + 1
+            continue
+        }
+        // An alias, a join introducer, `ON` and its expression, a modifier of the table.
+        i += 1
+    }
+    i
+}
+
+/// The object names of a list that starts at `i`: `name [AS alias] [, name ...]`, as `UPDATE a,
+/// b SET` and `TRUNCATE a, b` name them. Returns the index just past the list.
+priv fn check_name_list(sql: str, toks: [Token], i: u64, c: Confine) -> u64 fails { Error } {
+    let at = i
+    let more = true
+    while more && at < toks.len() {
+        if !is_name(toks[at]) {
+            break
+        }
+        check_name(sql, toks, at, c)?
+        let (end, parts) = dotted_name(sql, toks, at)
+        if parts == 0 {
+            break
+        }
+        at = end
+        // `t.*` of a multi-table delete.
+        if at + 1 < toks.len() && toks[at].kind == .Dot && is_sym(sql, toks[at + 1], "*") {
+            at += 2
+        }
+        // An alias, with or without `AS`. A keyword that follows begins a clause instead.
+        if at < toks.len() && is_kw(sql, toks[at], "AS") && at + 1 < toks.len() && (toks[at + 1].kind == .Ident || toks[at + 1].kind == .QuotedIdent) {
+            at += 2
+        } else if at < toks.len() && (toks[at].kind == .Ident || toks[at].kind == .QuotedIdent) && !(at + 1 < toks.len() && toks[at + 1].kind == .Dot) {
+            at += 1
+        }
+        if at < toks.len() && toks[at].kind == .Comma {
+            at += 1
+            continue
+        }
+        more = false
+    }
+    at
+}
+
+/// `INSERT INTO [TABLE] [FUNCTION] name [(columns)] [VALUES ... | query]`.
+priv fn confine_insert(sql: str, toks: [Token], depth: u64, c: Confine) fails { Error } {
+    let i: u64 = 1
+    // `INSERT OR REPLACE INTO`, `INSERT OR IGNORE INTO`.
+    while i < toks.len() && i < 4 && !is_kw(sql, toks[i], "INTO") {
+        i += 1
+    }
+    if i >= toks.len() || !is_kw(sql, toks[i], "INTO") {
+        fail statement_refused("INSERT", c)
+    }
+    let target = i + 1
+    if target < toks.len() && is_kw(sql, toks[target], "TABLE") {
+        target += 1
+    }
+    // ClickHouse writes `INSERT INTO FUNCTION file(...)`.
+    if target < toks.len() && is_word(sql, toks[target], "FUNCTION") {
+        target += 1
+    }
+    if target >= toks.len() || !(toks[target].kind == .Ident || toks[target].kind == .QuotedIdent || toks[target].kind == .Keyword) {
+        fail statement_refused("INSERT", c)
+    }
+    check_name(sql, toks, target, c)?
+    let (end, _) = dotted_name(sql, toks, target)
+    confine_tail(sql, toks, end, depth, c)?
+}
+
+/// `UPDATE [ONLY] name [AS alias][, name ...] SET ...`, and `DELETE [names] FROM tables
+/// [USING tables] [WHERE ...]`: the tables a write touches.
+priv fn confine_write(sql: str, toks: [Token], head: str, depth: u64, c: Confine) fails { Error } {
+    let i: u64 = 1
+    while i < toks.len() && is_kw(sql, toks[i], "ONLY") {
+        i += 1
+    }
+    if head == "DELETE" && i < toks.len() && is_kw(sql, toks[i], "FROM") {
+        // `DELETE FROM tables [WHERE ...]`: the tables are a `FROM` clause.
+        let end = confine_from(sql, toks, i + 1, depth, c)?
+        return confine_using_onward(sql, toks, end, depth, c)?
+    }
+    if i >= toks.len() {
+        fail statement_refused(head, c)
+    }
+    if head == "UPDATE" && toks[i].kind == .LParen {
+        // `UPDATE (subquery) AS alias SET ...`: the alias names no table of its own.
+        let close = match_paren(toks, i)?
+        confine_group(sql, toks[i + 1..close], depth + 1, c)?
+        return confine_tail(sql, toks, close + 1, depth, c)?
+    }
+    let end = check_name_list(sql, toks, i, c)?
+    if end == i {
+        fail statement_refused(head, c)
+    }
+    if head == "DELETE" {
+        // `DELETE a FROM tables ...` (MySQL): the tables follow the `FROM`.
+        if end < toks.len() && is_kw(sql, toks[end], "FROM") {
+            let stop = confine_from(sql, toks, end + 1, depth, c)?
+            return confine_using_onward(sql, toks, stop, depth, c)?
+        }
+        return confine_using_onward(sql, toks, end, depth, c)?
+    }
+    // `UPDATE ... SET ... FROM ...` (PostgreSQL, DuckDB, ClickHouse) and `WHERE ...`.
+    let j = end
+    while j < toks.len() {
+        let t = toks[j]
+        if t.kind == .LParen {
+            j = match_paren(toks, j)? + 1
+            continue
+        }
+        if is_kw(sql, t, "FROM") {
+            let stop = confine_from(sql, toks, j + 1, depth, c)?
+            return confine_groups(sql, toks[stop..], depth + 1, c)?
+        }
+        j += 1
+    }
+    confine_groups(sql, toks[end..], depth + 1, c)?
+}
+
+/// What follows the tables of a `DELETE`: `USING tables` (MySQL), then `WHERE` and `RETURNING`
+/// with whatever groups they hold.
+priv fn confine_using_onward(sql: str, toks: [Token], from: u64, depth: u64, c: Confine) fails { Error } {
+    let i = from
+    if i < toks.len() && is_kw(sql, toks[i], "USING") {
+        let stop = confine_from(sql, toks, i + 1, depth, c)?
+        return confine_groups(sql, toks[stop..], depth + 1, c)?
+    }
+    confine_groups(sql, toks[i..], depth + 1, c)?
+}
+
+/// `CREATE [OR REPLACE] [TEMPORARY|...] TABLE|VIEW name [... AS query]` and
+/// `CREATE [UNIQUE] INDEX name ON table`: the two object names, and the query a table is made
+/// from.
+priv fn confine_create(sql: str, toks: [Token], depth: u64, c: Confine) fails { Error } {
+    let i: u64 = 1
+    while i < toks.len() && is_word_in(sql, toks[i], CREATE_MODIFIERS) {
+        i += 1
+    }
+    if i >= toks.len() {
+        fail statement_refused("CREATE", c)
+    }
+    let kind = word_upper(sql, toks[i])
+    if kind == "INDEX" {
+        let at = skip_if_exists(sql, toks, i + 1)
+        if at >= toks.len() {
+            fail statement_refused("CREATE", c)
+        }
+        check_name(sql, toks, at, c)?
+        let (end, _) = dotted_name(sql, toks, at)
+        let j = end
+        while j < toks.len() && !is_kw(sql, toks[j], "ON") {
+            j += 1
+        }
+        if j >= toks.len() {
+            // No table is named: an `ALTER`-like form this walk does not read.
+            fail statement_refused("CREATE", c)
+        }
+        let on = skip_if_exists(sql, toks, j + 1)
+        if on >= toks.len() {
+            fail statement_refused("CREATE", c)
+        }
+        check_name(sql, toks, on, c)?
+        return confine_groups(sql, toks[on..], depth + 1, c)?
+    }
+    if kind != "TABLE" && kind != "VIEW" {
+        // A function, a role, a secret, a schema: the walk reads none of them.
+        fail statement_refused("CREATE", c)
+    }
+    let at = skip_if_exists(sql, toks, i + 1)
+    if at >= toks.len() {
+        fail statement_refused("CREATE", c)
+    }
+    check_name(sql, toks, at, c)?
+    let (end, _) = dotted_name(sql, toks, at)
+    confine_tail(sql, toks, end, depth, c)?
+}
+
+/// The index just past `IF EXISTS` / `IF NOT EXISTS` where a name may start at `i`.
+priv fn skip_if_exists(sql: str, toks: [Token], i: u64) -> u64 {
+    if i + 2 < toks.len() && is_word(sql, toks[i], "IF") {
+        if is_word(sql, toks[i + 1], "EXISTS") {
+            return i + 2
+        }
+        if is_word(sql, toks[i + 1], "NOT") && is_word(sql, toks[i + 2], "EXISTS") {
+            return i + 3
+        }
+    }
+    i
+}
+
+/// `DROP <object type> [IF EXISTS] name [, name ...]` and `TRUNCATE [TABLE] name [, name ...]`:
+/// every object the statement reaches.
+priv fn confine_drop(sql: str, toks: [Token], truncate: bool, depth: u64, c: Confine) fails { Error } {
+    let i: u64 = if truncate { 1 } else { 2 }
+    if truncate && i < toks.len() && is_kw(sql, toks[i], "TABLE") {
+        i += 1
+    }
+    let at = skip_if_exists(sql, toks, i)
+    let end = check_name_list(sql, toks, at, c)?
+    if end == at {
+        fail statement_refused(if truncate { "TRUNCATE" } else { "DROP" }, c)
+    }
+    confine_groups(sql, toks[end..], depth + 1, c)?
+}
+
+/// `ALTER TABLE name ...`: the object the statement changes. The other `ALTER` forms name their
+/// object the same way.
+priv fn confine_alter(sql: str, toks: [Token], depth: u64, c: Confine) fails { Error } {
+    let at = skip_if_exists(sql, toks, 2)
+    if at >= toks.len() || !(toks[at].kind == .Ident || toks[at].kind == .QuotedIdent || toks[at].kind == .Keyword) {
+        fail statement_refused("ALTER", c)
+    }
+    check_name(sql, toks, at, c)?
+    confine_groups(sql, toks[at..], depth + 1, c)?
+}
+
+/// The `SHOW` statements that name a database or a table: `SHOW TABLES [FROM|IN db]`,
+/// `SHOW [FULL] COLUMNS|FIELDS [FROM|IN] table [FROM|IN db]` and `SHOW CREATE <type> name`.
+/// Every other form is left to the driver that lists what the profile exposes, and is refused
+/// here: it does not say what it reads.
+priv fn confine_show(sql: str, toks: [Token], depth: u64, c: Confine) fails { Error } {
+    if toks.len() < 2 {
+        fail statement_refused("SHOW", c)
+    }
+    let full: u64 = if word_upper(sql, toks[1]) == "FULL" { 1 } else { 0 }
+    let kind_at = 1 + full
+    if kind_at >= toks.len() {
+        fail statement_refused("SHOW", c)
+    }
+    let kind = word_upper(sql, toks[kind_at])
+    if kind == "TABLES" {
+        // The parent of the list is a database, whatever the word that introduces it.
+        if kind_at + 2 < toks.len() && (is_word(sql, toks[kind_at + 1], "FROM") || is_word(sql, toks[kind_at + 1], "IN")) {
+            let parent = kind_at + 2
+            if toks[parent].kind == .Ident || toks[parent].kind == .QuotedIdent {
+                check_name(sql, toks, parent, c)?
+                check_db_ident(name_value(sql, toks[parent]), c)?
+                let (end, _) = dotted_name(sql, toks, parent)
+                return confine_groups(sql, toks[end..], depth + 1, c)?
+            }
+        }
+        return confine_groups(sql, toks[kind_at..], depth + 1, c)?
+    }
+    if kind == "COLUMNS" || kind == "FIELDS" {
+        // `FROM table [FROM database]`: the first parent is the table, the second its database.
+        if kind_at + 2 >= toks.len() || !(is_word(sql, toks[kind_at + 1], "FROM") || is_word(sql, toks[kind_at + 1], "IN")) {
+            fail statement_refused("SHOW", c)
+        }
+        let table = kind_at + 2
+        if toks[table].kind != .Ident && toks[table].kind != .QuotedIdent {
+            fail statement_refused("SHOW", c)
+        }
+        check_name(sql, toks, table, c)?
+        let (end, _) = dotted_name(sql, toks, table)
+        if end + 1 < toks.len() && (is_word(sql, toks[end], "FROM") || is_word(sql, toks[end], "IN")) {
+            if toks[end + 1].kind != .Ident && toks[end + 1].kind != .QuotedIdent {
+                fail statement_refused("SHOW", c)
+            }
+            check_db_ident(name_value(sql, toks[end + 1]), c)?
+            let (after, _) = dotted_name(sql, toks, end + 1)
+            return confine_groups(sql, toks[after..], depth + 1, c)?
+        }
+        return confine_groups(sql, toks[end..], depth + 1, c)?
+    }
+    if kind == "CREATE" {
+        let i = kind_at + 1
+        while i < toks.len() && is_word_in(sql, toks[i], SHOW_CREATE_TYPES) {
+            i += 1
+        }
+        if i >= toks.len() || !(toks[i].kind == .Ident || toks[i].kind == .QuotedIdent) {
+            fail statement_refused("SHOW", c)
+        }
+        check_name(sql, toks, i, c)?
+        let (end, _) = dotted_name(sql, toks, i)
+        return confine_groups(sql, toks[end..], depth + 1, c)?
+    }
+    fail statement_refused("SHOW", c)
+}
+
+/// True when `toks` carries a pipe operator (`|>`): syntax this walk does not read, so the text
+/// is refused rather than read as something else.
+priv fn has_pipe_operator(sql: str, toks: [Token]) -> bool {
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = toks[i]
+        if t.kind == .Symbol {
+            let body: view str = sql[t.start..t.end]
+            if body.starts_with("|>") {
+                return true
+            }
+            if body == "|" && i + 1 < toks.len() && toks[i + 1].kind == .Symbol && toks[i + 1].start == t.end && sql[toks[i + 1].start..toks[i + 1].end] == ">" {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// One statement of a batch.
+priv fn confine_statement(sql: str, toks: [Token], depth: u64, c: Confine) fails { Error } {
+    if depth > MAX_READONLY_WALK_DEPTH {
+        fail .WalkTooDeep
+    }
+    let toks = past_markers(toks)
+    if toks.is_empty() {
+        fail .Invalid { message: "expected a statement" }
+    }
+    let head = toks[0]
+    let h = word_upper(sql, head)
+    if h == "USE" {
+        fail .NotConfined { message: "USE statement is not permitted on a profile confined to database '${echoed_name(c.allowed)}'" }
+    }
+    if head.kind == .LParen || h == "SELECT" || h == "VALUES" || h == "TABLE" || h == "WITH" || (c.d == .Duckdb && h == "FROM") {
+        return confine_query(sql, toks, depth, c)?
+    }
+    if h == "EXPLAIN" {
+        let (_, inner) = explain_parts(sql, toks, c.d)?
+        if is_kw(sql, toks[inner], "TABLE") {
+            let at = inner + 1
+            if at >= toks.len() || !(toks[at].kind == .Ident || toks[at].kind == .QuotedIdent) {
+                fail statement_refused("EXPLAIN", c)
+            }
+            check_name(sql, toks, at, c)?
+            let (end, _) = dotted_name(sql, toks, at)
+            if end < toks.len() {
+                fail statement_refused("EXPLAIN", c)
+            }
+            return
+        }
+        return confine_statement(sql, toks[inner..], depth + 1, c)?
+    }
+    if h == "DESCRIBE" || h == "DESC" {
+        if toks.len() < 2 {
+            fail statement_refused(h, c)
+        }
+        if is_kw_in_heads(sql, toks[1]) || toks[1].kind == .LParen {
+            return confine_statement(sql, toks[1..], depth + 1, c)?
+        }
+        let at = skip_if_exists(sql, toks, 1)
+        if at >= toks.len() || !(toks[at].kind == .Ident || toks[at].kind == .QuotedIdent) {
+            fail statement_refused(h, c)
+        }
+        check_name(sql, toks, at, c)?
+        let (end, _) = dotted_name(sql, toks, at)
+        // MySQL: `DESCRIBE tbl column`; nothing else may follow the table.
+        let rest = toks[end..]
+        if !rest.is_empty() && !(c.d == .Mysql && rest.len() == 1 && (rest[0].kind == .Ident || rest[0].kind == .QuotedIdent || rest[0].kind == .StringLit)) {
+            fail statement_refused(h, c)
+        }
+        return
+    }
+    if h == "SHOW" {
+        return confine_show(sql, toks, depth, c)?
+    }
+    if h == "INSERT" {
+        return confine_insert(sql, toks, depth, c)?
+    }
+    if h == "UPDATE" || h == "DELETE" {
+        return confine_write(sql, toks, h, depth, c)?
+    }
+    if h == "CREATE" {
+        return confine_create(sql, toks, depth, c)?
+    }
+    if h == "DROP" {
+        return confine_drop(sql, toks, false, depth, c)?
+    }
+    if h == "TRUNCATE" {
+        return confine_drop(sql, toks, true, depth, c)?
+    }
+    if h == "ALTER" {
+        return confine_alter(sql, toks, depth, c)?
+    }
+    if h.is_empty() {
+        // Not even a word: a literal or an operator where a statement should be.
+        fail .Invalid { message: "expected a statement" }
+    }
+    fail statement_refused(h, c)
+}
+
+/// Ensures every statement and every object reference in `sql` stays within `allowed_database`,
+/// for a profile that does not allow browsing other databases.
+///
+/// A name of one segment is its own. A two-part name under MySQL, MariaDB or ClickHouse, and a
+/// three-part one under PostgreSQL or DuckDB, starts with a database, which has to be the
+/// allowed one (compared case-sensitively for MySQL, MariaDB, ClickHouse and PostgreSQL).
+/// SQLite, and DuckDB, may also name `main` and `temp`. A `USE` statement is refused outright,
+/// as are pipe operators, a table factor that is no table, and any statement the walk does not
+/// read. A blank `allowed_database` confines to nothing: there is no boundary to check against.
+pub fn ensure_sql_confined(sql: str, d: SqlDialect, allowed_database: str) fails { Error } {
+    let allowed = allowed_database.trim()
+    if allowed.is_empty() {
+        return
+    }
+    check_sql_input_limits_for(sql, d)?
+    ensure_no_backslash_quote_differential_for(sql, d)?
+    let toks = without_comments(lex_dialect(sql, d)?)
+    let ranges = statement_ranges(toks)?
+    if ranges.is_empty() {
+        fail .NoStatements
+    }
+    if has_pipe_operator(sql, toks.view_of()) {
+        fail .NotConfined { message: "pipe operators are not permitted on a database-confined profile" }
+    }
+    let c = Confine { d, allowed }
+    for range in ranges {
+        confine_statement(sql, toks[range.0..range.1], 0, c)?
+    }
+}

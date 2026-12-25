@@ -1,0 +1,961 @@
+/// Tests for the policy as a driver asks it: each SQL driver is read with its own dialect, what
+/// no policy allows is refused for a write as well, the browse bar and the filters are vetted
+/// under every grammar, SQL is confined to one database, every driver classifies, and a Redis
+/// batch is validated, classified, quoted and refused by one parser.
+///
+/// A refusal is compared with the text the CLI prints for it (`QdxError.display`). SQL that holds
+/// a `$` or a backslash is written as a raw string.
+namespace qdx.core
+
+/// What `validate_sql_statements_for_driver` refuses `sql` with under `policy`, as the CLI prints
+/// it, or `accepted`.
+fn driver_verdict(driver: DriverKind, sql: str, policy: ExecutionPolicy) -> str {
+    let r = try validate_sql_statements_for_driver(driver, sql, policy)
+    match move r {
+        .Err(e) => QdxError.display(e),
+        .Ok(_) => "accepted",
+    }
+}
+
+/// True when `validate_sql_statements_for_driver` accepts `sql` under `policy`.
+fn driver_accepted(driver: DriverKind, sql: str, policy: ExecutionPolicy) -> bool {
+    driver_verdict(driver, sql, policy) == "accepted"
+}
+
+/// The first of `list` that is accepted under `policy`, or "" when every one is refused.
+fn first_driver_accepted(driver: DriverKind, list: [str], policy: ExecutionPolicy) -> str {
+    for sql in list {
+        if driver_accepted(driver, sql, policy) {
+            return sql.clone()
+        }
+    }
+    ""
+}
+
+/// The first of `list` that is refused under `policy`, or "" when every one is accepted.
+fn first_driver_refused(driver: DriverKind, list: [str], policy: ExecutionPolicy) -> str {
+    for sql in list {
+        if !driver_accepted(driver, sql, policy) {
+            return sql.clone()
+        }
+    }
+    ""
+}
+
+/// What `validate_sql_where_clause_for_driver` refuses `clause` with, as the CLI prints it, or
+/// `accepted`.
+fn where_driver_verdict(driver: DriverKind, clause: str) -> str {
+    let r = try validate_sql_where_clause_for_driver(driver, clause)
+    match move r {
+        .Err(e) => QdxError.display(e),
+        .Ok(_) => "accepted",
+    }
+}
+
+/// What `ensure_sql_confined_for_driver` refuses `sql` with, as the CLI prints it, or `accepted`.
+fn confine_verdict(driver: DriverKind, sql: str, allowed: str) -> str {
+    let r = try ensure_sql_confined_for_driver(driver, sql, allowed)
+    match move r {
+        .Err(e) => QdxError.display(e),
+        .Ok(_) => "accepted",
+    }
+}
+
+/// What `build_sql_browse_query_for_driver` refuses `request` with under the readonly policy, as
+/// the CLI prints it, or `accepted`.
+fn browse_driver_verdict(driver: DriverKind, request: BrowseRequest) -> str {
+    let r = try build_sql_browse_query_for_driver(driver, request, readonly_policy())
+    match move r {
+        .Err(e) => QdxError.display(e),
+        .Ok(_) => "accepted",
+    }
+}
+
+/// A browse request for `namespace.container` with the given clauses.
+fn browse_of(ns: str, container: str, filter: Option<str>, order_by: Option<str>, limit: u64, offset: u64) -> BrowseRequest {
+    BrowseRequest { r#namespace: ns.clone(), container: container.clone(), filter: filter.clone(), order_by: order_by.clone(), limit: limit, offset: offset }
+}
+
+/// MySQL and MariaDB: two drivers, one dialect.
+fn mysql_kinds() -> Vec<DriverKind> {
+    [.Mysql, .Mariadb]
+}
+
+/// What `check_sql_input_limits_for_driver` refuses `sql` with, as the CLI prints it, or
+/// `accepted`.
+fn limits_verdict(driver: DriverKind, sql: str) -> str {
+    let r = try check_sql_input_limits_for_driver(driver, sql)
+    match move r {
+        .Err(e) => QdxError.display(e),
+        .Ok(_) => "accepted",
+    }
+}
+
+/// The arguments of one Redis command, joined by a byte no argument holds.
+fn joined(command: [str]) -> str {
+    std.text.join(command.to_vec(), "\x1f")
+}
+
+/// What `parse_and_validate_redis_commands` refuses `query` with under `policy`, as the CLI prints
+/// it, or `accepted`.
+fn redis_verdict(query: str, policy: ExecutionPolicy) -> str {
+    let r = try parse_and_validate_redis_commands(query, policy)
+    match move r {
+        .Err(e) => QdxError.display(e),
+        .Ok(_) => "accepted",
+    }
+}
+
+/// The SQL drivers that are not PostgreSQL, each with the database its profile is bound to.
+fn other_sql_drivers() -> Vec<DriverKind> {
+    [.Sqlite, .Clickhouse, .Mysql, .Mariadb, .Duckdb]
+}
+
+test "every SQL driver is read with its own dialect, and a driver that is not SQL gets an error rather than somebody else's grammar" {
+    for driver in other_sql_drivers() {
+        // Nothing is trimmed or rendered: what runs is the very text that was checked.
+        assert validate_sql_statements_for_driver(driver, "SELECT 1 ;  SELECT lower('A')  ", readonly_policy())?[0] == "SELECT 1"
+        assert validate_sql_statements_for_driver(driver, "SELECT 1 ;  SELECT lower('A')  ", readonly_policy())?[1] == "SELECT lower('A')"
+        assert !driver_accepted(driver, "SELECT pg_sleep(1)", readonly_policy())
+        assert driver_accepted(driver, "SELECT pg_sleep(1)", write_policy())
+        assert driver_accepted(driver, "INSERT INTO t VALUES (1)", write_policy())
+        assert !driver_accepted(driver, "INSERT INTO t VALUES (1)", readonly_policy())
+        // The PostgreSQL entry points still read PostgreSQL.
+        assert sql_verdict("SELECT 1", readonly_policy()) == "accepted"
+        assert sql_verdict("SELECT 'a\\' OR 1=1 --'", readonly_policy()).contains("the SQL parser and PostgreSQL (standard_conforming_strings = on) could lex differently")
+    }
+    // The quoting of one dialect is not read as such under another: a bracket-quoted name is
+    // SQLite's, a backtick is no character of PostgreSQL's.
+    assert validate_sql_statements_for_driver(.Sqlite, "SELECT [it's] FROM t", readonly_policy())?[0] == "SELECT [it's] FROM t"
+    assert sql_verdict("SELECT [it's] FROM t", readonly_policy()).starts_with("query error: ")
+    assert sql_verdict("SELECT `a` FROM t", readonly_policy()) == "query error: invalid SQL: a backtick quotes no name in the grammar of PostgreSQL (standard_conforming_strings = on)"
+    let not_sql: Vec<DriverKind> = [.Mongo, .Redis]
+    for driver in not_sql {
+        let refused = "invalid input: ${DriverKind.display_name(driver)} is not a SQL driver"
+        assert driver_verdict(driver, "SELECT 1", readonly_policy()) == refused
+        assert where_driver_verdict(driver, "x = 1") == refused
+        assert confine_verdict(driver, "SELECT 1", "app") == refused
+        assert limits_verdict(driver, "SELECT 1") == refused
+        let plain = browse_of("db", "t", .None, .None, 10, 0)
+        assert browse_driver_verdict(driver, plain) == refused
+    }
+}
+
+test "a readonly policy names the refusal of each dialect the way the person reads it" {
+    let ro = readonly_policy()
+    let denied = "operation blocked by readonly policy: function 'load_extension' is not on the readonly allow-list and is not permitted in readonly mode"
+    assert driver_verdict(.Sqlite, "SELECT load_extension('/x')", ro) == denied
+    // PostgreSQL resolves every builtin in `pg_catalog`; no other engine resolves a qualified
+    // call at all, so the qualifier is refused without that offer.
+    assert sql_verdict("SELECT public.lower('A')", ro) == "operation blocked by readonly policy: function 'public.lower' is schema-qualified; readonly mode permits only unqualified calls or calls qualified through pg_catalog"
+    for driver in other_sql_drivers() {
+        assert driver_verdict(driver, "SELECT evil.count(*)", ro) == "operation blocked by readonly policy: function 'evil.count' is schema-qualified; readonly mode permits only unqualified calls"
+        assert driver_verdict(driver, "SELECT pg_catalog.count(*)", ro) == "operation blocked by readonly policy: function 'pg_catalog.count' is schema-qualified; readonly mode permits only unqualified calls"
+    }
+    assert driver_verdict(.Mysql, "SELECT load_file('/etc/passwd')", ro) == "operation blocked by readonly policy: function 'load_file' is not on the readonly allow-list and is not permitted in readonly mode"
+    assert driver_verdict(.Mysql, "SELECT * FROM t FOR UPDATE", ro) == "operation blocked by readonly policy: row-locking clauses (FOR UPDATE / FOR SHARE / FOR NO KEY UPDATE / FOR KEY SHARE) are not permitted in readonly mode"
+    assert driver_verdict(.Mysql, "KILL QUERY 5", ro) == "operation blocked by readonly policy: statement 'KILL' is not permitted in readonly mode"
+    assert driver_verdict(.Mysql, "SET SESSION max_execution_time = 0", ro) == "operation blocked by readonly policy: statement 'SET' is not permitted in readonly mode"
+    assert driver_verdict(.Mysql, "USE shop", ro) == "operation blocked by readonly policy: statement 'USE' is not permitted in readonly mode"
+    assert driver_verdict(.Mariadb, "SHOW PROCESSLIST", ro) == "operation blocked by readonly policy: statement 'SHOW' is not permitted in readonly mode"
+    assert driver_verdict(.Duckdb, "SHOW all", ro) == "operation blocked by readonly policy: statement 'SHOW' is not permitted in readonly mode"
+    assert driver_verdict(.Sqlite, "EXPLAIN TABLE t", ro) == "operation blocked by readonly policy: statement 'EXPLAIN' is not permitted in readonly mode"
+    assert driver_verdict(.Clickhouse, "SYSTEM SHUTDOWN", ro) == "operation blocked by readonly policy: statement 'SYSTEM' is not permitted in readonly mode"
+    assert driver_verdict(.Mysql, "SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM t", ro) == "operation blocked by readonly policy: optimizer hints (/*+ ... */) are not permitted in readonly mode: they could change the limits the query runs under"
+    assert driver_verdict(.Clickhouse, "SELECT * FROM analytics.events SETTINGS max_threads = 1", ro) == "operation blocked by readonly policy: SETTINGS clauses are not permitted in readonly mode: they could change the limits the query runs under"
+    // A name that is too long, or not plain ASCII, is never repeated in a refusal.
+    let long_name = policy_times("f", 65)
+    assert driver_verdict(.Mysql, "SELECT $long_name(1)", ro) == "operation blocked by readonly policy: function '<name>' is not on the readonly allow-list and is not permitted in readonly mode"
+    assert driver_verdict(.Clickhouse, "SELECT $long_name(1)", ro) == "operation blocked by readonly policy: function '<name>' is not on the readonly allow-list and is not permitted in readonly mode"
+    // The NUL byte is refused with the engine named, and the depth bound reads as a readonly
+    // rule or as a bound on a write.
+    assert driver_verdict(.Sqlite, "SELECT 1\x00", ro) == "query error: SQL query contains a NUL byte, which SQLite cannot parse"
+    assert driver_verdict(.Duckdb, "SELECT 1\x00", write_policy()) == "query error: SQL query contains a NUL byte, which DuckDB cannot parse"
+    let deep = policy_times("SELECT 1 UNION ", 65)
+    assert driver_verdict(.Mysql, deep, ro) == "operation blocked by readonly policy: query nesting exceeds the readonly limit of 64 levels"
+    assert driver_verdict(.Mysql, deep, write_policy()) == "query error: SQL query nesting exceeds the limit of 64 levels"
+}
+
+test "a write policy still refuses PostgreSQL COPY, SQLite ATTACH, DETACH and VACUUM INTO, and MySQL INTO OUTFILE and DUMPFILE" {
+    let rw = write_policy()
+    // PostgreSQL: a file or a program on the database host, with the comment trick too.
+    let copy = "operation blocked by readonly policy: PostgreSQL COPY is not permitted because it accesses files or programs on the database host"
+    for sql in ["COPY t TO PROGRAM 'id'", "COPY t TO '/tmp/x.csv'", "COPY (SELECT 1) TO '/tmp/x.csv'", "COPY t FROM '/tmp/x.csv'", "copy /* x */ t to '/tmp/x'"] {
+        assert sql_verdict(sql, rw) == copy
+    }
+    assert sql_verdict("SELECT copy FROM t", rw) == "accepted"
+    // SQLite: the files outside the profile's single database file.
+    let attach = "operation blocked by readonly policy: SQLite statement 'ATTACH' is not permitted because it accesses files outside the profile database"
+    let detach = "operation blocked by readonly policy: SQLite statement 'DETACH' is not permitted because it accesses files outside the profile database"
+    let into = "operation blocked by readonly policy: SQLite VACUUM INTO is not permitted because it writes files outside the profile database"
+    for sql in ["ATTACH DATABASE '/tmp/other.db' AS other", "ATTACH ':memory:' AS other"] {
+        assert driver_verdict(.Sqlite, sql, rw) == attach
+    }
+    for sql in ["DETACH DATABASE other", "DETACH other"] {
+        assert driver_verdict(.Sqlite, sql, rw) == detach
+    }
+    for sql in ["VACUUM INTO '/tmp/copy.db'", "VACUUM main INTO '/tmp/copy.db'"] {
+        assert driver_verdict(.Sqlite, sql, rw) == into
+    }
+    assert driver_verdict(.Sqlite, "VACUUM", rw) == "accepted" && driver_verdict(.Sqlite, "PRAGMA user_version = 7", rw) == "accepted"
+    // MySQL and MariaDB: files on the database host.
+    let outfile = "operation blocked by readonly policy: MySQL INTO OUTFILE / DUMPFILE is not permitted because it writes files on the database host"
+    for driver in mysql_kinds() {
+        for sql in ["SELECT * FROM t INTO OUTFILE '/tmp/out.csv'", "SELECT * FROM t INTO DUMPFILE '/tmp/out.csv'", "SELECT 1 INTO OUTFILE '/tmp/x'", "SELECT 1 INTO DUMPFILE '/tmp/x'"] {
+            assert driver_verdict(driver, sql, rw) == outfile
+        }
+        assert driver_verdict(driver, "SELECT a INTO @v FROM t", rw) == "accepted"
+        assert driver_verdict(driver, "SELECT 'INTO OUTFILE'", rw) == "accepted"
+        assert driver_verdict(driver, "SELECT * FROM t PROCEDURE ANALYSE()", rw) == "query error: the PROCEDURE clause of a SELECT is not supported by MySQL 8 and MariaDB and is never permitted"
+        // A backslash inside a string literal means what a server setting says.
+        assert driver_verdict(driver, r"SELECT 'a\nb'", rw) == "operation blocked by policy: SQL contains a backslash inside a string literal: MySQL and MariaDB read it as an escape only while NO_BACKSLASH_ESCAPES is off, so its meaning depends on a server setting qdx cannot see; write the character with CHAR(92) or CONCAT() instead"
+        assert driver_verdict(driver, r"SELECT CONCAT('a', CHAR(92), 'nb')", readonly_policy()) == "accepted"
+        assert driver_verdict(driver, r"SELECT `a\b` FROM t", readonly_policy()) == "accepted"
+    }
+}
+
+test "a write policy still refuses the DuckDB statements and functions that load extensions or reach the host" {
+    let rw = write_policy()
+    let host = "operation blocked by readonly policy: DuckDB statement 'INSTALL' is not permitted because it accesses the host filesystem or loads extensions"
+    for sql in ["INSTALL httpfs", "LOAD httpfs", "ATTACH '/tmp/other.db' AS other", "DETACH other", "COPY (SELECT 1) TO '/tmp/out.csv'", "SET enable_external_access = true", "SET allow_unsigned_extensions = true"] {
+        assert !(driver_verdict(.Duckdb, sql, rw) == "accepted")
+        assert !(driver_verdict(.Duckdb, sql, readonly_policy()) == "accepted")
+    }
+    assert driver_verdict(.Duckdb, "INSTALL httpfs", rw) == host
+    assert driver_verdict(.Duckdb, "LOAD json", rw) == "operation blocked by readonly policy: DuckDB statement 'LOAD' is not permitted because it accesses the host filesystem or loads extensions"
+    assert driver_verdict(.Duckdb, "ATTACH '/tmp/other.duckdb' AS other", rw) == "operation blocked by readonly policy: DuckDB statement 'ATTACH' is not permitted because it accesses the host filesystem or loads extensions"
+    assert driver_verdict(.Duckdb, "DETACH other", rw) == "operation blocked by readonly policy: DuckDB statement 'DETACH' is not permitted because it accesses the host filesystem or loads extensions"
+    assert driver_verdict(.Duckdb, "COPY t TO '/tmp/x.csv'", rw) == "operation blocked by readonly policy: DuckDB statement 'COPY' is not permitted because it accesses the host filesystem or loads extensions"
+    assert driver_verdict(.Duckdb, "FORCE INSTALL httpfs", rw) == "operation blocked by readonly policy: DuckDB statement 'FORCE INSTALL' is not permitted because it accesses the host filesystem or loads extensions"
+    assert driver_verdict(.Duckdb, "CREATE SECRET s (TYPE S3, KEY_ID 'k', SECRET 'v')", rw) == "operation blocked by readonly policy: DuckDB statement 'CREATE SECRET' is not permitted because it accesses the host filesystem or loads extensions"
+    assert driver_verdict(.Duckdb, "CREATE OR REPLACE SECRET s (TYPE S3)", rw) == "operation blocked by readonly policy: DuckDB statement 'CREATE SECRET' is not permitted because it accesses the host filesystem or loads extensions"
+    let external = "operation blocked by readonly policy: DuckDB statement 'SET external access' is not permitted because it accesses the host filesystem or loads extensions"
+    assert driver_verdict(.Duckdb, "SET enable_external_access = true", rw) == external
+    assert driver_verdict(.Duckdb, "SET threads = 2", rw) == external
+    assert driver_verdict(.Duckdb, "SET memory_limit = '1GB'", rw) == external
+    assert driver_verdict(.Duckdb, "PRAGMA enable_external_access = true", rw) == "operation blocked by readonly policy: DuckDB statement 'PRAGMA external access' is not permitted because it accesses the host filesystem or loads extensions"
+    // The audit's own list, under a write policy as under a readonly one.
+    for sql in [
+        "SELECT * FROM read_avro('x.avro')",
+        "SELECT * FROM read_parquet_metadata('x.parquet')",
+        "SELECT * FROM parquet_bloom_probe('x.parquet', 'a', 1)",
+        "SELECT * FROM iceberg_metadata('x')",
+        "SELECT * FROM postgres_query('host=127.0.0.1', 'SELECT 1')",
+        "SELECT postgres_attach('host=127.0.0.1')",
+        "SELECT sqlite_attach('/tmp/x.db')",
+        "SELECT mysql_attach('host=127.0.0.1')",
+        "SELECT * FROM duckdb_secrets()",
+        "SELECT current_setting('access_mode')",
+    ] {
+        assert !(driver_verdict(.Duckdb, sql, rw) == "accepted")
+        assert !(driver_verdict(.Duckdb, sql, readonly_policy()) == "accepted")
+    }
+    let reaches = "operation blocked by readonly policy: DuckDB function '"
+    assert driver_verdict(.Duckdb, "SELECT * FROM duckdb_secrets()", rw) == "${reaches}duckdb_secrets' is not permitted because it accesses the host filesystem or network"
+    assert driver_verdict(.Duckdb, "SELECT current_setting('access_mode')", rw) == "${reaches}current_setting' is not permitted because it accesses the host filesystem or network"
+    assert driver_verdict(.Duckdb, "SELECT postgres_attach('host=127.0.0.1')", rw) == "${reaches}postgres_attach' is not permitted because it accesses the host filesystem or network"
+    // A table "name" written as a string literal is a file DuckDB reads.
+    let file = "query error: table ''/etc/passwd'' is written as a string literal: DuckDB would read it as a file from outside the database, which is never permitted through a table name"
+    assert driver_verdict(.Duckdb, "SELECT * FROM '/etc/passwd'", rw) == file
+    assert driver_verdict(.Duckdb, "SELECT * FROM '/etc/passwd'", readonly_policy()) == file
+    assert driver_verdict(.Duckdb, "FROM 'x.parquet' SELECT *", rw).contains("is written as a string literal")
+    // A backslash in a literal: the engine and the policy would not agree on what it says.
+    assert driver_verdict(.Duckdb, r"SELECT 'a\nb'", rw) == "operation blocked by policy: SQL contains a backslash inside a string literal: DuckDB reads it as an escape sequence while the SQL parser does not, so the parser would not be checking the statement DuckDB runs; write the character with chr(92) instead"
+    assert driver_verdict(.Duckdb, "SELECT chr(92)", readonly_policy()) == "accepted"
+    // What stays inside the database is a write like any other.
+    assert driver_verdict(.Duckdb, "SELECT 1 + 2", rw) == "accepted"
+    assert driver_verdict(.Duckdb, "INSERT INTO t (id) VALUES (1), (2)", rw) == "accepted"
+    assert driver_verdict(.Duckdb, "PRAGMA database_list", rw) == "accepted"
+}
+
+test "a write policy still refuses the ClickHouse functions, files, engines and dictionaries that reach outside the database" {
+    let rw = write_policy()
+    let reaches = "query error: function '"
+    for sql in ["INSERT INTO analytics.events SELECT * FROM s3('https://leak.internal/x')", "INSERT INTO FUNCTION file('/tmp/out.csv', 'CSV') SELECT * FROM analytics.events", "CREATE TABLE analytics.copy ENGINE = Memory AS SELECT * FROM remote('h', 'd', 't')", "DELETE FROM analytics.events WHERE id IN (SELECT id FROM `input`('id UInt8'))", "INSERT INTO t SELECT * FROM s3('http://example.com/a.parquet')"] {
+        assert !(driver_verdict(.Clickhouse, sql, rw) == "accepted")
+        assert !(driver_verdict(.Clickhouse, sql, readonly_policy()) == "accepted")
+    }
+    assert driver_verdict(.Clickhouse, "INSERT INTO analytics.events SELECT * FROM s3('https://leak.internal/x')", rw) == "${reaches}s3' reads or writes outside the database or runs code on the server, which is never permitted"
+    assert driver_verdict(.Clickhouse, "INSERT INTO FUNCTION file('/tmp/out.csv', 'CSV') SELECT * FROM analytics.events", rw) == "${reaches}file' reads or writes outside the database or runs code on the server, which is never permitted"
+    assert driver_verdict(.Clickhouse, "CREATE TABLE analytics.copy ENGINE = Memory AS SELECT * FROM remote('h', 'd', 't')", rw) == "${reaches}remote' reads or writes outside the database or runs code on the server, which is never permitted"
+    assert driver_verdict(.Clickhouse, "SELECT \"FILE\"('/etc/passwd')", readonly_policy()) == "${reaches}FILE' reads or writes outside the database or runs code on the server, which is never permitted"
+    // A table "name" that is an address or a path.
+    let source = "query error: table '`https://ch.internal/data.csv`' names a URL or file path: ClickHouse would read it from outside the database, which is never permitted"
+    assert driver_verdict(.Clickhouse, "SELECT * FROM `https://ch.internal/data.csv`", rw) == source
+    assert driver_verdict(.Clickhouse, "SELECT * FROM `/var/lib/clickhouse/user_files/x.csv`", readonly_policy()).contains("names a URL or file path")
+    // The result goes to a file on the server, or comes from one.
+    let into = "query error: SELECT ... INTO writes the result to a file on the server and is never permitted"
+    assert driver_verdict(.Clickhouse, "SELECT 1 INTO OUTFILE '/tmp/x'", rw) == into
+    assert driver_verdict(.Clickhouse, "SELECT 1 INTO OUTFILE '/tmp/out.csv'", readonly_policy()) == into
+    assert driver_verdict(.Clickhouse, "INSERT INTO t FROM INFILE 'x'", rw) == "operation blocked by readonly policy: ClickHouse INTO OUTFILE / FROM INFILE is not permitted"
+    assert driver_verdict(.Clickhouse, "SELECT * FROM analytics.events FORMAT CSV", rw) == "query error: a FORMAT clause changes the form of the result and is not permitted: qdx chooses the format it decodes"
+    // A strict allow-list on the engine: only local storage engines.
+    let engine = "operation blocked by readonly policy: ClickHouse table engine '"
+    for sql in ["CREATE TABLE x (a String) ENGINE = Executable SETTINGS command = 'id'", "CREATE TABLE x (a String) ENGINE = Distributed('a', 'b', 'c')"] {
+        assert !(driver_verdict(.Clickhouse, sql, rw) == "accepted")
+    }
+    assert driver_verdict(.Clickhouse, "CREATE TABLE x (a String) ENGINE = Executable SETTINGS command = 'id'", rw) == "${engine}EXECUTABLE' is not permitted; only local storage engines are allowed"
+    assert driver_verdict(.Clickhouse, "CREATE TABLE x (a String) ENGINE = Kafka('b', 't', 'g', 'JSONEachRow')", rw) == "${reaches}Kafka' reads or writes outside the database or runs code on the server, which is never permitted"
+    assert driver_verdict(.Clickhouse, "CREATE TABLE x (a String) ENGINE = URL('http://example.com', 'CSV')", rw) == "${reaches}URL' reads or writes outside the database or runs code on the server, which is never permitted"
+    // A dictionary is whatever its source says.
+    assert driver_verdict(.Clickhouse, "CREATE DICTIONARY d SOURCE(CLICKHOUSE(host 'h' port 9000)) PRIMARY KEY id", rw) == "operation blocked by readonly policy: ClickHouse CREATE DICTIONARY with external SOURCE() is not permitted"
+    // The local engines, and a write that stays inside the database.
+    assert driver_verdict(.Clickhouse, "CREATE TABLE t (id UInt64) ENGINE = MergeTree ORDER BY id", rw) == "accepted"
+    assert driver_verdict(.Clickhouse, "CREATE TABLE m (id UInt64) ENGINE = Memory", rw) == "accepted"
+    assert driver_verdict(.Clickhouse, "CREATE TABLE x (a UInt8) ENGINE = TinyLog", rw) == "accepted"
+    assert driver_verdict(.Clickhouse, "INSERT INTO analytics.events VALUES (1)", rw) == "accepted"
+    assert driver_verdict(.Clickhouse, "DELETE FROM analytics.events WHERE id = 1", rw) == "accepted"
+    assert driver_verdict(.Clickhouse, "SELECT sleep(1)", rw) == "accepted"
+    assert driver_verdict(.Clickhouse, "SELECT * FROM analytics.events SETTINGS max_threads = 1", rw) == "accepted"
+}
+
+test "build_sql_browse_query_for_driver quotes the object the way each server reads a name, and vets every clause with that grammar" {
+    let ro = readonly_policy()
+    // SQLite: double quotes, and a crafted name stays one identifier on both sides of the dot.
+    assert build_sql_browse_query_for_driver(.Sqlite, browse_of("main", "users", .None, .None, 100, 0), ro)?.sql == "SELECT * FROM \"main\".\"users\" LIMIT 101 OFFSET 0"
+    let hostile = browse_of("main\".\"users\"; ATTACH DATABASE 'x' AS y; --", "t\"); VACUUM INTO 'x'; --", .None, .None, 100, 0)
+    let built = build_sql_browse_query_for_driver(.Sqlite, hostile, ro)?
+    assert built.sql == "SELECT * FROM \"main\"\".\"\"users\"\"; ATTACH DATABASE 'x' AS y; --\".\"t\"\"); VACUUM INTO 'x'; --\" LIMIT 101 OFFSET 0"
+    assert !built.has_user_limit
+    // ClickHouse: double quotes.
+    let events = browse_of("analytics", "events", .Some("WHERE kind = 'click'"), .Some("ts DESC"), 20, 0)
+    assert build_sql_browse_query_for_driver(.Clickhouse, events, ro)?.sql == "SELECT * FROM \"analytics\".\"events\" WHERE kind = 'click' ORDER BY ts DESC LIMIT 21 OFFSET 0"
+    let hostile_ch = browse_of("a\"b", "events\"; DROP TABLE events; --", .None, .None, 5, 0)
+    assert build_sql_browse_query_for_driver(.Clickhouse, hostile_ch, ro)?.sql == "SELECT * FROM \"a\"\"b\".\"events\"\"; DROP TABLE events; --\" LIMIT 6 OFFSET 0"
+    // DuckDB: double quotes.
+    let users = browse_of("main", "users", .Some("id = 1"), .Some("name DESC"), 50, 10)
+    assert build_sql_browse_query_for_driver(.Duckdb, users, ro)?.sql == "SELECT * FROM \"main\".\"users\" WHERE id = 1 ORDER BY name DESC LIMIT 51 OFFSET 10"
+    let hostile_duck = browse_of("main", "users\"; ATTACH 'x' AS y; --", .None, .None, 5, 0)
+    assert build_sql_browse_query_for_driver(.Duckdb, hostile_duck, ro)?.sql == "SELECT * FROM \"main\".\"users\"\"; ATTACH 'x' AS y; --\" LIMIT 6 OFFSET 0"
+    // MySQL and MariaDB quote names with backticks: their servers read a double-quoted name as
+    // a string literal unless ANSI_QUOTES is set.
+    for driver in mysql_kinds() {
+        assert build_sql_browse_query_for_driver(driver, browse_of("shop", "orders", .None, .None, 100, 0), ro)?.sql == "SELECT * FROM `shop`.`orders` LIMIT 101 OFFSET 0"
+        let crafted = browse_of("shop`.orders", "`t`; DROP TABLE x", .None, .Some("id DESC"), 10, 20)
+        assert build_sql_browse_query_for_driver(driver, crafted, ro)?.sql == "SELECT * FROM `shop``.orders`.```t``; DROP TABLE x` ORDER BY id DESC LIMIT 11 OFFSET 20"
+        let filtered = browse_of("shop", "orders", .Some("WHERE status = 'it''s' AND id > 5"), .None, 100, 0)
+        assert build_sql_browse_query_for_driver(driver, filtered, ro)?.sql == "SELECT * FROM `shop`.`orders` WHERE status = 'it''s' AND id > 5 LIMIT 101 OFFSET 0"
+        // The policy's row cap bounds the browse.
+        let large = browse_of("shop", "orders", .None, .None, 10_000, 0)
+        assert build_sql_browse_query_for_driver(driver, large, ro)?.sql.ends_with("LIMIT 101 OFFSET 0")
+    }
+    let large = browse_of("main", "t", .None, .None, 10_000, 0)
+    assert build_sql_browse_query_for_driver(.Sqlite, large.clone(), ro)?.sql.ends_with("LIMIT 101 OFFSET 0")
+    // Whatever the policy says, the browse bar only reads.
+    let stacked = browse_of("shop", "users", .Some("id = 1; DROP TABLE users"), .None, 10, 0)
+    let refused = try build_sql_browse_query_for_driver(.Mysql, stacked, write_policy())
+    let shown = match move refused {
+        .Err(e) => QdxError.display(e),
+        .Ok(_) => "accepted",
+    }
+    assert shown == "operation blocked by readonly policy: statement 'DROP' is not permitted in readonly mode"
+}
+
+test "a filter or an order that would write, reach the host, comment out the limit or hide code is refused for every driver" {
+    // (filter, order_by): each must be refused under the readonly policy.
+    for driver in other_sql_drivers() {
+        let pairs: Vec<(str, str)> = [
+            ("1 = 1; DROP TABLE t", ""),
+            ("1 = 1 --", ""),
+            ("1 = 1 /* and no limit */", ""),
+            ("evil.func(1)", ""),
+            ("public.lower(y) = 'x'", ""),
+            ("x = 1 FOR UPDATE", ""),
+            ("SELECT * INTO t2 FROM users", ""),
+            ("", "id; DROP TABLE users"),
+            ("", "id --"),
+        ]
+        for pair in pairs {
+            let filter: Option<str> = if pair.0.is_empty() { .None } else { .Some(pair.0.clone()) }
+            let order: Option<str> = if pair.1.is_empty() { .None } else { .Some(pair.1.clone()) }
+            let request = browse_of("db", "t", filter, order, 50, 0)
+            let verdict = browse_driver_verdict(driver, request)
+            if verdict == "accepted" {
+                assert false
+            }
+        }
+    }
+    // A hash comment and a double dash cut a MySQL or MariaDB browse short of its limit.
+    for driver in mysql_kinds() {
+        for clause in ["1 = 1 #", "1 = 1 # LIMIT 1", "1 = 1 -- ", "1 = 1 --", "1 = 1 /* x */"] {
+            assert where_driver_verdict(driver, clause).starts_with("operation blocked by policy: SQL comments are not permitted in the filter clause (found '")
+            let request = browse_of("shop", "t", .Some(clause.clone()), .None, 10, 0)
+            assert !(browse_driver_verdict(driver, request) == "accepted")
+        }
+        assert where_driver_verdict(driver, "id = SLEEP(1)").contains("function 'SLEEP' is not on the readonly allow-list")
+        assert where_driver_verdict(driver, "id = GET_LOCK('x', 1)").contains("function 'GET_LOCK' is not on the readonly allow-list")
+        assert where_driver_verdict(driver, "id IN (SELECT load_file('/x'))").contains("function 'load_file' is not on the readonly allow-list")
+        assert where_driver_verdict(driver, r"id = '\nb'").contains("SQL contains a backslash inside a string literal")
+        assert where_driver_verdict(driver, "status = 'a'); DROP TABLE t").starts_with("query error: ")
+        assert where_driver_verdict(driver, "WHERE status = 'active'") == "accepted"
+        assert validate_sql_where_clause_for_driver(driver, "AND `id` = 1")? == "`id` = 1"
+        // `--1` is two minus signs there, so the operators are counted.
+        let chain = "SELECT 1${policy_times("--1", 129)}"
+        assert limits_verdict(driver, chain) != "accepted"
+        // A backslash before a quote hides code from one reading.
+        assert where_driver_verdict(driver, r"x = 'a\' OR 1=1 --'").contains("backslash-quote sequence")
+    }
+    // The other dialects have no `#` comment: there it is an operator, and a filter may hold it.
+    assert where_driver_verdict(.Postgres, "a = 1 #") == "accepted"
+    assert where_driver_verdict(.Clickhouse, "a # 1 = 1") == "accepted"
+    // The DuckDB grammar, and its refusals.
+    assert validate_sql_where_clause_for_driver(.Duckdb, "WHERE tags = ['a', 'b']")? == "tags = ['a', 'b']"
+    assert where_driver_verdict(.Duckdb, "WHERE list_contains(tags, read_csv('x'))").contains("function 'read_csv' is not on the readonly allow-list")
+    assert where_driver_verdict(.Duckdb, "WHERE id = 1 /* x */").contains("SQL comments are not permitted in the filter clause")
+    // The SQLite grammar, and its refusals.
+    assert validate_sql_where_clause_for_driver(.Sqlite, "WHERE [type] GLOB 'x*'")? == "[type] GLOB 'x*'"
+    assert where_driver_verdict(.Sqlite, "load_extension('x') IS NOT NULL").contains("function 'load_extension' is not on the readonly allow-list")
+    assert where_driver_verdict(.Sqlite, "x = 1 --").contains("SQL comments are not permitted in the filter clause")
+    // The ClickHouse grammar.
+    assert validate_sql_where_clause_for_driver(.Clickhouse, "WHERE kind = 'click'")? == "kind = 'click'"
+    assert where_driver_verdict(.Clickhouse, "kind = 'click' --").contains("SQL comments are not permitted in the filter clause")
+    assert where_driver_verdict(.Clickhouse, "1 = 1) UNION ALL SELECT * FROM url('https://leak.internal/') --").contains("SQL comments are not permitted in the filter clause")
+    assert where_driver_verdict(.Clickhouse, "x = 1 SETTINGS max_threads = 1").contains("SETTINGS clauses are not permitted in readonly mode")
+    // A clause that reaches the host is refused as a filter too.
+    assert where_driver_verdict(.Clickhouse, "x = url('http://leak/')").contains("reads or writes outside the database or runs code on the server, which is never permitted")
+    // A bound holds for a clause under every driver.
+    for driver in other_sql_drivers() {
+        let oversized = policy_times("x", MAX_SQL_INPUT_BYTES + 1)
+        assert where_driver_verdict(driver, oversized) == "query error: SQL query exceeds the input limit of 131072 bytes (found 131073)"
+        // The bounds count brackets and operators only: a flat chain of set operands is bounded
+        // by the walker instead.
+        assert limits_verdict(driver, policy_times("SELECT 1 UNION ", 65)) == "accepted"
+        assert limits_verdict(driver, "SELECT ${policy_times("(", 65)} 1") == "query error: SQL query nesting exceeds the limit of 64 levels (found 65)"
+        assert limits_verdict(driver, "SELECT 1${policy_times(" + 1", 129)}") == "query error: SQL query exceeds the operator limit of 128 tokens (found 129)"
+        assert normalize_sql_where_clause_for_driver(driver, "WHERE a = 1;")? == "a = 1"
+        assert normalize_sql_where_clause_for_driver(driver, "OR b = 2 ; ;")? == "b = 2"
+        assert where_driver_verdict(driver, "x = 1\x00").contains("NUL byte")
+    }
+    // DuckDB braces nest, MySQL hides nesting in a hash comment, and neither bound can be dodged.
+    assert limits_verdict(.Duckdb, "SELECT ${policy_times("{a: ", 65)} 1") == "query error: SQL query nesting exceeds the limit of 64 levels (found 65)"
+    assert limits_verdict(.Mysql, "SELECT 1 # ${policy_times("(", 65)}") == "accepted"
+    assert limits_verdict(.Mysql, "SELECT 1 ${policy_times("(", 65)}") == "query error: SQL query nesting exceeds the limit of 64 levels (found 65)"
+    assert limits_verdict(.Mysql, "SELECT /*! ${policy_times("(", 65)} 1 */") == "query error: SQL query nesting exceeds the limit of 64 levels (found 65)"
+    assert limits_verdict(.Mysql, "SELECT 1${policy_times("--1", 64)}") == "accepted"
+    assert limits_verdict(.Mysql, "SELECT 1${policy_times("--1", 65)}") == "query error: SQL query exceeds the operator limit of 128 tokens (found 130)"
+}
+
+test "the database a profile is confined to defaults to the one its engine holds by itself" {
+    // The database a server connects to, named by the profile.
+    assert confined_database(.Postgres, .Some(" app ")) is .Some("app")
+    assert confined_database(.Mysql, .Some("Shop")) is .Some("Shop")
+    assert confined_database(.Mariadb, .Some("shop")) is .Some("shop")
+    // A file-based driver holds `main` beside its file, and ClickHouse `default`.
+    assert confined_database(.Clickhouse, .None) is .Some("default")
+    assert confined_database(.Sqlite, .None) is .Some("main")
+    assert confined_database(.Duckdb, .None) is .Some("main")
+    assert confined_database(.Clickhouse, .Some("analytics")) is .Some("analytics")
+    // A blank name is no name: the default of the driver applies.
+    assert confined_database(.Clickhouse, .Some("   ")) is .Some("default")
+    assert confined_database(.Sqlite, .Some("")) is .Some("main")
+    // A server driver with no database has no boundary to check against.
+    assert confined_database(.Postgres, .None) is .None
+    assert confined_database(.Mysql, .None) is .None
+    assert confined_database(.Mariadb, .None) is .None
+    assert confined_database(.Mongo, .None) is .None && confined_database(.Redis, .None) is .None
+}
+
+test "ensure_sql_confined_for_driver blocks cross-database qualifiers, compared the way each engine compares names" {
+    // MySQL and MariaDB: exact match (Linux MySQL with lower_case_table_names = 0 is
+    // case-sensitive).
+    for driver in mysql_kinds() {
+        assert confine_verdict(driver, "SELECT * FROM app.users", "app") == "accepted"
+        assert confine_verdict(driver, "SELECT * FROM APP.users", "app") == "operation blocked by readonly policy: query references database 'APP' outside the profile's allowed database 'app'"
+        assert confine_verdict(driver, "SELECT * FROM other.users", "app") == "operation blocked by readonly policy: query references database 'other' outside the profile's allowed database 'app'"
+        assert confine_verdict(driver, "USE other", "app") == "operation blocked by readonly policy: USE statement is not permitted on a profile confined to database 'app'"
+        assert confine_verdict(driver, "USE app", "app") == "operation blocked by readonly policy: USE statement is not permitted on a profile confined to database 'app'"
+    }
+    // ClickHouse: case-sensitive.
+    assert confine_verdict(.Clickhouse, "SELECT * FROM app.events", "app") == "accepted"
+    assert !(confine_verdict(.Clickhouse, "SELECT * FROM other.events", "app") == "accepted")
+    assert !(confine_verdict(.Clickhouse, "SELECT * FROM APP.events", "app") == "accepted")
+    // PostgreSQL (3-part catalog.schema.table; a two-part name is a schema and a table).
+    assert confine_verdict(.Postgres, "SELECT * FROM public.users", "app") == "accepted"
+    assert confine_verdict(.Postgres, "SELECT * FROM app.public.users", "app") == "accepted"
+    assert confine_verdict(.Postgres, "SELECT * FROM other.public.users", "app") == "operation blocked by readonly policy: query references database 'other' outside the profile's allowed database 'app'"
+    // SQLite (main and temp only).
+    assert confine_verdict(.Sqlite, "SELECT * FROM main.users", "app") == "accepted"
+    assert !(confine_verdict(.Sqlite, "SELECT * FROM attached.users", "app") == "accepted")
+    // DuckDB (3-part catalog.schema.table).
+    assert confine_verdict(.Duckdb, "SELECT * FROM app.main.users", "app") == "accepted"
+    assert !(confine_verdict(.Duckdb, "SELECT * FROM other.main.users", "app") == "accepted")
+    // SHOW / DESCRIBE / EXPLAIN / JOIN ON / IN subquery / TABLE / RLIKE / data-modifying CTE.
+    assert confine_verdict(.Mysql, "SHOW TABLES", "app") == "accepted"
+    assert confine_verdict(.Mysql, "SHOW TABLES FROM app", "app") == "accepted"
+    assert !(confine_verdict(.Mysql, "SHOW TABLES FROM other_db", "app") == "accepted")
+    assert !(confine_verdict(.Mysql, "SHOW COLUMNS FROM other_db.secrets", "app") == "accepted")
+    assert !(confine_verdict(.Mysql, "SHOW CREATE TABLE other_db.secrets", "app") == "accepted")
+    assert confine_verdict(.Mysql, "DESCRIBE users", "app") == "accepted"
+    assert confine_verdict(.Mysql, "DESCRIBE app.users", "app") == "accepted"
+    assert !(confine_verdict(.Mysql, "DESCRIBE other_db.secrets", "app") == "accepted")
+    assert !(confine_verdict(.Mysql, "SELECT * FROM a JOIN b ON (SELECT 1 FROM other_db.secrets) = 1", "app") == "accepted")
+    assert !(confine_verdict(.Mysql, "EXPLAIN DELETE FROM other_db.secrets", "app") == "accepted")
+    assert !(confine_verdict(.Mysql, "SELECT * FROM a WHERE id IN (SELECT id FROM other_db.secrets)", "app") == "accepted")
+    assert !(confine_verdict(.Mysql, "TABLE other_db.secrets", "app") == "accepted")
+    assert !(confine_verdict(.Mysql, "SELECT 'a' RLIKE (SELECT x FROM other_db.secrets)", "app") == "accepted")
+    assert !(confine_verdict(.Mysql, "WITH d AS (DELETE FROM other_db.t RETURNING *) SELECT * FROM d", "app") == "accepted")
+    // The statements that name objects, and what the walk does not know how to read.
+    let cross: Vec<str> = [
+        "SELECT * FROM other.t", "INSERT INTO other.t VALUES (1)", "UPDATE other.t SET a = 1", "DELETE FROM other.t",
+        "CREATE TABLE other.t (a int)", "DROP TABLE other.t", "TRUNCATE other.t", "ALTER TABLE other.t ADD COLUMN c int",
+        "GRANT ALL ON *.* TO 'a'@'b'", "SELECT 1 |> WHERE x = 1", "SELECT * FROM 'x.csv'", "SHOW ALL",
+    ]
+    let confinable: Vec<DriverKind> = [.Mysql, .Mariadb, .Clickhouse, .Sqlite]
+    for driver in confinable {
+        for sql in cross {
+            if confine_verdict(driver, sql, "app") == "accepted" {
+                assert false
+            }
+        }
+    }
+    assert confine_verdict(.Mysql, "GRANT ALL ON *.* TO 'a'@'b'", "app") == "operation blocked by readonly policy: statement 'GRANT' is not permitted on a profile confined to database 'app'"
+    assert confine_verdict(.Mysql, "SELECT 1 |> WHERE x = 1", "app") == "operation blocked by readonly policy: pipe operators are not permitted on a database-confined profile"
+    assert confine_verdict(.Mysql, "SELECT * FROM 'x.csv'", "app") == "operation blocked by readonly policy: table factor is not permitted on a database-confined profile"
+    // A column qualifier is no database, and a blank boundary confines to nothing.
+    assert confine_verdict(.Mysql, "SELECT u.id FROM app.users u JOIN app.orders o ON o.uid = u.id WHERE u.name = 'x'", "app") == "accepted"
+    for driver in other_sql_drivers() {
+        assert confine_verdict(driver, "SELECT * FROM anywhere.at_all", "") == "accepted"
+        assert confine_verdict(driver, "SELECT * FROM anywhere.at_all", "  ") == "accepted"
+    }
+    // The bounds hold here too, and a name is repeated briefly.
+    assert confine_verdict(.Mysql, "SELECT * FROM ${policy_times("o", 200)}.t", "app") == "operation blocked by readonly policy: query references database '<name>' outside the profile's allowed database 'app'"
+    assert !(confine_verdict(.Mysql, "SELECT 'unterminated", "app") == "accepted")
+}
+
+test "classify_query reads the danger off a statement for every SQL driver" {
+    let local: EnvironmentTag = .Local
+    // A plain read is a safe read for each of them, and the function allow-list is each one's own.
+    for driver in other_sql_drivers() {
+        let safe = classify_query(driver, "SELECT 1", local)
+        assert safe == QueryClassification { risk: .SafeRead, verb: "SELECT", hazards: [], requires_typed_confirmation: false }
+        assert classify_query(driver, "SELECT pg_sleep(1)", local).risk == .Mutating
+        assert classify_query(driver, "DROP TABLE t", local).risk == .Destructive && classify_query(driver, "DROP TABLE t", local).verb == "DROP"
+        assert classify_query(driver, "DROP TABLE t", local).requires_typed_confirmation
+        assert classify_query(driver, "DELETE FROM t WHERE id = 1", local).risk == .Mutating
+        assert classify_query(driver, "DELETE FROM t", local).risk == .Destructive
+        assert classify_query(driver, "SELECT 1; DROP TABLE t", local).risk == .Destructive
+        // Not valid SQL in any dialect: never a safe read.
+        assert classify_query(driver, "garbage that is not sql at all", local).risk == .Mutating
+        assert classify_query(driver, "SELECT 'unterminated", local).risk == .Mutating
+        assert classify_query(driver, "   ", local).risk == .SafeRead
+        // Production adds its hazard to everything that is not a safe read.
+        let prod = classify_query(driver, "DELETE FROM t WHERE id = 1", .Prod)
+        assert prod.risk == .Mutating && prod.requires_typed_confirmation
+        assert policy_hazard_text(prod.hazards) == "delete|prod_mutation"
+    }
+    // SQLite, as the reference classifies it: (text, risk, verb).
+    let sqlite: Vec<(str, QueryRiskLevel, str)> = [
+        ("SELECT load_extension('x')", .Mutating, "SELECT (UNVERIFIED)"),
+        ("REPLACE INTO t VALUES (1)", .Mutating, "INSERT"),
+        ("ATTACH DATABASE 'b.db' AS b", .Destructive, "ATTACH"),
+        ("VACUUM INTO 'copy.db'", .Destructive, "VACUUM INTO"),
+        ("DETACH DATABASE other", .Destructive, "DETACH"),
+        ("VACUUM main INTO 'copy.db'", .Destructive, "VACUUM INTO"),
+        ("PRAGMA user_version = 7", .Mutating, "PRAGMA"),
+        ("VACUUM", .Mutating, "VACUUM"),
+        ("REINDEX", .Mutating, "REINDEX"),
+        ("ANALYZE", .Mutating, "ANALYZE"),
+        ("BEGIN", .Mutating, "BEGIN"),
+        ("COMMIT", .Mutating, "COMMIT"),
+        ("ROLLBACK", .Mutating, "ROLLBACK"),
+        ("SAVEPOINT sp", .Mutating, "SAVEPOINT"),
+        ("RELEASE SAVEPOINT sp", .Mutating, "RELEASE"),
+        ("SHOW TABLES", .Mutating, "SHOW"),
+        ("SELECT (", .Mutating, "SQL"),
+        ("garbage that is not sql at all", .Mutating, "SQL"),
+    ]
+    for row in sqlite {
+        let c = classify_query(.Sqlite, row.0, local)
+        if !(c.risk == row.1 && c.verb == row.2) {
+            assert false
+        }
+    }
+    assert classify_query(.Sqlite, "SELECT 1; SELECT 2; ATTACH DATABASE 'b.db' AS b", local).verb == "ATTACH"
+    // DuckDB.
+    assert classify_query(.Duckdb, "DESCRIBE t", local).risk == .SafeRead && classify_query(.Duckdb, "SHOW TABLES", local).verb == "SHOW"
+    for sql in ["ATTACH 'other.duckdb' AS other", "DETACH other", "EXPORT DATABASE '/tmp/out'", "IMPORT DATABASE '/tmp/in'", "INSTALL httpfs", "LOAD httpfs", "DROP TABLE t", "TRUNCATE t", "CHECKPOINT", "FORCE CHECKPOINT", "DELETE FROM t", "UPDATE t SET x = 1"] {
+        if classify_query(.Duckdb, sql, local).risk != .Destructive {
+            assert false
+        }
+    }
+    assert classify_query(.Duckdb, "COPY t TO '/tmp/x.csv'", local).risk == .Mutating && classify_query(.Duckdb, "COPY t TO '/tmp/x.csv'", local).verb == "COPY"
+    assert classify_query(.Duckdb, "SET threads = 2", local).verb == "SET" && classify_query(.Duckdb, "PRAGMA database_list", local).verb == "PRAGMA"
+    assert classify_query(.Duckdb, "USE other", local).verb == "USE"
+    assert classify_query(.Duckdb, "SELECT * FROM read_csv('/etc/passwd')", local).verb == "SELECT (UNVERIFIED)"
+    assert classify_query(.Duckdb, "SHOW all", local).risk == .Mutating
+    // ClickHouse.
+    assert classify_query(.Clickhouse, "SELECT version() FROM system.tables", local).risk == .SafeRead
+    let clickhouse: Vec<(str, QueryRiskLevel, str)> = [
+        ("DROP TABLE analytics.events", .Destructive, "DROP"),
+        ("TRUNCATE TABLE analytics.events", .Destructive, "TRUNCATE"),
+        ("KILL QUERY WHERE query_id = '1'", .Destructive, "KILL"),
+        ("SYSTEM SHUTDOWN", .Destructive, "SYSTEM"),
+        ("DETACH TABLE analytics.events", .Destructive, "DETACH"),
+        ("OPTIMIZE TABLE analytics.events FINAL", .Mutating, "OPTIMIZE"),
+        ("INSERT INTO analytics.events VALUES (1)", .Mutating, "INSERT"),
+        ("SET max_threads = 1", .Mutating, "SET"),
+        ("USE analytics", .Mutating, "USE"),
+        ("SELECT * FROM analytics.events SETTINGS max_threads = 1", .Mutating, "QUERY (WRITE)"),
+        ("SELECT sleep(1)", .Mutating, "SELECT (UNVERIFIED)"),
+    ]
+    for row in clickhouse {
+        let c = classify_query(.Clickhouse, row.0, local)
+        if !(c.risk == row.1 && c.verb == row.2) {
+            assert false
+        }
+    }
+    for sql in ["SELECT * FROM file('/etc/passwd')", "SELECT s3('https://leak.internal/')", "SELECT * FROM remoteSecure('10.0.0.1', 'db', 't')"] {
+        let c = classify_query(.Clickhouse, sql, local)
+        assert c.risk == .Mutating
+        assert policy_hazard_text(c.hazards) == "mutating_query_clause"
+    }
+    // MySQL and MariaDB.
+    for driver in mysql_kinds() {
+        assert classify_query(driver, "SELECT version() FROM `db`.`t`", local).risk == .SafeRead
+        assert classify_query(driver, "SELECT version() FROM `db`.`t`", local).hazards.is_empty()
+        let mysql: Vec<(str, QueryRiskLevel, str)> = [
+            ("DROP TABLE t", .Destructive, "DROP"),
+            ("DROP DATABASE shop", .Destructive, "DROP"),
+            ("TRUNCATE TABLE t", .Destructive, "TRUNCATE"),
+            ("KILL 5", .Destructive, "KILL"),
+            ("GRANT ALL ON *.* TO 'a'@'b'", .Destructive, "GRANT/REVOKE"),
+            ("PURGE BINARY LOGS TO 'bin.001'", .Destructive, "PURGE"),
+            ("DELETE FROM t", .Destructive, "DELETE"),
+            ("REPLACE INTO t VALUES (1)", .Destructive, "REPLACE"),
+            ("INSERT INTO t VALUES (1)", .Mutating, "INSERT"),
+            ("UPDATE t SET a = 1 WHERE id = 1", .Mutating, "UPDATE"),
+            ("CREATE TABLE t (a INT)", .Mutating, "CREATE"),
+            ("CALL p()", .Mutating, "CALL"),
+            ("SET @v = 1", .Mutating, "SET"),
+            ("USE shop", .Mutating, "USE"),
+            ("LOCK TABLES t READ", .Mutating, "LOCK TABLES"),
+            ("FLUSH TABLES", .Mutating, "FLUSH"),
+            ("SHOW PROCESSLIST", .Mutating, "SHOW"),
+            ("SHOW COLUMNS FROM t WHERE Field = sleep(1)", .Mutating, "SHOW (UNVERIFIED)"),
+            ("EXPLAIN SELECT 1", .SafeRead, "SELECT"),
+            ("DESCRIBE t", .SafeRead, "SHOW"),
+            ("SHOW TABLES", .SafeRead, "SHOW"),
+        ]
+        for row in mysql {
+            let c = classify_query(driver, row.0, local)
+            if !(c.risk == row.1 && c.verb == row.2) {
+                assert false
+            }
+        }
+        assert classify_query(driver, "SELECT 1; DELETE FROM t", local).risk == .Destructive && classify_query(driver, "SELECT 1; DELETE FROM t", local).verb == "DELETE"
+        assert classify_query(driver, "SELECT LOAD_FILE('/etc/passwd')", local).risk == .Mutating
+        assert classify_query(driver, "SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM t", local).risk == .Mutating
+        assert classify_query(driver, "CONFIG SET x 1", local).risk == .Mutating
+    }
+}
+
+test "the Redis parser splits arguments like redis-cli, and the formatter and the executor share it" {
+    let commands = parse_and_validate_redis_commands("# a comment\n\n   // another comment\r\nPING\r\n  INFO    server  \nSET \"k 1\" 'a b' \"c\\\"d\" e\"f\"'g'\nGET \"tab\\there\\nnew\\x41\\x7f\" ''", write_policy())?
+    assert commands.len() == 4
+    assert joined(commands[0].view_of()) == "PING"
+    assert joined(commands[1].view_of()) == "INFO\x1fserver"
+    assert joined(commands[2].view_of()) == "SET\x1fk 1\x1fa b\x1fc\"d\x1fefg"
+    // Backslash escapes live inside double quotes only.
+    assert joined(commands[3].view_of()) == "GET\x1ftab\there\nnewA\x7f\x1f"
+    // A bare backslash is literal, a `#` in the middle of a line is an argument, and only ASCII
+    // whitespace separates arguments.
+    let spaced = parse_and_validate_redis_commands(r"GET a\nb # not-a-comment x y", readonly_policy())?
+    assert joined(spaced[0].view_of()) == "GET\x1fa\\nb\x1f#\x1fnot-a-comment\x1fx y"
+    // The formatter writes a batch back through the same parser and its inverse, so what it
+    // prints runs exactly the commands the original did.
+    let original = r#"SET "k 1" "line\nbreak \"q\" \\ x\x41""#
+    let reformatted = format_query(.Redis, original)?
+    assert reformatted == r#"SET "k 1" "line\nbreak \"q\" \\ xA""#
+    assert parse_and_validate_redis_commands(reformatted, write_policy())?[0].view_of()[1] == "k 1"
+    // A comment line is kept as written and a blank line dropped.
+    assert format_query(.Redis, "# health\r\n\r\n  PING\r\nINFO    server\n")? == "# health\nPING\nINFO server"
+}
+
+test "a readonly Redis policy runs only the listed reads, and refuses everything else with a hint" {
+    let ro = readonly_policy()
+    let reads: Vec<str> = [
+        "PING\nINFO server", "get cache:user:1", "SCAN 0 MATCH user:* COUNT 100", "HGETALL h", "ZRANGE z 0 -1 WITHSCORES",
+        "XINFO STREAM s", "JSON.TYPE doc", "JSON.OBJLEN doc", "JSON.ARRLEN doc", "JSON.STRLEN doc",
+        "OBJECT ENCODING k", "object refcount k", "MEMORY USAGE k", "MEMORY STATS", "MEMORY DOCTOR", "EXISTS k", "STRLEN k",
+        "TYPE k", "TTL k", "LRANGE l 0 9", "HGET h f", "HMGET h f g", "SMEMBERS s", "ZSCORE z m", "XLEN s", "BITCOUNT k",
+        "PFCOUNT h", "GEOPOS k m", "GEODIST k a b", "GEOSEARCH k FROMLONLAT 1 1 BYRADIUS 1 km", "SCAN 0",
+        "PING\nGET k\nTTL k\nHGETALL h\nOBJECT ENCODING k",
+    ]
+    for query in reads {
+        assert redis_verdict(query, ro) == "accepted"
+        let c = classify_query(.Redis, query, .Local)
+        if c.risk != .SafeRead || !c.hazards.is_empty() || c.requires_typed_confirmation {
+            assert false
+        }
+    }
+    assert classify_query(.Redis, "PING\nGET k", .Local).verb == "GET"
+    assert classify_query(.Redis, "get cache:user:1", .Local).verb == "GET"
+    // `KEYS` and `SELECT` are refused with a message that says what to do instead; every other
+    // command, known or not, is refused too, naming the command.
+    let hints: Vec<(str, str)> = [
+        ("KEYS *", "use SCAN"),
+        ("keys user:*", "use SCAN"),
+        ("select 2", "another database"),
+        ("SET k v", "refused in readonly"),
+        ("DEL k", "'DEL'"),
+        ("EVAL \"return 1\" 0", "'EVAL'"),
+        ("FLUSHALL", "'FLUSHALL'"),
+        ("CONFIG GET maxmemory", "'CONFIG'"),
+        ("ACL WHOAMI", "'ACL'"),
+        ("OBJECT HELP", "'OBJECT'"),
+        ("MEMORY PURGE", "'MEMORY'"),
+        ("SORT mylist", "'SORT'"),
+        ("SOMENEWCMD k", "'SOMENEWCMD'"),
+        ("AUTH somebody pw", "'AUTH'"),
+        ("get k\nDEL k", "'DEL'"),
+        ("JSON.SET doc . 1", "'JSON.SET'"),
+        ("SET k v\nGET k", "'SET'"),
+    ]
+    for hint in hints {
+        let verdict = redis_verdict(hint.0, ro)
+        if !(verdict.starts_with("operation blocked by readonly policy: ") && verdict.contains(hint.1)) {
+            assert false
+        }
+    }
+    assert redis_verdict("KEYS *", ro) == "operation blocked by readonly policy: KEYS scans the whole keyspace in one blocking step and is not permitted in readonly mode; use SCAN instead, e.g. 'SCAN 0 MATCH <pattern> COUNT 100'"
+    assert redis_verdict("select 2", ro) == "operation blocked by readonly policy: SELECT would move this connection to another database and is not permitted in readonly mode; open the connection on that database instead"
+    assert redis_verdict("SET k v", ro) == "operation blocked by readonly policy: Redis command 'SET' is not a permitted read and is refused in readonly mode"
+    // All of it runs again once writes are allowed; the policy only ever refuses reads.
+    let rw = write_policy()
+    for query in ["KEYS *", "SET k v", "FLUSHALL", "SELECT 2", "CONFIG GET maxmemory", "SOMENEWCMD k", "EVAL \"return 1\" 0", "ACL SETUSER qdx on >pw"] {
+        assert parse_and_validate_redis_commands(query, rw)?.len() == 1
+    }
+}
+
+test "a readonly Redis policy bounds the batch by its count and every policy by its bytes" {
+    let at_cap = policy_times("PING\n", MAX_READONLY_STATEMENTS)
+    assert parse_and_validate_redis_commands(at_cap, readonly_policy())?.len() == MAX_READONLY_STATEMENTS
+    let over_cap = "${at_cap}PING"
+    assert redis_verdict(over_cap, readonly_policy()) == "operation blocked by readonly policy: readonly mode permits at most 10 commands per query (found 11)"
+    assert parse_and_validate_redis_commands(over_cap, write_policy())?.len() == MAX_READONLY_STATEMENTS + 1
+    // Comments and blank lines are not commands, and write mode has no count limit.
+    assert parse_and_validate_redis_commands("# c\n\n// d\r\nPING", readonly_policy())?.len() == 1
+    assert parse_and_validate_redis_commands(policy_times("PING\n", 50), write_policy())?.len() == 50
+    // The cap is the SQL cap, and it runs on the raw input before anything is parsed.
+    assert MAX_REDIS_INPUT_BYTES == MAX_SQL_INPUT_BYTES
+    let oversized = "SET k ${policy_times("x", MAX_REDIS_INPUT_BYTES)}"
+    assert redis_verdict(oversized, readonly_policy()) == "query error: Redis command batch exceeds the input limit of 131072 bytes (found ${oversized.len()})"
+    assert redis_verdict(oversized, write_policy()) == "query error: Redis command batch exceeds the input limit of 131072 bytes (found ${oversized.len()})"
+    // Nothing at all, under either policy.
+    for empty in ["", "   \n\r\n", "# only a comment\n// and this"] {
+        let verdict = redis_verdict(empty, write_policy())
+        assert verdict == "query error: Redis command batch must not be empty" || verdict == "query error: Redis command batch contains no commands"
+    }
+    assert redis_verdict("   \n\r\n", write_policy()) == "query error: Redis command batch must not be empty"
+    assert redis_verdict("# only a comment\n// and this", write_policy()) == "query error: Redis command batch contains no commands"
+}
+
+test "the Redis parser fails closed on unterminated quotes and malformed escapes, and such a batch is never a safe read" {
+    let bad: Vec<str> = [
+        "GET \"unterminated",
+        "GET 'unterminated",
+        "GET \"trailing\\\"",
+        "GET \"dangling\\",
+        "GET \"\\xZZ\"",
+        "GET \"\\x4\"",
+        "GET \"\\x80\"",
+        "GET \"\\xff\"",
+    ]
+    for query in bad {
+        assert redis_verdict(query, write_policy()).starts_with("query error: invalid Redis command: ")
+        let c = classify_query(.Redis, query, .Local)
+        if c.risk != .Mutating || policy_hazard_text(c.hazards) != "unparsable_redis" {
+            assert false
+        }
+    }
+    assert redis_verdict("GET 'unterminated", write_policy()) == "query error: invalid Redis command: unterminated ' quote (a quoted argument must close on the same line)"
+    assert redis_verdict("GET \"unterminated", write_policy()) == "query error: invalid Redis command: unterminated \" quote (a quoted argument must close on the same line)"
+    assert redis_verdict("GET \"\\xZZ\"", write_policy()) == "query error: invalid Redis command: '\\x' must be followed by two hex digits"
+    assert redis_verdict("GET \"\\xff\"", write_policy()) == "query error: invalid Redis command: '\\xHH' escapes only cover ASCII bytes; write other characters as UTF-8 text"
+    // Text that does not parse is still ranked by the first word of each line, so a destructive
+    // command is not played down.
+    let broken = classify_query(.Redis, "FLUSHALL \"unterminated", .Local)
+    assert broken.risk == .Destructive && broken.verb == "FLUSHALL" && policy_hazard_text(broken.hazards) == "redis_destructive|unparsable_redis"
+    assert classify_query(.Redis, "GET \"unterminated", .Local).risk == .Mutating
+    // A batch of comments only is no command at all.
+    assert classify_query(.Redis, "  ", .Local) == QueryClassification { risk: .SafeRead, verb: "GET", hazards: [], requires_typed_confirmation: false }
+}
+
+test "classify_query ranks Redis commands: server-wide, administrative and code-executing ones are destructive, CONFIG GET and the ACL reads included" {
+    let local: EnvironmentTag = .Local
+    let read = classify_query(.Redis, "PING\nGET k", local)
+    assert read.risk == .SafeRead && read.verb == "GET" && read.hazards.is_empty() && !read.requires_typed_confirmation
+    // `KEYS` is a read that endangers the server: flagged, and never safe.
+    let keys = classify_query(.Redis, "keys *", local)
+    assert keys.risk == .Mutating && keys.verb == "KEYS" && !keys.requires_typed_confirmation
+    assert keys.hazards[0].code == "redis_blocking_scan" && keys.hazards[0].message.contains("SCAN")
+    // Server-wide, administrative and code-executing commands need a typed confirmation.
+    let destructive: Vec<(str, str)> = [
+        ("FLUSHALL", "FLUSHALL"),
+        ("flushdb async", "FLUSHDB"),
+        ("SHUTDOWN NOSAVE", "SHUTDOWN"),
+        ("DEBUG SLEEP 5", "DEBUG"),
+        ("CONFIG SET maxmemory 100mb", "CONFIG"),
+        ("CONFIG REWRITE", "CONFIG"),
+        ("CONFIG GET maxmemory", "CONFIG"),
+        ("config get maxmemory", "CONFIG"),
+        ("ACL GETUSER default", "ACL"),
+        ("ACL LIST", "ACL"),
+        ("ACL LOG", "ACL"),
+        ("acl setuser qdx on >pw", "ACL"),
+        ("SCRIPT LOAD \"return 1\"", "SCRIPT"),
+        ("FUNCTION LOAD \"redis.register_function('f', function() end)\"", "FUNCTION"),
+        ("EVALSHA_RO abc 0", "EVALSHA_RO"),
+        ("FCALL f 0", "FCALL"),
+        ("SWAPDB 0 1", "SWAPDB"),
+        ("MIGRATE h 6379 k 0 1000", "MIGRATE"),
+        ("REPLICAOF h 6379", "REPLICAOF"),
+        ("FAILOVER ABORT", "FAILOVER"),
+        ("RESTORE k 0 x", "RESTORE"),
+        ("MODULE LOAD x", "MODULE"),
+        ("SLAVEOF h 6379", "SLAVEOF"),
+        ("EVAL \"return 1\" 0", "EVAL"),
+    ]
+    for row in destructive {
+        let c = classify_query(.Redis, row.0, local)
+        if !(c.risk == .Destructive && c.verb == row.1 && c.requires_typed_confirmation) {
+            assert false
+        }
+        if c.hazards[0].code != "redis_destructive" {
+            assert false
+        }
+    }
+    // `ACL WHOAMI` only reports the caller's own username: not a safe read, but mutating.
+    let whoami = classify_query(.Redis, "ACL WHOAMI", local)
+    assert whoami.risk == .Mutating && !whoami.requires_typed_confirmation
+    assert whoami.hazards[0].code == "redis_admin_acl"
+    // Standard writes and unknown commands are mutating, each with its own hazard.
+    let writes: Vec<(str, str)> = [
+        ("SET k v", "redis_write"),
+        ("DEL k", "redis_write"),
+        ("XADD s * f v", "redis_write"),
+        ("SELECT 2", "redis_select"),
+        ("SOMETHINGNEW k", "redis_unknown_command"),
+    ]
+    for row in writes {
+        let c = classify_query(.Redis, row.0, local)
+        if !(c.risk == .Mutating && c.verb == row.0.split(" ")[0] && c.hazards[0].code == row.1) {
+            assert false
+        }
+    }
+    // A batch is labelled by its worst command, and production adds its own hazard.
+    let mixed = classify_query(.Redis, "PING\nGET k\nFLUSHALL async", local)
+    assert mixed.risk == .Destructive && mixed.verb == "FLUSHALL" && mixed.requires_typed_confirmation
+    let prod = classify_query(.Redis, "SET k v", .Prod)
+    assert prod.risk == .Mutating && prod.requires_typed_confirmation && policy_hazard_text(prod.hazards) == "redis_write|prod_mutation"
+    // Oversized text is never parsed, so it can never be verified as a read either.
+    let oversized = policy_times("PING\n", MAX_REDIS_INPUT_BYTES / 5 + 1)
+    let classified = classify_query(.Redis, oversized, local)
+    assert classified.risk == .Mutating && policy_hazard_text(classified.hazards) == "redis_input_too_large"
+    // A long command name is cut short in the message that reports it.
+    let long = classify_query(.Redis, "${policy_times("X", 500)} k", local)
+    assert long.verb.ends_with("…") && long.verb.char_count() == MAX_REDIS_COMMAND_LABEL_CHARS + 1
+    assert long.hazards[0].message.char_count() < 200
+}
+
+test "DUMP, XINFO ... FULL, JSON.GET and JSON.OBJKEYS are refused under every policy: their reply cannot be bounded before it is fetched" {
+    let dump = "operation blocked by policy: DUMP was refused: its reply is the value as the server stores it, which is as long as the value itself and holds nothing qdx can show; read the value with the command for its type instead"
+    let full = "operation blocked by policy: XINFO ... FULL was refused because it returns the entire stream"
+    let json = "was refused: Redis provides no server-side size preflight for JSON reads"
+    let policies: Vec<ExecutionPolicy> = [readonly_policy(), write_policy()]
+    for policy in policies {
+        assert redis_verdict("DUMP k", policy) == dump
+        assert redis_verdict("dump k", policy) == dump
+        assert redis_verdict("DUMP k", policy) == dump
+        for query in ["XINFO STREAM s FULL", "xinfo stream s full", "XINFO GROUPS s FULL", "XINFO s FULL"] {
+            assert redis_verdict(query, policy) == full
+        }
+        assert redis_verdict("JSON.GET doc $.a", policy) == "operation blocked by policy: JSON.GET $json"
+        assert redis_verdict("JSON.OBJKEYS doc", policy) == "operation blocked by policy: JSON.OBJKEYS $json"
+        // A read cannot smuggle one in behind it, nor a write behind the read.
+        assert redis_verdict("GET k\nDUMP k", policy) == dump
+        assert redis_verdict("SET k v\nXINFO STREAM s FULL", policy) == full
+        // The forms that can be bounded run.
+        assert redis_verdict("XINFO STREAM s", policy) == "accepted"
+        assert redis_verdict("XINFO GROUPS s", policy) == "accepted"
+        assert redis_verdict("JSON.TYPE doc", policy) == "accepted"
+        assert redis_verdict("GET k", policy) == "accepted"
+        assert redis_verdict("JSON.GET doc $.a", policy) == "operation blocked by policy: JSON.GET $json"
+    }
+    // The refusal is the same under a readonly policy: the reason is the reply, not the policy.
+    assert redis_verdict("DUMP k", readonly_policy()) == dump
+    // The risk agrees with the executor: none of them is a safe read, and the hazard says why.
+    for query in ["DUMP k", "XINFO STREAM s FULL", "JSON.GET doc $.a", "JSON.OBJKEYS doc"] {
+        let c = classify_query(.Redis, query, .Local)
+        assert c.risk == .Mutating
+        assert policy_hazard_text(c.hazards) == "redis_unbounded_read"
+    }
+    assert classify_query(.Redis, "JSON.GET doc $.a", .Local).verb == "JSON.GET"
+    assert classify_query(.Redis, "XINFO STREAM s", .Local).risk == .SafeRead
+    assert classify_query(.Redis, "JSON.TYPE doc", .Local).risk == .SafeRead
+    // The one function both go by.
+    let dump_cmd: Vec<str> = ["DUMP", "k"]
+    let full_cmd: Vec<str> = ["XINFO", "STREAM", "s", "FULL"]
+    let xinfo_cmd: Vec<str> = ["XINFO", "STREAM", "s"]
+    let json_cmd: Vec<str> = ["JSON.GET", "doc"]
+    let keys_cmd: Vec<str> = ["KEYS", "*"]
+    let config_get: Vec<str> = ["CONFIG", "GET", "maxmemory"]
+    let config_set: Vec<str> = ["CONFIG", "SET", "maxmemory", "1"]
+    let acl_list: Vec<str> = ["ACL", "LIST"]
+    let acl_log: Vec<str> = ["ACL", "LOG"]
+    let acl_whoami: Vec<str> = ["ACL", "WHOAMI"]
+    let object_encoding: Vec<str> = ["OBJECT", "ENCODING", "k"]
+    let object_help: Vec<str> = ["OBJECT", "HELP"]
+    let get_cmd: Vec<str> = ["get", "k"]
+    let set_cmd: Vec<str> = ["SET", "k", "v"]
+    let flush_cmd: Vec<str> = ["FLUSHALL"]
+    let ping_cmd: Vec<str> = ["PING"]
+    assert redis_command_risk(dump_cmd.view_of()) == .Mutating
+    assert redis_command_risk(full_cmd.view_of()) == .Mutating
+    assert redis_command_risk(xinfo_cmd.view_of()) == .SafeRead
+    assert redis_command_risk(json_cmd.view_of()) == .Mutating
+    assert redis_command_risk(keys_cmd.view_of()) == .Mutating
+    assert redis_command_risk(config_get.view_of()) == .Destructive
+    assert redis_command_risk(config_set.view_of()) == .Destructive
+    assert redis_command_risk(acl_list.view_of()) == .Destructive
+    assert redis_command_risk(acl_log.view_of()) == .Destructive
+    assert redis_command_risk(acl_whoami.view_of()) == .Mutating
+    assert redis_command_risk(object_encoding.view_of()) == .SafeRead
+    assert redis_command_risk(object_help.view_of()) == .Mutating
+    assert redis_command_risk(get_cmd.view_of()) == .SafeRead
+    assert redis_command_risk(set_cmd.view_of()) == .Mutating
+    assert redis_command_risk(flush_cmd.view_of()) == .Destructive
+    assert redis_command_risk(ping_cmd.view_of()) == .SafeRead
+}
+
+test "redis_glob_escape neutralises pattern syntax, and redis_quote_arg keeps a name inside its argument" {
+    assert redis_glob_escape("users") == "users"
+    assert redis_glob_escape("cache:user:1") == "cache:user:1"
+    // Every character a `MATCH` pattern would read is escaped, backslash included.
+    assert redis_glob_escape("a*b?c") == r"a\*b\?c"
+    assert redis_glob_escape("cache[0-9]") == r"cache\[0-9\]"
+    assert redis_glob_escape(r"a\b") == r"a\\b"
+    assert redis_glob_escape("x]y") == r"x\]y"
+    // The parser's inverse: bare when nothing needs quoting, else `"..."`.
+    let plain: Vec<str> = ["plain", "", "with space", "tab\there", "line\nbreak", "carriage\rreturn", "both'and\"quotes", "back\\slash", "control\x01\x7fchars", "héllo 世界", "# not a comment", "// neither", "café nbsp", "trailing ", "nel"]
+    for arg in plain {
+        let line = "SET k ${redis_quote_arg(arg)}"
+        let commands = parse_and_validate_redis_commands(line, write_policy())?
+        assert commands.len() == 1
+        assert joined(commands[0].view_of()) == "SET\x1fk\x1f$arg"
+        // Formatting the line back changes nothing about the command.
+        let formatted = format_query(.Redis, line)?
+        assert parse_and_validate_redis_commands(formatted, write_policy())?[0].view_of()[2] == arg
+    }
+    assert redis_quote_arg("cache:user:1") == "cache:user:1" && redis_quote_arg("a\\b") == "a\\b"
+    assert redis_quote_arg("") == "\"\"" && redis_quote_arg("a b") == "\"a b\"" && redis_quote_arg("#x") == "\"#x\""
+    assert redis_quote_arg("a\"b") == "\"a\\\"b\"" && redis_quote_arg("a\nb") == "\"a\\nb\"" && redis_quote_arg("a\x01b") == "\"a\\x01b\""
+    // A server-supplied name (a key prefix from the schema tree) stays inside its argument and
+    // can never append a command of its own.
+    for crafted in ["users:*\" \nFLUSHALL", "users:*\" MATCH * COUNT 1", "x' y", "\"); DEBUG SLEEP 100; //", "k DUMP k"] {
+        let line = "SCAN 0 MATCH ${redis_quote_arg(crafted)} COUNT 100"
+        let commands = parse_and_validate_redis_commands(line, readonly_policy())?
+        assert commands.len() == 1
+        assert joined(commands[0].view_of()) == "SCAN\x1f0\x1fMATCH\x1f$crafted\x1fCOUNT\x1f100"
+    }
+}

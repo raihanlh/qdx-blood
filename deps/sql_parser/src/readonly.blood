@@ -1,4 +1,4 @@
-/// The readonly rules, applied to the tokens of a statement.
+/// The rules applied to the tokens of a statement, one walk for every dialect and policy.
 ///
 /// A statement is walked level by level. Each parenthesised group is judged by what it
 /// introduces: a query is walked as one, a data-modifying statement is refused, anything else
@@ -6,7 +6,23 @@
 /// function and is checked. So no rule can be dodged by nesting: a `SELECT ... INTO`, a row
 /// lock, a `DELETE` in a CTE or a refused function is found at every depth, and anything the
 /// walker does not recognise as a plain read is refused.
+///
+/// `WalkRules` says which rules a walk carries. A readonly policy carries all of them. A policy
+/// that may write carries only what no policy allows, so that a ClickHouse `INTO OUTFILE`, a
+/// `FORMAT` clause, a table "name" that is a file, a function that reaches another host and a
+/// DuckDB file read are refused for a write as well, and so that the nesting is bounded before
+/// the statement is handed back.
 namespace qdx.sql_parser
+
+/// The rules a walk applies.
+@derive(Copy, Eq)
+pub struct WalkRules {
+    /// The dialect whose allow-list, literal forms and clauses the rules mean.
+    pub dialect: SqlDialect
+    /// True under a readonly policy: the structural readonly rules and the function allow-list
+    /// apply on top of what no policy allows. False: nothing but those, and the depth bound.
+    pub readonly: bool
+}
 
 /// Where a parenthesised group sits, which decides how strictly its first token is judged.
 @derive(Copy, Eq)
@@ -24,7 +40,7 @@ enum Position {
 /// The keywords that head a query.
 const QUERY_HEADS: [str; 4] = ["select", "values", "table", "with"]
 
-/// `INSERT`, `UPDATE`, `DELETE` and `MERGE`: the statements PostgreSQL nests in a query, as
+/// `INSERT`, `UPDATE`, `DELETE` and `MERGE`: the statements an engine nests in a query, as
 /// data-modifying CTEs.
 const DATA_MODIFYING: [str; 4] = ["insert", "update", "delete", "merge"]
 
@@ -49,9 +65,6 @@ const RESERVED_HEADS: [str; 17] = [
     "select", "set", "table", "truncate", "union", "update", "values", "with",
 ]
 
-/// The keywords that end the `FROM` clause of a `SELECT`.
-const CLAUSE_ENDS: [str; 8] = ["where", "group", "having", "window", "order", "limit", "offset", "fetch"]
-
 /// The source text of `t`.
 priv fn text(sql: str, t: Token) -> view str {
     sql[t.start..t.end]
@@ -60,6 +73,12 @@ priv fn text(sql: str, t: Token) -> view str {
 /// True when `t` is the keyword `word`, whatever its case.
 priv fn is_kw(sql: str, t: Token, word: str) -> bool {
     t.kind == .Keyword && std.text.eq_ignore_ascii_case(text(sql, t), word)
+}
+
+/// True when `t` is the unquoted word `word`, whatever its case: a keyword or an identifier.
+/// A quoted name is never a word of the language.
+pub fn is_word(sql: str, t: Token, word: str) -> bool {
+    (t.kind == .Keyword || t.kind == .Ident) && std.text.eq_ignore_ascii_case(text(sql, t), word)
 }
 
 /// True when `t` is one of the lowercase keywords in `words`.
@@ -72,18 +91,51 @@ priv fn is_kw_in(sql: str, t: Token, words: [str]) -> bool {
     false
 }
 
+/// True when `t` is one of the lowercase words in `words`, keyword or identifier.
+pub fn is_word_in(sql: str, t: Token, words: [str]) -> bool {
+    for word in words {
+        if is_word(sql, t, word) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `t` is the symbol `sym`.
+priv fn is_sym(sql: str, t: Token, sym: str) -> bool {
+    t.kind == .Symbol && text(sql, t) == sym
+}
+
 /// True for a token that can name something: an identifier, quoted or not, or a keyword.
 priv fn is_name(t: Token) -> bool {
     t.kind == .Ident || t.kind == .QuotedIdent || t.kind == .Keyword
 }
 
-/// The name `t` spells, without quotes and with a doubled `"` read as one.
-priv fn name_value(sql: str, t: Token) -> str {
+/// True for a token that ends a value: a name, a number, a literal or a closing parenthesis.
+/// A clause keyword never follows one directly where it is an operand, so a word that does
+/// and is followed by a name is read as the clause it spells.
+priv fn ends_value(t: Token) -> bool {
+    t.kind == .Ident || t.kind == .QuotedIdent || t.kind == .Number || t.kind == .StringLit
+        || t.kind == .RParen || t.kind == .DollarQuoted || t.kind == .EscapeStringLit
+}
+
+/// The name `t` spells, without quotes and with a doubled quote read as one. The quote is the
+/// one the name is written with: `"`, a backtick, or the `[` of a bracket-quoted name.
+pub fn name_value(sql: str, t: Token) -> str {
     if t.kind == .QuotedIdent {
         let inner: view str = sql[t.start + 1..t.end - 1]
-        return inner.to_owned().replace("\"\"", "\"")
+        let doubled = "${text(sql, t)[0..1]}${text(sql, t)[0..1]}"
+        return inner.to_owned().replace(doubled, text(sql, t)[0..1])
     }
     text(sql, t).to_owned()
+}
+
+/// `t` uppercased, when it is a word; "" for anything else.
+pub fn word_upper(sql: str, t: Token) -> str {
+    if t.kind == .Keyword || t.kind == .Ident {
+        return std.text.ascii_upper_str(text(sql, t).to_owned())
+    }
+    ""
 }
 
 /// Index of the `)` matching the `(` at `i`, or `.None` when it is never closed.
@@ -108,46 +160,141 @@ priv fn find_paren(toks: [Token], i: u64) -> Option<u64> {
 
 /// `find_paren` for the walker. Statements are split only once their parentheses balance, so
 /// the refusal is a defence and not a path.
-priv fn match_paren(toks: [Token], i: u64) -> u64 fails { Error } {
+pub fn match_paren(toks: [Token], i: u64) -> u64 fails { Error } {
     if find_paren(toks, i) is .Some(close) {
         return close
     }
     fail .UnclosedParen
 }
 
+/// `toks` without the executable comments and optimizer hints that open them: those are code
+/// wrapped around a statement, not its head. The header `mysqldump` writes,
+/// `/*!40101 SET ... */`, is a `SET` statement.
+fn past_markers(toks: [Token]) -> [Token] {
+    let i: u64 = 0
+    while i < toks.len() && (toks[i].kind == .ExecComment || toks[i].kind == .Hint) {
+        i += 1
+    }
+    toks[i..]
+}
+
+/// True when the statement carries a MySQL optimizer hint, which a readonly query may not carry.
+fn statement_has_hint(toks: [Token]) -> bool {
+    for t in toks {
+        if t.kind == .Hint {
+            return true
+        }
+    }
+    false
+}
+
 /// Validates one top-level statement: the tokens from its first to its last, without the `;`.
-priv fn walk_statement(sql: str, toks: [Token]) fails { Error } {
+/// Under a readonly policy only a query, an `EXPLAIN` of one, a `SHOW` the dialect answers
+/// without changing anything, and (where the dialect has them) a `DESCRIBE` of a table or of a
+/// query pass; everything else is refused with its head named. Under a policy that may write
+/// only a query is walked at all, for what no policy allows.
+fn walk_statement(sql: str, toks: [Token], r: WalkRules) fails { Error } {
+    if toks.is_empty() {
+        fail .NoStatements
+    }
+    let d = r.dialect
+    if r.readonly && d.reads_executable_comments() && statement_has_hint(toks) {
+        // A hint sets how the statement runs, among others the limits qdx bounds a call with,
+        // so a readonly statement carries none at all.
+        fail .OptimizerHints
+    }
+    let toks = past_markers(toks)
     if toks.is_empty() {
         fail .NoStatements
     }
     let head = toks[0]
+    let described = d == .Mysql || d == .Duckdb || d == .Clickhouse
     if head.kind == .Keyword {
         if is_kw(sql, head, "EXPLAIN") {
-            return walk_explain(sql, toks)?
+            return walk_explain(sql, toks, r)?
         }
-        // `SHOW`: the name of a setting, and nothing that can write.
         if is_kw(sql, head, "SHOW") {
-            return scan_level(sql, toks[1..], 0, false)?
+            return walk_show(sql, toks, r)?
+        }
+        // DuckDB lets a query start with its `FROM` clause: `FROM users SELECT id`. The table
+        // it starts with is judged like one that follows a `FROM`.
+        if d == .Duckdb && is_kw(sql, head, "FROM") && toks.len() > 1 {
+            check_table_factor(sql, toks, 1, r)?
+            return scan_level(sql, toks[1..], 0, true, r)?
         }
     }
+    // `DESCRIBE t` / `DESC t` is `EXPLAIN TABLE` where the dialect has it; `DESCRIBE <query>`
+    // is an `EXPLAIN` of that query.
+    if described && (is_word(sql, head, "DESCRIBE") || is_word(sql, head, "DESC")) && toks.len() > 1 {
+        let inner = toks[1]
+        if inner.kind == .LParen || is_kw_in(sql, inner, QUERY_HEADS) || is_kw(sql, inner, "EXPLAIN") {
+            return walk_statement(sql, toks[1..], r)?
+        }
+        if !r.readonly {
+            return
+        }
+        return walk_table_description(sql, toks[1..], r)?
+    }
     if head.kind == .LParen || is_kw_in(sql, head, QUERY_HEADS) {
-        return walk_query_body(sql, toks, 0, false)?
+        return walk_query_body(sql, toks, 0, false, r)?
+    }
+    if !r.readonly {
+        // A statement that is no query is not walked under a policy that may write: what no
+        // policy allows in it is read off its text (see `host_escape.blood`).
+        return
     }
     fail .NotPermitted { verb: text(sql, head).to_owned() }
 }
 
+/// The tokens after `EXPLAIN` that name a table and nothing else. `toks` is what follows the
+/// keyword: a dotted name, and for MySQL the column that is asked about.
+fn walk_table_description(sql: str, toks: [Token], r: WalkRules) fails { Error } {
+    // `TABLE` is written out in `EXPLAIN TABLE t`.
+    let start: u64 = if !toks.is_empty() && is_kw(sql, toks[0], "TABLE") { 1 } else { 0 }
+    let (end, parts) = dotted_name(sql, toks, start)
+    if parts == 0 {
+        fail .NotPermitted { verb: "EXPLAIN" }
+    }
+    if r.dialect == .Sqlite {
+        // SQLite has no `EXPLAIN TABLE`: what its grammar makes of those words is nothing a
+        // user meant to run, and it is never a verified read.
+        fail .NotPermitted { verb: "EXPLAIN" }
+    }
+    // MySQL: `DESCRIBE tbl col_name`; nothing else may follow the table.
+    let rest = toks[end..]
+    if !rest.is_empty() && !(r.dialect == .Mysql && rest.len() == 1 && (rest[0].kind == .Ident || rest[0].kind == .QuotedIdent || rest[0].kind == .StringLit)) {
+        fail .NotPermitted { verb: "EXPLAIN" }
+    }
+}
+
 /// `EXPLAIN [ ( options ) ] [ ANALYZE ] [ VERBOSE ] statement`. The statement inside must pass
 /// the readonly rules by itself: `EXPLAIN DELETE ...` is not a read.
-priv fn walk_explain(sql: str, toks: [Token]) fails { Error } {
-    let (options, inner) = explain_parts(sql, toks)?
-    scan_level(sql, toks[options.0..options.1], 0, false)?
-    walk_statement(sql, toks[inner..])?
+fn walk_explain(sql: str, toks: [Token], r: WalkRules) fails { Error } {
+    let (options, inner) = explain_parts(sql, toks, r.dialect)?
+    scan_level(sql, toks[options.0..options.1], 0, false, r)?
+    if is_kw(sql, toks[inner], "TABLE") {
+        if !r.readonly {
+            return
+        }
+        return walk_table_description(sql, toks[inner..], r)?
+    }
+    // `EXPLAIN t`: the grammar of MySQL, of DuckDB and of ClickHouse reads a bare table name
+    // as the table it describes. Under PostgreSQL the word is no statement at all.
+    let described = r.dialect == .Mysql || r.dialect == .Duckdb || r.dialect == .Clickhouse
+    let first = toks[inner]
+    if described && (first.kind == .Ident || first.kind == .QuotedIdent) && !is_kw_in(sql, first, QUERY_HEADS) {
+        if !r.readonly {
+            return
+        }
+        return walk_table_description(sql, toks[inner..], r)?
+    }
+    walk_statement(sql, toks[inner..], r)?
 }
 
 /// Splits an `EXPLAIN` statement into the token range of its option list (empty when there is
 /// none) and the index where the statement to explain starts. `.Err` when there is no such
 /// statement.
-priv fn find_explain_parts(sql: str, toks: [Token]) -> Result<((u64, u64), u64), str> {
+fn find_explain_parts(sql: str, toks: [Token], d: SqlDialect) -> Result<((u64, u64), u64), str> {
     let i: u64 = 1
     let options: (u64, u64) = (0, 0)
     if i < toks.len() && toks[i].kind == .LParen {
@@ -160,8 +307,25 @@ priv fn find_explain_parts(sql: str, toks: [Token]) -> Result<((u64, u64), u64),
             }
         }
     }
-    while i < toks.len() && (is_kw(sql, toks[i], "ANALYZE") || is_kw(sql, toks[i], "VERBOSE")) {
-        i += 1
+    let more = true
+    while more && i < toks.len() {
+        more = false
+        if is_kw(sql, toks[i], "ANALYZE") || is_kw(sql, toks[i], "VERBOSE") {
+            i += 1
+            more = true
+            continue
+        }
+        // SQLite: `EXPLAIN QUERY PLAN SELECT ...`.
+        if d == .Sqlite && i + 1 < toks.len() && is_word(sql, toks[i], "QUERY") && is_word(sql, toks[i + 1], "PLAN") {
+            i += 2
+            more = true
+            continue
+        }
+        // MySQL and MariaDB: `EXPLAIN FORMAT = JSON SELECT ...`.
+        if d == .Mysql && i + 2 < toks.len() && is_word(sql, toks[i], "FORMAT") && is_sym(sql, toks[i + 1], "=") && is_name(toks[i + 2]) {
+            i += 3
+            more = true
+        }
     }
     if i >= toks.len() {
         return .Err("EXPLAIN has no statement to explain")
@@ -170,12 +334,104 @@ priv fn find_explain_parts(sql: str, toks: [Token]) -> Result<((u64, u64), u64),
 }
 
 /// `find_explain_parts` for the validator, which refuses an `EXPLAIN` with nothing to explain.
-priv fn explain_parts(sql: str, toks: [Token]) -> ((u64, u64), u64) fails { Error } {
-    let parts = find_explain_parts(sql, toks)
+fn explain_parts(sql: str, toks: [Token], d: SqlDialect) -> ((u64, u64), u64) fails { Error } {
+    let parts = find_explain_parts(sql, toks, d)
     match move parts {
         .Ok(found) => found,
         .Err(message) => fail .Invalid { message },
     }
+}
+
+/// A `SHOW` statement. PostgreSQL and ClickHouse answer every `SHOW` without changing anything,
+/// and the expressions its `WHERE` filter carries are judged like any expression of a query.
+/// DuckDB answers `SHOW TABLES` and nothing else that is read as verified. MySQL and MariaDB
+/// answer `SHOW TABLES` / `SHOW COLUMNS` / `SHOW VARIABLES` / `SHOW CREATE` and a few bare
+/// forms; the other forms are left out on purpose: `SHOW PROCESSLIST` lists what every other
+/// session is running, and the log and replication forms describe the server rather than its
+/// data. SQLite has no `SHOW` at all.
+fn walk_show(sql: str, toks: [Token], r: WalkRules) fails { Error } {
+    if r.readonly {
+        if r.dialect == .Sqlite {
+            fail .NotPermitted { verb: "SHOW" }
+        }
+        if r.dialect == .Duckdb && !(toks.len() == 2 && is_word(sql, toks[1], "TABLES")) {
+            fail .NotPermitted { verb: "SHOW" }
+        }
+        if r.dialect == .Mysql && !mysql_show_reads(sql, toks) {
+            fail .NotPermitted { verb: "SHOW" }
+        }
+    }
+    scan_level(sql, toks[1..], 0, false, r)?
+}
+
+/// True when the tail of a MySQL `SHOW` is one of the forms that only read: `SHOW TABLES`,
+/// `SHOW [FULL] COLUMNS`, `SHOW VARIABLES`, `SHOW CREATE ...`, `SHOW @@name` (each word starts
+/// with `@@`), or exactly one of `MYSQL_PLAIN_SHOW_STATEMENTS`.
+fn mysql_show_reads(sql: str, toks: [Token]) -> bool {
+    // toks[0] is `SHOW`.
+    if toks.len() < 2 {
+        return false
+    }
+    let words = show_words(sql, toks[1..])
+    if words.is_empty() {
+        return false
+    }
+    let first = words[0]
+    if first == "TABLES" || first == "COLUMNS" || first == "FIELDS" || first == "VARIABLES" || first == "CREATE" {
+        return true
+    }
+    if first == "FULL" && words.len() > 1 && (words[1] == "TABLES" || words[1] == "COLUMNS" || words[1] == "FIELDS") {
+        return true
+    }
+    if first == "@@" {
+        return words.len() > 1
+    }
+    let joined = std.text.join(words, " ")
+    for plain in MYSQL_PLAIN_SHOW_STATEMENTS {
+        if joined == plain {
+            return true
+        }
+    }
+    false
+}
+
+/// The uppercased words that open the tail of a `SHOW`: every name word from the start of the
+/// tail up to the first token that is none, which is where its `LIKE` or `WHERE` filter, its
+/// `LIMIT`, or anything else begins. `@@` is reported as one word, and the dot of
+/// `@@session.sql_mode` joins its words. The filter itself is not judged here: it is walked.
+fn show_words(sql: str, toks: [Token]) -> Vec<str> {
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = toks[i]
+        if t.kind == .Keyword || t.kind == .Ident {
+            if is_kw(sql, t, "LIMIT") {
+                break
+            }
+            words.push(word_upper(sql, t))
+            i += 1
+            continue
+        }
+        if t.kind == .Dot || t.kind == .ExecComment || t.kind == .Hint {
+            i += 1
+            continue
+        }
+        if t.kind == .Symbol {
+            // `@@session.sql_mode`: `@@` is one operator symbol, or two `@` written apart.
+            if text(sql, t) == "@@" {
+                words.push("@@")
+                i += 1
+                continue
+            }
+            if text(sql, t) == "@" && i + 1 < toks.len() && toks[i + 1].kind == .Symbol && text(sql, toks[i + 1]) == "@" {
+                words.push("@@")
+                i += 2
+                continue
+            }
+        }
+        break
+    }
+    words
 }
 
 /// One query: an optional `WITH` clause, then a body that may be a chain of set operations.
@@ -183,21 +439,21 @@ priv fn explain_parts(sql: str, toks: [Token]) -> ((u64, u64), u64) fails { Erro
 /// `nested` tells whether the query sits inside a statement (a subquery, a derived table, a
 /// CTE): a data-modifying statement there is a data-modifying CTE, at the top it is a
 /// statement that is simply not permitted.
-priv fn walk_query_body(sql: str, toks: [Token], depth: u64, nested: bool) fails { Error } {
+fn walk_query_body(sql: str, toks: [Token], depth: u64, nested: bool, r: WalkRules) fails { Error } {
     if !toks.is_empty() && is_kw(sql, toks[0], "WITH") {
         let (bodies, body) = cte_bodies(sql, toks)?
-        for r in bodies {
-            walk_paren_group(sql, toks[r.0..r.1], depth + 1, .Query)?
+        for range in bodies {
+            walk_paren_group(sql, toks[range.0..range.1], depth + 1, .Query, r)?
         }
-        return walk_set_body(sql, toks[body..], depth, nested)?
+        return walk_set_body(sql, toks[body..], depth, nested, r)?
     }
-    walk_set_body(sql, toks, depth, nested)?
+    walk_set_body(sql, toks, depth, nested, r)?
 }
 
 /// The `WITH` clause at the start of `toks`: the token range of every CTE body and the index
 /// where the query body starts. A CTE is `name [(columns)] AS [NOT] MATERIALIZED (query)`;
 /// the column list is only names. `.Err` says what was expected instead.
-priv fn find_cte_bodies(sql: str, toks: [Token]) -> Result<(Vec<(u64, u64)>, u64), str> {
+fn find_cte_bodies(sql: str, toks: [Token]) -> Result<(Vec<(u64, u64)>, u64), str> {
     let bodies: Vec<(u64, u64)> = []
     let i: u64 = 1
     if i < toks.len() && is_kw(sql, toks[i], "RECURSIVE") {
@@ -243,7 +499,7 @@ priv fn find_cte_bodies(sql: str, toks: [Token]) -> Result<(Vec<(u64, u64)>, u64
 }
 
 /// `find_cte_bodies` for the validator, which refuses a malformed clause.
-priv fn cte_bodies(sql: str, toks: [Token]) -> (Vec<(u64, u64)>, u64) fails { Error } {
+fn cte_bodies(sql: str, toks: [Token]) -> (Vec<(u64, u64)>, u64) fails { Error } {
     let found = find_cte_bodies(sql, toks)
     match move found {
         .Ok(clause) => clause,
@@ -253,20 +509,20 @@ priv fn cte_bodies(sql: str, toks: [Token]) -> (Vec<(u64, u64)>, u64) fails { Er
 
 /// Splits a query body at its top-level `UNION`, `INTERSECT` and `EXCEPT` and walks every
 /// operand. A chain of n operands is n levels deep, like the tree a parser builds from it.
-priv fn walk_set_body(sql: str, toks: [Token], depth: u64, nested: bool) fails { Error } {
+fn walk_set_body(sql: str, toks: [Token], depth: u64, nested: bool, r: WalkRules) fails { Error } {
     let (branches, operators) = split_set_operators(sql, toks)
     let d = depth + operators
     if d > MAX_READONLY_WALK_DEPTH {
         fail .WalkTooDeep
     }
-    for r in branches {
-        walk_branch(sql, toks[r.0..r.1], d, nested)?
+    for range in branches {
+        walk_branch(sql, toks[range.0..range.1], d, nested, r)?
     }
 }
 
 /// The operands of a query body: a token range between each pair of its top-level set
 /// operators, and how many of those operators there are.
-priv fn split_set_operators(sql: str, toks: [Token]) -> (Vec<(u64, u64)>, u64) {
+fn split_set_operators(sql: str, toks: [Token]) -> (Vec<(u64, u64)>, u64) {
     let branches: Vec<(u64, u64)> = []
     let operators: u64 = 0
     let start: u64 = 0
@@ -285,8 +541,8 @@ priv fn split_set_operators(sql: str, toks: [Token]) -> (Vec<(u64, u64)>, u64) {
             branches.push((start, i))
             operators += 1
             i += 1
-            // `UNION ALL`, `UNION DISTINCT`: part of the operator.
-            if i < toks.len() && (is_kw(sql, toks[i], "ALL") || is_kw(sql, toks[i], "DISTINCT")) {
+            // `UNION ALL`, `UNION DISTINCT`, `UNION ALL BY NAME`: part of the operator.
+            while i < toks.len() && (is_kw(sql, toks[i], "ALL") || is_kw(sql, toks[i], "DISTINCT") || is_word(sql, toks[i], "BY") || is_word(sql, toks[i], "NAME")) {
                 i += 1
             }
             start = i
@@ -300,15 +556,15 @@ priv fn split_set_operators(sql: str, toks: [Token]) -> (Vec<(u64, u64)>, u64) {
 
 /// One operand of a set operation: a `SELECT`, `VALUES` or `TABLE` clause, or a parenthesised
 /// query, which `ORDER BY`, `LIMIT` and a locking clause may follow.
-priv fn walk_branch(sql: str, b: [Token], depth: u64, nested: bool) fails { Error } {
+fn walk_branch(sql: str, b: [Token], depth: u64, nested: bool, r: WalkRules) fails { Error } {
     if b.is_empty() {
         fail .Invalid { message: "expected a query" }
     }
     let head = b[0]
     if head.kind == .LParen {
         let close = match_paren(b, 0)?
-        walk_paren_group(sql, b[1..close], depth + 1, .Query)?
-        return scan_level(sql, b[close + 1..], depth, true)?
+        walk_paren_group(sql, b[1..close], depth + 1, .Query, r)?
+        return scan_level(sql, b[close + 1..], depth, true, r)?
     }
     if head.kind == .Keyword {
         if is_kw(sql, head, "SELECT") || is_kw(sql, head, "VALUES") || is_kw(sql, head, "TABLE") {
@@ -316,7 +572,10 @@ priv fn walk_branch(sql: str, b: [Token], depth: u64, nested: bool) fails { Erro
             if b.len() == 1 {
                 fail .Invalid { message: "expected a query" }
             }
-            return scan_level(sql, b[1..], depth, true)?
+            return scan_level(sql, b[1..], depth, true, r)?
+        }
+        if !r.readonly {
+            return
         }
         // `SELECT 1 UNION DELETE FROM t`: a write where only a query may stand. Nested, it is
         // a data-modifying CTE; at the top of the statement it is the write itself.
@@ -333,55 +592,20 @@ priv fn walk_branch(sql: str, b: [Token], depth: u64, nested: bool) fails { Erro
             fail .Invalid { message: "expected a query" }
         }
     }
+    if !r.readonly {
+        return
+    }
     fail .NotPermitted { verb: text(sql, head).to_owned() }
 }
 
-/// Walks the tokens of one nesting level. Each parenthesised group is judged by what it
-/// introduces and walked inside; each name called as a function is checked. With `clauses`,
-/// the tokens are the clauses of a `SELECT`, `VALUES` or `TABLE` statement, so an `INTO` or a
-/// `FOR` at this level is refused.
-priv fn scan_level(sql: str, toks: [Token], depth: u64, clauses: bool) fails { Error } {
-    let in_from = false
-    let i: u64 = 0
-    while i < toks.len() {
-        let t = toks[i]
-        if t.kind == .LParen {
-            check_call(sql, toks, i)?
-            let close = match_paren(toks, i)?
-            let pos = group_position(sql, toks, i, in_from)
-            walk_paren_group(sql, toks[i + 1..close], depth + 1, pos)?
-            i = close + 1
-            continue
-        }
-        if clauses && t.kind == .Keyword {
-            // `SELECT ... INTO new_table FROM ...` creates a table. `INTO` is reserved, so it
-            // can name nothing else at the top of a query.
-            if is_kw(sql, t, "INTO") {
-                fail .SelectInto
-            }
-            // `FOR UPDATE`, `FOR SHARE`, `FOR NO KEY UPDATE`, `FOR KEY SHARE`: a row lock,
-            // which PostgreSQL grants inside a READ ONLY transaction. Outside a function's
-            // parentheses, `FOR` begins nothing else in a query.
-            if is_kw(sql, t, "FOR") {
-                fail .RowLocking
-            }
-            if is_kw(sql, t, "FROM") {
-                in_from = true
-            } else if is_kw_in(sql, t, CLAUSE_ENDS) {
-                in_from = false
-            }
-        }
-        i += 1
-    }
-}
-
-/// Where the group opening at `i` sits: right after `FROM`, `JOIN`, `LATERAL` or `ONLY`, or
-/// after a comma in the `FROM` clause, it is a table factor; anywhere else an operand.
-priv fn group_position(sql: str, toks: [Token], i: u64, in_from: bool) -> Position {
-    if i == 0 {
+/// True when the `(` at `i` sits where a table factor starts: right after `FROM`, `JOIN`,
+/// `LATERAL` or `ONLY`, or after a comma in the `FROM` clause.
+fn group_position(sql: str, toks: [Token], i: u64, in_from: bool) -> Position {
+    let at = before_token(toks, i)
+    if at == NONE {
         return .Expression
     }
-    let prev = toks[i - 1]
+    let prev = toks[at]
     if is_kw(sql, prev, "JOIN") || is_kw(sql, prev, "LATERAL") || is_kw(sql, prev, "ONLY") || is_kw(sql, prev, "FROM") {
         return .Table
     }
@@ -391,11 +615,176 @@ priv fn group_position(sql: str, toks: [Token], i: u64, in_from: bool) -> Positi
     .Expression
 }
 
+/// True when the token at `i` starts a table factor of the `FROM` clause: a name, a call or a
+/// subquery right after `FROM`, `JOIN`, `LATERAL` or `ONLY`, or after one of its commas.
+fn at_table_start(sql: str, toks: [Token], i: u64, in_from: bool) -> bool {
+    i > 0 && group_position(sql, toks, i, in_from) == .Table
+}
+
+/// True when `name`, a segment of a table name, is a URL or a path: ClickHouse reads the file
+/// at that path or address as a table, the same thing the `file` and `url` functions do by name.
+fn names_a_source(name: str) -> bool {
+    name.contains("://") || name.starts_with("/") || name.starts_with("./") || name.starts_with("../") || name.starts_with("~/")
+}
+
+/// The dotted name that starts at `i`: `(end, parts)`, where `end` is the index just past the
+/// last segment and `parts` how many segments it has, each `name` or `name.name...`.
+pub fn dotted_name(sql: str, toks: [Token], i: u64) -> (u64, u64) {
+    if i >= toks.len() || !is_name(toks[i]) {
+        return (i, 0)
+    }
+    let end = i + 1
+    let parts: u64 = 1
+    while end + 1 < toks.len() && toks[end].kind == .Dot && is_name(toks[end + 1]) {
+        end += 2
+        parts += 1
+    }
+    (end, parts)
+}
+
+/// Judges the table factor that starts at `i`, by what no policy allows: DuckDB reads a table
+/// "name" written as a string literal as a file, and ClickHouse a "name" that is an address or
+/// a path.
+fn check_table_factor(sql: str, toks: [Token], i: u64, r: WalkRules) fails { Error } {
+    let t = toks[i]
+    // DuckDB reads the file at that path or address as a table, the same thing `read_csv` and
+    // `read_parquet` do by name. Under a readonly policy a table is a table; under a write
+    // policy a file is still not reached through a name.
+    if r.dialect == .Duckdb && t.kind == .StringLit {
+        fail .TableNamesFile { name: text(sql, t).to_owned() }
+    }
+    if r.dialect != .Clickhouse {
+        return
+    }
+    // A path or an address written bare (`./x.csv`, `/data/events`) is no name at all where a
+    // table goes: ClickHouse would read the file it spells, so it is refused as the source it
+    // is, and so is anything else that is neither a name nor a parenthesised query.
+    if !is_name(t) {
+        fail .TableNamesSource { name: text(sql, t).to_owned() }
+    }
+    let (end, _) = dotted_name(sql, toks, i)
+    let j = i
+    while j < end {
+        if is_name(toks[j]) && names_a_source(name_value(sql, toks[j])) {
+            fail .TableNamesSource { name: text(sql, toks[j]).to_owned() }
+        }
+        j += 2
+    }
+}
+
+/// True when the word `SETTINGS` at `i` is the `SETTINGS` clause of a ClickHouse query: behind
+/// a value and before the name of a setting, at the end of the query or of any query inside it.
+/// A column named `settings` stands behind a comma or an operator, before `FROM`, a comma or
+/// nothing, and an alias so named stands before `FROM` or a comma: never behind a value and
+/// before a name at once.
+fn is_settings_clause(sql: str, toks: [Token], i: u64) -> bool {
+    if i == 0 || i + 1 >= toks.len() {
+        return false
+    }
+    let next = toks[i + 1]
+    ends_value(toks[i - 1]) && (next.kind == .Ident || next.kind == .QuotedIdent)
+}
+
+/// True when the word `FORMAT` at `i` is the `FORMAT` clause of a ClickHouse query, which ends
+/// the query with the name of a form: behind a value and before a name. A column named
+/// `format` stands before a comma, an operator, `FROM`, or nothing.
+fn is_format_clause(sql: str, toks: [Token], i: u64) -> bool {
+    if i == 0 || i + 1 >= toks.len() {
+        return false
+    }
+    let next = toks[i + 1]
+    next.kind == .Ident && ends_value(toks[i - 1])
+}
+
+/// Walks the tokens of one nesting level. Each parenthesised group is judged by what it
+/// introduces and walked inside; each name called as a function is checked. With `clauses`,
+/// the tokens are the clauses of a `SELECT`, `VALUES` or `TABLE` statement, so an `INTO`, a
+/// row lock or a `SETTINGS` clause at this level is the clause.
+fn scan_level(sql: str, toks: [Token], depth: u64, clauses: bool, r: WalkRules) fails { Error } {
+    let d = r.dialect
+    let in_from = false
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = toks[i]
+        if t.kind == .Hint {
+            // A hint could change the limits a readonly query runs under.
+            if r.readonly {
+                fail .OptimizerHints
+            }
+            i += 1
+            continue
+        }
+        if t.kind == .LParen {
+            check_call(sql, toks, i, r)?
+            let close = match_paren(toks, i)?
+            let pos = group_position(sql, toks, i, in_from)
+            walk_paren_group(sql, toks[i + 1..close], depth + 1, pos, r)?
+            i = close + 1
+            continue
+        }
+        if at_table_start(sql, toks, i, in_from) {
+            check_table_factor(sql, toks, i, r)?
+        }
+        if clauses {
+            // `SELECT ... INTO ...` creates a table or writes a file on the server. ClickHouse
+            // writes the rows of `SELECT ... INTO OUTFILE` to a file under every policy;
+            // elsewhere `INTO` is reserved, so it can name nothing else at the top of a query
+            // and is refused under a readonly one.
+            if is_kw(sql, t, "INTO") {
+                if d == .Clickhouse {
+                    fail .ClickhouseInto
+                }
+                if r.readonly {
+                    fail .SelectInto
+                }
+            }
+            // `FOR UPDATE`, `FOR SHARE`, `FOR NO KEY UPDATE`, `FOR KEY SHARE`, and MySQL's
+            // `LOCK IN SHARE MODE`: a row lock, which an engine grants inside a READ ONLY
+            // transaction. Outside a function's parentheses, `FOR` begins nothing else in a
+            // query.
+            // MySQL and MariaDB: `SELECT ... PROCEDURE name(...)` ran the rows through a
+            // procedure. Neither server has it any more, and it is no read: refused under every
+            // policy, behind whatever alias a column list would otherwise be taken for.
+            if d == .Mysql && is_word(sql, t, "PROCEDURE") && i + 2 < toks.len() && toks[i + 1].kind == .Ident && toks[i + 2].kind == .LParen {
+                fail .MysqlProcedure
+            }
+            if r.readonly {
+                if is_kw(sql, t, "FOR") {
+                    fail .RowLocking
+                }
+                if d == .Mysql && is_word(sql, t, "LOCK") && i + 1 < toks.len() && is_word(sql, toks[i + 1], "IN") {
+                    fail .RowLocking
+                }
+                // ClickHouse: settings are what a call is bounded with (`readonly`,
+                // `max_execution_time`, `max_result_rows`), and a clause inside the query can
+                // change them for that query, so a readonly statement carries none at all.
+                if d == .Clickhouse && is_word(sql, t, "SETTINGS") && is_settings_clause(sql, toks, i) {
+                    fail .SettingsClause
+                }
+            }
+            // ClickHouse: the form the rows come back in is qdx's to fix, because qdx decodes
+            // them. Refused under every policy.
+            if d == .Clickhouse && is_word(sql, t, "FORMAT") && is_format_clause(sql, toks, i) {
+                fail .FormatClause
+            }
+            if is_kw(sql, t, "FROM") {
+                in_from = true
+            } else if d.ends_from_clause(text(sql, t).to_owned()) {
+                in_from = false
+            }
+        }
+        i += 1
+    }
+}
+
 /// Judges a parenthesised group by what it introduces and walks what is inside.
-priv fn walk_paren_group(sql: str, inner: [Token], depth: u64, pos: Position) fails { Error } {
+fn walk_paren_group(sql: str, inner: [Token], depth: u64, pos: Position, r: WalkRules) fails { Error } {
     if inner.is_empty() {
         // `now()`: an empty argument list, and the only thing an empty group can be.
         if pos == .Expression {
+            return
+        }
+        if !r.readonly {
             return
         }
         fail .Invalid { message: "expected a query" }
@@ -404,45 +793,56 @@ priv fn walk_paren_group(sql: str, inner: [Token], depth: u64, pos: Position) fa
         fail .WalkTooDeep
     }
     let head = inner[0]
+    if head.kind == .Hint && r.readonly {
+        fail .OptimizerHints
+    }
     if head.kind == .LParen {
         let close = match_paren(inner, 0)?
         if close == inner.len() - 1 {
             // `((SELECT 1))`: one more pair of parentheses around the same thing.
-            return walk_paren_group(sql, inner[1..close], depth + 1, pos)?
+            return walk_paren_group(sql, inner[1..close], depth + 1, pos, r)?
         }
         if pos == .Expression {
             // `((SELECT 1), (SELECT 2))`: a row of operands.
-            return scan_level(sql, inner, depth, false)?
+            return scan_level(sql, inner, depth, false, r)?
         }
         // `((SELECT 1) JOIN (SELECT 2) ON true) UNION ...`: a query that starts with a parenthesis.
-        return walk_set_body(sql, inner, depth, true)?
+        return walk_set_body(sql, inner, depth, true, r)?
     }
     if head.kind == .Keyword {
         if is_kw_in(sql, head, QUERY_HEADS) {
-            return walk_query_body(sql, inner, depth, true)?
+            return walk_query_body(sql, inner, depth, true, r)?
         }
-        // `INSERT`, `UPDATE` and `DELETE` are reserved, so in an operand they are always a
-        // nested write. `MERGE` is unreserved and may name a column: `(merge = 1)` is an operand.
-        if is_kw_in(sql, head, DATA_MODIFYING) && !(pos == .Expression && is_kw(sql, head, "MERGE")) {
-            fail .DataModifyingCte { verb: text(sql, head).to_owned() }
+        // DuckDB: `FROM users SELECT id` nested in a group.
+        if r.dialect == .Duckdb && is_kw(sql, head, "FROM") && inner.len() > 1 {
+            check_table_factor(sql, inner, 1, r)?
+            return scan_level(sql, inner[1..], depth, true, r)?
         }
-        let refused = pos == .Query
-            || (pos == .Table && is_kw_in(sql, head, MUTATING_HEADS))
-            || (pos == .Expression && is_kw_in(sql, head, RESERVED_MUTATING_HEADS))
-        if refused {
-            fail .NestedStatement { verb: text(sql, head).to_owned() }
+        if r.readonly {
+            // `INSERT`, `UPDATE` and `DELETE` are reserved, so in an operand they are always a
+            // nested write. `MERGE` is unreserved and may name a column: `(merge = 1)` is an
+            // operand.
+            if is_kw_in(sql, head, DATA_MODIFYING) && !(pos == .Expression && is_kw(sql, head, "MERGE")) {
+                fail .DataModifyingCte { verb: text(sql, head).to_owned() }
+            }
+            let refused = pos == .Query
+                || (pos == .Table && is_kw_in(sql, head, MUTATING_HEADS))
+                || (pos == .Expression && is_kw_in(sql, head, RESERVED_MUTATING_HEADS))
+            if refused {
+                fail .NestedStatement { verb: text(sql, head).to_owned() }
+            }
         }
     }
-    if pos == .Query {
+    if pos == .Query && r.readonly {
         fail .Invalid { message: "expected a query" }
     }
-    scan_level(sql, inner, depth, false)?
+    scan_level(sql, inner, depth, false, r)?
 }
 
 /// True when the token before a name makes the name a type or a sampling method rather than a
 /// called function: `CAST (x AS numeric (10, 2))`, `x::numeric (10, 2)`,
 /// `TABLESAMPLE system (10)`.
-priv fn is_type_context(sql: str, t: Token) -> bool {
+fn is_type_context(sql: str, t: Token) -> bool {
     if t.kind == .Symbol {
         return text(sql, t) == "::"
     }
@@ -452,49 +852,117 @@ priv fn is_type_context(sql: str, t: Token) -> bool {
 /// True when `t` spells the `pg_catalog` schema. An unquoted identifier folds to lower case, so
 /// `PG_CATALOG` is `pg_catalog`; a quoted one is matched exactly, because `"PG_CATALOG"` is a
 /// different schema that anyone with CREATE may define functions in.
-priv fn is_pg_catalog(sql: str, t: Token) -> bool {
+fn is_pg_catalog(sql: str, t: Token) -> bool {
     if t.kind == .QuotedIdent {
         return name_value(sql, t) == "pg_catalog"
     }
     std.text.eq_ignore_ascii_case(text(sql, t), "pg_catalog")
 }
 
-/// The `(` at `i` may follow a called name. A call is permitted only when its last name is on
-/// the allow-list and it is unqualified or qualified through `pg_catalog`: PostgreSQL resolves
-/// every builtin there, so both spellings are the same function, and any other qualifier
-/// (`public.lower`, `evil.count`) is a user-defined function, whatever allow-listed name it
-/// shadows.
+/// True when the name `name` followed by `(` is not a call under `d` but a construct of the
+/// language: `MATCH (cols) AGAINST (...)` of MySQL and MariaDB, whose column list and match
+/// value are operands, and `FROM JSON_TABLE(...)` of the same, whose options are walked as an
+/// operand too. In SQLite `MATCH` is an operator and never called.
+fn is_language_construct(sql: str, before: Token, name: Token, d: SqlDialect) -> bool {
+    if d == .Mysql && (is_word(sql, name, "MATCH") || is_word(sql, name, "AGAINST")) {
+        return true
+    }
+    if d == .Sqlite && is_word(sql, name, "MATCH") {
+        return true
+    }
+    if d == .Mysql && is_word(sql, name, "JSON_TABLE") {
+        return is_kw(sql, before, "FROM") || is_kw(sql, before, "JOIN") || before.kind == .Comma
+    }
+    // MySQL: the `COLUMNS (...)` list of a `JSON_TABLE` names columns, types and paths, and
+    // follows the path it is read from.
+    if d == .Mysql && is_word(sql, name, "COLUMNS") && before.kind == .StringLit {
+        return true
+    }
+    // DuckDB: `* EXCLUDE (c) REPLACE (x AS y) RENAME (a)` list the columns of a wildcard.
+    if d == .Duckdb && (is_word(sql, name, "EXCLUDE") || is_word(sql, name, "REPLACE") || is_word(sql, name, "RENAME")) {
+        return is_sym(sql, before, "*") || before.kind == .RParen
+    }
+    false
+}
+
+/// The index of the token before `i` that is neither an executable comment nor an optimizer
+/// hint: those two are code wrapped around the tokens rather than tokens of the statement's
+/// structure, so a name before one is still the name before what follows it (`pg_sleep /*!*/ (1)`
+/// is a call). `NONE` when nothing precedes.
+fn before_token(toks: [Token], i: u64) -> u64 {
+    let j = i
+    while j > 0 {
+        j -= 1
+        let k = toks[j].kind
+        if k != .ExecComment && k != .Hint {
+            return j
+        }
+    }
+    NONE
+}
+
+/// The token before `i` as `before_token` finds it, or `.None` when nothing precedes.
+fn token_before(toks: [Token], i: u64) -> Option<Token> {
+    let at = before_token(toks, i)
+    if at == NONE {
+        return .None
+    }
+    .Some(toks[at])
+}
+
+/// The `(` at `i` may follow a called name. Under a readonly policy a call is permitted only
+/// when its last name is on the allow-list of the dialect and it is unqualified or, where the
+/// dialect has one, qualified through its builtin catalog (`pg_catalog` for PostgreSQL): any
+/// other qualifier (`public.lower`, `evil.count`) is a user-defined function, whatever
+/// allow-listed name it shadows. Under every policy a ClickHouse function that reaches outside
+/// the database is refused.
 ///
 /// A `(` after `AS`, after a name or after `)` belongs to a table alias and lists its column
 /// names (`FROM (SELECT 1) AS v (n)`, `FROM generate_series (1, 3) g (x)`): a call can never
 /// follow there, and the list holds names only.
-priv fn check_call(sql: str, toks: [Token], i: u64) fails { Error } {
-    if i == 0 {
+fn check_call(sql: str, toks: [Token], i: u64, r: WalkRules) fails { Error } {
+    let d = r.dialect
+    let name_at = before_token(toks, i)
+    if name_at == NONE {
         return
     }
-    let name = toks[i - 1]
+    let name = toks[name_at]
     if !is_name(name) {
         return
     }
-    if i >= 2 {
-        let before = toks[i - 2]
+    if token_before(toks, name_at) is .Some(before) {
         if before.kind == .Ident || before.kind == .QuotedIdent || before.kind == .RParen || is_kw(sql, before, "AS") {
             return
         }
         if is_type_context(sql, before) {
             return
         }
+        if is_language_construct(sql, before, name, d) {
+            return
+        }
     }
     // The qualifier chain `schema.function`: the name, and every `name.` before it.
     let segments: u64 = 1
-    let j = i - 1
-    while j >= 2 && toks[j - 1].kind == .Dot && is_name(toks[j - 2]) {
+    let j = name_at
+    let more = true
+    while more {
+        let dot_at = before_token(toks, j)
+        if dot_at == NONE || toks[dot_at].kind != .Dot {
+            more = false
+            break
+        }
+        let qualifier_at = before_token(toks, dot_at)
+        if qualifier_at == NONE || !is_name(toks[qualifier_at]) {
+            more = false
+            break
+        }
         segments += 1
-        j -= 2
+        j = qualifier_at
     }
     if segments > 1 {
         // `CAST (x AS pg_catalog.numeric (10, 2))`: the chain names a type.
-        if j >= 1 && is_type_context(sql, toks[j - 1]) {
+        let at = before_token(toks, j)
+        if at != NONE && is_type_context(sql, toks[at]) {
             return
         }
     } else {
@@ -504,10 +972,20 @@ priv fn check_call(sql: str, toks: [Token], i: u64) fails { Error } {
         }
     }
     let called: view str = sql[toks[j].start..name.end]
-    if !find_word(ALLOWED_READONLY_FUNCTIONS, name_value(sql, name)) {
+    let leaf = name_value(sql, name)
+    // What reaches past the query is refused under every policy, readonly or not: a function
+    // that reads a file or a URL on the server, connects to another server, runs a program, or
+    // resolves a dictionary. Matched on the final name segment, quoted or bare.
+    if d == .Clickhouse && find_word(CLICKHOUSE_FORBIDDEN_FUNCTIONS, leaf.clone()) {
+        fail .FunctionForbidden { name: leaf }
+    }
+    if !r.readonly {
+        return
+    }
+    if !d.allows_function(leaf) {
         fail .FunctionDenied { name: called.to_owned() }
     }
-    if segments > 2 || (segments == 2 && !is_pg_catalog(sql, toks[j])) {
+    if segments > 2 || (segments == 2 && !(d.allows_catalog_qualifier() && is_pg_catalog(sql, toks[j]))) {
         fail .FunctionSchemaQualified { name: called.to_owned() }
     }
 }
@@ -515,7 +993,7 @@ priv fn check_call(sql: str, toks: [Token], i: u64) fails { Error } {
 /// `toks` without its comments, which are inert wherever they are allowed. The lexer reports
 /// them as tokens so a caller can refuse them where they are not; a statement is read by its
 /// other tokens alone, so a comment before, inside or after it changes nothing.
-priv fn without_comments(toks: Vec<Token>) -> Vec<Token> {
+pub fn without_comments(toks: Vec<Token>) -> Vec<Token> {
     let out: Vec<Token> = Vec.with_capacity(toks.len())
     for t in toks {
         if t.kind != .Comment {
@@ -527,7 +1005,7 @@ priv fn without_comments(toks: Vec<Token>) -> Vec<Token> {
 
 /// Token ranges of the statements in `toks`: split on `;` outside parentheses, dropping the
 /// ones that hold no token but comments.
-priv fn statement_ranges(toks: Vec<Token>) -> Vec<(u64, u64)> fails { Error } {
+pub fn statement_ranges(toks: Vec<Token>) -> Vec<(u64, u64)> fails { Error } {
     let out: Vec<(u64, u64)> = []
     let start: u64 = 0
     let depth: u64 = 0
@@ -559,17 +1037,26 @@ priv fn statement_ranges(toks: Vec<Token>) -> Vec<(u64, u64)> fails { Error } {
 
 /// The text of the statement whose tokens are `toks`: from its first token to its last, so
 /// without the `;`, the whitespace around it and the comments before and after it.
-priv fn statement_text(sql: str, toks: [Token]) -> str {
-    let whole: view str = sql[toks[0].start..toks[toks.len() - 1].end]
+pub fn statement_text(sql: str, toks: [Token]) -> str {
+    let end = toks[toks.len() - 1].end
+    // An executable comment spans its whole body, whose tokens follow it: a statement that holds
+    // one of them ends where the comment does, never inside it.
+    for t in toks {
+        if t.kind == .ExecComment && t.end > end {
+            end = t.end
+        }
+    }
+    let whole: view str = sql[toks[0].start..end]
     whole.to_owned()
 }
 
 /// Proves that the statement text handed back for execution is the one that was walked: on its
-/// own it passes the bounds and the backslash-quote check, and it lexes to the same tokens.
-priv fn verify_rendered(rendered: str, sql: str, toks: [Token]) fails { Error } {
-    check_sql_input_limits(rendered)?
-    ensure_no_backslash_quote_differential(rendered)?
-    let again = without_comments(lex(rendered)?)
+/// own it passes the bounds and the backslash-quote check of the dialect, and it lexes to the
+/// same tokens.
+pub fn verify_rendered(rendered: str, sql: str, toks: [Token], d: SqlDialect) fails { Error } {
+    check_sql_input_limits_for(rendered, d)?
+    ensure_no_backslash_quote_differential_for(rendered, d)?
+    let again = without_comments(lex_dialect(rendered, d)?)
     if again.len() != toks.len() + 1 {
         fail .RenderMismatch
     }
@@ -582,21 +1069,9 @@ priv fn verify_rendered(rendered: str, sql: str, toks: [Token]) fails { Error } 
     }
 }
 
-/// One statement and nothing else: exactly one statement, and it is readonly.
-priv fn validate_single(sql: str) fails { Error } {
-    check_sql_input_limits(sql)?
-    ensure_no_backslash_quote_differential(sql)?
-    let toks = without_comments(lex(sql)?)
-    let ranges = statement_ranges(toks)?
-    if ranges.len() != 1 {
-        fail .Invalid { message: "expected exactly one statement" }
-    }
-    walk_statement(sql, toks[ranges[0].0..ranges[0].1])?
-}
-
 /// A predicate is spliced in after `WHERE`, so nothing that heads a statement, a query or a
 /// set operation may sit at its top level. Inside a subquery, in parentheses, it may.
-priv fn check_predicate(sql: str, toks: [Token]) fails { Error } {
+pub fn check_predicate(sql: str, toks: [Token]) fails { Error } {
     let depth: u64 = 0
     for t in toks {
         if t.kind == .LParen {
@@ -615,7 +1090,10 @@ priv fn check_predicate(sql: str, toks: [Token]) fails { Error } {
     }
 }
 
-/// The `--` or `/*` that opens the comment `t`.
-priv fn comment_introducer(sql: str, t: Token) -> view str {
+/// The `--`, `#` or `/*` that opens the comment `t`.
+pub fn comment_introducer(sql: str, t: Token) -> view str {
+    if sql.byte(t.start) == '#' {
+        return sql[t.start..t.start + 1]
+    }
     sql[t.start..t.start + 2]
 }

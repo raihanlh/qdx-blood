@@ -1,0 +1,505 @@
+/// The SQL dialects: how each one reads its text, which functions a readonly statement of it may
+/// call, and how a statement of it is labelled.
+///
+/// A dialect is one per SQL driver. Every rule that differs between dialects hangs off
+/// `SqlDialect`, so the scanner, the lexer, the walker and the classifier take one and a caller
+/// picks it by driver: nothing is read with somebody else's grammar.
+namespace qdx.sql_parser
+
+/// The dialect a statement is lexed, checked and classified for.
+@derive(Copy, Eq, Show)
+pub enum SqlDialect {
+    Postgres
+    Sqlite
+    Clickhouse
+    /// MySQL and MariaDB, which share one grammar and one way of reading literals.
+    Mysql
+    Duckdb
+}
+
+/// The name of `d` for a person.
+pub fn SqlDialect.display_name(d: SqlDialect) -> str {
+    match d {
+        .Postgres => "PostgreSQL"
+        .Sqlite => "SQLite"
+        .Clickhouse => "ClickHouse"
+        .Mysql => "MySQL or MariaDB"
+        .Duckdb => "DuckDB"
+    }
+}
+
+/// How the scanner and the lexer of a dialect read its text. Both must agree with the engine's
+/// own tokenizer on where literals and quoted names end, or a quote inside one of them could hide
+/// code from the bounds that run first (see `scan_sql`).
+pub struct Lexicon {
+    /// `$tag$...$tag$` dollar-quoted strings exist; elsewhere a `$` is an ordinary byte of a
+    /// name, as in SQLite, where `$name` is a parameter.
+    pub dollar_quoted_strings: bool
+    /// `E'...'` escape strings exist, in which a backslash always escapes, whatever the server
+    /// settings say.
+    pub escape_strings: bool
+    /// `` `name` `` quotes an identifier, with a doubled backtick inside it.
+    pub backtick_identifiers: bool
+    /// `[name]` quotes an identifier, closed by the first `]`.
+    pub bracket_identifiers: bool
+    /// The engine that would run the text, for the refusals of what two lexers could read
+    /// differently.
+    pub reader: str
+    /// `#` comments out the rest of the line, as in MySQL and MariaDB.
+    pub hash_comments: bool
+    /// `--` opens a comment only when a whitespace follows it, as in MySQL and MariaDB, where
+    /// `--1` is two minus signs.
+    pub dash_dash_needs_space: bool
+}
+
+/// Why a backslash inside a string literal is refused outright under `d`, when it is: the engine
+/// and the scanner would not read it alike, so the policy would not be checking the statement
+/// that runs. `.None` where both take it at face value.
+pub fn SqlDialect.string_backslash_refusal(d: SqlDialect) -> Option<str> {
+    match d {
+        .Mysql => .Some("MySQL and MariaDB read it as an escape only while NO_BACKSLASH_ESCAPES is off, so its meaning depends on a server setting qdx cannot see; write the character with CHAR(92) or CONCAT() instead")
+        .Duckdb => .Some("DuckDB reads it as an escape sequence while the SQL parser does not, so the parser would not be checking the statement DuckDB runs; write the character with chr(92) instead")
+        .Postgres | .Sqlite | .Clickhouse => .None
+    }
+}
+
+/// The lexicon of `d`.
+pub fn SqlDialect.lexicon(d: SqlDialect) -> Lexicon {
+    match d {
+        .Postgres => Lexicon {
+            dollar_quoted_strings: true,
+            escape_strings: true,
+            backtick_identifiers: false,
+            bracket_identifiers: false,
+            reader: "PostgreSQL (standard_conforming_strings = on)",
+            hash_comments: false,
+            dash_dash_needs_space: false,
+        }
+        // SQLite has no dollar-quoted strings, quotes names with `"`, `` ` `` and `[]`, and
+        // takes a backslash in a literal at face value.
+        .Sqlite => Lexicon {
+            dollar_quoted_strings: false,
+            escape_strings: false,
+            backtick_identifiers: true,
+            bracket_identifiers: true,
+            reader: "SQLite",
+            hash_comments: false,
+            dash_dash_needs_space: false,
+        }
+        // ClickHouse quotes names with `"` and `` ` ``; `[` opens an array, not a name, and a `$`
+        // may occur inside a name.
+        .Clickhouse => Lexicon {
+            dollar_quoted_strings: false,
+            escape_strings: false,
+            backtick_identifiers: true,
+            bracket_identifiers: false,
+            reader: "ClickHouse",
+            hash_comments: false,
+            dash_dash_needs_space: false,
+        }
+        // MySQL and MariaDB quote names with backticks only, comment with `#` as well as `-- `,
+        // and escape with a backslash inside a string unless `NO_BACKSLASH_ESCAPES` is set.
+        .Mysql => Lexicon {
+            dollar_quoted_strings: false,
+            escape_strings: false,
+            backtick_identifiers: true,
+            bracket_identifiers: false,
+            reader: "MySQL or MariaDB",
+            hash_comments: true,
+            dash_dash_needs_space: true,
+        }
+        // DuckDB quotes names with `"`, reads a backslash inside a string as an escape, and
+        // reads a backtick as a quote (DuckDB itself refuses one), so the scanner reads it the
+        // same way, lest the two disagree on where such a name ends and code begins.
+        .Duckdb => Lexicon {
+            dollar_quoted_strings: false,
+            escape_strings: false,
+            backtick_identifiers: true,
+            bracket_identifiers: false,
+            reader: "DuckDB",
+            hash_comments: false,
+            dash_dash_needs_space: false,
+        }
+    }
+}
+
+/// True when `leaf`, compared ASCII-case-insensitively, names a function on the readonly
+/// allow-list of `d`. Each table is sorted, so the lookup bisects it.
+pub fn SqlDialect.allows_function(d: SqlDialect, leaf: str) -> bool {
+    match d {
+        .Postgres => find_word(ALLOWED_READONLY_FUNCTIONS, leaf)
+        .Sqlite => find_word(ALLOWED_SQLITE_READONLY_FUNCTIONS, leaf)
+        .Clickhouse => find_word(ALLOWED_CLICKHOUSE_READONLY_FUNCTIONS, leaf)
+        .Mysql => find_word(ALLOWED_MYSQL_READONLY_FUNCTIONS, leaf)
+        .Duckdb => find_word(ALLOWED_DUCKDB_READONLY_FUNCTIONS, leaf)
+    }
+}
+
+/// Whether a schema-qualified function call can still be a builtin under `d`: PostgreSQL resolves
+/// every builtin in `pg_catalog`, so `pg_catalog.count` is `count`. Every other engine resolves
+/// no qualified call at all, so every qualifier names something else.
+pub fn SqlDialect.allows_catalog_qualifier(d: SqlDialect) -> bool {
+    d == .Postgres
+}
+
+/// Whether MySQL and MariaDB executable comments (`/*! ... */`) and optimizer hints
+/// (`/*+ ... */`) are code of `d`: both `qdx` and the server read them as SQL.
+pub fn SqlDialect.reads_executable_comments(d: SqlDialect) -> bool {
+    d == .Mysql
+}
+
+/// Quotes an identifier the way servers of `d` read one: with backticks for MySQL and MariaDB,
+/// whose servers read a double-quoted name as a string literal unless `ANSI_QUOTES` is set, and
+/// with double quotes everywhere else. An embedded quote is doubled, so a crafted name stays one
+/// identifier.
+pub fn SqlDialect.quote_ident(d: SqlDialect, ident: str) -> str {
+    if d == .Mysql {
+        return "`${ident.replace("`", "``")}`"
+    }
+    "\"${ident.replace("\"", "\"\"")}\""
+}
+
+/// Keyword operators, matched ASCII-case-insensitively as whole words and counted by
+/// `count_operator_tokens`, because each one nests the expression tree a level deeper. Every
+/// keyword that is an operator is listed, not only the boolean ones: the postfix `COLLATE`, the
+/// set operators and the `CASE` / `CAST` forms each nest one level per keyword without opening a
+/// bracket. `RLIKE`, `REGEXP`, `XOR`, `DIV` and `MOD` are not PostgreSQL operators at all, but a
+/// permissive parser accepts them as binary operators and nests one level per occurrence, and
+/// `LAMBDA` is the prefix of a DuckDB lambda. Counting them can only over-count an unquoted
+/// column that happens to carry such a name, which is the safe direction.
+const SQL_KEYWORD_OPERATORS: [str; 24] = [
+    "and", "or", "not", "like", "ilike", "in", "is", "between", "similar", "isnull", "notnull",
+    "overlaps", "collate", "union", "intersect", "except", "case", "cast", "rlike", "regexp",
+    "xor", "div", "mod", "lambda",
+]
+
+/// `SQL_KEYWORD_OPERATORS` without `LAMBDA`, plus `GLOB` and `MATCH`, which are operators that
+/// are keywords in SQLite only and nest a chain of comparisons exactly like `LIKE` does.
+const SQLITE_KEYWORD_OPERATORS: [str; 25] = [
+    "and", "or", "not", "like", "ilike", "in", "is", "between", "similar", "isnull", "notnull",
+    "overlaps", "collate", "union", "intersect", "except", "case", "cast", "rlike", "regexp",
+    "xor", "div", "mod", "glob", "match",
+]
+
+/// `SQL_KEYWORD_OPERATORS` without `LAMBDA`, plus the operators that are keywords in MySQL and
+/// MariaDB only: `BINARY` converts its operand before a comparison, `a SOUNDS LIKE b` compares
+/// sounds, and `a MEMBER OF (b)` tests membership, each nesting its operands a level like `LIKE`.
+const MYSQL_KEYWORD_OPERATORS: [str; 26] = [
+    "and", "or", "not", "like", "ilike", "in", "is", "between", "similar", "isnull", "notnull",
+    "overlaps", "collate", "union", "intersect", "except", "case", "cast", "rlike", "regexp",
+    "xor", "div", "mod", "binary", "sounds", "member",
+]
+
+/// True when `word` (one identifier-like word) is a keyword operator of `d`.
+pub fn SqlDialect.is_keyword_operator(d: SqlDialect, word: [u8]) -> bool {
+    match d {
+        .Postgres | .Clickhouse | .Duckdb => spells_bytes(word, SQL_KEYWORD_OPERATORS)
+        .Sqlite => spells_bytes(word, SQLITE_KEYWORD_OPERATORS)
+        .Mysql => spells_bytes(word, MYSQL_KEYWORD_OPERATORS)
+    }
+}
+
+/// True when the bytes of `word` spell one of the lowercase `words`, ASCII case-insensitively.
+fn spells_bytes(word: [u8], words: [str]) -> bool {
+    for w in words {
+        if word.len() == w.len() {
+            let same = true
+            for i in 0..w.len() {
+                if std.text.ascii_lower(word[i]) != w.byte(i) {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The keywords that end the `FROM` clause of a `SELECT` under every dialect.
+const COMMON_CLAUSE_ENDS: [str; 8] = ["where", "group", "having", "window", "order", "limit", "offset", "fetch"]
+
+/// The same for ClickHouse, which has `PREWHERE` and `QUALIFY` around its `WHERE`.
+const CLICKHOUSE_CLAUSE_ENDS: [str; 10] = [
+    "where", "prewhere", "qualify", "group", "having", "window", "order", "limit", "offset", "fetch",
+]
+
+/// True when `word`, whatever its case, is a keyword that ends the `FROM` clause of a `SELECT`
+/// under `d`.
+pub fn SqlDialect.ends_from_clause(d: SqlDialect, word: str) -> bool {
+    if d == .Clickhouse && spells_lower(word, CLICKHOUSE_CLAUSE_ENDS) {
+        return true
+    }
+    spells_lower(word, COMMON_CLAUSE_ENDS)
+}
+
+/// The `SHOW` statements the MySQL grammar reads as a bare list of words, which only read:
+/// `SHOW ENGINES`, `SHOW PLUGINS`, `SHOW PRIVILEGES`, `SHOW GRANTS`, `SHOW WARNINGS`,
+/// `SHOW ERRORS`, `SHOW TRIGGERS`, `SHOW EVENTS`, `SHOW PROCEDURE STATUS`,
+/// `SHOW FUNCTION STATUS`, `SHOW OPEN TABLES` and `SHOW PROFILES`. The words must be exactly one
+/// of these: the rest of what the grammar reads this way is left out on purpose, since
+/// `SHOW BINARY LOGS` and `SHOW BINLOG EVENTS` expose the replication log and its contents, and
+/// `SHOW MASTER STATUS`, `SHOW BINARY LOG STATUS`, `SHOW SLAVE STATUS`,
+/// `SHOW REPLICA STATUS` and `SHOW ALL SLAVES STATUS` describe the replication source.
+pub const MYSQL_PLAIN_SHOW_STATEMENTS: [str; 12] = [
+    "ENGINES", "PLUGINS", "PRIVILEGES", "GRANTS", "WARNINGS", "ERRORS", "TRIGGERS", "EVENTS",
+    "PROCEDURE STATUS", "FUNCTION STATUS", "OPEN TABLES", "PROFILES",
+]
+
+/// The label the common statements are reported under, whichever dialect reads them: their own
+/// head for the ones named in a badge, `PERMISSION` for `GRANT` and `REVOKE`. `.None` for any
+/// other head. `head` is uppercased.
+pub fn common_statement_label(head: str) -> Option<str> {
+    if head == "INSERT" || head == "UPDATE" || head == "DELETE" || head == "MERGE" || head == "ALTER" || head == "DROP" || head == "TRUNCATE" || head == "COPY" || head == "CALL" {
+        return .Some(head.clone())
+    }
+    if head == "GRANT" || head == "REVOKE" {
+        return .Some("PERMISSION")
+    }
+    if head == "CREATE" {
+        return .Some("CREATE")
+    }
+    .None
+}
+
+/// The statement heads PostgreSQL spells with an unreserved word, which the lexer reads as an
+/// identifier: `BEGIN`, `LOCK TABLE`, `COMMENT ON`, ... Lowercase and sorted.
+pub const OTHER_STATEMENTS: [str; 30] = [
+    "abort", "begin", "checkpoint", "close", "cluster", "comment", "commit", "deallocate",
+    "declare", "discard", "execute", "import", "install", "label", "listen", "load", "lock",
+    "move", "notify", "prepare", "reassign", "refresh", "reindex", "release", "reset",
+    "rollback", "savepoint", "security", "start", "unlisten",
+]
+
+/// The statement heads of PostgreSQL that are reserved words, and only administer the server
+/// or the session. Lowercase.
+const POSTGRES_ADMIN_KEYWORDS: [str; 4] = ["analyze", "do", "set", "vacuum"]
+
+/// True when the lowercased `head` is one of the lowercase `words`.
+pub fn spells_lower(head: str, words: [str]) -> bool {
+    let lower = std.text.ascii_lower_str(head)
+    for w in words {
+        if lower == w {
+            return true
+        }
+    }
+    false
+}
+
+/// True when the uppercased `head` is one of the uppercase `words`.
+pub fn spells_upper(head: str, words: [str]) -> bool {
+    for w in words {
+        if head == w {
+            return true
+        }
+    }
+    false
+}
+
+/// The heads only the SQLite grammar has besides the common ones and a query: the statements
+/// that manage a transaction or change the settings of the connection. `REPLACE INTO` is
+/// SQLite's spelling of `INSERT OR REPLACE`.
+const SQLITE_STATEMENT_HEADS: [str; 11] = [
+    "ANALYZE", "ATTACH", "BEGIN", "COMMIT", "END", "PRAGMA", "RELEASE", "ROLLBACK", "SAVEPOINT",
+    "START", "VACUUM",
+]
+
+/// The heads only the ClickHouse grammar has besides the common ones and a query: the statements
+/// that cancel work, rewrite or re-label tables, or change the session.
+const CLICKHOUSE_STATEMENT_HEADS: [str; 6] = ["ATTACH", "KILL", "OPTIMIZE", "RENAME", "SET", "USE"]
+
+/// The heads only the DuckDB grammar has besides the common ones and a query: the statements
+/// that manage a transaction, bring an extension in, attach a database, or change the settings
+/// of the connection.
+const DUCKDB_STATEMENT_HEADS: [str; 16] = [
+    "ANALYZE", "ATTACH", "BEGIN", "COMMIT", "DETACH", "INSTALL", "LOAD", "PRAGMA", "RELEASE",
+    "RESET", "ROLLBACK", "SAVEPOINT", "SET", "START", "USE", "VACUUM",
+]
+
+/// The heads only the MySQL grammar has besides the common ones and a query: the statements
+/// that change the session, hold locks, run text prepared earlier, or stop another session.
+const MYSQL_STATEMENT_HEADS: [str; 18] = [
+    "ANALYZE", "BEGIN", "COMMIT", "DEALLOCATE", "DO", "EXECUTE", "FLUSH", "KILL", "LOCK",
+    "PREPARE", "RELEASE", "RESET", "ROLLBACK", "SAVEPOINT", "SET", "START", "UNLOCK", "USE",
+]
+
+/// The label a statement headed by the uppercased `head` is reported under, when only the
+/// grammar of `d` knows it besides the common statements: `.Some(label)` for one it knows, and
+/// `.None` when that grammar has no such statement, in which case the risk of the text is read
+/// from its keywords instead of from its structure (see `classify_fallback`).
+pub fn SqlDialect.statement_label(d: SqlDialect, head: str) -> Option<str> {
+    if common_statement_label(head.clone()) is .Some(label) {
+        return .Some(label)
+    }
+    match d {
+        .Postgres => {
+            // The reserved words PostgreSQL spells for statements that only administer the
+            // server or the session, which the lexer tags as keywords.
+            if spells_lower(head, POSTGRES_ADMIN_KEYWORDS) {
+                return .Some("WRITE/ADMIN")
+            }
+            if spells_lower(head, OTHER_STATEMENTS) {
+                return .Some("WRITE/ADMIN")
+            }
+            .None
+        }
+        .Sqlite => {
+            if head == "REPLACE" {
+                // `REPLACE INTO` is read as the `INSERT OR REPLACE` it is.
+                return .Some("INSERT")
+            }
+            if spells_upper(head, SQLITE_STATEMENT_HEADS) {
+                return .Some(label_of_sqlite_head(head))
+            }
+            .None
+        }
+        .Clickhouse => {
+            if spells_upper(head, CLICKHOUSE_STATEMENT_HEADS) {
+                return .Some(head.clone())
+            }
+            .None
+        }
+        .Duckdb => {
+            if head == "BEGIN" || head == "START" {
+                return .Some("BEGIN")
+            }
+            if spells_upper(head, DUCKDB_STATEMENT_HEADS) {
+                return .Some(head.clone())
+            }
+            .None
+        }
+        .Mysql => {
+            if spells_upper(head, MYSQL_STATEMENT_HEADS) {
+                return .Some(label_of_mysql_head(head))
+            }
+            .None
+        }
+    }
+}
+
+/// The label of a SQLite statement head: the word itself, except that a transaction is begun or
+/// committed under the name of what it does.
+fn label_of_sqlite_head(head: str) -> str {
+    if head == "BEGIN" || head == "START" {
+        return "BEGIN"
+    }
+    if head == "COMMIT" || head == "END" {
+        return "COMMIT"
+    }
+    head.clone()
+}
+
+/// The label of a MySQL statement head: the word itself, except for the statements that hold or
+/// release table locks, and for the ones that only change the session and are reported as the
+/// class they belong to.
+fn label_of_mysql_head(head: str) -> str {
+    if head == "LOCK" {
+        return "LOCK TABLES"
+    }
+    if head == "UNLOCK" {
+        return "UNLOCK TABLES"
+    }
+    if head == "DO" || head == "ANALYZE" || head == "BEGIN" || head == "START" || head == "COMMIT" || head == "ROLLBACK" || head == "SAVEPOINT" || head == "RELEASE" {
+        return "WRITE/ADMIN"
+    }
+    head.clone()
+}
+
+// The keywords that mark text the scanner could not read, each written with the space that
+// follows it. A keyword that ends the text (`REINDEX` on its own) counts too.
+
+/// PostgreSQL: destructive.
+const DESTRUCTIVE_KEYWORDS_POSTGRES: [str; 5] = ["DROP ", "TRUNCATE ", "COPY ", "GRANT ", "REVOKE "]
+
+/// PostgreSQL: a write.
+const MUTATING_KEYWORDS_POSTGRES: [str; 6] = ["INSERT ", "UPDATE ", "DELETE ", "ALTER ", "CREATE ", "MERGE "]
+
+/// SQLite, destructive: `ATTACH` / `DETACH` move the boundaries of what the connection can
+/// reach. (`VACUUM ... INTO` is read in `classify_fallback`: a schema name may stand between the
+/// two words.)
+const DESTRUCTIVE_KEYWORDS_SQLITE: [str; 3] = ["DROP ", "ATTACH ", "DETACH "]
+
+/// SQLite: a write.
+const MUTATING_KEYWORDS_SQLITE: [str; 12] = [
+    "INSERT ", "REPLACE ", "UPDATE ", "DELETE ", "ALTER ", "CREATE ", "ATTACH ", "DETACH ", "VACUUM ",
+    "REINDEX ", "ANALYZE ", "PRAGMA ",
+]
+
+/// ClickHouse, destructive: `KILL` cancels other queries and mutations, `SYSTEM` can stop or
+/// restart the server, and `DETACH` takes a table out of use until it is attached again.
+const DESTRUCTIVE_KEYWORDS_CLICKHOUSE: [str; 7] = ["DROP ", "TRUNCATE ", "GRANT ", "REVOKE ", "KILL ", "SYSTEM ", "DETACH "]
+
+/// ClickHouse, a write: `SET` and `USE` change the session; `OPTIMIZE` and `RENAME` / `EXCHANGE`
+/// rewrite or re-label tables; `ATTACH` brings a detached table back.
+const MUTATING_KEYWORDS_CLICKHOUSE: [str; 11] = [
+    "INSERT ", "UPDATE ", "DELETE ", "ALTER ", "CREATE ", "RENAME ", "EXCHANGE ", "ATTACH ", "OPTIMIZE ",
+    "SET ", "USE ",
+]
+
+/// DuckDB, destructive: `ATTACH` and `DETACH` move the boundaries of what the connection can
+/// reach, `COPY` and `EXPORT` / `IMPORT DATABASE` move data through files, and a `CHECKPOINT`
+/// rewrites the database file.
+const DESTRUCTIVE_KEYWORDS_DUCKDB: [str; 8] = [
+    "DROP ", "TRUNCATE ", "COPY ", "ATTACH ", "DETACH ", "EXPORT ", "IMPORT ", "CHECKPOINT ",
+]
+
+/// DuckDB, a write: besides the writes, `INSTALL` and `LOAD` bring native code into the process,
+/// `SET` / `RESET` / `PRAGMA` / `USE` change the session, `CALL` runs a procedure, and `VACUUM` /
+/// `ANALYZE` / `CHECKPOINT` rewrite statistics or the file itself.
+const MUTATING_KEYWORDS_DUCKDB: [str; 25] = [
+    "INSERT ", "REPLACE ", "UPDATE ", "DELETE ", "MERGE ", "ALTER ", "CREATE ", "INSTALL ", "UNINSTALL ",
+    "LOAD ", "SET ", "RESET ", "PRAGMA ", "USE ", "CALL ", "VACUUM ", "ANALYZE ", "CHECKPOINT ", "COMMENT ",
+    "BEGIN ", "START ", "COMMIT ", "ROLLBACK ", "SAVEPOINT ", "RELEASE ",
+]
+
+/// MySQL and MariaDB, destructive: `KILL` stops another session or its statement,
+/// `PURGE BINARY LOGS` and `RESET` destroy the replication logs, and a `DROP` reaches data as
+/// well as objects.
+const DESTRUCTIVE_KEYWORDS_MYSQL: [str; 7] = ["DROP ", "TRUNCATE ", "GRANT ", "REVOKE ", "KILL ", "PURGE ", "RESET "]
+
+/// MySQL and MariaDB, a write: besides the writes, `LOAD DATA` fills a table from a file on the
+/// server, `HANDLER` bypasses the optimizer to read rows directly, `CALL` runs a stored program,
+/// the `PREPARE` family runs text prepared earlier, `LOCK` / `UNLOCK` hold table locks, `FLUSH`
+/// resets server caches, and `SET` / `USE` change the session.
+const MUTATING_KEYWORDS_MYSQL: [str; 30] = [
+    "INSERT ", "REPLACE ", "UPDATE ", "DELETE ", "ALTER ", "CREATE ", "RENAME ", "LOAD ", "HANDLER ", "CALL ",
+    "PREPARE ", "EXECUTE ", "DEALLOCATE ", "LOCK ", "UNLOCK ", "FLUSH ", "SET ", "USE ", "ANALYZE ", "OPTIMIZE ",
+    "REPAIR ", "CHECK ", "INSTALL ", "UNINSTALL ", "BINLOG ", "SAVEPOINT ", "ROLLBACK ", "COMMIT ", "BEGIN ", "START ",
+]
+
+/// The first keyword of `d` that marks uppercased `text` as destructive, without the space it
+/// is written with. A keyword that ends the text (`REINDEX` on its own) counts too. `.None`
+/// when the text shows none.
+pub fn SqlDialect.destructive_keyword(d: SqlDialect, upper: str) -> Option<str> {
+    match d {
+        .Postgres => keyword_in(upper, DESTRUCTIVE_KEYWORDS_POSTGRES)
+        .Sqlite => keyword_in(upper, DESTRUCTIVE_KEYWORDS_SQLITE)
+        .Clickhouse => keyword_in(upper, DESTRUCTIVE_KEYWORDS_CLICKHOUSE)
+        .Duckdb => keyword_in(upper, DESTRUCTIVE_KEYWORDS_DUCKDB)
+        .Mysql => keyword_in(upper, DESTRUCTIVE_KEYWORDS_MYSQL)
+    }
+}
+
+/// The first keyword of `d` that marks uppercased `text` as a write or a change of state.
+pub fn SqlDialect.mutating_keyword(d: SqlDialect, upper: str) -> Option<str> {
+    match d {
+        .Postgres => keyword_in(upper, MUTATING_KEYWORDS_POSTGRES)
+        .Sqlite => keyword_in(upper, MUTATING_KEYWORDS_SQLITE)
+        .Clickhouse => keyword_in(upper, MUTATING_KEYWORDS_CLICKHOUSE)
+        .Duckdb => keyword_in(upper, MUTATING_KEYWORDS_DUCKDB)
+        .Mysql => keyword_in(upper, MUTATING_KEYWORDS_MYSQL)
+    }
+}
+
+/// The first of the `keywords` that uppercased `upper` contains, each being written with the
+/// space that follows it: one that ends the text counts too.
+fn keyword_in(upper: str, keywords: [str]) -> Option<str> {
+    for keyword in keywords {
+        if upper.contains(keyword) || upper.ends_with(keyword.trim()) {
+            return .Some(keyword.trim())
+        }
+    }
+    .None
+}

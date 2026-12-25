@@ -1,0 +1,609 @@
+/// Tests for the dialects: the allow-lists, how each dialect reads its text, the bounds that run
+/// before anything is walked, and what the lexer makes of the syntax only one dialect has.
+///
+/// SQL text that holds a `$` or a backslash is written as a raw string, so what the scanner reads
+/// is exactly what is on the page.
+namespace qdx.sql_parser
+
+/// Every dialect, for a test that must hold under each of them.
+fn dialects() -> Vec<SqlDialect> {
+    [.Postgres, .Sqlite, .Clickhouse, .Mysql, .Duckdb]
+}
+
+/// The kinds of the tokens `lex_dialect` reads in `sql` for `d`, by name and separated by one
+/// space, without the final `Eof`.
+fn kind_names_for(sql: str, d: SqlDialect) -> str fails { Error } {
+    let toks = lex_dialect(sql, d)?
+    let names: Vec<str> = []
+    for i in 0..toks.len() - 1 {
+        names.push(kind_name(toks[i].kind))
+    }
+    std.text.join(names, " ")
+}
+
+/// True when `table` is strictly sorted by bytes, which leaves no two entries equal, and every
+/// entry is lowercase.
+fn table_ok(table: [str]) -> bool {
+    for i in 0..table.len() {
+        if i > 0 && !(std.text.cmp(table[i - 1], table[i]) == .Less) {
+            return false
+        }
+        if table[i] != std.text.ascii_lower_str(table[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when every name of `names` is on `table`.
+fn lists_all(table: [str], names: [str]) -> bool {
+    for name in names {
+        if !find_word(table, name) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when no name of `names` is on `table`.
+fn lists_none(table: [str], names: [str]) -> bool {
+    for name in names {
+        if find_word(table, name) {
+            return false
+        }
+    }
+    true
+}
+
+/// The error `validate_sql_statements_for` refuses `sql` with under `d`, or `RenderMismatch` (a
+/// refusal no input can produce) when it accepts it.
+fn for_refusal(sql: str, d: SqlDialect, readonly: bool) -> Error {
+    let r = try validate_sql_statements_for(sql, d, readonly)
+    match move r {
+        .Err(e) => e,
+        .Ok(_) => .RenderMismatch,
+    }
+}
+
+/// True when `validate_sql_statements_for` refuses `sql` with exactly `expected`.
+fn for_refused(sql: str, d: SqlDialect, readonly: bool, expected: Error) -> bool {
+    for_refusal(sql, d, readonly) == expected
+}
+
+/// True when `validate_sql_statements_for` accepts `sql`, whatever texts it hands back.
+fn for_ok(sql: str, d: SqlDialect, readonly: bool) -> bool {
+    for_refusal(sql, d, readonly) == .RenderMismatch
+}
+
+/// True when `validate_sql_statements_for` accepts `sql` and hands back exactly the
+/// `|`-separated `expected` statements.
+fn for_yields(sql: str, d: SqlDialect, readonly: bool, expected: str) -> bool {
+    let r = try validate_sql_statements_for(sql, d, readonly)
+    if r is .Ok(stmts) {
+        return same_texts(stmts, expected)
+    }
+    false
+}
+
+/// The error `validate_sql_where_clause_for` refuses `clause` with, or `RenderMismatch` when it
+/// accepts it.
+fn where_for_refusal(clause: str, d: SqlDialect) -> Error {
+    let r = try validate_sql_where_clause_for(clause, d)
+    match move r {
+        .Err(e) => e,
+        .Ok(_) => .RenderMismatch,
+    }
+}
+
+/// True when `validate_sql_where_clause_for` accepts `clause` and returns `expected`.
+fn where_for_yields(clause: str, d: SqlDialect, expected: str) -> bool {
+    let r = try validate_sql_where_clause_for(clause, d)
+    match move r {
+        .Ok(text) => text == expected,
+        .Err(_) => false,
+    }
+}
+
+/// The error `check_sql_input_limits_for` refuses `sql` with, or `RenderMismatch` when it passes.
+fn limits_for_refusal(sql: str, d: SqlDialect) -> Error {
+    let r = try check_sql_input_limits_for(sql, d)
+    match move r {
+        .Err(e) => e,
+        .Ok(_) => .RenderMismatch,
+    }
+}
+
+/// True when `check_sql_input_limits_for` passes `sql`.
+fn limits_for_ok(sql: str, d: SqlDialect) -> bool {
+    limits_for_refusal(sql, d) == .RenderMismatch
+}
+
+/// True when `check_sql_input_limits_for` refuses `sql` with exactly `expected`.
+fn limits_for_refused(sql: str, d: SqlDialect, expected: Error) -> bool {
+    limits_for_refusal(sql, d) == expected
+}
+
+/// The error `ensure_sql_confined` refuses `sql` with, or `RenderMismatch` when `allowed` is
+/// all it names.
+fn confined_refusal(sql: str, d: SqlDialect, allowed: str) -> Error {
+    let r = try ensure_sql_confined(sql, d, allowed)
+    match move r {
+        .Err(e) => e,
+        .Ok(_) => .RenderMismatch,
+    }
+}
+
+/// True when `ensure_sql_confined` finds nothing in `sql` outside the database `allowed`.
+fn confined_ok(sql: str, d: SqlDialect, allowed: str) -> bool {
+    confined_refusal(sql, d, allowed) == .RenderMismatch
+}
+
+/// The hazard codes of `query` classified for `d`, in order.
+fn codes(query: str, d: SqlDialect) -> Vec<str> {
+    hazard_codes(classify_sql_for(query, d))
+}
+
+/// True when `query` is classified for `d` as the risk `risk` under the verb `verb`.
+fn classified_as(query: str, d: SqlDialect, risk: RiskLevel, verb: str) -> bool {
+    let c = classify_sql_for(query, d)
+    c.risk == risk && c.verb == verb
+}
+
+/// The first row of `table` (text, risk, verb) that is not classified for `d` as it says, shown
+/// with what it was classified as, or "" when every one is.
+fn first_misclassified(table: Vec<(str, RiskLevel, str)>, d: SqlDialect) -> str {
+    for row in table {
+        let c = classify_sql_for(row.0, d)
+        if !(c.risk == row.1 && c.verb == row.2) {
+            return "$row.0 was classified as ${c.risk} ${c.verb}"
+        }
+    }
+    ""
+}
+
+/// The first of `list` that is not classified for `d` at the risk `risk`, shown with what it was
+/// classified as, or "" when every one is.
+fn first_not_risk(list: [str], d: SqlDialect, risk: RiskLevel) -> str {
+    for sql in list {
+        let c = classify_sql_for(sql, d)
+        if !(c.risk == risk) {
+            return "$sql was classified as ${c.risk} ${c.verb}"
+        }
+    }
+    ""
+}
+
+/// The first of `list` that `ensure_sql_confined` lets name a database other than `allowed`, or
+/// "" when every one is refused.
+fn first_unconfined(list: [str], d: SqlDialect, allowed: str) -> str {
+    for sql in list {
+        if confined_refusal(sql, d, allowed) == .RenderMismatch {
+            return sql.clone()
+        }
+    }
+    ""
+}
+
+/// The first of `list` that `ensure_sql_confined` refuses although it names only `allowed`, or
+/// "" when every one passes.
+fn first_overconfined(list: [str], d: SqlDialect, allowed: str) -> str {
+    for sql in list {
+        if !(confined_refusal(sql, d, allowed) == .RenderMismatch) {
+            return sql.clone()
+        }
+    }
+    ""
+}
+
+test "every allow-list is sorted, lowercase, free of duplicates, and finds each of its entries" {
+    assert table_ok(ALLOWED_READONLY_FUNCTIONS)
+    assert table_ok(ALLOWED_SQLITE_READONLY_FUNCTIONS)
+    assert table_ok(ALLOWED_CLICKHOUSE_READONLY_FUNCTIONS)
+    assert table_ok(CLICKHOUSE_FORBIDDEN_FUNCTIONS)
+    assert table_ok(ALLOWED_MYSQL_READONLY_FUNCTIONS)
+    assert table_ok(ALLOWED_DUCKDB_READONLY_FUNCTIONS)
+    assert ALLOWED_READONLY_FUNCTIONS.len() == 197 && ALLOWED_SQLITE_READONLY_FUNCTIONS.len() == 113
+    assert ALLOWED_CLICKHOUSE_READONLY_FUNCTIONS.len() == 418 && CLICKHOUSE_FORBIDDEN_FUNCTIONS.len() == 49
+    assert ALLOWED_MYSQL_READONLY_FUNCTIONS.len() == 260 && ALLOWED_DUCKDB_READONLY_FUNCTIONS.len() == 282
+    // What no call may use is not offered to a readonly one either.
+    for name in CLICKHOUSE_FORBIDDEN_FUNCTIONS {
+        assert !find_word(ALLOWED_CLICKHOUSE_READONLY_FUNCTIONS, name)
+    }
+    // Each dialect bisects its own table, whatever the case of the name: a name is allowed
+    // exactly where it is listed.
+    assert SqlDialect.Sqlite.allows_function("load_extension") == false && SqlDialect.Postgres.allows_function("pg_sleep") == false
+    assert SqlDialect.Mysql.allows_function("LOAD_FILE") == false && SqlDialect.Duckdb.allows_function("read_csv") == false
+    assert SqlDialect.Postgres.allows_function("PG_SLEEP") == false && SqlDialect.Sqlite.allows_function("SQLite_Version")
+    assert SqlDialect.Clickhouse.allows_function("ARRAYJOIN") && SqlDialect.Mysql.allows_function("Connection_Id")
+    assert SqlDialect.Duckdb.allows_function("TRY_CAST") && SqlDialect.Mysql.allows_function("pg_sleep") == false
+    assert SqlDialect.Postgres.allows_function("iif") == false && SqlDialect.Sqlite.allows_function("count_distinct") == false
+}
+
+test "the SQLite allow-list names only what a read may call" {
+    assert lists_all(ALLOWED_SQLITE_READONLY_FUNCTIONS, [
+        "abs", "avg", "cast", "changes", "char", "coalesce", "concat", "concat_ws", "count", "date",
+        "datetime", "dense_rank", "first_value", "format", "glob", "group_concat", "hex", "ifnull", "iif",
+        "instr", "json", "json_array", "json_array_length", "json_each", "json_error_position",
+        "json_extract", "json_group_array", "json_group_object", "json_insert", "json_object", "json_patch",
+        "json_quote", "json_remove", "json_replace", "json_set", "json_tree", "json_type", "json_valid",
+        "julianday", "lag", "last_value", "lead", "length", "like", "likelihood", "likely", "lower", "ltrim",
+        "max", "min", "nth_value", "ntile", "nullif", "octet_length", "percent_rank", "printf", "quote",
+        "rank", "replace", "round", "row_number", "rtrim", "sign", "soundex", "sqlite_version", "string_agg",
+        "substr", "substring", "sum", "time", "timediff", "total", "trim", "typeof", "unhex", "unicode",
+        "unixepoch", "unlikely", "upper", "zeroblob",
+    ])
+    // `load_extension` and `fts3_tokenizer` load native code, `readfile`, `writefile` and `edit`
+    // reach host files, `randomblob` is an allocation bounded only by its argument, and the
+    // rest are build details or state of the connection.
+    assert lists_none(ALLOWED_SQLITE_READONLY_FUNCTIONS, [
+        "load_extension", "fts3_tokenizer", "readfile", "writefile", "edit", "sqlite_compileoption_get",
+        "sqlite_compileoption_used", "sqlite_source_id", "randomblob", "random", "last_insert_rowid",
+    ])
+}
+
+test "the MySQL allow-list names only what a read may call on both MySQL and MariaDB" {
+    assert lists_all(ALLOWED_MYSQL_READONLY_FUNCTIONS, [
+        "abs", "avg", "cast", "concat", "convert", "count", "current_user", "connection_id", "database",
+        "date_add", "group_concat", "if", "json_extract", "json_object", "lower", "now", "row_count",
+        "row_number", "substr", "sum", "user", "version", "char_length", "ifnull", "max", "extract",
+    ])
+    // `load_file` reads a server file, `sleep` and `benchmark` stall a statement, the locks
+    // block on something another session holds, the rest change session state, allocate by
+    // argument, or differ from run to run. Not a builtin of both servers: a server could
+    // resolve it to a stored function of the connected database.
+    assert lists_none(ALLOWED_MYSQL_READONLY_FUNCTIONS, [
+        "benchmark", "get_lock", "is_free_lock", "is_used_lock", "last_insert_id", "load_file",
+        "master_pos_wait", "name_const", "password", "rand", "release_all_locks", "release_lock", "repeat",
+        "sleep", "source_pos_wait", "sys_eval", "sys_exec", "uuid", "wait_for_executed_gtid_set", "space",
+        "lcase", "ucase", "any_value", "json_value", "pg_sleep",
+    ])
+}
+
+test "the ClickHouse lists split what a read may call from what no policy may" {
+    assert lists_all(ALLOWED_CLICKHOUSE_READONLY_FUNCTIONS, [
+        "abs", "arrayjoin", "avg", "cast", "concat", "count", "countif", "currentdatabase", "currentuser",
+        "lower", "map", "quantile", "sum", "timezone", "tostring", "uniq", "version", "round", "totypename",
+        "todatetime64", "arraymap",
+    ])
+    // `dictGet*` resolves whatever its source says, `sleep` and its kin stall on purpose,
+    // `arrayReduce` invokes a function chosen by name while the query runs, and `rand*` differs
+    // from run to run.
+    assert lists_none(ALLOWED_CLICKHOUSE_READONLY_FUNCTIONS, [
+        "dictget", "dicthas", "file", "format", "generaterandom", "input", "numbers", "rand", "remote", "s3",
+        "sleep", "sleepeachrow", "throwif", "url", "zeros", "arrayreduce", "generateuuidv4",
+    ])
+    assert lists_all(CLICKHOUSE_FORBIDDEN_FUNCTIONS, [
+        "file", "url", "s3", "s3cluster", "gcs", "hdfs", "azureblobstorage", "remote", "remotesecure",
+        "cluster", "clusterallreplicas", "jdbc", "odbc", "mysql", "postgresql", "mongodb", "redis", "sqlite",
+        "executable", "executablepool", "dictionary", "input", "generaterandom", "kafka", "rabbitmq", "nats",
+        "manifest", "iceberg", "delta", "hudi", "paimon", "meilisearch", "fuzzjson", "fuzzquery",
+    ])
+}
+
+test "the DuckDB allow-list names only what a read may call" {
+    assert lists_all(ALLOWED_DUCKDB_READONLY_FUNCTIONS, [
+        "abs", "avg", "cast", "coalesce", "concat", "count", "current_database", "current_schema",
+        "current_schemas", "duckdb_columns", "duckdb_constraints", "duckdb_databases", "duckdb_indexes",
+        "duckdb_schemas", "duckdb_tables", "duckdb_views", "hash", "json_extract", "json_extract_string", "lag",
+        "lead", "list_transform", "map", "md5", "now", "row_number", "sha256", "strftime", "struct_pack", "sum",
+        "try_cast", "version", "unnest", "list_contains", "date_trunc", "range",
+    ])
+    // The functions that read files, reach other servers, or run what a string says.
+    assert lists_none(ALLOWED_DUCKDB_READONLY_FUNCTIONS, [
+        "read_csv", "read_csv_auto", "read_parquet", "read_json", "read_json_auto", "read_ndjson",
+        "read_ndjson_auto", "read_text", "read_blob", "read_xlsx", "glob", "sniff_csv", "parquet_metadata",
+        "parquet_schema", "parquet_file_metadata", "sqlite_scan", "sqlite_attach", "postgres_scan",
+        "postgres_attach", "mysql_scan", "http_get", "httpfs", "iceberg_scan", "delta_scan", "query",
+        "query_table", "getvariable", "current_setting", "duckdb_secrets", "duckdb_settings",
+        "duckdb_extensions", "which_secret", "list_aggregate", "nextval", "currval", "repeat", "space",
+        "random", "uuid", "gen_random_uuid", "setseed", "json_execute_serialized_sql", "getenv",
+    ])
+}
+
+test "the keyword operators are those of the dialect: LAMBDA counts where a lambda is written, GLOB and MATCH only in SQLite" {
+    // A flat chain of a keyword operator opens no bracket, so nothing but the count bounds it.
+    let lambdas = times(" lambda ", MAX_SQL_OPERATORS + 1)
+    assert limits_for_refused("SELECT 1$lambdas", .Postgres, .TooManyOperators { count: MAX_SQL_OPERATORS + 1 })
+    assert limits_for_refused("SELECT 1$lambdas", .Duckdb, .TooManyOperators { count: MAX_SQL_OPERATORS + 1 })
+    assert limits_for_refused("SELECT 1$lambdas", .Clickhouse, .TooManyOperators { count: MAX_SQL_OPERATORS + 1 })
+    // SQLite and MySQL have no lambda: there the word is an ordinary column name.
+    assert limits_for_ok("SELECT 1$lambdas", .Sqlite) && limits_for_ok("SELECT 1$lambdas", .Mysql)
+    // A chain of 300 nested DuckDB lambdas is bounded before any parse could build its tree.
+    let nested = times("lambda y: ", 300)
+    assert limits_for_refused("SELECT list_transform(x, $nested y)", .Duckdb, .TooManyOperators { count: 300 })
+    // `GLOB` and `MATCH` nest a chain of comparisons in SQLite exactly like `LIKE` does.
+    let globs = times(" GLOB 'x'", MAX_SQL_OPERATORS + 1)
+    assert limits_for_refused("SELECT a$globs", .Sqlite, .TooManyOperators { count: MAX_SQL_OPERATORS + 1 })
+    let matches = times(" MATCH 'x'", MAX_SQL_OPERATORS + 1)
+    assert limits_for_refused("SELECT a$matches", .Sqlite, .TooManyOperators { count: MAX_SQL_OPERATORS + 1 })
+    assert limits_for_ok("SELECT a$globs", .Postgres) && limits_for_ok("SELECT a$globs", .Mysql)
+    // `BINARY`, `SOUNDS LIKE` and `MEMBER OF` are operators in MySQL and MariaDB only.
+    let binaries = times(" BINARY 1", MAX_SQL_OPERATORS + 1)
+    assert limits_for_refused("SELECT 1$binaries", .Mysql, .TooManyOperators { count: MAX_SQL_OPERATORS + 1 })
+    assert limits_for_ok("SELECT 1$binaries", .Postgres) && limits_for_ok("SELECT 1$binaries", .Sqlite)
+    // A column is not an operator: none of the words counts inside a longer word.
+    assert limits_for_ok("SELECT lambda_col, globs, matches, binary_data, and_yet FROM t", .Sqlite)
+    assert limits_for_ok("SELECT lambda_col, globs, matches, binary_data, and_yet FROM t", .Duckdb)
+}
+
+test "a brace nests like a parenthesis for every dialect, so a DuckDB struct or list cannot be nested past the bound" {
+    let open = times("{a: ", MAX_SQL_NESTING_DEPTH + 1)
+    let close = times("}", MAX_SQL_NESTING_DEPTH + 1)
+    for d in dialects() {
+        assert limits_for_refused("SELECT $open 1 $close", d, .TooDeep { depth: MAX_SQL_NESTING_DEPTH + 1 })
+    }
+    let fits_open = times("{a: ", MAX_SQL_NESTING_DEPTH)
+    let fits_close = times("}", MAX_SQL_NESTING_DEPTH)
+    assert limits_for_ok("SELECT $fits_open 1 $fits_close", .Duckdb)
+    assert for_ok("SELECT $fits_open 1 $fits_close", .Duckdb, true)
+    // Mixed brackets nest together, and close only what is open.
+    assert limits_for_ok("SELECT ${times("({[", 21)}1${times("]})", 21)}", .Duckdb)
+    assert limits_for_refused("SELECT ${times("({[", 22)}1${times("]})", 22)}", .Duckdb, .TooDeep { depth: 66 })
+    // A bracket-quoted name of SQLite is no nesting at all: the first `]` closes it.
+    let names = times("[", MAX_SQL_NESTING_DEPTH + 1)
+    assert limits_for_ok("SELECT ${names}x] FROM t", .Sqlite)
+    // Elsewhere a `[` opens a list or an array, and nests.
+    assert limits_for_refused("SELECT ${names}1]", .Duckdb, .TooDeep { depth: MAX_SQL_NESTING_DEPTH + 1 })
+    assert limits_for_refused("SELECT ${names}1]", .Clickhouse, .TooDeep { depth: MAX_SQL_NESTING_DEPTH + 1 })
+    assert limits_for_refused("SELECT ${names}1]", .Postgres, .TooDeep { depth: MAX_SQL_NESTING_DEPTH + 1 })
+    // Braces and brackets inside a literal, a dollar-quoted string or a comment are text.
+    let inert = "SELECT '$open' /* $open */ -- $open\n, [1, 2]"
+    assert limits_for_ok(inert, .Duckdb)
+    let dq = "$"
+    assert limits_for_ok("SELECT $dq$dq$open$dq$dq /* $open */ -- $open\n, [1, 2]", .Postgres)
+}
+
+test "the bounds and the backslash-quote check run before anything is walked, for every dialect" {
+    let padding = times("x", MAX_SQL_INPUT_BYTES - 9)
+    for d in dialects() {
+        assert limits_for_ok("SELECT '$padding'", d)
+        let over = times("x", MAX_SQL_INPUT_BYTES - 8)
+        assert for_refused("SELECT '$over'", d, true, .TooLarge { len: MAX_SQL_INPUT_BYTES + 1 })
+        // Padding counts: nothing is trimmed first.
+        let spaces = times(" ", MAX_SQL_INPUT_BYTES)
+        assert for_refused("${spaces}SELECT 1", d, false, .TooLarge { len: MAX_SQL_INPUT_BYTES + 8 })
+        // A backslash before a quote makes the two readings of a plain literal disagree on what
+        // is code: refused under every policy and every dialect, before a statement is walked.
+        assert for_refused(r"SELECT 'a\' OR 1=1 --'", d, true, .BackslashQuoteDifferential)
+        assert for_refused(r"SELECT 'a\' ; DROP TABLE users; --'", d, false, .BackslashQuoteDifferential)
+        assert for_refused(r#"SELECT "a\"b""#, d, true, .BackslashQuoteDifferential)
+        let parens = times("(", MAX_SQL_NESTING_DEPTH + 1)
+        let closes = times(")", MAX_SQL_NESTING_DEPTH + 1)
+        assert for_refused("SELECT $parens 1 $closes", d, false, .TooDeep { depth: MAX_SQL_NESTING_DEPTH + 1 })
+        let plus = times(" + 1", MAX_SQL_OPERATORS + 1)
+        assert for_refused("SELECT 1$plus", d, true, .TooManyOperators { count: MAX_SQL_OPERATORS + 1 })
+        // A flat chain of set operands is bounded by the walker under either policy.
+        assert for_refused(union_chain(MAX_READONLY_WALK_DEPTH + 1), d, false, .WalkTooDeep)
+        assert for_refused(union_chain(MAX_READONLY_WALK_DEPTH + 1), d, true, .WalkTooDeep)
+        assert for_ok(union_chain(MAX_READONLY_WALK_DEPTH), d, false)
+        assert for_ok(union_chain(MAX_READONLY_WALK_DEPTH), d, true)
+        // A NUL byte is refused whatever dialect would run the text, and so is nothing at all.
+        assert for_refused("SELECT 1\x00", d, true, .NulByte)
+        assert for_refused("", d, true, .Empty) && for_refused(";;", d, false, .NoStatements)
+        assert for_refused("SELECT 'unterminated", d, true, .UnclosedQuote)
+        assert for_refused("SELECT (1", d, false, .UnclosedParen)
+        // The statement count is a readonly rule; the bounds hold for a write as well.
+        let eleven = "SELECT 1${times("; SELECT 1", MAX_READONLY_STATEMENTS)}"
+        assert for_refused(eleven, d, true, .TooManyStatements { count: MAX_READONLY_STATEMENTS + 1 })
+        assert for_ok(eleven, d, false)
+    }
+}
+
+test "MySQL and DuckDB refuse a backslash inside a string literal however it is read, and name their engine" {
+    let mysql_reason = SqlDialect.Mysql.string_backslash_refusal().unwrap_or("")
+    let duck_reason = SqlDialect.Duckdb.string_backslash_refusal().unwrap_or("")
+    let escaping: Vec<SqlDialect> = [.Mysql, .Duckdb]
+    for d in escaping {
+        let reason = d.string_backslash_refusal().unwrap_or("")
+        for sql in [
+            // An escape sequence: a newline while NO_BACKSLASH_ESCAPES is off, two characters
+            // while it is on, and always one for DuckDB, whose scanner here escapes nothing.
+            r"SELECT 'a\nb'",
+            r"SELECT * FROM t WHERE a LIKE '%\%'",
+            r"SELECT '\\'",
+            "SELECT 'a\\'",
+            r#"UPDATE t SET name = 'C:\new' WHERE id = 1"#,
+        ] {
+            let under_readonly = for_refusal(sql, d, true)
+            let under_write = for_refusal(sql, d, false)
+            assert under_readonly == .StringBackslash { reason: reason.clone() } || under_readonly == .BackslashQuoteDifferential
+            assert under_write == .StringBackslash { reason: reason.clone() } || under_write == .BackslashQuoteDifferential
+            assert !(where_for_refusal(sql, d) == .RenderMismatch)
+        }
+        // Both readings agree on what is code, yet the string holds a backslash: `a\''b`.
+        assert for_refused("SELECT 'a\\''b'", d, true, .BackslashQuoteDifferential)
+        // A backslash before a quote is the differential.
+        assert for_refused(r"SELECT 'a\' OR sleep(1) -- '", d, true, .BackslashQuoteDifferential)
+        assert for_refused(r"SELECT 'it\'s'", d, true, .BackslashQuoteDifferential)
+        assert for_refused(r#"SELECT "a\"b" FROM t"#, d, true, .BackslashQuoteDifferential)
+        // A doubled quote writes the character with no backslash at all.
+        assert for_ok("SELECT 'it''s'", d, true)
+    }
+    // The refusal names the engine and says why.
+    assert mysql_reason.contains("NO_BACKSLASH_ESCAPES") && mysql_reason.contains("CHAR(92)")
+    assert duck_reason.contains("DuckDB reads it as an escape sequence") && duck_reason.contains("chr(92)")
+    assert SqlDialect.Postgres.string_backslash_refusal() is .None && SqlDialect.Sqlite.string_backslash_refusal() is .None && SqlDialect.Clickhouse.string_backslash_refusal() is .None
+    // Under the other dialects a backslash in a literal means what it says.
+    let face_value: Vec<SqlDialect> = [.Postgres, .Sqlite, .Clickhouse]
+    for d in face_value {
+        assert for_ok(r"SELECT 'a\nb'", d, true)
+        assert where_for_refusal(r"a = '\nb'", d) == .RenderMismatch
+    }
+    // Inside a name a backslash escapes nothing, so it needs no refusal there; a backslash
+    // before the closing backtick is the differential all the same.
+    assert for_ok("SELECT `a\\b` FROM t", .Mysql, true)
+    assert for_refused("SELECT `a\\`b` FROM t", .Mysql, true, .BackslashQuoteDifferential)
+}
+
+test "MySQL executable comments and optimizer hints are code to the bounds, and the lexer reads them as the server does" {
+    // Nested parentheses and operators inside `/*! ... */` and `/*+ ... */` cannot evade the
+    // pre-parse bounds: the scanner emits their bodies as code.
+    let open = times("(", MAX_SQL_NESTING_DEPTH + 1)
+    let close = times(")", MAX_SQL_NESTING_DEPTH + 1)
+    assert limits_for_refused("SELECT /*! $open 1 $close */", .Mysql, .TooDeep { depth: MAX_SQL_NESTING_DEPTH + 1 })
+    assert limits_for_refused("SELECT /*!50700 $open 1 $close */ 1", .Mysql, .TooDeep { depth: MAX_SQL_NESTING_DEPTH + 1 })
+    assert limits_for_refused("SELECT /*+ MAX_EXECUTION_TIME $open 1 $close */ 1", .Mysql, .TooDeep { depth: MAX_SQL_NESTING_DEPTH + 1 })
+    let plus = times(" + 1", MAX_SQL_OPERATORS + 1)
+    assert limits_for_refused("SELECT /*! 1$plus */", .Mysql, .TooManyOperators { count: MAX_SQL_OPERATORS + 1 })
+    assert limits_for_refused("SELECT /*+ BENCHMARK(1$plus) */ 1", .Mysql, .TooManyOperators { count: MAX_SQL_OPERATORS + 1 })
+    // Elsewhere a comment is a comment, and hides the same text from the bounds as from the
+    // engine.
+    assert limits_for_ok("SELECT /* $open 1 $close */ 1", .Mysql)
+    assert limits_for_ok("SELECT /*! $open 1 $close */ 1", .Postgres)
+    // The lexer: an executable comment is the code the server runs, after the version number
+    // MySQL allows right after the `!`; an optimizer hint is one token of its own; a plain
+    // comment stays a comment.
+    assert kind_names_for("SELECT /*!50700 version() */", .Mysql)? == "Keyword ExecComment Ident LParen RParen"
+    assert kind_names_for("SELECT /*! SLEEP(1) */ 1", .Mysql)? == "Keyword ExecComment Ident LParen Number RParen Number"
+    assert kind_names_for("SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM t", .Mysql)? == "Keyword Hint Symbol Keyword Ident"
+    assert kind_names_for("SELECT /* a comment */ 1", .Mysql)? == "Keyword Comment Number"
+    assert kind_names_for("SELECT /*!50700 version() */", .Postgres)? == "Keyword Comment"
+    // What the executable comment holds meets the readonly rules like any code.
+    assert for_ok("SELECT /*!50700 version() */", .Mysql, true)
+    assert for_refused("SELECT /*! SLEEP(1) */", .Mysql, true, .FunctionDenied { name: "SLEEP" })
+    assert for_refused("SELECT /*! SLEEP(1) */ 1", .Mysql, true, .FunctionDenied { name: "SLEEP" })
+    assert for_refused("SELECT /*! LOAD_FILE('/etc/passwd') */ 1", .Mysql, true, .FunctionDenied { name: "LOAD_FILE" })
+    assert for_refused("SELECT /*! public.lower('a') */", .Mysql, true, .FunctionSchemaQualified { name: "public.lower" })
+    // The statement handed back covers the whole comment it holds, and is handed back at all.
+    assert for_yields("SELECT /*!50700 version() */", .Mysql, true, "SELECT /*!50700 version() */")
+    assert for_yields("SELECT 1, /*! version() */ 2;", .Mysql, true, "SELECT 1, /*! version() */ 2")
+    // An executable comment between a name and its parenthesis hides no call.
+    assert for_refused("SELECT pg_sleep /*!*/ (1)", .Mysql, true, .FunctionDenied { name: "pg_sleep" })
+    assert for_refused("SELECT pg_sleep /*+ hint */ (1)", .Mysql, true, .OptimizerHints)
+    assert for_refused("SELECT /*! pg_sleep */ /*!*/ (1)", .Mysql, true, .FunctionDenied { name: "pg_sleep" })
+    assert for_ok("SELECT version /*!*/ (), DATABASE() /*! x */", .Mysql, true)
+    // A quote inside an executable comment may not run past the end of it.
+    assert for_refused("SELECT /*! 'unterminated */ 1", .Mysql, true, Error.Invalid { message: "a quoted text inside an executable comment does not end inside it" })
+    // A hint is refused whole under a readonly policy, wherever it stands in the query.
+    assert for_refused("SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM t", .Mysql, true, .OptimizerHints)
+    assert for_refused("SELECT * /*+ SET_VAR(max_execution_time = 0) */ FROM t", .Mysql, true, .OptimizerHints)
+    assert for_refused("SELECT * FROM (SELECT /*+ BNL(t1) */ 1) x", .Mysql, true, .OptimizerHints)
+    // The executable comment a statement opens with is no head: the header `mysqldump` writes
+    // is a `SET`, refused under a readonly policy and run under a policy that may write.
+    assert for_yields("/*!40101 SET @OLD = @@TIME_ZONE */;", .Mysql, false, "/*!40101 SET @OLD = @@TIME_ZONE */")
+    assert for_refused("/*!40101 SET @OLD = @@TIME_ZONE */", .Mysql, true, .NotPermitted { verb: "SET" })
+    assert classified_as("/*!40101 SET @OLD = 1 */", .Mysql, .Mutating, "SET")
+    // A policy that may write lets a hint through: it may change the session as well.
+    assert for_ok("SELECT /*+ SET_VAR(max_execution_time = 0) */ * FROM t", .Mysql, false)
+}
+
+test "MySQL and MariaDB read hash comments and a double dash the way the server does" {
+    // A `#` or a `-- ` comment would cut a browse short of the LIMIT appended after it, so
+    // neither is accepted in a filter clause.
+    assert where_for_refusal("a = 1 #", .Mysql) == .CommentsNotAllowed { token: "#" }
+    assert where_for_refusal("a = 1 # LIMIT 1", .Mysql) == .CommentsNotAllowed { token: "#" }
+    assert where_for_refusal("a = 1 -- ", .Mysql) == .CommentsNotAllowed { token: "--" }
+    assert where_for_refusal("a = 1 --", .Mysql) == .CommentsNotAllowed { token: "--" }
+    assert where_for_refusal("a = 1 /* x */", .Mysql) == .CommentsNotAllowed { token: "/*" }
+    assert where_for_yields("a = 1", .Mysql, "a = 1")
+    // `--1` is not a comment: its two minus signs are counted like any other operators.
+    let chain = "SELECT 1${times("--1", MAX_SQL_OPERATORS)}"
+    assert limits_for_refused(chain, .Mysql, .TooManyOperators { count: MAX_SQL_OPERATORS * 2 })
+    assert limits_for_ok("SELECT 1${times("--1", MAX_SQL_OPERATORS / 2)}", .Mysql)
+    // Under a dialect without the rule the same text is one comment.
+    assert limits_for_ok(chain, .Postgres)
+    // A `#` hides operators and nesting from the count, as it hides them from the server.
+    let commented = "SELECT 1 # ${times("1+1", MAX_SQL_OPERATORS)}"
+    assert limits_for_ok(commented, .Mysql)
+    let parens = times("(", MAX_SQL_NESTING_DEPTH + 1)
+    assert limits_for_ok("SELECT 1 # $parens", .Mysql)
+    assert limits_for_ok("SELECT 1 -- $parens", .Mysql)
+    assert limits_for_ok("SELECT 1 /* $parens */", .Mysql)
+    // The same text uncommented is refused, so the comments are what hid it.
+    assert limits_for_refused("SELECT 1 $parens", .Mysql, .TooDeep { depth: MAX_SQL_NESTING_DEPTH + 1 })
+    // The other dialects have no `#` comment: there it is an operator to count, and `--1`
+    // is a comment.
+    let no_hash: Vec<SqlDialect> = [.Postgres, .Sqlite, .Clickhouse, .Duckdb]
+    for d in no_hash {
+        assert limits_for_refused(commented, d, .TooManyOperators { count: MAX_SQL_OPERATORS + 1 })
+        assert limits_for_ok("SELECT 1${times(" --1 --1", 40)}", d)
+        assert where_for_refusal("a = 1 #", d) == .RenderMismatch
+    }
+    // The lexer reads them so too.
+    assert kind_names_for("SELECT 1 # note\n, 2", .Mysql)? == "Keyword Number Comment Comma Number"
+    assert kind_names_for("SELECT 1 -- note\n, 2", .Mysql)? == "Keyword Number Comment Comma Number"
+    assert kind_names_for("SELECT 1 --1", .Mysql)? == "Keyword Number Symbol Symbol Number"
+    assert kind_names_for("SELECT 1 # note\n, 2", .Postgres)? == "Keyword Number Symbol Ident Comma Number"
+    assert kind_names_for("SELECT 1 --1", .Postgres)? == "Keyword Number Comment"
+    // A statement is handed back without the comments around it and with the ones inside.
+    assert for_yields("select 1 # hide this", .Mysql, true, "select 1")
+    assert for_yields("SELECT 1 -- a comment\n, 2", .Mysql, true, "SELECT 1 -- a comment\n, 2")
+}
+
+test "each dialect quotes names its own way, and refuses a quote that is not its own" {
+    // MySQL and MariaDB quote names with backticks only; a keyword or a quote inside one hides
+    // nothing, and a doubled backtick is one backtick.
+    let mysql = "SELECT `select`, `it's`, `a``b` FROM `db`.`order`"
+    assert kind_names_for(mysql, .Mysql)? == "Keyword QuotedIdent Comma QuotedIdent Comma QuotedIdent Keyword QuotedIdent Dot QuotedIdent"
+    let toks = lex_dialect(mysql, .Mysql)?
+    assert name_value(mysql, toks[5]) == "a`b" && name_value(mysql, toks[1]) == "select"
+    assert for_ok(mysql, .Mysql, true)
+    // SQLite quotes names with double quotes, backticks and brackets; a bracket-quoted name is
+    // closed by the first `]`, and hides a quote from the scanner.
+    assert kind_names_for("SELECT [it's], `type`, \"name\" FROM t", .Sqlite)? == "Keyword QuotedIdent Comma QuotedIdent Comma QuotedIdent Keyword Ident"
+    assert for_ok("SELECT [it's] FROM t", .Sqlite, true)
+    assert for_refused("SELECT [it's FROM t", .Sqlite, true, .UnclosedQuote)
+    // ClickHouse and DuckDB quote names with double quotes and backticks; a `[` opens an array
+    // or a list there.
+    assert kind_names_for("SELECT [name] FROM t", .Duckdb)? == "Keyword Symbol Ident Symbol Keyword Ident"
+    assert kind_names_for("SELECT [name] FROM t", .Clickhouse)? == "Keyword Symbol Ident Symbol Keyword Ident"
+    assert for_ok("SELECT `weird name` FROM `db`.`t`", .Clickhouse, true)
+    assert for_ok("SELECT `a -- b` FROM t", .Duckdb, true)
+    // PostgreSQL quotes names with double quotes only: a backtick is no character of its
+    // language, so the text is refused rather than read as something else.
+    let backtick = Error.Invalid { message: "a backtick quotes no name in the grammar of PostgreSQL (standard_conforming_strings = on)" }
+    assert for_refused("SELECT `a` FROM t", .Postgres, true, backtick)
+    assert for_refused("SELECT `a` FROM t", .Postgres, false, backtick)
+    // A quoted name is matched by what it spells, so quoting smuggles no refused call past.
+    assert for_refused("SELECT `load_file`('/etc/passwd')", .Mysql, true, .FunctionDenied { name: "`load_file`" })
+    assert for_refused("SELECT \"FILE\"('/etc/passwd')", .Clickhouse, true, .FunctionForbidden { name: "FILE" })
+    assert for_refused("SELECT * FROM `s3Cluster`('c', 'https://leak.internal/')", .Clickhouse, true, .FunctionForbidden { name: "s3Cluster" })
+}
+
+test "dollar-quoted strings and escape strings belong to PostgreSQL, and nowhere else is a dollar a quote" {
+    assert for_yields(r"SELECT $tag$ hi $tag$", .Postgres, true, r"SELECT $tag$ hi $tag$")
+    assert for_ok(r"SELECT $tag$ ; DROP TABLE users $tag$", .Postgres, true)
+    assert for_ok(r#"SELECT $tag${"a": 1}$tag$"#, .Postgres, true)
+    assert for_refused(r"SELECT $a$b$ $a$ , pg_sleep(1), $a$ $a$b$", .Postgres, true, .InvalidDollarTag { tag: r"a$b" })
+    // Under the other dialects a `$` is a parameter or a byte of a name, never a quote: there
+    // `$tag$pg_sleep(1)$tag$` opens no literal, and the call it looks like is refused, by the
+    // name it is written as (`$` continues a name there).
+    let no_dollars: Vec<SqlDialect> = [.Sqlite, .Clickhouse, .Mysql, .Duckdb]
+    for d in no_dollars {
+        assert for_refused(r"SELECT $tag$pg_sleep(1)$tag$", d, true, .FunctionDenied { name: r"tag$pg_sleep" })
+        assert for_refused(r"SELECT $ load_extension('/x')", d, true, .FunctionDenied { name: "load_extension" })
+        assert for_refused(r"SELECT $1, evil.load_extension('/x')", d, true, .FunctionDenied { name: "evil.load_extension" })
+        assert for_ok(r"SELECT $tag$, $1, :name FROM t", d, true)
+        assert for_ok(r"SELECT $tag$ hi $tag$", d, true)
+        assert for_refused(r"SELECT $a$b$ $a$ , pg_sleep(1), $a$ $a$b$", d, true, .FunctionDenied { name: "pg_sleep" })
+    }
+    // `E'...'` is an escape string only under PostgreSQL: there a backslash escapes inside it
+    // and the literal reads the same under every setting.
+    assert for_ok("SELECT E'a\\'b', e'it\\'s'", .Postgres, true)
+    assert kind_names_for("SELECT E'a\\'b'", .Postgres)? == "Keyword EscapeStringLit"
+    // Elsewhere the `E` is a name and the quote a plain literal: a backslash before the quote
+    // is the differential of the dialect, refused rather than read as an escape.
+    assert for_refused("SELECT E'a\\'b'", .Sqlite, true, .BackslashQuoteDifferential)
+    assert for_refused("SELECT E'a\\'b'", .Mysql, true, .BackslashQuoteDifferential)
+    assert kind_names_for("SELECT E'ab'", .Sqlite)? == "Keyword Ident StringLit"
+    assert for_ok("SELECT E'ab'", .Sqlite, true)
+}
+
+test "each dialect says which engine reads its text, where a builtin may be qualified, and how a name is quoted" {
+    assert SqlDialect.Postgres.lexicon().reader == "PostgreSQL (standard_conforming_strings = on)"
+    assert SqlDialect.Sqlite.lexicon().reader == "SQLite" && SqlDialect.Clickhouse.lexicon().reader == "ClickHouse"
+    assert SqlDialect.Mysql.lexicon().reader == "MySQL or MariaDB" && SqlDialect.Duckdb.lexicon().reader == "DuckDB"
+    // PostgreSQL is the one dialect where a qualifier still reaches a builtin.
+    assert SqlDialect.Postgres.allows_catalog_qualifier()
+    assert SqlDialect.Sqlite.allows_catalog_qualifier() == false && SqlDialect.Clickhouse.allows_catalog_qualifier() == false
+    assert SqlDialect.Mysql.allows_catalog_qualifier() == false && SqlDialect.Duckdb.allows_catalog_qualifier() == false
+    // MySQL and MariaDB are the one dialect that reads `/*!` and `/*+` as SQL.
+    assert SqlDialect.Mysql.reads_executable_comments()
+    assert SqlDialect.Postgres.reads_executable_comments() == false && SqlDialect.Sqlite.reads_executable_comments() == false
+    assert SqlDialect.Clickhouse.reads_executable_comments() == false && SqlDialect.Duckdb.reads_executable_comments() == false
+    // A name is quoted the way its server reads one, with an embedded quote doubled.
+    assert SqlDialect.Mysql.quote_ident("a`b") == "`a``b`" && SqlDialect.Postgres.quote_ident("a\"b") == "\"a\"\"b\""
+    assert SqlDialect.Clickhouse.quote_ident("t") == "\"t\"" && SqlDialect.Duckdb.quote_ident("t") == "\"t\"" && SqlDialect.Sqlite.quote_ident("t") == "\"t\""
+}
+
+

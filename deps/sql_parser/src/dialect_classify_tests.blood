@@ -1,0 +1,341 @@
+/// Tests for how a statement's danger is read off it under each dialect, and for confining SQL
+/// to one database.
+namespace qdx.sql_parser
+
+test "SQLite statements are classified by risk" {
+    let local_risk = classified_as("SELECT * FROM t", .Sqlite, .SafeRead, "SELECT")
+    assert local_risk
+    // (text, risk, verb), as the reference classifies it.
+    let table: Vec<(str, RiskLevel, str)> = [
+        ("SELECT load_extension('x')", .Mutating, "SELECT (UNVERIFIED)"),
+        ("SELECT randomblob(16)", .Mutating, "SELECT (UNVERIFIED)"),
+        ("INSERT INTO t VALUES (1)", .Mutating, "INSERT"),
+        // Parsed as the `INSERT OR REPLACE` it is.
+        ("REPLACE INTO t VALUES (1)", .Mutating, "INSERT"),
+        ("UPDATE t SET x = 1 WHERE id = 1", .Mutating, "UPDATE"),
+        ("DELETE FROM t WHERE id = 1", .Mutating, "DELETE"),
+        ("ALTER TABLE t ADD COLUMN y TEXT", .Mutating, "ALTER"),
+        ("CREATE TABLE t (x)", .Mutating, "CREATE"),
+        ("ATTACH DATABASE 'b.db' AS b", .Destructive, "ATTACH"),
+        ("VACUUM INTO 'copy.db'", .Destructive, "VACUUM INTO"),
+        ("DROP TABLE t", .Destructive, "DROP"),
+        ("ALTER TABLE t DROP COLUMN y", .Destructive, "ALTER DROP"),
+        ("DELETE FROM t", .Destructive, "DELETE"),
+        ("UPDATE t SET x = 1", .Destructive, "UPDATE"),
+        // Known to SQLite but not to its grammar here: read from the keywords.
+        ("DETACH DATABASE other", .Destructive, "DETACH"),
+        ("detach database other", .Destructive, "DETACH"),
+        ("VACUUM main INTO 'copy.db'", .Destructive, "VACUUM INTO"),
+        ("PRAGMA user_version = 7", .Mutating, "PRAGMA"),
+        ("PRAGMA journal_mode = OFF", .Mutating, "PRAGMA"),
+        ("VACUUM", .Mutating, "VACUUM"),
+        ("REINDEX", .Mutating, "REINDEX"),
+        ("ANALYZE", .Mutating, "ANALYZE"),
+        ("BEGIN", .Mutating, "BEGIN"),
+        ("COMMIT", .Mutating, "COMMIT"),
+        ("ROLLBACK", .Mutating, "ROLLBACK"),
+        ("SAVEPOINT sp", .Mutating, "SAVEPOINT"),
+        ("RELEASE SAVEPOINT sp", .Mutating, "RELEASE"),
+        // Not SQLite at all, or not anything: never a safe read.
+        ("SHOW TABLES", .Mutating, "SHOW"),
+        ("SELECT (", .Mutating, "SQL"),
+        ("garbage that is not sql at all", .Mutating, "SQL"),
+    ]
+    assert first_misclassified(table, .Sqlite) == ""
+    // The hazard says what was found, and where the risk came from.
+    assert same_texts(codes("ATTACH DATABASE 'b.db' AS b", .Sqlite), "attach")
+    assert same_texts(codes("VACUUM INTO 'copy.db'", .Sqlite), "vacuum_into")
+    assert same_texts(codes("DETACH DATABASE other", .Sqlite), "destructive_keyword")
+    assert same_texts(codes("REPLACE INTO t VALUES (1)", .Sqlite), "ddl_or_write")
+    assert same_texts(codes("VACUUM", .Sqlite), "vacuum")
+    assert same_texts(codes("PRAGMA user_version = 7", .Sqlite), "pragma")
+    assert same_texts(codes("REINDEX", .Sqlite), "mutating_keyword")
+    assert codes("SHOW TABLES", .Sqlite).is_empty()
+    assert same_texts(codes("SELECT (", .Sqlite), "unparsable_sql")
+    // One bad statement in a batch is the risk of the batch.
+    assert classified_as("SELECT 1; SELECT 2; ATTACH DATABASE 'b.db' AS b", .Sqlite, .Destructive, "ATTACH")
+}
+
+test "DuckDB statements are classified by risk" {
+    assert classified_as("SELECT 1", .Duckdb, .SafeRead, "SELECT")
+    assert classified_as("DESCRIBE t", .Duckdb, .SafeRead, "SHOW")
+    assert classified_as("SHOW TABLES", .Duckdb, .SafeRead, "SHOW")
+    assert classified_as("EXPLAIN SELECT 1", .Duckdb, .SafeRead, "SELECT")
+    assert first_not_risk(["ATTACH 'other.duckdb' AS other", "DETACH other", "EXPORT DATABASE '/tmp/out'", "IMPORT DATABASE '/tmp/in'", "INSTALL httpfs", "LOAD httpfs", "DROP TABLE t", "TRUNCATE t", "CHECKPOINT", "FORCE CHECKPOINT", "DELETE FROM t", "UPDATE t SET x = 1"], .Duckdb, .Destructive) == ""
+    assert classified_as("ATTACH 'other.duckdb' AS other", .Duckdb, .Destructive, "ATTACH")
+    assert classified_as("DETACH other", .Duckdb, .Destructive, "DETACH")
+    assert classified_as("INSTALL httpfs", .Duckdb, .Destructive, "LOAD")
+    assert classified_as("FORCE CHECKPOINT", .Duckdb, .Destructive, "CHECKPOINT")
+    assert same_texts(codes("ATTACH 'other.duckdb' AS other", .Duckdb), "attach")
+    assert same_texts(codes("INSTALL httpfs", .Duckdb), "load_extension")
+    assert same_texts(codes("EXPORT DATABASE '/tmp/out'", .Duckdb), "destructive_keyword")
+    // A `COPY` the grammar reads is ranked with the writes it moves.
+    assert classified_as("COPY t TO '/tmp/x.csv'", .Duckdb, .Mutating, "COPY")
+    assert classified_as("COPY (SELECT 1) TO 'x' (FORMAT CSV)", .Duckdb, .Mutating, "COPY")
+    let table: Vec<(str, RiskLevel, str)> = [
+        ("INSERT INTO t VALUES (1)", .Mutating, "INSERT"),
+        ("UPDATE t SET x = 1 WHERE id = 2", .Mutating, "UPDATE"),
+        ("SET threads = 2", .Mutating, "SET"),
+        ("PRAGMA database_list", .Mutating, "PRAGMA"),
+        ("USE other", .Mutating, "USE"),
+    ]
+    assert first_misclassified(table, .Duckdb) == ""
+    assert same_texts(codes("SET threads = 2", .Duckdb), "session_change")
+    // A query is only a safe read while every function it calls is allow-listed.
+    assert classified_as("SELECT * FROM read_csv('/etc/passwd')", .Duckdb, .Mutating, "SELECT (UNVERIFIED)")
+    assert same_texts(codes("SELECT * FROM read_csv('/etc/passwd')", .Duckdb), "unverified_read")
+    assert classified_as("SHOW all", .Duckdb, .Mutating, "SHOW")
+    // What the scanner cannot read is never a safe read.
+    assert classified_as("nonsense ,,", .Duckdb, .Mutating, "SQL")
+    assert classified_as("", .Duckdb, .SafeRead, "SELECT")
+    // What reaches the host is named as such, under a classification too.
+    assert classify_sql_for("SELECT * FROM '/etc/passwd'", .Duckdb).risk == .Mutating
+    assert same_texts(codes("SELECT * FROM '/etc/passwd'", .Duckdb), "mutating_query_clause")
+}
+
+test "ClickHouse statements are classified by risk" {
+    let read = classify_sql_for("SELECT version() FROM system.tables", .Clickhouse)
+    assert read.risk == .SafeRead && read.hazards.is_empty()
+    let table: Vec<(str, RiskLevel, str)> = [
+        ("DROP TABLE analytics.events", .Destructive, "DROP"),
+        ("TRUNCATE TABLE analytics.events", .Destructive, "TRUNCATE"),
+        ("KILL QUERY WHERE query_id = '1'", .Destructive, "KILL"),
+        // Not in the grammar: the keyword says what it would do.
+        ("SYSTEM SHUTDOWN", .Destructive, "SYSTEM"),
+        ("DETACH TABLE analytics.events", .Destructive, "DETACH"),
+        ("OPTIMIZE TABLE analytics.events FINAL", .Mutating, "OPTIMIZE"),
+        ("INSERT INTO analytics.events VALUES (1)", .Mutating, "INSERT"),
+        ("SET max_threads = 1", .Mutating, "SET"),
+        ("USE analytics", .Mutating, "USE"),
+        ("SELECT * FROM analytics.events SETTINGS max_threads = 1", .Mutating, "QUERY (WRITE)"),
+        ("SELECT sleep(1)", .Mutating, "SELECT (UNVERIFIED)"),
+        ("SELECT * FROM analytics.events FORMAT CSV", .Mutating, "QUERY (WRITE)"),
+        ("SELECT 1 INTO OUTFILE '/tmp/x'", .Mutating, "QUERY (WRITE)"),
+        ("SHOW TABLES", .SafeRead, "SHOW"),
+    ]
+    assert first_misclassified(table, .Clickhouse) == ""
+    assert same_texts(codes("KILL QUERY WHERE query_id = '1'", .Clickhouse), "kill")
+    assert same_texts(codes("OPTIMIZE TABLE analytics.events FINAL", .Clickhouse), "optimize")
+    // What reaches past the query is flagged by name, as a table function or a scalar one.
+    for sql in ["SELECT * FROM file('/etc/passwd')", "SELECT s3('https://leak.internal/')", "SELECT * FROM remoteSecure('10.0.0.1', 'db', 't')", "SELECT * FROM (SELECT * FROM url('http://x')) u"] {
+        let c = classify_sql_for(sql, .Clickhouse)
+        assert c.risk == .Mutating && same_texts(codes(sql, .Clickhouse), "mutating_query_clause")
+        // The hazard carries the walker's refusal, which names the function.
+        assert c.hazards[0].message.contains("FunctionForbidden { name: ")
+    }
+    // A write the walker never looks at is still no safe read, and is ranked as the write.
+    assert classified_as("INSERT INTO t SELECT * FROM url('http://x')", .Clickhouse, .Mutating, "INSERT")
+    // A bad statement in the batch is the risk of the batch.
+    assert classified_as("SELECT 1; SYSTEM SHUTDOWN", .Clickhouse, .Destructive, "SYSTEM")
+}
+
+test "MySQL and MariaDB statements are classified by risk" {
+    assert classify_sql_for("SELECT version() FROM `db`.`t`", .Mysql).risk == .SafeRead
+    assert classify_sql_for("SELECT version() FROM `db`.`t`", .Mysql).hazards.is_empty()
+    let table: Vec<(str, RiskLevel, str)> = [
+        ("DROP TABLE t", .Destructive, "DROP"),
+        ("DROP DATABASE shop", .Destructive, "DROP"),
+        ("TRUNCATE TABLE t", .Destructive, "TRUNCATE"),
+        ("TRUNCATE t", .Destructive, "TRUNCATE"),
+        ("KILL 5", .Destructive, "KILL"),
+        ("KILL QUERY 5", .Destructive, "KILL"),
+        ("GRANT ALL ON *.* TO 'a'@'b'", .Destructive, "GRANT/REVOKE"),
+        ("REVOKE ALL ON *.* FROM 'a'@'b'", .Destructive, "GRANT/REVOKE"),
+        // Not in the grammar: the keyword says what it would do.
+        ("PURGE BINARY LOGS TO 'bin.001'", .Destructive, "PURGE"),
+        ("DELETE FROM t", .Destructive, "DELETE"),
+        ("UPDATE t SET x = 1", .Destructive, "UPDATE"),
+        ("REPLACE INTO t VALUES (1)", .Destructive, "REPLACE"),
+        ("INSERT INTO t VALUES (1)", .Mutating, "INSERT"),
+        ("INSERT INTO t SET a = 1", .Mutating, "INSERT"),
+        ("UPDATE t SET a = 1 WHERE id = 1", .Mutating, "UPDATE"),
+        ("DELETE FROM t WHERE id = 1", .Mutating, "DELETE"),
+        ("ALTER TABLE t ADD COLUMN b INT", .Mutating, "ALTER"),
+        ("CREATE TABLE t (a INT)", .Mutating, "CREATE"),
+        ("CALL p()", .Mutating, "CALL"),
+        ("SET @v = 1", .Mutating, "SET"),
+        ("SET NAMES utf8mb4", .Mutating, "SET"),
+        ("USE shop", .Mutating, "USE"),
+        ("LOCK TABLES t READ", .Mutating, "LOCK TABLES"),
+        ("UNLOCK TABLES", .Mutating, "UNLOCK TABLES"),
+        ("FLUSH TABLES", .Mutating, "FLUSH"),
+        ("RESET MASTER", .Mutating, "RESET"),
+        ("EXECUTE s", .Mutating, "EXECUTE"),
+        ("DEALLOCATE PREPARE s", .Mutating, "DEALLOCATE"),
+        ("SHOW PROCESSLIST", .Mutating, "SHOW"),
+        ("SHOW BINARY LOGS", .Mutating, "SHOW"),
+        ("SHOW COLUMNS FROM t WHERE Field = sleep(1)", .Mutating, "SHOW (UNVERIFIED)"),
+        // An `EXPLAIN` is ranked as the statement it explains.
+        ("EXPLAIN SELECT 1", .SafeRead, "SELECT"),
+        ("DESCRIBE t", .SafeRead, "SHOW"),
+        ("SHOW TABLES", .SafeRead, "SHOW"),
+        ("SHOW CREATE TABLE t", .SafeRead, "SHOW"),
+    ]
+    assert first_misclassified(table, .Mysql) == ""
+    assert same_texts(codes("KILL 5", .Mysql), "kill")
+    assert same_texts(codes("REPLACE INTO t VALUES (1)", .Mysql), "replace")
+    assert same_texts(codes("PURGE BINARY LOGS TO 'bin.001'", .Mysql), "destructive_keyword")
+    assert same_texts(codes("LOCK TABLES t READ", .Mysql), "session_change")
+    assert codes("SHOW PROCESSLIST", .Mysql).is_empty()
+    assert same_texts(codes("SHOW COLUMNS FROM t WHERE Field = sleep(1)", .Mysql), "unverified_read")
+    // What a readonly call may not run is never a safe read: named as a call the walker could
+    // not vouch for, or as a clause (a hint, the PROCEDURE clause) a readonly query may not carry.
+    for sql in [
+        "SELECT LOAD_FILE('/etc/passwd')", "SELECT public.lower(a) FROM t", "SELECT SLEEP(10)", "SELECT (SELECT load_file('/x'))",
+        "SELECT @v := sleep(1)", "SELECT * FROM t WHERE MATCH(a) AGAINST ('x') OR sleep(1)", "SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM t",
+        "SHOW TABLES WHERE Tables_in_shop = load_file('/x')", "SELECT * FROM t PROCEDURE ANALYSE()",
+    ] {
+        let c = classify_sql_for(sql, .Mysql)
+        assert c.risk == .Mutating
+        let found = codes(sql, .Mysql)
+        assert same_texts(found.clone(), "unverified_read") || same_texts(found, "mutating_query_clause")
+    }
+    // A statement that will not say what it does is no safe read either.
+    assert first_not_risk(["SELECT * FROM t INTO OUTFILE '/tmp/out.csv'", "LOAD DATA LOCAL INFILE '/etc/passwd' INTO TABLE t", "HANDLER t OPEN", "SELECT 'a\\' OR 1 = 1"], .Mysql, .Mutating) == ""
+    // The last `SELECT` in the batch sets the verb, the worst statement the risk.
+    assert classified_as("SELECT 1; DELETE FROM t", .Mysql, .Destructive, "DELETE")
+    // A literal the two readings disagree on is never classified from its tokens: the fallback
+    // still reads the destructive keyword off it.
+    let hidden = classify_sql_for("SELECT 'a\\' ; DROP TABLE users; --'", .Mysql)
+    assert hidden.risk == .Destructive && hidden.verb == "DROP"
+}
+
+test "ensure_sql_confined blocks every cross-database qualifier, compared the way each engine compares names" {
+    // MySQL and MariaDB: exact match (a Linux MySQL with lower_case_table_names = 0 is
+    // case-sensitive).
+    assert confined_ok("SELECT * FROM app.users", .Mysql, "app")
+    assert confined_refusal("SELECT * FROM APP.users", .Mysql, "app") == .NotConfined { message: "query references database 'APP' outside the profile's allowed database 'app'" }
+    assert confined_refusal("SELECT * FROM other.users", .Mysql, "app") == .NotConfined { message: "query references database 'other' outside the profile's allowed database 'app'" }
+    assert confined_refusal("USE other", .Mysql, "app") == .NotConfined { message: "USE statement is not permitted on a profile confined to database 'app'" }
+    // ClickHouse: case-sensitive.
+    assert confined_ok("SELECT * FROM app.events", .Clickhouse, "app")
+    assert !(confined_refusal("SELECT * FROM other.events", .Clickhouse, "app") == .RenderMismatch)
+    assert !(confined_refusal("SELECT * FROM APP.events", .Clickhouse, "app") == .RenderMismatch)
+    // PostgreSQL (3-part catalog.schema.table: a two-part name is a schema and a table).
+    assert confined_ok("SELECT * FROM public.users", .Postgres, "app")
+    assert confined_ok("SELECT * FROM app.public.users", .Postgres, "app")
+    assert confined_ok("SELECT * FROM APP.public.users", .Postgres, "app") == false
+    assert !(confined_refusal("SELECT * FROM other.public.users", .Postgres, "app") == .RenderMismatch)
+    // SQLite (main and temp only).
+    assert confined_ok("SELECT * FROM main.users", .Sqlite, "app")
+    assert confined_ok("SELECT * FROM temp.users", .Sqlite, "app")
+    assert confined_ok("SELECT * FROM MAIN.users", .Sqlite, "app")
+    assert !(confined_refusal("SELECT * FROM attached.users", .Sqlite, "app") == .RenderMismatch)
+    // DuckDB (3-part catalog.schema.table, and main and temp beside the file).
+    assert confined_ok("SELECT * FROM app.main.users", .Duckdb, "app")
+    assert confined_ok("SELECT * FROM APP.main.users", .Duckdb, "app")
+    assert confined_ok("SELECT * FROM main.users", .Duckdb, "app")
+    assert !(confined_refusal("SELECT * FROM other.main.users", .Duckdb, "app") == .RenderMismatch)
+    // A blank allowed database confines to nothing: there is no boundary to check against.
+    for d in dialects() {
+        assert confined_ok("SELECT * FROM anywhere.at_all", d, "")
+        assert confined_ok("SELECT * FROM anywhere.at_all", d, "   ")
+    }
+}
+
+test "ensure_sql_confined reads SHOW, DESCRIBE, EXPLAIN, JOIN ON, subqueries, TABLE, RLIKE and data-modifying CTEs" {
+    assert confined_ok("SHOW TABLES", .Mysql, "app")
+    assert confined_ok("SHOW TABLES FROM app", .Mysql, "app")
+    assert confined_ok("SHOW TABLES IN app LIKE 'a%'", .Mysql, "app")
+    assert !(confined_refusal("SHOW TABLES FROM other_db", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("SHOW COLUMNS FROM other_db.secrets", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("SHOW COLUMNS FROM secrets FROM other_db", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("SHOW CREATE TABLE other_db.secrets", .Mysql, "app") == .RenderMismatch)
+    assert confined_ok("SHOW COLUMNS FROM app.secrets", .Mysql, "app")
+    assert confined_ok("SHOW COLUMNS FROM secrets FROM app", .Mysql, "app")
+    assert confined_ok("DESCRIBE users", .Mysql, "app")
+    assert confined_ok("DESCRIBE app.users", .Mysql, "app")
+    assert !(confined_refusal("DESCRIBE other_db.secrets", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("SELECT * FROM a JOIN b ON (SELECT 1 FROM other_db.secrets) = 1", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("SELECT * FROM a JOIN other_db.b ON a.id = b.id", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("SELECT * FROM a LEFT JOIN other_db.b USING (id)", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("EXPLAIN DELETE FROM other_db.secrets", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("EXPLAIN SELECT * FROM other_db.secrets", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("SELECT * FROM a WHERE id IN (SELECT id FROM other_db.secrets)", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("SELECT * FROM a WHERE EXISTS (SELECT 1 FROM other_db.secrets)", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("TABLE other_db.secrets", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("SELECT 'a' RLIKE (SELECT x FROM other_db.secrets)", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("SELECT (SELECT x FROM other_db.secrets) AS x", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("SELECT * FROM (SELECT * FROM other_db.secrets) x", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("SELECT * FROM a UNION SELECT * FROM other_db.secrets", .Mysql, "app") == .RenderMismatch)
+    // A table or a join in parentheses where a table goes names its tables the same way.
+    assert confined_ok("SELECT * FROM (app.t) x", .Mysql, "app")
+    assert !(confined_refusal("SELECT * FROM (other_db.t) x", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("SELECT * FROM (app.t JOIN other_db.u ON t.id = u.id) x", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("SELECT * FROM (app.t, other_db.u) x", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("SELECT * FROM a JOIN (other_db.u) v ON a.id = v.id", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("SELECT * FROM (42) x", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("WITH d AS (DELETE FROM other_db.t RETURNING *) SELECT * FROM d", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("WITH d AS (SELECT * FROM other_db.t) SELECT * FROM d", .Mysql, "app") == .RenderMismatch)
+    // A column qualifier is no database: the tables and their aliases are the query's own.
+    assert confined_ok("SELECT u.id FROM app.users u WHERE u.name = 'x' ORDER BY u.id", .Mysql, "app")
+    assert confined_ok("SELECT u.*, o.total FROM app.users u JOIN app.orders o ON o.uid = u.id, app.items i", .Mysql, "app")
+    assert confined_ok("SELECT * FROM app.users AS u, app.orders o WHERE u.id = o.uid", .Mysql, "app")
+}
+
+/// A statement template with `{x}` where the name of another database goes and `{h}` where the
+/// allowed one does.
+fn confine_fill(template: str, cross: str, home: str) -> str {
+    template.replace("{x}", cross).replace("{h}", home)
+}
+
+test "ensure_sql_confined reads the object names of every statement, and fails closed on what it cannot read" {
+    for d in dialects() {
+        // How a name of another database is spelled under the dialect: `db.table` under MySQL,
+        // MariaDB and ClickHouse, `db.schema.table` under PostgreSQL and DuckDB; SQLite holds
+        // only `main` and `temp` beside its file.
+        let cross = if d == .Postgres || d == .Duckdb { "other.public" } else { "other" }
+        let home = if d == .Sqlite { "main" } else if d == .Postgres || d == .Duckdb { "app.public" } else { "app" }
+        // The statements that name objects.
+        let templates: Vec<str> = [
+            "SELECT * FROM {x}.t", "INSERT INTO {x}.t VALUES (1)", "INSERT INTO {x}.t SELECT 1", "UPDATE {x}.t SET a = 1",
+            "UPDATE {h}.a, {x}.b SET a.x = 1", "DELETE FROM {x}.t", "DELETE {x}.t FROM {x}.t", "DELETE a FROM {h}.a, {x}.b WHERE a.id = b.id",
+            "CREATE TABLE {x}.t (a int)", "CREATE TABLE {h}.t AS SELECT * FROM {x}.u", "CREATE OR REPLACE VIEW {x}.v AS SELECT 1",
+            "CREATE INDEX {x}.i ON {h}.t (a)", "CREATE INDEX {h}.i ON {x}.t (a)", "DROP TABLE {x}.t", "DROP TABLE IF EXISTS {h}.a, {x}.b",
+            "TRUNCATE {x}.t", "TRUNCATE TABLE {h}.a, {x}.b", "ALTER TABLE {x}.t ADD COLUMN c int", "DESCRIBE {x}.t", "EXPLAIN {x}.t",
+            "WITH c AS (SELECT * FROM {x}.t) SELECT * FROM c", "SELECT * FROM {h}.a JOIN {x}.b ON a.id = b.id",
+        ]
+        let named: Vec<str> = []
+        for template in templates {
+            named.push(confine_fill(template, cross.clone(), home.clone()))
+        }
+        assert first_unconfined(named, d, "app") == ""
+        // The same statements inside the database are confined to nothing else.
+        let home_templates: Vec<str> = [
+            "SELECT * FROM {h}.t", "INSERT INTO {h}.t VALUES (1)", "INSERT INTO {h}.t SELECT 1", "UPDATE {h}.t SET a = 1 WHERE id = 1",
+            "DELETE FROM {h}.t WHERE id = 1", "CREATE TABLE {h}.t (a int)", "CREATE TABLE {h}.t AS SELECT * FROM {h}.u", "CREATE OR REPLACE VIEW {h}.v AS SELECT 1",
+            "CREATE INDEX {h}.i ON {h}.t (a)", "DROP TABLE {h}.t", "DROP TABLE IF EXISTS {h}.a, {h}.b", "TRUNCATE {h}.t", "ALTER TABLE {h}.t ADD COLUMN c int",
+            "DESCRIBE {h}.t", "WITH c AS (SELECT * FROM {h}.t) SELECT * FROM c", "SELECT * FROM {h}.a JOIN {h}.b ON a.id = b.id",
+        ]
+        let inside: Vec<str> = []
+        for template in home_templates {
+            inside.push(confine_fill(template, cross.clone(), home.clone()))
+        }
+        assert first_overconfined(inside, d, "app") == ""
+        // `USE` moves the connection, a pipe operator is not read, and neither is a statement the
+        // walk does not know how to name the objects of.
+        let refused: Vec<str> = [
+            "USE other", "SELECT 1 |> WHERE x = 1", "SELECT * FROM a |> AGGREGATE count() GROUP BY x", "GRANT ALL ON app.* TO 'a'@'b'",
+            "CREATE FUNCTION app.f() RETURNS int AS 'SELECT 1'", "CREATE ROLE app_r", "SET search_path = app", "SHOW ALL", "SET bytea_output = 'escape'",
+        ]
+        assert first_unconfined(refused, d, "app") == ""
+    }
+    // A table factor that is no table is refused rather than guessed at.
+    assert confined_refusal("SELECT * FROM 'app/data.csv'", .Mysql, "app") == .NotConfined { message: "table factor is not permitted on a database-confined profile" }
+    assert confined_refusal("SELECT * FROM 42", .Mysql, "app") == .NotConfined { message: "table factor is not permitted on a database-confined profile" }
+    assert confined_refusal("SELECT * FROM t, 'x.csv'", .Postgres, "app") == .NotConfined { message: "table factor is not permitted on a database-confined profile" }
+    // An unknown statement names its head.
+    assert confined_refusal("GRANT ALL ON *.* TO 'a'@'b'", .Mysql, "app") == .NotConfined { message: "statement 'GRANT' is not permitted on a profile confined to database 'app'" }
+    assert confined_refusal("SELECT 1 |> WHERE x = 1", .Postgres, "app") == .NotConfined { message: "pipe operators are not permitted on a database-confined profile" }
+    // A name it may repeat is repeated briefly; one that could carry control characters is not.
+    let long = times("o", 200)
+    let hostile = confined_refusal("SELECT * FROM $long.t", .Mysql, "app")
+    assert hostile == .NotConfined { message: "query references database '<name>' outside the profile's allowed database 'app'" }
+    // The bounds hold here too, and text that does not scan is refused.
+    let deep = times("SELECT 1 UNION ", 200)
+    deep.push("SELECT 1")
+    assert !(confined_refusal(deep, .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("SELECT 'unterminated", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("", .Mysql, "app") == .RenderMismatch)
+    assert !(confined_refusal("SELECT (1", .Mysql, "app") == .RenderMismatch)
+}
