@@ -1,0 +1,1598 @@
+/// The client half of the MySQL protocol: the packets a session exchanges with its server, the
+/// authentication that needs nothing but the password, the commands a call runs, and the
+/// session that keeps one connection's state.
+///
+/// A session speaks to a transport: a TCP socket in non-blocking mode, or the in-memory pipe a
+/// test scripts a server through. Every read and write is bounded by a deadline, a packet is
+/// never longer than `MAX_PACKET_BYTES`, and nothing here decides what a caller may run (that
+/// is `query.blood`). The server's greeting says whether it takes an `SSLRequest`; where the
+/// profile asks for TLS the session sends one and is upgraded through `qdx.tls` over the same
+/// socket before a byte of the login: every byte after that goes through the record layer, and
+/// the session is released with the connection.
+///
+/// A connection is linear in spirit: call `close` on it once, or `discard` when it timed out or
+/// broke. Either releases the TLS session the socket may carry, so no OpenSSL session outlives
+/// the connection. Under `Prefer` only a greeting without `CLIENT_SSL` is answered in
+/// plaintext; a TLS attempt that fails for any other reason is an error and nothing is retried
+/// in plaintext, since the credentials would then travel where the profile did not send them.
+namespace qdx.mysql
+
+/// The commands a session sends: a query, a ping, and the goodbye.
+pub const COM_QUIT: u8 = 0x01
+pub const COM_QUERY: u8 = 0x03
+pub const COM_PING: u8 = 0x0e
+
+/// Capability flags, as the greeting and the handshake response carry them.
+pub const CLIENT_LONG_PASSWORD: u32 = 1
+pub const CLIENT_LONG_FLAG: u32 = 4
+pub const CLIENT_CONNECT_WITH_DB: u32 = 8
+pub const CLIENT_LOCAL_FILES: u32 = 128
+pub const CLIENT_PROTOCOL_41: u32 = 512
+pub const CLIENT_SSL: u32 = 2048
+pub const CLIENT_TRANSACTIONS: u32 = 8192
+pub const CLIENT_SECURE_CONNECTION: u32 = 32768
+pub const CLIENT_PLUGIN_AUTH: u32 = 524_288
+pub const CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA: u32 = 2_097_152
+
+/// `utf8mb4_general_ci`, the character set every connection asks for: text cells then arrive
+/// as UTF-8, which is what the decoder reads.
+pub const CHARSET_UTF8MB4: u8 = 45
+
+/// Most columns a result set may describe: MySQL's own limit for a table.
+pub const MAX_COLUMNS: u64 = 4096
+
+/// Longest payload one frame carries before it continues in the next frame.
+const MAX_FRAME_PAYLOAD: u64 = 0xffffff
+
+/// The byte that introduces each kind of packet the server sends.
+const HEAD_OK: u8 = 0x00
+const HEAD_AUTH_MORE_DATA: u8 = 0x01
+const HEAD_LOCAL_INFILE: u8 = 0xfb
+const HEAD_NULL: u8 = 0xfb
+const HEAD_EOF: u8 = 0xfe
+const HEAD_AUTH_SWITCH: u8 = 0xfe
+const HEAD_ERR: u8 = 0xff
+
+/// The byte of an `AuthMoreData` packet that says the fast authentication succeeded, and the
+/// one that asks for the full authentication.
+const CACHE_SHA2_FAST_OK: u8 = 0x03
+const CACHE_SHA2_PERFORM_FULL_AUTH: u8 = 0x04
+
+/// Bytes one read asks the socket or the record layer for, at most.
+const READ_CHUNK: u64 = 65_536
+
+/// What a TLS call waits when the session has no deadline (a scripted one): the record layer
+/// has to be given a finite wait.
+const TLS_NO_DEADLINE_WAIT_MS: u64 = 2_000
+
+/// Most the goodbye of a connection being closed waits on its socket.
+const CLOSE_TIMEOUT_MS: u64 = 2_000
+
+/// Why a session gave up, on what the server sent or on the connection.
+@derive(Eq, Show)
+pub enum WireError {
+    /// The connection could not be made, broke, or was closed by the other side.
+    Io(str)
+    /// The server sent what the protocol does not say.
+    Protocol(str)
+    /// A packet longer than `MAX_PACKET_BYTES`.
+    TooLarge { len: u64 }
+    /// The server's greeting carried no `CLIENT_SSL`: the one refusal `Prefer` answers in
+    /// plaintext, and an error for every other transport.
+    NoTlsOffered
+    /// The TLS session could not be made, or broke once it was made. The connection is unusable.
+    Tls(str)
+    /// The wall-clock deadline passed while the session waited on the server.
+    TimedOut
+    /// A session that was closed was asked for more.
+    Closed
+    /// The login was refused by this driver: an authentication plugin it does not speak, or a
+    /// full authentication it will not do in plaintext.
+    Auth(str)
+    /// The server asked for a file on this machine (`LOCAL INFILE`). The connection is unusable:
+    /// it waits for the file.
+    LocalInfile
+    /// An ERR packet the server sent.
+    Server(ServerError)
+}
+
+/// True when a failure leaves the connection unusable: nothing more can be found on it, and
+/// nothing should be written to it.
+fn is_broken(e: WireError) -> bool {
+    !(e is .Server(_) | .Auth(_) | .NoTlsOffered)
+}
+
+/// The failure of a call, as the one error type of `qdx`. Everything the server said is
+/// scrubbed of `secret` first; the text of a TLS refusal is the driver's own.
+pub fn wire_failure(e: WireError, kind: qdx.core.DriverKind, secret: str, timeout_ms: u64) -> qdx.core.QdxError {
+    let name = qdx.core.DriverKind.display_name(kind)
+    match e {
+        .TimedOut => .Timeout(timeout_ms),
+        .Server(err) => server_error(kind, secret, timeout_ms, err),
+        .Auth(message) => .Auth(truncate_utf8(redacted(message, secret), MAX_ERROR_BYTES)),
+        .Io(message) => .Connection(redacted("$name could not be reached or closed the connection: $message", secret)),
+        .Tls(message) => .Connection("the TLS handshake with the $name server failed: $message"),
+        .NoTlsOffered => .Connection("the $name server offers no TLS"),
+        .Protocol(message) => .Connection("$name broke the protocol: $message"),
+        .TooLarge { len } => .Query("a packet from the $name server was $len bytes, over the ${MAX_PACKET_BYTES / (1024 * 1024)} MiB limit; narrow the query"),
+        .Closed => .Connection("$name closed the connection"),
+        .LocalInfile => .Query("the $name server asked for a file on this machine, which qdx never sends"),
+    }
+}
+
+/// The bytes of `text`.
+pub fn str_bytes(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+/// The text of `bytes`, with a byte that is not UTF-8 read as U+FFFD rather than refused: the
+/// server's own strings are what these are.
+pub fn lossy_text(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// An I/O failure of the host, as the session reports it.
+priv fn wire_io(e: std.sys.IoError) -> WireError {
+    .Io(std.text.show(e))
+}
+
+/// True when the host reported that the operation would block on a non-blocking socket.
+priv fn would_block(e: std.sys.IoError) -> bool {
+    e.kind is std.sys.IoKind.WouldBlock
+}
+
+/// A name from untrusted text as a refusal may repeat it: at most 64 bytes of printable ASCII,
+/// and `<name>` for anything else, which could carry terminal control sequences.
+fn echoed(name: str) -> str {
+    if name.is_empty() || name.len() > 64 {
+        return "<name>"
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if b < 0x20 || b > 0x7e {
+            return "<name>"
+        }
+        i += 1
+    }
+    name.clone()
+}
+
+/// A wall-clock instant on the monotonic clock of `std.sys.Clock`, which counts nanoseconds.
+/// A session never waits on its socket past a deadline.
+@derive(Copy, Eq, Show)
+pub struct Deadline {
+    pub at_ns: u64
+}
+
+/// A deadline that never passes, for a session that is driven by a script and never waits.
+pub const NO_DEADLINE: Deadline = Deadline { at_ns: 18_446_744_073_709_551_615 }
+
+/// The deadline `ms` milliseconds after `now_ns`, or the end of time were that to overflow.
+pub fn Deadline.after(now_ns: u64, ms: u64) -> Deadline {
+    let budget = ms * 1_000_000
+    if budget > 18_446_744_073_709_551_615 - now_ns {
+        return NO_DEADLINE
+    }
+    Deadline { at_ns: now_ns + budget }
+}
+
+/// The earlier of `a` and `b`.
+pub fn Deadline.earliest(a: Deadline, b: Deadline) -> Deadline {
+    if a.at_ns <= b.at_ns { a } else { b }
+}
+
+/// True when the clock has reached or passed `d`.
+pub fn Deadline.passed(d: Deadline, now_ns: u64) -> bool {
+    now_ns >= d.at_ns
+}
+
+/// The nanoseconds until `d`, and `0` once it has passed.
+pub fn Deadline.remaining_ns(d: Deadline, now_ns: u64) -> u64 {
+    if now_ns >= d.at_ns {
+        return 0
+    }
+    d.at_ns - now_ns
+}
+
+/// The milliseconds until `d`, rounded up so a deadline that has not passed always leaves at
+/// least one.
+pub fn Deadline.remaining_ms(d: Deadline, now_ns: u64) -> u64 {
+    let left = Deadline.remaining_ns(d, now_ns)
+    (left + 999_999) / 1_000_000
+}
+
+/// Where a server listens.
+pub struct MysqlTarget {
+    pub host: str
+    pub port: u16
+}
+
+/// The addresses of `target`: the host itself when it is an address, and what DNS says
+/// otherwise.
+pub fn resolve_target(target: MysqlTarget) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { WireError } {
+    let literal = try std.sys.SocketAddr.parse_ip(target.host, target.port)
+    if literal is .Ok(addr) {
+        return [addr.clone()]
+    }
+    let resolved = try std.sys.Dns.resolve(target.host)
+    let hosts = match move resolved {
+        .Ok(hosts) => hosts,
+        .Err(_) => fail .Io("could not resolve '${target.host}'"),
+    }
+    let addresses = try std.sys.SocketAddr.from_dns(hosts, target.port)
+    match move addresses {
+        .Ok(list) => list,
+        .Err(_) => fail .Io("could not resolve '${target.host}'"),
+    }
+}
+
+/// Opens a TCP connection to `target` before `deadline`, from the first address that takes one,
+/// and leaves the socket in non-blocking mode.
+pub fn tcp_connect(target: MysqlTarget, deadline: Deadline) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { WireError } {
+    let addresses = resolve_target(target)?
+    for addr in addresses {
+        let left = Deadline.remaining_ns(deadline, std.sys.Clock.now())
+        if left == 0 {
+            fail .TimedOut
+        }
+        let timeout = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+        let opened = try std.sys.Net.connect(addr, .Some(timeout))
+        match move opened {
+            .Ok(fd) => {
+                let _ = try std.sys.Net.set_nonblocking(fd, true)
+                return fd
+            },
+            .Err(_) => (),
+        }
+    }
+    fail .Io("could not connect to '${target.host}':${target.port}")
+}
+
+/// Waits until `fd` can be written to or read from, or `d` passes. Returns `false` at the
+/// deadline. A socket the peer hung up on is reported ready: the read or the write that
+/// follows is what says so.
+pub fn wait_ready(fd: std.os.Fd, write: bool, d: Deadline) -> bool needs { std.sys.Poll, std.sys.Clock } fails { WireError } {
+    let opened = try std.sys.Poll.open()
+    let poller = match move opened {
+        .Err(e) => fail wire_io(e),
+        .Ok(poller) => poller,
+    }
+    let interest = if write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let registered = try std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, interest)
+    match move registered {
+        .Err(e) => {
+            let _ = try std.sys.Poll.close(mut poller)
+            fail wire_io(e)
+        },
+        .Ok(_) => (),
+    }
+    let ready = false
+    loop {
+        let now = std.sys.Clock.now()
+        if Deadline.passed(d, now) {
+            break
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let waited = try std.sys.Poll.wait(mut poller, mut events, .Some(Deadline.remaining_ns(d, now)))
+        match move waited {
+            .Err(e) => {
+                if std.sys.IoError.is_interrupted(e) {
+                    continue
+                }
+                let _ = try std.sys.Poll.close(mut poller)
+                fail wire_io(e)
+            },
+            .Ok(_) => (),
+        }
+        for event in events {
+            if event.error || event.hangup {
+                ready = true
+            }
+            if event.writable && write {
+                ready = true
+            }
+            if event.readable && !write {
+                ready = true
+            }
+        }
+        if ready {
+            break
+        }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    ready
+}
+
+/// One connection to a MySQL or MariaDB server: what it reaches the server through, the bytes
+/// received and not yet consumed, and where the packet sequence stands.
+pub struct MysqlConn {
+    /// The socket of a session over TCP, in non-blocking mode.
+    priv fd: Option<std.os.Fd> = .None
+    /// The TLS session over that socket once it was made, which every read and write then goes
+    /// through; `.None` on a plain or a scripted session.
+    priv tls_conn: Option<qdx.tls.TlsConn> = .None
+    /// What the "server" of a scripted session sends, read up to `read`.
+    priv inbound: Vec<u8> = []
+    priv read: u64 = 0
+    /// What a scripted session wrote, for its test to read.
+    priv outbound: Vec<u8> = []
+    /// True when a scripted session, once its script is used up, waits like a server that
+    /// stopped answering instead of closing the connection: it lets the clock run to the
+    /// deadline and then reports the timeout.
+    priv stall_at_end: bool = false
+    priv rx: std.bytes.Bytes
+    priv rx_pos: u64 = 0
+    /// The sequence number of the next packet: reset to 0 by every command, and one more than
+    /// the last packet that went either way.
+    pub seq: u8 = 0
+    /// True once the session was put on TLS: everything after goes through the record layer.
+    pub tls: bool = false
+    /// The flavor the connection speaks, which decides what bounds a statement on the server.
+    pub kind: qdx.core.DriverKind = .Mysql
+    /// The id the server gave this connection in its greeting.
+    pub connection_id: u32 = 0
+    /// What the server called itself in its greeting.
+    pub server_version: str = ""
+    /// True once nothing more can be found on the connection: it closed, broke, timed out, or
+    /// sent what could not be read past. Nothing is ever written to it again.
+    pub broken: bool = false
+    /// True once a result was stopped at a cap with rows of it left unread: the bytes that
+    /// follow cannot be found again, so nothing more is asked of the connection and it is let
+    /// go with whatever transaction it held (the server rolls that back).
+    pub undrained: bool = false
+    /// True once a wait on the connection ran out of its deadline: the server may still be
+    /// running what it was given, and the statement is asked to stop once the call reports it.
+    pub timed_out: bool = false
+    pub closed: bool = false
+}
+
+/// A session over the connected socket `fd`, which must be in non-blocking mode.
+pub fn MysqlConn.over_socket(move fd: std.os.Fd) -> MysqlConn {
+    MysqlConn { fd: .Some(fd), rx: std.bytes.Bytes.with_capacity(8192) }
+}
+
+/// A session a test drives: the "server" answers with `script`, as the bytes of one or more
+/// packets in a row, and the end of `script` is the end of the stream.
+pub fn MysqlConn.scripted(move script: Vec<u8>) -> MysqlConn {
+    MysqlConn { inbound: script, rx: std.bytes.Bytes.with_capacity(8192) }
+}
+
+/// A scripted session whose "server" stops answering once `script` is used up: the next read
+/// waits for its deadline, like a read on a socket nobody writes to, and then times out.
+pub fn MysqlConn.stalling(move script: Vec<u8>) -> MysqlConn {
+    MysqlConn { inbound: script, rx: std.bytes.Bytes.with_capacity(8192), stall_at_end: true }
+}
+
+/// Everything a scripted session wrote so far.
+pub fn MysqlConn.sent(conn: MysqlConn) -> Vec<u8> {
+    conn.outbound.clone()
+}
+
+/// True when a scripted session has no more bytes to give.
+pub fn MysqlConn.script_exhausted(conn: MysqlConn) -> bool {
+    conn.read >= conn.inbound.len()
+}
+
+/// Moves the bytes not yet consumed to the front of the buffer.
+priv fn compact(mut conn: MysqlConn) {
+    if conn.rx_pos == 0 {
+        return
+    }
+    let left = conn.rx.len() - conn.rx_pos
+    if left == 0 {
+        conn.rx.clear()
+    } else {
+        conn.rx.copy_within(0, conn.rx_pos, left)
+        conn.rx.truncate(left)
+    }
+    conn.rx_pos = 0
+}
+
+/// The milliseconds a TLS call may wait before `d`. The record layer has to be given a finite
+/// wait, so a deadline at the end of time becomes `TLS_NO_DEADLINE_WAIT_MS`.
+fn tls_wait_ms(d: Deadline, now_ns: u64) -> u64 {
+    if d == NO_DEADLINE {
+        return TLS_NO_DEADLINE_WAIT_MS
+    }
+    Deadline.remaining_ms(d, now_ns)
+}
+
+/// Ends a TLS session a connection is letting go of: `close_notify` goes out first when `notify`
+/// is set, without waiting for the peer's, then the OpenSSL session and its context are
+/// released, the one release a session has. A connection that broke is not told anything: a
+/// write to a peer that went away buys nothing. The socket stays the caller's to close.
+pub fn release_tls(move held: Option<qdx.tls.TlsConn>, notify: bool) needs { qdx.tls.OpensslTls } {
+    match move held {
+        .None => (),
+        .Some(conn) => {
+            if notify {
+                qdx.tls.tls_shutdown(mut conn)
+            }
+            qdx.tls.tls_close(move conn)
+        },
+    }
+}
+
+/// Puts `session`, the TLS session taken out of `conn` for one call, back where it was. A
+/// `TlsConn` is `linear`: it leaves a connection only by `take` and returns only through this
+/// swap, and whatever the swap turns out is released on the spot. The slot is empty by then, so
+/// that is nothing; a session parked there by mistake would be let go of rather than leaked.
+fn park_tls(mut conn: MysqlConn, move session: qdx.tls.TlsConn) needs { qdx.tls.OpensslTls } {
+    release_tls(move std.mem.replace(mut conn.tls_conn, .Some(session)), true)
+}
+
+/// A failure of the record layer, as the session reports it. A wait that ran out is the
+/// session's own timeout; anything else leaves the session unusable.
+fn tls_wire_error(e: qdx.tls.Error) -> WireError {
+    if e == .Timeout {
+        return .TimedOut
+    }
+    .Tls(tls_failure_text(e))
+}
+
+/// Writes every byte of `data` through the TLS session of `conn`, waiting as long as `d`
+/// allows. The session is `linear`, so each call moves it out whole and parks it back before
+/// anything can fail.
+fn tls_send(mut conn: MysqlConn, data: [u8], d: Deadline) needs { std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    let held = std.mem.take(mut conn.tls_conn)
+    match move held {
+        .None => (),
+        .Some(session) => {
+            let sent = try qdx.tls.tls_write_all(mut session, data, tls_wait_ms(d, std.sys.Clock.now()))
+            park_tls(mut conn, move session)
+            match move sent {
+                .Ok(_) => (),
+                .Err(e) => fail tls_wire_error(e),
+            }
+        },
+    }
+}
+
+/// Reads more of what the server sent through the TLS session of `conn` into the buffer,
+/// waiting for data as long as `d` allows. Returns `false` once the peer sent `close_notify`.
+/// One read asks the record layer for 16 KiB at most.
+fn tls_fill(mut conn: MysqlConn, d: Deadline) -> bool needs { std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    let held = std.mem.take(mut conn.tls_conn)
+    match move held {
+        .None => false,
+        .Some(session) => {
+            let chunk: [u8; 16384] = [0; 16384]
+            let got = try qdx.tls.tls_read(mut session, mut chunk, tls_wait_ms(d, std.sys.Clock.now()))
+            park_tls(mut conn, move session)
+            match move got {
+                .Ok(count) => {
+                    conn.rx.push_bytes(chunk[0..count])
+                    count > 0
+                },
+                .Err(e) => fail tls_wire_error(e),
+            }
+        },
+    }
+}
+
+/// Writes every byte of `data`, waiting on the socket as long as the deadline allows. A TLS
+/// session writes through the record layer, which waits on the socket itself.
+fn session_write(mut conn: MysqlConn, data: [u8], d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    if conn.fd is .None {
+        conn.outbound.append_move(data.to_vec())
+        return
+    }
+    if conn.tls_conn is .Some(_) {
+        tls_send(mut conn, data, d)?
+        return
+    }
+    if conn.fd is .Some(fd) {
+        let tx = std.bytes.Bytes.from_vec(data.to_vec())
+        let sent: u64 = 0
+        while sent < tx.len() {
+            let n = try std.sys.Net.send_from(fd, tx, sent)
+            match move n {
+                .Ok(count) => sent += count,
+                .Err(e) => {
+                    if !(would_block(e) || std.sys.IoError.is_interrupted(e)) {
+                        fail wire_io(e)
+                    }
+                },
+            }
+            if sent < tx.len() && !wait_ready(fd, true, d)? {
+                fail .TimedOut
+            }
+        }
+    }
+}
+
+/// Reads more of what the server sent into the buffer. Returns `false` at the end of the
+/// stream. A TLS session reads through the record layer, which waits on the socket itself.
+fn session_fill(mut conn: MysqlConn, d: Deadline) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    if conn.fd is .None {
+        let left = conn.inbound.len() - conn.read
+        if left == 0 {
+            if conn.stall_at_end {
+                stall_until(d)?
+            }
+            return false
+        }
+        let take = std.num.min(left, READ_CHUNK)
+        conn.rx.push_bytes(conn.inbound.view_of()[conn.read..conn.read + take])
+        conn.read += take
+        return true
+    }
+    if conn.tls_conn is .Some(_) {
+        return tls_fill(mut conn, d)?
+    }
+    if conn.fd is .Some(fd) {
+        loop {
+            conn.rx.reserve(READ_CHUNK)
+            let n = try std.sys.Net.recv(fd, mut conn.rx)
+            match move n {
+                .Ok(count) => return count > 0,
+                .Err(e) => {
+                    if !(would_block(e) || std.sys.IoError.is_interrupted(e)) {
+                        fail wire_io(e)
+                    }
+                },
+            }
+            if !wait_ready(fd, false, d)? {
+                fail .TimedOut
+            }
+        }
+    }
+    false
+}
+
+/// Lets the clock run to `d` for a scripted session that stalls, then reports the timeout a
+/// socket read would report at the same point.
+fn stall_until(d: Deadline) needs { std.sys.Clock } fails { WireError } {
+    let now = std.sys.Clock.now()
+    if Deadline.passed(d, now) {
+        fail .TimedOut
+    }
+    std.sys.Clock.sleep(std.time.Duration { ns: (Deadline.remaining_ns(d, now) + 1_000_000).to_i64() })
+    fail .TimedOut
+}
+
+/// Marks `conn` unusable and hands back `e`, for a failure after which the bytes that follow
+/// cannot be found again on the connection.
+fn broke(mut conn: MysqlConn, move e: WireError) -> WireError {
+    if e is .TimedOut {
+        conn.timed_out = true
+    }
+    if is_broken(e) {
+        conn.broken = true
+    }
+    e
+}
+
+/// Reads exactly `n` bytes. Fewer, and the server closed the connection or the deadline passed.
+fn read_exact(mut conn: MysqlConn, n: u64, d: Deadline) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    let out: Vec<u8> = Vec.with_capacity(std.num.min(n, READ_CHUNK))
+    while out.len() < n {
+        compact(mut conn)
+        if conn.rx_pos < conn.rx.len() {
+            let take = std.num.min(n - out.len(), conn.rx.len() - conn.rx_pos)
+            out.push_bytes(conn.rx.view_range(conn.rx_pos, conn.rx_pos + take))
+            conn.rx_pos += take
+            continue
+        }
+        if !session_fill(mut conn, d)? {
+            fail .Io("the server closed the connection")
+        }
+    }
+    out
+}
+
+/// Writes `payload` as one packet: in frames of at most 16 MiB, each with the length of its
+/// payload and the sequence number, which goes up by one with every frame. The session's
+/// sequence number moves past it, so the frames of the server's answer are checked against it.
+pub fn MysqlConn.write_packet(mut conn: MysqlConn, payload: [u8], d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    if conn.closed {
+        fail .Closed
+    }
+    let frame = std.bytes.Bytes.with_capacity(4 + std.num.min(payload.len(), MAX_FRAME_PAYLOAD))
+    let at: u64 = 0
+    let more = true
+    while more {
+        let take = std.num.min(payload.len() - at, MAX_FRAME_PAYLOAD)
+        frame.clear()
+        frame.push_u24_le(take.to_u32())
+        frame.push_byte(conn.seq)
+        frame.push_bytes(payload[at..at + take])
+        let written = try session_write(mut conn, frame.view_of(), d)
+        match move written {
+            .Ok(_) => (),
+            .Err(e) => fail broke(mut conn, e),
+        }
+        conn.seq = std.u8.wrapping_add(conn.seq, 1)
+        at += take
+        if take < MAX_FRAME_PAYLOAD {
+            more = false
+        }
+    }
+}
+
+/// Reads one whole packet: every frame of it, up to one shorter than 16 MiB, joined back into
+/// its payload. A packet is never longer than `MAX_PACKET_BYTES`, a read never waits on the
+/// socket past `d`, and a frame whose sequence number is not the one expected is refused.
+pub fn MysqlConn.read_packet(mut conn: MysqlConn, d: Deadline) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    if conn.closed {
+        fail .Closed
+    }
+    let payload: Vec<u8> = Vec.with_capacity(256)
+    let more = true
+    while more {
+        let header = try { read_exact(mut conn, 4, d)? } catch { e => fail broke(mut conn, e) }
+        let len = std.bytes.load_u24_le(header.view_of(), 0).to_u64()
+        let seq = header[3]
+        if seq != conn.seq {
+            let message = "a packet arrived out of sequence: expected ${conn.seq.to_u64()}, got ${seq.to_u64()}"
+            fail broke(mut conn, .Protocol(message))
+        }
+        conn.seq = std.u8.wrapping_add(seq, 1)
+        let fragment = try { read_exact(mut conn, len, d)? } catch { e => fail broke(mut conn, e) }
+        payload.append_move(fragment)
+        if payload.len() > MAX_PACKET_BYTES {
+            fail broke(mut conn, .TooLarge { len: payload.len() })
+        }
+        if len < MAX_FRAME_PAYLOAD {
+            more = false
+        }
+    }
+    payload
+}
+
+/// Puts the session on TLS with `cfg`. The handshake runs over the session's own socket and
+/// has until `d` to finish; the peer is checked exactly as `cfg` asks, and one that does not
+/// check out is refused rather than continued with. The socket stays in non-blocking mode and
+/// stays the session's: from here on every read and write goes through the record layer. A
+/// handshake that fails leaves no session behind, and nothing of a login has been sent to be
+/// exposed by it.
+pub fn MysqlConn.start_tls(mut conn: MysqlConn, cfg: qdx.tls.TlsClientConfig, d: Deadline) needs { std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    if conn.fd is .None {
+        fail .Protocol("a scripted session cannot take TLS")
+    }
+    if conn.tls_conn is .Some(_) {
+        fail .Protocol("the session already runs TLS")
+    }
+    let raw = if conn.fd is .Some(fd) { fd.borrow().raw_fd() } else { -1 }
+    let handshake = try qdx.tls.tls_connect_fd(raw, cfg, tls_wait_ms(d, std.sys.Clock.now()))
+    match move handshake {
+        .Ok(session) => {
+            park_tls(mut conn, move session)
+            conn.tls = true
+        },
+        .Err(.Timeout) => fail .TimedOut,
+        .Err(e) => fail .Tls(tls_failure_text(e)),
+    }
+}
+
+/// Closes the session and lets it go: `COM_QUIT` first when it can still speak. This is what
+/// consumes a connection a caller is done with. A TLS session is ended before its socket:
+/// `close_notify`, then the release.
+pub fn MysqlConn.close(move conn: MysqlConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    let notify = !conn.broken
+    if !conn.closed && notify {
+        conn.seq = 0
+        let bye = Deadline.after(std.sys.Clock.now(), CLOSE_TIMEOUT_MS)
+        let _ = try MysqlConn.write_packet(mut conn, [COM_QUIT], bye)
+    }
+    conn.closed = true
+    release_tls(move conn.tls_conn, notify)
+    match move conn.fd {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+/// Drops the connection without a word, which is what a connection that timed out or broke
+/// gets: nothing of what it was in the middle of is waited for, and it is never handed to
+/// anyone again. The TLS session it ran, if any, is released all the same, so none is leaked
+/// with it; a connection that broke is not told the session is over.
+pub fn MysqlConn.discard(move conn: MysqlConn) needs { std.sys.Net, qdx.tls.OpensslTls } {
+    conn.closed = true
+    release_tls(move conn.tls_conn, !conn.broken)
+    match move conn.fd {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+/// A cursor over the payload of one packet: it hands out owned values and refuses whatever runs
+/// past the end.
+pub struct Reader {
+    priv src: [u8]
+    priv at: u64
+}
+
+/// A reader at the start of `src`.
+pub fn Reader.new(src: [u8]) -> Reader {
+    Reader { src, at: 0 }
+}
+
+/// The bytes not read yet.
+pub fn Reader.left(r: Reader) -> u64 {
+    r.src.len() - r.at
+}
+
+/// The next `n` bytes.
+pub fn Reader.take(mut r: Reader, n: u64, what: str) -> Vec<u8> fails { WireError } {
+    if n > r.src.len() - r.at {
+        fail .Protocol("a packet ended inside $what")
+    }
+    let out = r.src[r.at..r.at + n].to_vec()
+    r.at += n
+    out
+}
+
+/// The next byte.
+pub fn Reader.u8(mut r: Reader, what: str) -> u8 fails { WireError } {
+    let b = Reader.take(mut r, 1, what)?
+    b[0]
+}
+
+/// The next two bytes, little-endian.
+pub fn Reader.u16(mut r: Reader, what: str) -> u16 fails { WireError } {
+    std.bytes.load_u16_le(Reader.take(mut r, 2, what)?.view_of(), 0)
+}
+
+/// The next three bytes, little-endian.
+pub fn Reader.u24(mut r: Reader, what: str) -> u32 fails { WireError } {
+    std.bytes.load_u24_le(Reader.take(mut r, 3, what)?.view_of(), 0)
+}
+
+/// The next four bytes, little-endian.
+pub fn Reader.u32(mut r: Reader, what: str) -> u32 fails { WireError } {
+    std.bytes.load_u32_le(Reader.take(mut r, 4, what)?.view_of(), 0)
+}
+
+/// The text up to the next NUL, which is skipped.
+pub fn Reader.cstr(mut r: Reader, what: str) -> str fails { WireError } {
+    let end = r.at
+    while end < r.src.len() && r.src[end] != 0 {
+        end += 1
+    }
+    if end >= r.src.len() {
+        fail .Protocol("a packet ended inside $what")
+    }
+    let out = lossy_text(r.src[r.at..end])
+    r.at = end + 1
+    out
+}
+
+/// The next length-encoded integer: one byte below 252, then two, three or eight.
+pub fn Reader.lenenc(mut r: Reader, what: str) -> u64 fails { WireError } {
+    let first = Reader.u8(mut r, what)?
+    if first < 0xfc {
+        return first.to_u64()
+    }
+    if first == 0xfc {
+        return Reader.u16(mut r, what)?.to_u64()
+    }
+    if first == 0xfd {
+        return Reader.u24(mut r, what)?.to_u64()
+    }
+    let wide = Reader.take(mut r, 8, what)?
+    std.bytes.load_u64_le(wide.view_of(), 0)
+}
+
+/// The next length-encoded string.
+pub fn Reader.lenenc_bytes(mut r: Reader, what: str) -> Vec<u8> fails { WireError } {
+    let len = Reader.lenenc(mut r, what)?
+    Reader.take(mut r, len, what)?
+}
+
+/// The rest of the packet.
+pub fn Reader.rest(mut r: Reader) -> Vec<u8> {
+    let out = r.src[r.at..].to_vec()
+    r.at = r.src.len()
+    out
+}
+
+/// True when the next byte of `r` is `b`, without reading it.
+fn reader_peek(r: Reader, b: u8) -> bool {
+    r.at < r.src.len() && r.src[r.at] == b
+}
+
+/// Skips one byte of `r`.
+fn reader_skip(mut r: Reader) {
+    r.at += 1
+}
+
+/// Writes `value` as a length-encoded integer: one byte below 251, then two, three or eight.
+fn push_lenenc(mut out: std.bytes.Bytes, value: u64) {
+    if value < 251 {
+        out.push_byte(value.to_u8())
+    } else if value <= 0xffff {
+        out.push_byte(0xfc)
+        out.push_u16_le(value.to_u16())
+    } else if value <= 0xffffff {
+        out.push_byte(0xfd)
+        out.push_u24_le(value.to_u32())
+    } else {
+        out.push_byte(0xfe)
+        out.push_u64_le(value)
+    }
+}
+
+/// Writes `data` as a length-encoded string.
+fn push_lenenc_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    push_lenenc(mut out, data.len())
+    out.push_bytes(data)
+}
+
+/// The capability flags every client packet announces: protocol 4.1 and plugin authentication,
+/// with a length-encoded authentication response when the server offers one. Never
+/// `LOCAL_FILES`, so a server has no business asking for a file; never multi-statements, so each
+/// statement travels alone; never session tracking, so an OK packet keeps its plain shape.
+fn client_flags(tls: bool, database: Option<str>, lenenc_auth: bool) -> u32 {
+    let flags = CLIENT_LONG_PASSWORD | CLIENT_LONG_FLAG | CLIENT_PROTOCOL_41 | CLIENT_TRANSACTIONS | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH
+    if lenenc_auth {
+        flags = flags | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+    }
+    if tls {
+        flags = flags | CLIENT_SSL
+    }
+    if database is .Some(_) {
+        flags = flags | CLIENT_CONNECT_WITH_DB
+    }
+    flags
+}
+
+/// The `SSLRequest`: the first 32 bytes of a handshake response, announcing `CLIENT_SSL`. No
+/// credential is in it; the handshake that follows reads it off the socket in plaintext.
+pub fn encode_ssl_request(database: Option<str>, lenenc_auth: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_u32_le(client_flags(true, database, lenenc_auth))
+    out.push_u32_le(MAX_PACKET_BYTES.to_u32())
+    out.push_byte(CHARSET_UTF8MB4)
+    for _ in 0..23 {
+        out.push_byte(0)
+    }
+    out.into_vec()
+}
+
+/// The `HandshakeResponse41`: the capabilities, the user, the response to the seed of the
+/// greeting, the database when one is named, and the plugin the response is in.
+pub fn encode_handshake_response(tls: bool, username: str, auth: [u8], database: Option<str>, plugin: str, lenenc_auth: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(96 + auth.len() + username.len())
+    out.push_u32_le(client_flags(tls, database, lenenc_auth))
+    out.push_u32_le(MAX_PACKET_BYTES.to_u32())
+    out.push_byte(CHARSET_UTF8MB4)
+    for _ in 0..23 {
+        out.push_byte(0)
+    }
+    out.push_str(username)
+    out.push_byte(0)
+    push_lenenc_bytes(mut out, auth)
+    if database is .Some(db) {
+        out.push_str(db)
+        out.push_byte(0)
+    }
+    out.push_str(plugin)
+    out.push_byte(0)
+    out.into_vec()
+}
+
+/// A command packet's payload: the command byte, then its body.
+pub fn encode_command(cmd: u8, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 1)
+    out.push_byte(cmd)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+/// The server's greeting, as a client reads it.
+pub struct Handshake {
+    pub protocol_version: u8
+    pub server_version: str
+    pub connection_id: u32
+    /// The 20 bytes of seed the authentication plugins scramble the password with.
+    pub salt: [u8; 20]
+    pub capabilities: u32
+    pub charset: u8
+    pub status: u16
+    /// The plugin the server asks for first, by name.
+    pub auth_plugin: str
+}
+
+/// The `HandshakeV10` the server opens a connection with. A server that refuses the host
+/// answers with an ERR packet in its place, which comes back as a server error.
+pub fn decode_handshake(payload: [u8]) -> Handshake fails { WireError } {
+    if payload.is_empty() {
+        fail .Protocol("an empty packet where the server's greeting should be")
+    }
+    if payload[0] == HEAD_ERR {
+        fail .Server(decode_err(payload))
+    }
+    let r = Reader.new(payload)
+    let protocol_version = Reader.u8(mut r, "the protocol version of the greeting")?
+    if protocol_version != 10 {
+        fail .Protocol("the server speaks protocol version ${protocol_version.to_u64()}; qdx speaks 10")
+    }
+    let server_version = Reader.cstr(mut r, "the server version of the greeting")?
+    let connection_id = Reader.u32(mut r, "the connection id of the greeting")?
+    let part1 = Reader.take(mut r, 8, "the first part of the seed of the greeting")?
+    let filler = Reader.u8(mut r, "the filler of the greeting")?
+    let cap_lo = Reader.u16(mut r, "the lower capability flags of the greeting")?
+    let charset = Reader.u8(mut r, "the character set of the greeting")?
+    let status = Reader.u16(mut r, "the status flags of the greeting")?
+    let cap_hi = Reader.u16(mut r, "the upper capability flags of the greeting")?
+    let capabilities = cap_lo.to_u32() | (cap_hi.to_u32() << 16)
+    if (capabilities & CLIENT_PROTOCOL_41) == 0 {
+        fail .Protocol("the server does not speak protocol 4.1")
+    }
+    let auth_len = Reader.u8(mut r, "the length of the seed of the greeting")?
+    Reader.take(mut r, 10, "the reserved bytes of the greeting")?
+    // The second part of the seed is `max(13, len - 8)` bytes, its last byte a filler.
+    let part2_len: u64 = 13
+    if auth_len > 8 {
+        part2_len = (auth_len - 8).to_u64()
+    }
+    if part2_len < 13 {
+        part2_len = 13
+    }
+    let part2 = Reader.take(mut r, part2_len, "the second part of the seed of the greeting")?
+    let auth_plugin = if (capabilities & CLIENT_PLUGIN_AUTH) != 0 { Reader.cstr(mut r, "the authentication plugin name of the greeting")? } else { MYSQL_NATIVE_PASSWORD.clone() }
+    let salt: [u8; 20] = [0; 20]
+    for i in 0..8 {
+        salt[i] = part1[i]
+    }
+    for i in 0..12 {
+        salt[8 + i] = part2[i]
+    }
+    Handshake { protocol_version, server_version, connection_id, salt, capabilities, charset, status, auth_plugin }
+}
+
+/// The ERR packet the server sent: its code, its SQLSTATE when it named one, and its message.
+pub fn decode_err(payload: [u8]) -> ServerError {
+    let r = Reader.new(payload)
+    reader_skip(mut r)
+    let code = Reader.u16(mut r, "the error code") ?? 0
+    let state = ""
+    if Reader.left(r) >= 6 && reader_peek(r, '#') {
+        state = lossy_text(r.src[r.at + 1..r.at + 6])
+        r.at += 6
+    }
+    ServerError { code, state, message: lossy_text(Reader.rest(mut r)) }
+}
+
+/// An OK packet: what a statement that changed something reports, or a login that went through.
+pub struct OkPacket {
+    pub affected_rows: u64
+    pub last_insert_id: u64
+    pub status: u16
+    pub warnings: u16
+    /// What the server said beside the count, when it said anything.
+    pub info: str
+}
+
+/// True when `payload` is an OK packet.
+pub fn is_ok(payload: [u8]) -> bool {
+    !payload.is_empty() && payload[0] == HEAD_OK
+}
+
+/// True when `payload` is an ERR packet.
+pub fn is_err(payload: [u8]) -> bool {
+    !payload.is_empty() && payload[0] == HEAD_ERR
+}
+
+/// True when `payload` is an EOF packet: the header byte in a packet shorter than any row that
+/// starts with it could be, since a row cell beginning with `0xfe` is at least nine bytes.
+pub fn is_eof(payload: [u8]) -> bool {
+    !payload.is_empty() && payload[0] == HEAD_EOF && payload.len() < 9
+}
+
+/// An OK packet, as protocol 4.1 sends it to a client that tracks no session state.
+pub fn decode_ok(payload: [u8]) -> OkPacket fails { WireError } {
+    let r = Reader.new(payload)
+    let head = Reader.u8(mut r, "the header of an OK packet")?
+    if head != HEAD_OK {
+        fail .Protocol("expected an OK packet and got one with header ${head.to_u64()}")
+    }
+    let affected_rows = Reader.lenenc(mut r, "the affected row count of an OK packet")?
+    let last_insert_id = Reader.lenenc(mut r, "the last insert id of an OK packet")?
+    let status = Reader.u16(mut r, "the status flags of an OK packet")?
+    let warnings = Reader.u16(mut r, "the warning count of an OK packet")?
+    OkPacket { affected_rows, last_insert_id, status, warnings, info: lossy_text(Reader.rest(mut r)) }
+}
+
+/// An EOF packet, which ends the column definitions and the rows of a result set.
+pub struct EofPacket {
+    pub warnings: u16
+    pub status: u16
+}
+
+/// An EOF packet, as protocol 4.1 sends it.
+pub fn decode_eof(payload: [u8]) -> EofPacket fails { WireError } {
+    let r = Reader.new(payload)
+    let head = Reader.u8(mut r, "the header of an EOF packet")?
+    if head != HEAD_EOF {
+        fail .Protocol("expected an EOF packet and got one with header ${head.to_u64()}")
+    }
+    let warnings = Reader.u16(mut r, "the warning count of an EOF packet")?
+    let status = Reader.u16(mut r, "the status flags of an EOF packet")?
+    EofPacket { warnings, status }
+}
+
+/// One column as the server described it for a result set.
+pub struct ColumnDef {
+    pub name: str
+    pub table: str
+    pub schema: str
+    pub charset: u16
+    pub length: u32
+    /// The type as the wire numbers it (`TYPE_LONGLONG`, `TYPE_VARCHAR`, ...).
+    pub column_type: u8
+    /// The flags as the wire packs them (`FLAG_NOT_NULL`, `FLAG_UNSIGNED`, ...).
+    pub flags: u16
+    pub decimals: u8
+}
+
+/// A `Column Definition 41` packet.
+pub fn decode_column_def(payload: [u8]) -> ColumnDef fails { WireError } {
+    let r = Reader.new(payload)
+    let _catalog = Reader.lenenc_bytes(mut r, "the catalog of a column definition")?
+    let schema = lossy_text(Reader.lenenc_bytes(mut r, "the schema of a column definition")?.view_of())
+    let table = lossy_text(Reader.lenenc_bytes(mut r, "the table of a column definition")?.view_of())
+    let _org_table = Reader.lenenc_bytes(mut r, "the original table of a column definition")?
+    let name = lossy_text(Reader.lenenc_bytes(mut r, "the name of a column definition")?.view_of())
+    let _org_name = Reader.lenenc_bytes(mut r, "the original name of a column definition")?
+    let fixed = Reader.lenenc(mut r, "the length of the fixed fields of a column definition")?
+    if fixed < 12 {
+        fail .Protocol("the fixed fields of a column definition are $fixed bytes")
+    }
+    let charset = Reader.u16(mut r, "the character set of a column")?
+    let length = Reader.u32(mut r, "the length of a column")?
+    let column_type = Reader.u8(mut r, "the type of a column")?
+    let flags = Reader.u16(mut r, "the flags of a column")?
+    let decimals = Reader.u8(mut r, "the decimals of a column")?
+    ColumnDef { name, table, schema, charset, length, column_type, flags, decimals }
+}
+
+/// SHA-1 of `data` (FIPS 180-1), in pure Blood: `mysql_native_password` scrambles with it and
+/// `qdx.crypto` carries no SHA-1. It is the challenge-response of the protocol and nothing
+/// more; nothing here relies on it resisting collisions.
+pub fn sha1(data: [u8]) -> [u8; 20] {
+    let h: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0]
+    let msg: Vec<u8> = Vec.with_capacity(data.len() + 72)
+    msg.push_bytes(data)
+    msg.push_byte(0x80)
+    while msg.len() % 64 != 56 {
+        msg.push_byte(0)
+    }
+    msg.push_u64_be(data.len() * 8)
+    let blocks = msg.len() / 64
+    for block in 0..blocks {
+        let w: [u32; 80] = [0; 80]
+        for i in 0..16 {
+            w[i] = std.bytes.load_u32_be(msg.view_of(), block * 64 + i * 4)
+        }
+        for i in 16..80 {
+            w[i] = std.u32.rotate_left(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
+        }
+        let a: u32 = h[0]
+        let b: u32 = h[1]
+        let c: u32 = h[2]
+        let d: u32 = h[3]
+        let e: u32 = h[4]
+        for i in 0..80 {
+            let f: u32 = 0
+            let k: u32 = 0
+            if i < 20 {
+                f = (b & c) | ((~b) & d)
+                k = 0x5a827999
+            } else if i < 40 {
+                f = b ^ c ^ d
+                k = 0x6ed9eba1
+            } else if i < 60 {
+                f = (b & c) | (b & d) | (c & d)
+                k = 0x8f1bbcdc
+            } else {
+                f = b ^ c ^ d
+                k = 0xca62c1d6
+            }
+            let temp = std.u32.rotate_left(a, 5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(w[i])
+            e = d
+            d = c
+            c = std.u32.rotate_left(b, 30)
+            b = a
+            a = temp
+        }
+        h[0] = h[0].wrapping_add(a)
+        h[1] = h[1].wrapping_add(b)
+        h[2] = h[2].wrapping_add(c)
+        h[3] = h[3].wrapping_add(d)
+        h[4] = h[4].wrapping_add(e)
+    }
+    let digest = std.bytes.Bytes.with_capacity(20)
+    for i in 0..5 {
+        digest.push_u32_be(h[i])
+    }
+    let out: [u8; 20] = [0; 20]
+    std.slice.copy_bytes(mut out, digest.view_of())
+    out
+}
+
+/// The `mysql_native_password` response to `salt`: `SHA1(password) XOR SHA1(salt +
+/// SHA1(SHA1(password)))`. An empty password answers with nothing.
+pub fn native_scramble(password: [u8], salt: [u8; 20]) -> [u8; 20] {
+    let out: [u8; 20] = [0; 20]
+    if password.len() == 0 {
+        return out
+    }
+    let inner: Vec<u8> = Vec.with_capacity(20)
+    inner.push_bytes(sha1(password))
+    let stage = sha1(inner.view_of())
+    let salted: Vec<u8> = Vec.with_capacity(40)
+    salted.push_bytes(salt)
+    salted.push_bytes(stage)
+    let mixed = sha1(salted.view_of())
+    let first = sha1(password)
+    for i in 0..20 {
+        out[i] = first[i] ^ mixed[i]
+    }
+    out
+}
+
+/// The `caching_sha2_password` response to `nonce`: `SHA256(password) XOR
+/// SHA256(SHA256(SHA256(password)) + nonce)`. An empty password answers with nothing.
+pub fn caching_sha2_scramble(password: [u8], nonce: [u8; 20]) -> [u8; 32] needs { qdx.crypto.Openssl } {
+    let out: [u8; 32] = [0; 32]
+    if password.len() == 0 {
+        return out
+    }
+    let first = qdx.crypto.sha256(password)
+    let twice = qdx.crypto.sha256(first)
+    let salted: Vec<u8> = Vec.with_capacity(52)
+    salted.push_bytes(twice)
+    salted.push_bytes(nonce)
+    let mixed = qdx.crypto.sha256(salted.view_of())
+    for i in 0..32 {
+        out[i] = first[i] ^ mixed[i]
+    }
+    out
+}
+
+/// The response the plugin `plugin` asks for to `salt`, or a refusal naming a plugin qdx does
+/// not speak. Nothing is sent to the server for a plugin outside the two it knows.
+pub fn scramble_for(plugin: str, password: [u8], salt: [u8; 20]) -> Vec<u8> needs { qdx.crypto.Openssl } fails { WireError } {
+    let native = plugin == MYSQL_NATIVE_PASSWORD
+    if !(native || plugin == CACHING_SHA2_PASSWORD) {
+        fail .Auth("the server asked for the authentication plugin '${echoed(plugin)}', which qdx does not speak")
+    }
+    // An empty password answers with nothing, in either plugin.
+    if password.len() == 0 {
+        return []
+    }
+    if native {
+        return std.slice.to_vec(native_scramble(password, salt))
+    }
+    std.slice.to_vec(caching_sha2_scramble(password, salt))
+}
+
+/// What a session logs in as.
+pub struct Login {
+    pub username: str
+    /// The password as the connection URI carried it, decoded.
+    pub password: str
+    /// The database unqualified names resolve in, when one is named.
+    pub database: Option<str> = .None
+}
+
+/// Reads the server's greeting and puts the session on TLS when the transport asks for it and
+/// the server offers it. Hands back the session, the transport it ended up with, and the
+/// greeting.
+///
+/// A session that encrypts is attempted once. Only under `Preferred`, and only when the
+/// greeting carried no `CLIENT_SSL` at all, does it go on in plaintext (`Transport.fallback`);
+/// any other failure of that attempt is the call's error. A handshake that was refused or
+/// broke, a connection closed, a server that answered with an error: none of them is followed
+/// by a plaintext connection carrying the credentials.
+pub fn negotiate_tls(move conn: MysqlConn, transport: Transport, database: Option<str>, host: str, ca_pem: Option<str>, d: Deadline) -> Result<(MysqlConn, Transport, Handshake), WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    let negotiated = try negotiate(mut conn, transport, database, host, ca_pem, d)
+    match move negotiated {
+        .Ok((tls, greeting)) => .Ok((conn, tls, greeting)),
+        .Err(e) => {
+            MysqlConn.discard(move conn)
+            .Err(e)
+        },
+    }
+}
+
+/// The transport `conn` ended up on and the greeting the server sent, or the failure of the
+/// attempt, after which the caller drops the connection.
+fn negotiate(mut conn: MysqlConn, transport: Transport, database: Option<str>, host: str, ca_pem: Option<str>, d: Deadline) -> (Transport, Handshake) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    let packet = MysqlConn.read_packet(mut conn, d)?
+    let greeting = try { decode_handshake(packet.view_of())? } catch { e => fail broke(mut conn, e) }
+    if !Transport.wants_tls(transport) {
+        return (.Plaintext, greeting)
+    }
+    if (greeting.capabilities & CLIENT_SSL) == 0 {
+        // The server offered no TLS at all. That, and nothing else, is what `Prefer` answers
+        // in plaintext; every other transport is refused here rather than downgraded.
+        if Transport.fallback(transport) is .Some(.Plaintext) {
+            return (.Plaintext, greeting)
+        }
+        fail broke(mut conn, .NoTlsOffered)
+    }
+    // The SSLRequest goes out in plaintext; the handshake that follows reads it off the socket.
+    conn.seq = 1
+    let lenenc_auth = (greeting.capabilities & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) != 0
+    MysqlConn.write_packet(mut conn, encode_ssl_request(database.clone(), lenenc_auth).view_of(), d)?
+    let secured = try MysqlConn.start_tls(mut conn, Transport.client_config(transport, host, ca_pem), d)
+    match move secured {
+        .Ok(_) => (),
+        // Nothing else is tried: in particular not plaintext.
+        .Err(e) => fail broke(mut conn, e),
+    }
+    // The handshake response is the second packet of the client's turn.
+    conn.seq = 2
+    (transport, greeting)
+}
+
+/// Sends the handshake response for `login` and authenticates, until the server says OK.
+///
+/// The response to the greeting's seed is in the plugin the greeting named. The server may
+/// then switch to another plugin with a new seed (answered when qdx speaks it, refused when it
+/// does not), or, under `caching_sha2_password`, ask for the full authentication: over TLS the
+/// password then goes out inside the record layer, and in plaintext the login is refused rather
+/// than the password sent bare or encrypted with a key the server has not proved.
+pub fn MysqlConn.login(mut conn: MysqlConn, greeting: Handshake, login: Login, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { WireError } {
+    conn.connection_id = greeting.connection_id
+    conn.server_version = greeting.server_version.clone()
+    let password = login.password.clone()
+    defer std.text.zeroize(mut password)
+    let pw_bytes = str_bytes(password)
+    defer pw_bytes.zeroize()
+    let auth = scramble_for(greeting.auth_plugin.clone(), pw_bytes.view_of(), greeting.salt)?
+    let lenenc_auth = (greeting.capabilities & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) != 0
+    let response = encode_handshake_response(conn.tls, login.username.clone(), auth.view_of(), login.database.clone(), greeting.auth_plugin.clone(), lenenc_auth)
+    MysqlConn.write_packet(mut conn, response.view_of(), d)?
+    loop {
+        let packet = MysqlConn.read_packet(mut conn, d)?
+        if packet.is_empty() {
+            fail broke(mut conn, .Protocol("an empty packet during the login"))
+        }
+        let head = packet[0]
+        if head == HEAD_OK {
+            try { decode_ok(packet.view_of())? } catch { e => fail broke(mut conn, e) }
+            return
+        }
+        if head == HEAD_ERR {
+            fail .Server(decode_err(packet.view_of()))
+        }
+        if head == HEAD_AUTH_SWITCH {
+            let r = Reader.new(packet.view_of())
+            reader_skip(mut r)
+            let plugin = try { Reader.cstr(mut r, "the plugin name of an authentication switch")? } catch { e => fail broke(mut conn, e) }
+            // The seed is 20 bytes and a filler; a shorter one is padded, never refused.
+            let seed = try { Reader.take(mut r, std.num.min(20, Reader.left(r)), "the seed of an authentication switch")? } catch { e => fail broke(mut conn, e) }
+            let salt: [u8; 20] = [0; 20]
+            let i: u64 = 0
+            while i < 20 && i < seed.len() {
+                salt[i] = seed[i]
+                i += 1
+            }
+            let reply = scramble_for(plugin, pw_bytes.view_of(), salt)?
+            MysqlConn.write_packet(mut conn, reply.view_of(), d)?
+        } else if head == HEAD_AUTH_MORE_DATA {
+            let data = packet[1..]
+            if data.len() == 1 && data[0] == CACHE_SHA2_FAST_OK {
+                // The fast authentication succeeded; the OK packet follows.
+            } else if data.len() == 1 && data[0] == CACHE_SHA2_PERFORM_FULL_AUTH {
+                if !conn.tls {
+                    fail .Auth("the server asked for the full caching_sha2_password authentication, which qdx speaks over TLS only")
+                }
+                let cleartext = str_bytes(password)
+                cleartext.push_byte(0)
+                let written = try MysqlConn.write_packet(mut conn, cleartext.view_of(), d)
+                cleartext.zeroize()
+                written?
+            } else {
+                fail broke(mut conn, .Protocol("unexpected data in an authentication packet"))
+            }
+        } else {
+            fail broke(mut conn, .Protocol("an unexpected packet answered the login: header ${head.to_u64()}"))
+        }
+    }
+}
+
+/// What the server answered to a statement: a result set, whose rows are read one at a time
+/// after this, or a statement that changed something.
+pub enum QueryStart {
+    Mutation {
+        affected_rows: u64
+        info: str
+        warnings: u16
+    }
+    ResultSet {
+        columns: Vec<ColumnDef>
+    }
+}
+
+/// Sends `sql` as one `COM_QUERY` and reads the head of its answer. A result set comes back
+/// with its column definitions, which every row after it is shaped by.
+pub fn MysqlConn.query_start(mut conn: MysqlConn, sql: str, d: Deadline) -> QueryStart needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    conn.seq = 0
+    let command = encode_command(COM_QUERY, str_bytes(sql).view_of())
+    MysqlConn.write_packet(mut conn, command.view_of(), d)?
+    let packet = MysqlConn.read_packet(mut conn, d)?
+    if packet.is_empty() {
+        fail broke(mut conn, .Protocol("an empty packet answered a query"))
+    }
+    let head = packet[0]
+    if head == HEAD_OK {
+        let ok = try { decode_ok(packet.view_of())? } catch { e => fail broke(mut conn, e) }
+        return .Mutation { affected_rows: ok.affected_rows, info: ok.info, warnings: ok.warnings }
+    }
+    if head == HEAD_ERR {
+        fail .Server(decode_err(packet.view_of()))
+    }
+    if head == HEAD_LOCAL_INFILE {
+        // No file of this machine ever goes to a server. The server now waits for one, so
+        // nothing can be found on the connection again.
+        fail broke(mut conn, .LocalInfile)
+    }
+    let r = Reader.new(packet.view_of())
+    let count = try { Reader.lenenc(mut r, "the column count of a result set")? } catch { e => fail broke(mut conn, e) }
+    if count == 0 || count > MAX_COLUMNS {
+        fail broke(mut conn, .Protocol("a result set announces $count columns"))
+    }
+    let columns: Vec<ColumnDef> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let def = MysqlConn.read_packet(mut conn, d)?
+        let parsed = try { decode_column_def(def.view_of())? } catch { e => fail broke(mut conn, e) }
+        columns.push(parsed)
+    }
+    let end = MysqlConn.read_packet(mut conn, d)?
+    if is_eof(end.view_of()) {
+        try { decode_eof(end.view_of())? } catch { e => fail broke(mut conn, e) }
+    } else if is_err(end.view_of()) {
+        fail .Server(decode_err(end.view_of()))
+    } else {
+        fail broke(mut conn, .Protocol("the column definitions of a result set end with no EOF packet"))
+    }
+    .ResultSet { columns }
+}
+
+/// The next row of the result set whose columns were read, as the text protocol sends it: one
+/// length-encoded string per column, `0xfb` for a `NULL`. `.None` at the EOF that ends it.
+pub fn MysqlConn.next_row(mut conn: MysqlConn, column_count: u64, d: Deadline) -> Option<Vec<Option<Vec<u8>>>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    let packet = MysqlConn.read_packet(mut conn, d)?
+    if is_eof(packet.view_of()) {
+        return .None
+    }
+    if is_err(packet.view_of()) {
+        fail .Server(decode_err(packet.view_of()))
+    }
+    let r = Reader.new(packet.view_of())
+    let cells: Vec<Option<Vec<u8>>> = Vec.with_capacity(std.num.min(column_count, 64))
+    for _ in 0..column_count {
+        if Reader.left(r) == 0 {
+            fail broke(mut conn, .Protocol("a row carries fewer cells than the result set has columns"))
+        }
+        if reader_peek(r, HEAD_NULL) {
+            reader_skip(mut r)
+            cells.push(.None)
+        } else {
+            let cell = try { Reader.lenenc_bytes(mut r, "a cell of a row")? } catch { e => fail broke(mut conn, e) }
+            cells.push(.Some(cell))
+        }
+    }
+    .Some(cells)
+}
+
+/// Reads and discards the rest of a result set, so that the statements after it can run on the
+/// connection.
+pub fn MysqlConn.drain(mut conn: MysqlConn, column_count: u64, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    let draining = true
+    while draining {
+        let next = MysqlConn.next_row(mut conn, column_count, d)?
+        if next is .None {
+            draining = false
+        }
+    }
+}
+
+/// Sends `COM_PING` and reads its OK.
+pub fn MysqlConn.ping(mut conn: MysqlConn, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    conn.seq = 0
+    MysqlConn.write_packet(mut conn, [COM_PING], d)?
+    let packet = MysqlConn.read_packet(mut conn, d)?
+    if is_ok(packet.view_of()) {
+        return
+    }
+    if is_err(packet.view_of()) {
+        fail .Server(decode_err(packet.view_of()))
+    }
+    fail broke(mut conn, .Protocol("an unexpected packet answered a ping"))
+}
+
+/// Runs one statement that returns no rows, without bounding it first: the statements that
+/// bound another one go through here.
+fn command_drop(mut conn: MysqlConn, sql: str, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    let started = MysqlConn.query_start(mut conn, sql, d)?
+    match move started {
+        .Mutation { .. } => (),
+        .ResultSet { columns } => MysqlConn.drain(mut conn, columns.len(), d)?,
+    }
+}
+
+/// Bounds the next statement on the server itself, so that a statement the client stops
+/// waiting for is stopped by the server too. Re-asserted before every statement, since one
+/// statement of a write batch can clear it for the ones after it. MariaDB older than 10.1 has
+/// no such setting: there only the client's deadline bounds the statement.
+fn assert_timeout(mut conn: MysqlConn, timeout_ms: u64, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    if timeout_statement(conn.kind, timeout_ms) is .Some(sql) {
+        let dropped = try command_drop(mut conn, sql, d)
+        match move dropped {
+            .Ok(_) => (),
+            .Err(e) => {
+                // MariaDB older than 10.1 has no such setting: only the client's deadline
+                // bounds the statement there. MySQL is asked for it or the call fails.
+                if conn.kind != .Mariadb {
+                    fail e
+                }
+                let _ = e
+            },
+        }
+    }
+}
+
+/// Runs one statement that returns no rows (`START TRANSACTION`, `COMMIT`, ...), bounded on the
+/// server first by `timeout_ms`.
+pub fn MysqlConn.run_drop(mut conn: MysqlConn, sql: str, timeout_ms: u64, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    assert_timeout(mut conn, timeout_ms, d)?
+    command_drop(mut conn, sql, d)?
+}
+
+/// Runs one statement for the rows it reports having written, bounded on the server first. A
+/// statement that answers with a result set instead has it read to the end and reports `0`.
+pub fn MysqlConn.execute(mut conn: MysqlConn, sql: str, timeout_ms: u64, d: Deadline) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } fails { WireError } {
+    assert_timeout(mut conn, timeout_ms, d)?
+    let started = MysqlConn.query_start(mut conn, sql, d)?
+    match move started {
+        .Mutation { affected_rows, .. } => affected_rows,
+        .ResultSet { columns } => {
+            MysqlConn.drain(mut conn, columns.len(), d)?
+            0
+        },
+    }
+}
+
+/// Runs one statement and reads its rows as they arrive, keeping at most `max_rows` plus one
+/// (the extra row proves the cap was hit) within `budget`. Once nothing more is kept, the rest
+/// of the result is read and discarded when `drain` is set, so that the statements that follow
+/// can run on this connection; otherwise reading stops there, and the connection is marked as
+/// one to let go (`undrained`): the rows left behind could never be found again.
+pub fn MysqlConn.run(mut conn: MysqlConn, sql: str, max_rows: u64, mut budget: ByteBudget, drain: bool, timeout_ms: u64, d: Deadline) -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { WireError } {
+    assert_timeout(mut conn, timeout_ms, d)?
+    let started = MysqlConn.query_start(mut conn, sql, d)?
+    let defs: Vec<ColumnDef> = []
+    match move started {
+        .Mutation { affected_rows, .. } => return .Mutation(affected_rows),
+        .ResultSet { columns } => defs = columns,
+    }
+    let count = defs.len()
+    let fetched = Fetched.new(column_metas(defs.view_of()), max_rows)
+    let reading = true
+    while reading {
+        if Fetched.full(fetched) {
+            reading = false
+            continue
+        }
+        let next = MysqlConn.next_row(mut conn, count, d)?
+        match move next {
+            .None => reading = false,
+            .Some(values) => Fetched.keep(mut fetched, values, defs.view_of(), mut budget),
+        }
+    }
+    if Fetched.full(fetched) {
+        if drain {
+            MysqlConn.drain(mut conn, count, d)?
+        } else {
+            // Reading stops here: the rest of the result stays unread, so the connection can
+            // take no further command.
+            conn.undrained = true
+        }
+    }
+    .Rows(fetched)
+}
+
+/// Opens a connection, negotiates TLS, logs in, and hands back the session. Whatever became of
+/// the attempt, nothing is left open behind it.
+pub fn open_session(config: MysqlConfig, database: Option<str>, d: Deadline) -> MysqlConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { WireError } {
+    let fd = tcp_connect(MysqlTarget { host: config.host.clone(), port: config.port }, d)?
+    let conn = MysqlConn.over_socket(move fd)
+    conn.kind = config.kind
+    let started = start_on(move conn, config, database, d)
+    match move started {
+        .Ok(conn) => conn,
+        .Err(e) => fail e,
+    }
+}
+
+/// The session `conn` carried to a logged-in state, or the failure of that, with the
+/// connection dropped behind it.
+fn start_on(move conn: MysqlConn, config: MysqlConfig, database: Option<str>, d: Deadline) -> Result<MysqlConn, WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    let login = Login {
+        username: if config.username is .Some(user) { user.clone() } else { "" },
+        password: qdx.crypto.SecretString.expose(config.password).to_owned(),
+        database: database.clone(),
+    }
+    let negotiated = negotiate_tls(move conn, config.tls, database, config.host.clone(), config.ca_pem.clone(), d)
+    match move negotiated {
+        .Err(e) => .Err(e),
+        .Ok(triple) => {
+            let conn = triple.0
+            let greeting = triple.2
+            let logged = try MysqlConn.login(mut conn, greeting, login, d)
+            match move logged {
+                .Ok(_) => .Ok(conn),
+                .Err(e) => {
+                    MysqlConn.discard(move conn)
+                    .Err(e)
+                },
+            }
+        },
+    }
+}
+
+/// Asks the server, on a connection of its own, to stop the statement of connection `id`.
+/// MySQL stops a `SELECT` by `max_execution_time` by itself, but nothing else: a write that
+/// outlived its deadline would run on otherwise. Best effort: a server that cannot be reached
+/// now, or refuses, leaves nothing to do.
+fn cancel(config: MysqlConfig, id: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    let by = Deadline.after(std.sys.Clock.now(), CANCEL_TIMEOUT_MS)
+    let opened = try open_session(config, .None, by)
+    let conn = match move opened {
+        .Ok(conn) => conn,
+        .Err(_) => return,
+    }
+    let _ = try MysqlConn.run_drop(mut conn, "KILL QUERY ${id.to_u64()}", CANCEL_TIMEOUT_MS, by)
+    MysqlConn.close(move conn)
+}
+
+/// Opens a connection, runs `body` on it under the deadline `d`, and lets the connection go.
+///
+/// `body` hands back what it did as a `Result`, so that the connection is let go the right way
+/// whatever came of it. When the deadline passed, the connection is dropped with its statement
+/// still in flight (nothing reuses it), the server is asked to stop that statement, and the
+/// call reports the timeout. A connection that broke is dropped the same way; any other outcome
+/// ends it with `COM_QUIT`.
+pub fn call<T>(config: MysqlConfig, database: Option<str>, timeout_ms: u64, d: Deadline, secret: str, body: (mut MysqlConn) -> Result<T, qdx.core.QdxError>) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let now = std.sys.Clock.now()
+    let connect_by = Deadline.earliest(d, Deadline.after(now, config.connect_timeout_ms))
+    let opened = try open_session(config, database.clone(), connect_by)
+    let conn = match move opened {
+        .Ok(conn) => conn,
+        .Err(e) => fail wire_failure(e, config.kind, secret, timeout_ms),
+    }
+    let id = conn.connection_id
+    let ran = body(mut conn)
+    // A connection that timed out, broke, or stopped with a result half read is dropped
+    // without a word, and never handed to anyone again; any other is said goodbye to.
+    let timed_out = conn.timed_out
+    let spent = timed_out || conn.broken || conn.undrained
+    match move ran {
+        .Ok(value) => {
+            if spent {
+                MysqlConn.discard(move conn)
+            } else {
+                MysqlConn.close(move conn)
+            }
+            value
+        },
+        .Err(e) => {
+            if spent {
+                MysqlConn.discard(move conn)
+                if timed_out {
+                    cancel(config, id)
+                }
+            } else {
+                MysqlConn.close(move conn)
+            }
+            fail e
+        },
+    }
+}

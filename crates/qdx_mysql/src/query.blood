@@ -1,0 +1,1106 @@
+/// The calls that run caller-supplied SQL: ad-hoc statement batches, the browse and count
+/// queries, query plans, and the staged cell edits.
+///
+/// Nothing a caller types reaches the server before the policy has parsed it: the statements
+/// `qdx.core.validate_sql_statements_for_driver` hands back for the MySQL dialect are the only
+/// ones that run, each exactly as rendered, one `COM_QUERY` each. Under a readonly policy that
+/// refuses every write, and under every policy it refuses what reaches outside the database:
+/// `INTO OUTFILE` and `INTO DUMPFILE` write files on the server and are never permitted.
+/// Readonly is enforced three times over: the policy refuses every statement but a verified
+/// read, every such batch runs inside `START TRANSACTION READ ONLY` so that the server refuses a
+/// change itself, and every statement is bounded on the server by `max_execution_time` (MySQL)
+/// or `max_statement_time` (MariaDB) as well as by the client's deadline. A profile that may
+/// not see other databases has every statement confined to its own as well, compared the way
+/// MySQL compares database names: case-sensitively.
+namespace qdx.mysql
+
+/// Most staged edits a single transaction applies.
+pub const MAX_STAGED_EDITS: u64 = 500
+
+/// Most plan rows an `EXPLAIN` may list before the server stops at the cap.
+pub const MAX_PLAN_ROWS: u64 = MAX_CATALOG_ROWS
+
+/// Most lines of an `EXPLAIN ANALYZE` outline that are read as steps. The rest is left out,
+/// and the plan ends in a step that says how many.
+pub const MAX_OUTLINE_LINES: u64 = 4096
+
+/// Most levels an outline is nested to. A step indented under the deepest level hangs beside
+/// the step there instead, and the plan says so.
+pub const MAX_OUTLINE_DEPTH: u64 = 64
+
+/// Most levels of an `EXPLAIN FORMAT=JSON` tree that are read as steps.
+const MAX_JSON_PLAN_DEPTH: u64 = 256
+
+/// The `START TRANSACTION` form that makes the server refuse every change to data.
+const READ_ONLY_TRANSACTION: str = "START TRANSACTION READ ONLY"
+
+/// Whether a call may change the database: only when both the policy and the profile say so.
+pub fn allows_writes(policy: qdx.core.ExecutionPolicy, profile_readonly: bool) -> bool fails { qdx.core.QdxError } {
+    if policy.readonly {
+        return false
+    }
+    if profile_readonly {
+        fail .ReadOnlyViolation("cannot run a write on a readonly connection profile")
+    }
+    true
+}
+
+/// Refuses an object that is not named.
+pub fn ensure_named(name: str) fails { qdx.core.QdxError } {
+    if name.trim().is_empty() {
+        fail .Query("object name must not be empty")
+    }
+}
+
+/// `ran`, with a failure of the wire put into the one error type of `qdx`.
+fn unwire<T>(move ran: Result<T, WireError>, kind: qdx.core.DriverKind, secret: str, timeout_ms: u64) -> T fails { qdx.core.QdxError } {
+    match move ran {
+        .Ok(value) => value,
+        .Err(e) => fail wire_failure(e, kind, secret, timeout_ms),
+    }
+}
+
+/// Confines every statement of a batch to `database` when the profile may not see other
+/// databases. MySQL and MariaDB compare database names case-sensitively (a Linux server with
+/// `lower_case_table_names = 0`), and so does this: `sales` is not `Sales`. A profile that names
+/// no database has no boundary to check against, which `qdx.core.confined_database` says.
+pub fn confine(kind: qdx.core.DriverKind, move statements: Vec<str>, database: Option<str>, show_all_databases: bool) -> Vec<str> fails { qdx.core.QdxError } {
+    if !show_all_databases {
+        if qdx.core.confined_database(kind, database) is .Some(allowed) {
+            for statement in statements.view_of() {
+                qdx.core.ensure_sql_confined_for_driver(kind, statement.clone(), allowed.clone())?
+            }
+        }
+    }
+    statements
+}
+
+/// Validates a caller's batch before anything is sent, so a rejected batch never reaches the
+/// server. A readonly profile is held to the readonly rules whatever policy the caller carries,
+/// and a profile that may not see other databases has every statement confined to its own.
+pub fn validated(kind: qdx.core.DriverKind, sql: str, policy: qdx.core.ExecutionPolicy, may_write: bool, database: Option<str>, show_all_databases: bool) -> Vec<str> fails { qdx.core.QdxError } {
+    let statements = qdx.core.validate_sql_statements_for_driver(kind, sql, qdx.core.ExecutionPolicy { readonly: !may_write, ..policy })?
+    confine(kind, move statements, database, show_all_databases)?
+}
+
+/// Validates each statement of a batch on its own, as a write when `may_write`, and confines
+/// them like `validated`. What comes back is the text the validator checked.
+fn validated_each(kind: qdx.core.DriverKind, move statements: Vec<str>, policy: qdx.core.ExecutionPolicy, may_write: bool, database: Option<str>, show_all_databases: bool) -> Vec<str> fails { qdx.core.QdxError } {
+    let out: Vec<str> = []
+    for statement in statements.view_of() {
+        let checked = qdx.core.validate_sql_statements_for_driver(kind, statement.clone(), qdx.core.ExecutionPolicy { readonly: !may_write, ..policy })?
+        if checked.len() != 1 {
+            fail .Query("a statement did not render as exactly one statement")
+        }
+        out.push(checked[0].clone())
+    }
+    confine(kind, move out, database, show_all_databases)?
+}
+
+/// The database a request names: the namespace itself, or the connection's own database when
+/// the request left it empty. A profile that may not see other databases is refused a request
+/// that names another, compared the way MySQL compares names: case-sensitively.
+pub fn scoped_namespace(r#namespace: str, database: Option<str>, show_all_databases: bool) -> str fails { qdx.core.QdxError } {
+    let named = r#namespace.trim()
+    let own = if database is .Some(db) { db.trim() } else { "" }
+    if named.is_empty() {
+        return own.clone()
+    }
+    if !show_all_databases && !own.is_empty() && named != own {
+        fail .ReadOnlyViolation("query references database '${echoed(named)}' outside the profile's allowed database '${echoed(own)}'")
+    }
+    named.clone()
+}
+
+/// Quotes an identifier with backticks, doubling any embedded backtick.
+pub fn quote_ident(ident: str) -> str {
+    "`${ident.replace("`", "``")}`"
+}
+
+/// `` `namespace`.`name` ``, each part one backtick-quoted identifier.
+pub fn qualified(r#namespace: str, name: str) -> str {
+    "${quote_ident(r#namespace)}.${quote_ident(name)}"
+}
+
+/// The nanoseconds `start` ago, in milliseconds.
+fn elapsed_ms(start: u64) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start) / 1_000_000
+}
+
+/// The one result a statement's outcome becomes.
+fn result_of(index: u64, elapsed: u64, move outcome: Outcome, max_rows: u64) -> qdx.core.QueryResult {
+    match move outcome {
+        .Rows(fetched) => {
+            let (tabular, warnings) = Fetched.into_result(fetched, max_rows)
+            qdx.core.QueryResult { statement_index: index, elapsed_ms: elapsed, result: .Tabular(tabular), warnings }
+        },
+        .Mutation(affected) => qdx.core.QueryResult {
+            statement_index: index,
+            elapsed_ms: elapsed,
+            result: .Mutation(qdx.core.MutationResult { affected_rows: affected, summary: "$affected row(s) affected" }),
+            warnings: [],
+        },
+    }
+}
+
+/// Whether a rendered statement begins or ends a transaction, or changes whether the session
+/// commits by itself: a batch does such things on its own, outside any transaction qdx would
+/// open for it.
+fn controls_transaction(stmt: str) -> bool {
+    let head = first_keyword(stmt)
+    head == "BEGIN" || head == "START" || head == "COMMIT" || head == "ROLLBACK" || head == "SAVEPOINT" || head == "SET"
+}
+
+/// Whether a rendered statement could leave a transaction open for the batch to end.
+fn opens_transaction(stmt: str) -> bool {
+    let head = first_keyword(stmt)
+    head == "BEGIN" || head == "START" || head == "SET"
+}
+
+fn first_keyword(stmt: str) -> str {
+    let head = stmt.trim_start()
+    let end: u64 = 0
+    while end < head.len() && std.text.is_ascii_alpha(head.byte(end)) {
+        end += 1
+    }
+    std.text.ascii_upper_str(head[..end].clone())
+}
+
+/// Whether any statement of `statements` manages a transaction of its own.
+fn any_controls_transaction(statements: [str]) -> bool {
+    for stmt in statements {
+        if controls_transaction(stmt.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs the statements one after the other and reports each one, all charged to the batch's
+/// shared byte `budget`, each with what is left of the deadline.
+fn run_statements(mut conn: MysqlConn, statements: [str], may_write: bool, max_rows: u64, timeout_ms: u64, d: Deadline, mut budget: ByteBudget, secret: str) -> Vec<qdx.core.QueryResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let kind = conn.kind
+    let results: Vec<qdx.core.QueryResult> = Vec.with_capacity(statements.len())
+    let index: u64 = 0
+    while index < statements.len() {
+        let start = std.sys.Clock.now()
+        let last = index + 1 == statements.len()
+        // The rest of a result beyond the caps is read and discarded unless this is the last
+        // statement of a readonly batch, so that the statements after it can run on the
+        // connection; a write's rows are always read to the end.
+        let drain = !last || may_write
+        let outcome = try MysqlConn.run(mut conn, statements[index].clone(), max_rows, mut budget, drain, timeout_ms, d)
+        results.push(result_of(index, elapsed_ms(start), unwire(move outcome, kind, secret, timeout_ms)?, max_rows))
+        index += 1
+    }
+    results
+}
+
+/// Runs a statement batch on one connection.
+///
+/// A readonly batch runs inside `START TRANSACTION READ ONLY`, so the server itself refuses
+/// every change to data. Several statements that may write are one transaction, so a statement
+/// that fails, or a batch that runs out of time, leaves none of the earlier ones applied; a
+/// batch that begins or ends transactions of its own is left to do so, and whatever transaction
+/// it leaves open is rolled back when the connection closes.
+fn run_batch(mut conn: MysqlConn, statements: [str], may_write: bool, max_rows: u64, timeout_ms: u64, d: Deadline, secret: str) -> Vec<qdx.core.QueryResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let kind = conn.kind
+    let own_transaction = if may_write {
+        statements.len() > 1 && !any_controls_transaction(statements)
+    } else {
+        unwire(try MysqlConn.run_drop(mut conn, READ_ONLY_TRANSACTION, timeout_ms, d), kind, secret, timeout_ms)?
+        false
+    }
+    if own_transaction {
+        unwire(try MysqlConn.run_drop(mut conn, "START TRANSACTION", timeout_ms, d), kind, secret, timeout_ms)?
+    }
+    let budget = ByteBudget.new(MAX_RESULT_BYTES)
+    let outcome = try run_statements(mut conn, statements, may_write, max_rows, timeout_ms, d, mut budget, secret)
+    // Whatever became of the batch, the transaction is ended here and now: it must not be
+    // left to the next call, which starts afresh. A readonly batch whose last statement
+    // stopped at a cap with rows left unread is the one exception: that connection is out of
+    // step, so the transaction ends by letting the connection go, which the server rolls back.
+    let failed = outcome is .Err(_)
+    let end = if may_write && failed { "ROLLBACK" } else { "COMMIT" }
+    let ended: Result<(), WireError> = if conn.undrained { .Ok(()) } else { try MysqlConn.run_drop(mut conn, end, timeout_ms, d) }
+    let results = match move outcome {
+        .Ok(results) => results,
+        .Err(e) => fail e,
+    }
+    unwire(move ended, kind, secret, timeout_ms)?
+    if may_write && !own_transaction && results.len() > 0 {
+        // A transaction the batch may have left open was closed by `COMMIT` above: say which.
+        for stmt in statements {
+            if opens_transaction(stmt.clone()) {
+                results[results.len() - 1].warnings.push("The batch manages transactions of its own; a transaction it left open ended with the batch")
+                break
+            }
+        }
+    }
+    results
+}
+
+/// Runs a caller's statement batch. Nothing but the statements the policy hands back run, each
+/// exactly as rendered, on one connection that is let go afterwards.
+pub fn execute_query(config: MysqlConfig, database: Option<str>, sql: str, policy: qdx.core.ExecutionPolicy, profile_readonly: bool, show_all_databases: bool, secret: str) -> Vec<qdx.core.QueryResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let may_write = allows_writes(policy, profile_readonly)?
+    // Validated before the connection is opened, so a rejected batch never waits for one.
+    let statements = validated(config.kind, sql, policy, may_write, database.clone(), show_all_databases)?
+    // One wall-clock deadline for the whole batch: a statement gets what the earlier ones left.
+    let d = Deadline.after(std.sys.Clock.now(), policy.timeout_ms)
+    call(config, database, policy.timeout_ms, d, secret) { mut conn =>
+        try run_batch(mut conn, statements.view_of(), may_write, policy.max_rows, policy.timeout_ms, d, secret)
+    }?
+}
+
+/// The first cell of the first row of a result, or `.Null` when there is none.
+fn first_cell(results: Vec<qdx.core.QueryResult>) -> qdx.core.DataValue {
+    for result in results.view_of() {
+        if result.result is .Tabular(tabular) {
+            for row in tabular.rows.view_of() {
+                if row.get_view(0) is .Some(cell) {
+                    return cell.to_owned()
+                }
+            }
+        }
+    }
+    .Null
+}
+
+/// Counts the rows of `namespace.name`, narrowed by `filter`. The filter is spliced into the
+/// statement and the whole statement is validated under a readonly policy, whatever policy the
+/// caller carries: a count never needs to change anything.
+pub fn count_rows(config: MysqlConfig, database: Option<str>, r#namespace: str, name: str, filter: Option<str>, policy: qdx.core.ExecutionPolicy, show_all_databases: bool, secret: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    ensure_named(name)?
+    let r#namespace = scoped_namespace(r#namespace, database.clone(), show_all_databases)?
+    let sql = "SELECT COUNT(*) FROM ${qualified(r#namespace, name)}"
+    if filter is .Some(clause) {
+        let predicate = qdx.core.normalize_sql_where_clause_for_driver(config.kind, clause)?
+        if !predicate.is_empty() {
+            sql.push(" WHERE ")
+            sql.push(predicate)
+        }
+    }
+    let statements = validated(config.kind, sql, policy, false, database.clone(), show_all_databases)?
+    if statements.len() != 1 {
+        fail .Query("row count must stay a single statement, got ${statements.len()}")
+    }
+    let one: Vec<str> = [statements[0].clone()]
+    let d = Deadline.after(std.sys.Clock.now(), policy.timeout_ms)
+    let count = call(config, .Some(r#namespace), policy.timeout_ms, d, secret) { mut conn =>
+        let results = try run_batch(mut conn, one.view_of(), false, 1, policy.timeout_ms, d, secret)
+        match move results {
+            .Ok(results) => .Ok(first_cell(results)),
+            .Err(e) => .Err(e),
+        }
+    }?
+    match move count {
+        .Int(count) => if count > 0 { count.to_u64() } else { 0 },
+        .Decimal(count) => {
+            let parsed: Option<u64> = try std.num.parse_u64(count.trim())
+            parsed ?? 0
+        },
+        .Float(count) => if count > 0.0 { count.to_u64() } else { 0 },
+        _ => fail .Query("the row count came back in a form qdx cannot read"),
+    }
+}
+
+/// Browses one object with the query the policy builds and verifies, read-only whatever the
+/// policy of the call. One row more than the limit is asked for: finding it proves the object
+/// has more rows.
+pub fn browse_object(config: MysqlConfig, database: Option<str>, request: qdx.core.BrowseRequest, policy: qdx.core.ExecutionPolicy, show_all_databases: bool, secret: str) -> qdx.core.QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    ensure_named(request.container)?
+    let r#namespace = scoped_namespace(request.r#namespace, database.clone(), show_all_databases)?
+    let scoped = qdx.core.BrowseRequest {
+        r#namespace: r#namespace.clone(),
+        container: request.container.clone(),
+        filter: request.filter.clone(),
+        order_by: request.order_by.clone(),
+        limit: request.limit,
+        offset: request.offset,
+    }
+    let built = qdx.core.build_sql_browse_query_for_driver(config.kind, scoped, policy)?
+    let statements = confine(config.kind, [built.sql.clone()], database.clone(), show_all_databases)?
+    let statement = statements[0].clone()
+    let limit = std.num.min(request.limit, policy.max_rows)
+    let fetch = if limit == 18_446_744_073_709_551_615 { limit } else { limit + 1 }
+    let d = Deadline.after(std.sys.Clock.now(), policy.timeout_ms)
+    call(config, .Some(r#namespace), policy.timeout_ms, d, secret) { mut conn =>
+        let start = std.sys.Clock.now()
+        let budget = ByteBudget.new(MAX_RESULT_BYTES)
+        let outcome = try MysqlConn.run(mut conn, statement, fetch, mut budget, false, policy.timeout_ms, d)
+        match move outcome {
+            .Ok(.Rows(fetched)) => {
+                let (tabular, warnings) = Fetched.into_result(fetched, limit)
+                .Ok(qdx.core.QueryResult { statement_index: 0, elapsed_ms: elapsed_ms(start), result: .Tabular(tabular), warnings })
+            },
+            .Ok(.Mutation(_)) => .Err(.Query("the server answered the browse without a result set")),
+            .Err(e) => .Err(wire_failure(e, config.kind, secret, policy.timeout_ms)),
+        }
+    }?
+}
+
+/// Whether an error says the server did not understand `FORMAT=JSON`.
+fn names_format(e: WireError) -> bool {
+    if e is .Server(err) {
+        return std.text.ascii_lower_str(err.message).contains("format")
+    }
+    false
+}
+
+/// Runs one `EXPLAIN` form and returns the plan rows it answered with.
+fn read_plan(mut conn: MysqlConn, prefix: str, target: str, mut budget: ByteBudget, timeout_ms: u64, d: Deadline) -> Result<Vec<qdx.core.TabularResult>, WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    let outcome = try MysqlConn.run(mut conn, "$prefix $target", MAX_PLAN_ROWS, mut budget, false, timeout_ms, d)
+    match move outcome {
+        .Ok(.Rows(fetched)) => .Ok([Fetched.into_result(fetched, MAX_PLAN_ROWS).0]),
+        .Ok(.Mutation(_)) => .Err(.Protocol("the server answered EXPLAIN without a result set")),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Plans a statement on an open connection, inside a read-only transaction.
+fn explain_on(mut conn: MysqlConn, kind: qdx.core.DriverKind, analyze: bool, preferred: str, fallback: Option<str>, target: str, timeout_ms: u64, d: Deadline) -> Result<qdx.core.ExplainPlan, WireError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    let started = try MysqlConn.run_drop(mut conn, READ_ONLY_TRANSACTION, timeout_ms, d)
+    if started is .Err(e) {
+        return .Err(e)
+    }
+    let budget = ByteBudget.new(MAX_RESULT_BYTES)
+    let outcome = read_plan(mut conn, preferred, target, mut budget, timeout_ms, d)
+    if fallback is .Some(plain) {
+        let retry = if outcome is .Err(e) { names_format(e) } else { false }
+        if retry {
+            // MySQL 5.6 has no `FORMAT=JSON`: it answers the plain tabular plan instead.
+            outcome = read_plan(mut conn, plain, target, mut budget, timeout_ms, d)
+        }
+    }
+    // A plan cut at the row cap leaves the connection out of step: the transaction then ends
+    // with the connection, which the caller lets go.
+    if !conn.undrained {
+        let _ = try MysqlConn.run_drop(mut conn, "COMMIT", timeout_ms, d)
+    }
+    match move outcome {
+        .Ok(rows) => .Ok(plan_from(kind, analyze, rows)),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Plans a statement. `EXPLAIN ANALYZE` (MySQL 8) and `ANALYZE` (MariaDB) run the statement
+/// they explain, so the statement must be a read whatever policy the caller carries; it is
+/// then run under the readonly guards of every other read.
+pub fn explain_query(config: MysqlConfig, database: Option<str>, sql: str, analyze: bool, policy: qdx.core.ExecutionPolicy, show_all_databases: bool, secret: str) -> qdx.core.ExplainPlan needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let statements = validated(config.kind, sql, policy, false, database.clone(), show_all_databases)?
+    if statements.is_empty() {
+        fail .Query("nothing to explain")
+    }
+    let target = statements[0].clone()
+    let (preferred, fallback): (str, Option<str>) = match config.kind {
+        .Mysql => if analyze { ("EXPLAIN ANALYZE", .None) } else { ("EXPLAIN FORMAT=JSON", .Some("EXPLAIN")) },
+        .Mariadb => if analyze { ("ANALYZE", .None) } else { ("EXPLAIN", .None) },
+        _ => fail .InvalidInput("${qdx.core.DriverKind.display_name(config.kind)} is not spoken over the MySQL protocol"),
+    }
+    let d = Deadline.after(std.sys.Clock.now(), policy.timeout_ms)
+    call(config, database, policy.timeout_ms, d, secret) { mut conn =>
+        let planned = explain_on(mut conn, config.kind, analyze, preferred, fallback, target, policy.timeout_ms, d)
+        match move planned {
+            .Ok(plan) => .Ok(plan),
+            .Err(e) => .Err(wire_failure(e, config.kind, secret, policy.timeout_ms)),
+        }
+    }?
+}
+
+/// `part` as an SQL string literal: a quote is doubled, which reads the same whether or not
+/// the server escapes with backslashes.
+fn quoted_literal(part: str) -> str {
+    "'${part.replace("'", "''")}'"
+}
+
+/// The SQL string literal for `value`, exact under either backslash reading of the server: a
+/// quote is doubled, and a backslash is written `CHAR(92)` outside any string, because whether
+/// a backslash escapes depends on the server's `sql_mode` (`NO_BACKSLASH_ESCAPES`), which qdx
+/// cannot see.
+pub fn literal(value: str) -> str {
+    if !value.contains("\\") {
+        return quoted_literal(value)
+    }
+    let parts: Vec<str> = []
+    let ix: u64 = 0
+    for part in value.split("\\") {
+        if ix > 0 {
+            parts.push("CHAR(92)")
+        }
+        if !part.is_empty() {
+            parts.push(quoted_literal(part))
+        }
+        ix += 1
+    }
+    "CONCAT(${std.text.join(parts, ", ")})"
+}
+
+/// A cell as an SQL literal that reads the same under either backslash reading of the server:
+/// text through `literal`, bytes as a hex literal, numbers as they print, `NULL` as `NULL`.
+fn literal_value(move value: qdx.core.DataValue) -> str fails { qdx.core.QdxError } {
+    match move value {
+        .Null => "NULL",
+        .Bool(flag) => if flag { "1" } else { "0" },
+        .Int(number) => "$number",
+        .Float(number) => {
+            if !number.is_finite() {
+                fail .Query("a floating-point cell that is not a finite number cannot be written as a literal")
+            }
+            let text = "$number"
+            if !text.contains(".") && !text.contains("e") && !text.contains("E") {
+                return "$text.0"
+            }
+            text
+        },
+        .Bytes(bytes) => "X'${std.enc.hex_str(bytes.view_of())}'",
+        .Json(json) => literal(std.json.Value.encode(json)),
+        .Decimal(text) => literal(text),
+        .String(text) => literal(text),
+        .Timestamp(text) => literal(text),
+        .Uuid(text) => literal(text),
+        .ObjectId(text) => literal(text),
+    }
+}
+
+/// The statement of one staged edit: ``UPDATE `namespace`.`table` SET `column` = value WHERE
+/// `key` = value AND ...``. Every name is one backtick-quoted identifier and every value a
+/// literal that reads the same whatever the server's `sql_mode`; the statement is validated as
+/// a whole before it runs, like anything a caller types.
+fn edit_statement(edit: qdx.core.StagedEdit) -> str fails { qdx.core.QdxError } {
+    if edit.primary_key.len() == 0 {
+        fail .Query("table '${echoed(edit.namespace)}.${echoed(edit.container)}' has no primary key for safe row update")
+    }
+    let key: Vec<str> = []
+    for pair in edit.primary_key {
+        let value = literal_value(pair.1.clone())?
+        key.push("${quote_ident(pair.0)} = $value")
+    }
+    let key_sql = std.text.join(key, " AND ")
+    let new_value = literal_value(edit.new_value.clone())?
+    "UPDATE ${qualified(edit.namespace, edit.container)} SET ${quote_ident(edit.column)} = $new_value WHERE $key_sql"
+}
+
+/// Applies staged cell edits in one transaction, or none of them. Each edit is one `UPDATE`
+/// that names its row by primary key; nothing is applied when any of them matches no row, and
+/// a readonly policy or profile is told so before anything is sent.
+pub fn apply_staged_edits(config: MysqlConfig, database: Option<str>, edits: [qdx.core.StagedEdit], policy: qdx.core.ExecutionPolicy, profile_readonly: bool, show_all_databases: bool, secret: str) -> qdx.core.MutationResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    if policy.readonly {
+        fail .ReadOnlyViolation("cannot apply staged edits while connection is readonly")
+    }
+    if profile_readonly {
+        fail .ReadOnlyViolation("cannot apply staged edits: the connection profile is readonly")
+    }
+    if edits.len() == 0 {
+        return qdx.core.MutationResult { affected_rows: 0, summary: "No staged edits to apply" }
+    }
+    if edits.len() > MAX_STAGED_EDITS {
+        fail .Query("too many staged edits: ${edits.len()} exceeds the limit of $MAX_STAGED_EDITS per transaction")
+    }
+    // Every statement is built, validated and confined, and every edit refused, before the
+    // transaction opens.
+    let built: Vec<str> = []
+    for edit in edits {
+        built.push(edit_statement(edit)?)
+    }
+    let statements = validated_each(config.kind, move built, qdx.core.ExecutionPolicy { readonly: false, ..policy }, true, database.clone(), show_all_databases)?
+    let d = Deadline.after(std.sys.Clock.now(), policy.timeout_ms)
+    call(config, database, policy.timeout_ms, d, secret) { mut conn =>
+        let kind = config.kind
+        let begun = try MysqlConn.run_drop(mut conn, "START TRANSACTION", policy.timeout_ms, d)
+        let applied: Result<u64, qdx.core.QdxError> = match move begun {
+            .Ok(_) => apply_edits(mut conn, statements.view_of(), policy.timeout_ms, d, kind, secret),
+            .Err(e) => .Err(wire_failure(e, kind, secret, policy.timeout_ms)),
+        }
+        match move applied {
+            .Ok(affected) => {
+                let committed = try MysqlConn.run_drop(mut conn, "COMMIT", policy.timeout_ms, d)
+                match move committed {
+                    .Ok(_) => .Ok(qdx.core.MutationResult { affected_rows: affected, summary: "$affected row(s) updated from ${statements.len()} staged edit(s)" }),
+                    .Err(e) => .Err(wire_failure(e, kind, secret, policy.timeout_ms)),
+                }
+            },
+            .Err(e) => {
+                let _ = try MysqlConn.run_drop(mut conn, "ROLLBACK", policy.timeout_ms, d)
+                .Err(e)
+            },
+        }
+    }?
+}
+
+/// Runs each edit on the open transaction, and refuses the whole batch when one matched no row.
+fn apply_edits(mut conn: MysqlConn, statements: [str], timeout_ms: u64, d: Deadline, kind: qdx.core.DriverKind, secret: str) -> Result<u64, qdx.core.QdxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    let affected: u64 = 0
+    for sql in statements {
+        let written = try MysqlConn.execute(mut conn, sql.clone(), timeout_ms, d)
+        let rows: u64 = 0
+        match move written {
+            .Ok(count) => rows = count,
+            .Err(e) => return .Err(wire_failure(e, kind, secret, timeout_ms)),
+        }
+        if rows == 0 {
+            return .Err(.Query("a staged edit matched no row: it was deleted, or its key changed, since it was read; nothing was applied"))
+        }
+        affected += rows
+    }
+    .Ok(affected)
+}
+
+/// A plan step with a name and nothing else known about it.
+fn empty_node(operation: str) -> qdx.core.ExplainNode {
+    qdx.core.ExplainNode {
+        operation: operation.clone(),
+        relation: .None,
+        startup_cost: .None,
+        total_cost: .None,
+        estimated_rows: .None,
+        actual_time_ms: .None,
+        actual_rows: .None,
+        detail: .None,
+        children: [],
+    }
+}
+
+fn plain_plan(operation: str, move children: Vec<qdx.core.ExplainNode>, move raw: std.json.Value) -> qdx.core.ExplainPlan {
+    qdx.core.ExplainPlan {
+        root: qdx.core.ExplainNode { children, ..empty_node(operation) },
+        total_cost: .None,
+        execution_time_ms: .None,
+        raw_json: raw,
+    }
+}
+
+/// The field `key` of `node`, or `.Null` when `node` has none.
+fn json_field(node: std.json.Value, key: str) -> std.json.Value {
+    if node.get_view(key) is .Some(value) {
+        return value.to_owned()
+    }
+    .Null
+}
+
+/// The field `key` of `node` when it holds a string.
+fn json_str(node: std.json.Value, key: str) -> Option<str> {
+    if node.get_view(key) is .Some(.Str { value: text }) {
+        return .Some(text.clone())
+    }
+    .None
+}
+
+/// The field `key` of `node` when it holds a whole number.
+fn json_u64(node: std.json.Value, key: str) -> Option<u64> {
+    json_field(node, key).as_u64()
+}
+
+/// The field `key` of `node` when it holds a number, or the text of one: MySQL prints its
+/// costs as strings.
+fn json_f64(node: std.json.Value, key: str) -> Option<f64> {
+    let value = json_field(node, key)
+    if value is .Str { value: text } {
+        let parsed: Option<f64> = try std.num.parse_f64(text.trim())
+        return parsed
+    }
+    value.as_f64()
+}
+
+/// The read cost of a `table` step: `cost_info.read_cost`.
+fn json_read_cost(table: std.json.Value) -> Option<f64> {
+    json_f64(json_field(table, "cost_info"), "read_cost")
+}
+
+/// `node` as an object without the fields in `skip`, and with `extra` added: what a step shows
+/// beyond its name, its relation and its children, or `.None` when that is nothing.
+fn json_described(node: std.json.Value, skip: Vec<str>, extra: Vec<(str, std.json.Value)>) -> Option<str> {
+    let described = std.json.object()
+    if node is .Object { keys, values } {
+        let i: u64 = 0
+        while i < std.buf.len(keys) {
+            let key = std.buf.get(keys, i)
+            if !skip.contains(key.clone()) {
+                described.push(key.clone(), std.buf.get(values, i).clone())
+            }
+            i += 1
+        }
+    }
+    for pair in extra {
+        described.push(pair.0.clone(), pair.1.clone())
+    }
+    let description = described.finish()
+    if std.json.Value.len(description) == 0 {
+        return .None
+    }
+    .Some(std.json.Value.encode(description))
+}
+
+/// The steps listed under a `nested_loop` of `node`, read no deeper than `MAX_JSON_PLAN_DEPTH`.
+fn json_children(node: std.json.Value, depth: u64) -> Vec<qdx.core.ExplainNode> {
+    let children: Vec<qdx.core.ExplainNode> = []
+    if depth < MAX_JSON_PLAN_DEPTH {
+        let loop_value = json_field(node, "nested_loop")
+        if loop_value is .List { items } {
+            let i: u64 = 0
+            while i < std.buf.len(items) {
+                children.push(json_node(std.buf.get(items, i).clone(), depth + 1))
+                i += 1
+            }
+        }
+    }
+    children
+}
+
+/// One step of an `EXPLAIN FORMAT=JSON` tree. A `query_block` is a select, its `nested_loop`
+/// lists the tables it reads (and inner blocks, and subqueries materialized first); a `table`
+/// step is named by its access type and the table it reads. What a step shows beyond that is
+/// kept as its description.
+fn json_node(node: std.json.Value, depth: u64) -> qdx.core.ExplainNode {
+    let operation = "step"
+    let relation: Option<str> = .None
+    let detail: Option<str> = .None
+    let cost: Option<f64> = .None
+    let rows: Option<u64> = .None
+    let children: Vec<qdx.core.ExplainNode> = []
+    if node.get_view("query_block") is .Some(block_view) {
+        let block = block_view.to_owned()
+        let table = if block.get_view("table") is .Some(t) { t.to_owned() } else { block.clone() }
+        let extra: Vec<(str, std.json.Value)> = []
+        let query_cost = json_field(json_field(block, "cost_info"), "query_cost")
+        if !(query_cost is .Null) {
+            extra.push(("query_cost", query_cost))
+        }
+        operation = "query_block"
+        relation = json_str(table, "table_name")
+        detail = json_described(block, ["nested_loop", "table", "cost_info"], extra)
+        children = json_children(block, depth)
+        cost = json_read_cost(table)
+        rows = json_u64(table, "rows_examined_per_scan")
+    } else if node.get_view("table") is .Some(table_view) {
+        let table = table_view.to_owned()
+        operation = json_str(table, "access_type") ?? "table"
+        relation = json_str(table, "table_name")
+        detail = json_described(table, ["table_name", "access_type"], [])
+        cost = json_read_cost(table)
+        rows = json_u64(table, "rows_examined_per_scan")
+    } else if node.get_view("materialized_from_subquery") is .Some(materialized_view) {
+        let materialized = materialized_view.to_owned()
+        let block = if materialized.get_view("query_block") is .Some(b) { b.to_owned() } else { materialized.clone() }
+        let table = if block.get_view("table") is .Some(t) { t.to_owned() } else { block.clone() }
+        operation = "materialized_from_subquery"
+        relation = json_str(table, "table_name")
+        detail = json_described(node, ["materialized_from_subquery"], [])
+        children = json_children(block, depth)
+        cost = json_read_cost(table)
+        rows = json_u64(table, "rows_examined_per_scan")
+    } else if node.get_view("nested_loop") is .Some(_) {
+        operation = "nested_loop"
+        detail = json_described(node, ["nested_loop"], [])
+        children = json_children(node, depth)
+    } else {
+        if node is .Object { keys, .. } {
+            if std.buf.len(keys) > 0 {
+                operation = std.buf.get(keys, 0).clone()
+            }
+        }
+        if std.json.Value.len(node) > 0 {
+            detail = .Some(std.json.Value.encode(node))
+        }
+    }
+    qdx.core.ExplainNode {
+        operation,
+        relation,
+        startup_cost: .None,
+        total_cost: cost,
+        estimated_rows: rows,
+        actual_time_ms: .None,
+        actual_rows: .None,
+        detail,
+        children,
+    }
+}
+
+fn json_plan(move plan: std.json.Value) -> qdx.core.ExplainPlan {
+    qdx.core.ExplainPlan {
+        root: json_node(plan.clone(), 0),
+        total_cost: .None,
+        execution_time_ms: .None,
+        raw_json: plan,
+    }
+}
+
+/// One step of an outline: how deep it is indented, and its text.
+struct OutlineStep {
+    indent: u64
+    text: str
+}
+
+/// The lines of an `EXPLAIN ANALYZE` as steps, blank lines left out, and no more than
+/// `MAX_OUTLINE_LINES` of them; beside them, how many lines were left out.
+fn outline_steps(lines: Vec<str>) -> (Vec<OutlineStep>, u64) {
+    let steps: Vec<OutlineStep> = []
+    let omitted: u64 = 0
+    for line in lines.view_of() {
+        let text = line.trim()
+        if !text.is_empty() {
+            if steps.len() < MAX_OUTLINE_LINES {
+                steps.push(OutlineStep { indent: line.len() - line.trim_start().len(), text: text.clone() })
+            } else {
+                omitted += 1
+            }
+        }
+    }
+    (steps, omitted)
+}
+
+/// Where the steps of an outline hang: for each, the index of the step it hangs under (`.None`
+/// at the top level), and how many were too deeply nested to hang where they were indented.
+struct Placement {
+    parents: Vec<Option<u64>>
+    flattened: u64
+}
+
+/// Hangs every step under the nearest step before it that is indented less.
+///
+/// Done iteratively: `ancestors` is the stack of the steps the one being placed hangs under,
+/// and it is never longer than `MAX_OUTLINE_DEPTH`. A step indented under the deepest level
+/// kept is hung beside the step there instead, so no tree is ever deeper than that, however
+/// the server indented its rows; and no step is lost, since one indented less than the step
+/// before it is simply a sibling of it. This bounds the tree for everything that walks it
+/// later (serialization, the drop) as well.
+fn place_steps(steps: Vec<OutlineStep>) -> Placement {
+    let parents: Vec<Option<u64>> = Vec.with_capacity(steps.len())
+    // The ancestors of the step being placed, outermost first, as (indentation, index).
+    let ancestors: Vec<(u64, u64)> = Vec.with_capacity(MAX_OUTLINE_DEPTH)
+    let flattened: u64 = 0
+    let ix: u64 = 0
+    while ix < steps.len() {
+        let indent = steps[ix].indent
+        let popping = true
+        while popping {
+            if ancestors.len() > 0 && ancestors[ancestors.len() - 1].0 >= indent {
+                let _ = ancestors.pop() ?? (0, 0)
+            } else {
+                popping = false
+            }
+        }
+        // The step would nest under a whole chain of `MAX_OUTLINE_DEPTH` levels: it is kept
+        // as a sibling of the deepest one, under that one's parent.
+        if ancestors.len() >= MAX_OUTLINE_DEPTH {
+            let _ = ancestors.pop() ?? (0, 0)
+            flattened += 1
+        }
+        if ancestors.len() > 0 {
+            parents.push(.Some(ancestors[ancestors.len() - 1].1))
+        } else {
+            parents.push(.None)
+        }
+        ancestors.push((indent, ix))
+        ix += 1
+    }
+    Placement { parents, flattened }
+}
+
+/// The tree of a placed outline, as the roots of it.
+///
+/// Assembled from the last step to the first: a parent is always placed before its children,
+/// so by the time a step is taken every child of it has been assembled and hung, and it has
+/// only to hang under its own parent. Nothing recurses.
+fn assemble_steps(steps: Vec<OutlineStep>, parents: Vec<Option<u64>>) -> Vec<qdx.core.ExplainNode> {
+    // The children assembled so far for the step of each index.
+    let children: Vec<Vec<qdx.core.ExplainNode>> = []
+    for _ in 0..steps.len() {
+        children.push([])
+    }
+    let roots: Vec<qdx.core.ExplainNode> = []
+    let ix = steps.len()
+    while ix > 0 {
+        ix -= 1
+        // The children arrived in reverse order, each as it was assembled.
+        children[ix].reverse()
+        let (operation, detail) = split_step(steps[ix].text.clone())
+        let node = qdx.core.ExplainNode { detail, children: std.mem.take(mut children[ix]), ..empty_node(operation) }
+        if parents[ix] is .Some(parent) {
+            // A parent is always placed before its children.
+            children[parent].push(node)
+        } else {
+            roots.push(node)
+        }
+    }
+    roots.reverse()
+    roots
+}
+
+/// The plan as an outline, each step with its depth: how many distinct indentations are
+/// shallower than its own, and never reported as deeper than the tree is allowed to nest.
+fn outline(steps: Vec<OutlineStep>) -> std.json.Value {
+    let levels: Vec<u64> = []
+    for step in steps.view_of() {
+        if !levels.contains(step.indent) {
+            levels.push(step.indent)
+        }
+    }
+    let deepest = MAX_OUTLINE_DEPTH - 1
+    let items = std.buf.new<std.json.Value>()
+    for step in steps.view_of() {
+        let depth: u64 = 0
+        for level in levels.view_of() {
+            if level < step.indent {
+                depth += 1
+            }
+        }
+        let record = std.json.object()
+        record.push("depth", std.json.Value.from_u64(std.num.min(depth, deepest)))
+        record.push("text", .Str { value: step.text.clone() })
+        std.buf.push(mut items, record.finish())
+    }
+    .List { items }
+}
+
+/// The step that ends an outline cut short by one of its caps, saying what was left out.
+fn omitted_note(omitted: u64, flattened: u64) -> Option<qdx.core.ExplainNode> {
+    let said: Vec<str> = []
+    if omitted > 0 {
+        said.push("$omitted more plan line(s) are not shown: a plan is read up to $MAX_OUTLINE_LINES lines")
+    }
+    if flattened > 0 {
+        said.push("$flattened step(s) are nested deeper than $MAX_OUTLINE_DEPTH levels, and hang at that level instead")
+    }
+    if said.is_empty() {
+        return .None
+    }
+    .Some(qdx.core.ExplainNode { detail: .None, ..empty_node("… ${std.text.join(said, "; ")}") })
+}
+
+/// A plan as an outline of steps, each nested under the step it is indented under.
+///
+/// An outline is read within two caps, so that rows a server indents however it likes cannot
+/// make qdx build a tree too deep to walk or to drop: its first [`MAX_OUTLINE_LINES`] steps,
+/// nested no deeper than [`MAX_OUTLINE_DEPTH`] levels. A plan past either cap ends in a step
+/// saying what was left out, so a cut plan never looks like a whole one.
+pub fn outline_plan(lines: Vec<str>) -> qdx.core.ExplainPlan {
+    let (steps, omitted) = outline_steps(lines)
+    let placement = place_steps(steps.clone())
+    let roots = assemble_steps(steps, placement.parents)
+    if omitted_note(omitted, placement.flattened) is .Some(note) {
+        roots.push(note)
+    }
+    let root: qdx.core.ExplainNode = if roots.len() == 1 {
+        if roots.get_view(0) is .Some(only) {
+            only.to_owned()
+        } else {
+            empty_node("QUERY PLAN")
+        }
+    } else {
+        qdx.core.ExplainNode { children: roots, ..empty_node("QUERY PLAN") }
+    }
+    qdx.core.ExplainPlan {
+        root,
+        // Measured by the run, but in a form (free text per step) qdx does not reduce to
+        // one number.
+        total_cost: .None,
+        execution_time_ms: .None,
+        raw_json: outline(steps),
+    }
+}
+
+/// The index of the column called `name`, whatever the case the server spelled it in.
+fn column_at(columns: Vec<qdx.core.ColumnMeta>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < columns.len() {
+        if std.text.ascii_lower_str(columns[i].name.clone()) == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The text of cell `at` of `row` when it holds one that is not `NULL`.
+fn cell_text(row: Vec<qdx.core.DataValue>, at: Option<u64>) -> Option<str> {
+    if at is .Some(i) {
+        if row.get_view(i) is .Some(cell) {
+            if !(cell is .Null) {
+                return .Some(qdx.core.DataValue.to_display_string(cell.clone()))
+            }
+        }
+    }
+    .None
+}
+
+/// The tabular plan of a plain `EXPLAIN`, one row per table read, in the server's order, with
+/// the measured columns MariaDB's `ANALYZE` adds.
+fn tabular_plan(result: qdx.core.TabularResult, analyze: bool) -> qdx.core.ExplainPlan {
+    let id_at = column_at(result.columns.clone(), "id")
+    let table_at = column_at(result.columns.clone(), "table")
+    let type_at = column_at(result.columns.clone(), "type")
+    let rows_at = column_at(result.columns.clone(), "rows")
+    let r_rows_at = column_at(result.columns.clone(), "r_rows")
+    let r_time_at = column_at(result.columns.clone(), "r_total_time_ms")
+    let nodes: Vec<qdx.core.ExplainNode> = []
+    for row in result.rows.view_of() {
+        let detail = std.json.object()
+        let i: u64 = 0
+        while i < result.columns.len() {
+            if row.get_view(i) is .Some(value) {
+                let lower = std.text.ascii_lower_str(result.columns[i].name.clone())
+                if !(value is .Null) && lower != "id" && lower != "table" && lower != "type" {
+                    detail.push(result.columns[i].name.clone(), qdx.core.DataValue.to_json_value(value.clone()))
+                }
+            }
+            i += 1
+        }
+        let described = detail.finish()
+        let estimated_rows: Option<u64> = .None
+        if rows_at is .Some(at) {
+            if row.get_view(at) is .Some(value) {
+                if value is .Int(number) {
+                    if number >= 0 {
+                        estimated_rows = .Some(number.to_u64())
+                    }
+                } else if value is .Decimal(text) {
+                    let parsed: Option<u64> = try std.num.parse_u64(text.trim())
+                    estimated_rows = parsed
+                } else if value is .Float(number) {
+                    if number >= 0.0 {
+                        estimated_rows = .Some(number.to_u64())
+                    }
+                }
+            }
+        }
+        let actual_time_ms: Option<f64> = .None
+        let time_text = cell_text(row.clone(), r_time_at)
+        if time_text is .Some(text) {
+            let parsed: Option<f64> = try std.num.parse_f64(text.trim())
+            actual_time_ms = parsed
+        }
+        let actual_rows: Option<u64> = .None
+        let actual_text = cell_text(row.clone(), r_rows_at)
+        if actual_text is .Some(text) {
+            let parsed: Option<f64> = try std.num.parse_f64(text.trim())
+            if parsed is .Some(number) {
+                if number >= 0.0 {
+                    actual_rows = .Some(number.to_u64())
+                }
+            }
+        }
+        let relation = cell_text(row.clone(), table_at)
+        let operation = cell_text(row.clone(), type_at) ?? "table"
+        nodes.push(qdx.core.ExplainNode {
+            operation,
+            relation,
+            startup_cost: .None,
+            total_cost: .None,
+            estimated_rows,
+            actual_time_ms,
+            actual_rows,
+            detail: if std.json.Value.len(described) == 0 { .None } else { .Some(std.json.Value.encode(described)) },
+            children: [],
+        })
+    }
+    // The plan exactly as the server sent it, row by row.
+    let raw = std.buf.new<std.json.Value>()
+    for node in nodes.view_of() {
+        std.buf.push(mut raw, node_json(node.clone()))
+    }
+    plain_plan("QUERY PLAN", move nodes, .List { items: raw })
+}
+
+/// An optional text as JSON: `.Null` when there is none.
+fn opt_str_json(move value: Option<str>) -> std.json.Value {
+    match move value {
+        .Some(text) => .Str { value: text },
+        .None => .Null,
+    }
+}
+
+/// An optional whole number as JSON: `.Null` when there is none.
+fn opt_u64_json(move value: Option<u64>) -> std.json.Value {
+    match move value {
+        .Some(n) => std.json.Value.from_u64(n),
+        .None => .Null,
+    }
+}
+
+/// An optional number as JSON: `.Null` when there is none.
+fn opt_f64_json(move value: Option<f64>) -> std.json.Value {
+    match move value {
+        .Some(n) => std.json.Value.from_f64(n),
+        .None => .Null,
+    }
+}
+
+/// A plan step as JSON, every field by name: the `detail` as the JSON it holds, and the
+/// children as a list.
+fn node_json(node: qdx.core.ExplainNode) -> std.json.Value {
+    let record = std.json.object()
+    record.push("operation", .Str { value: node.operation.clone() })
+    record.push("relation", opt_str_json(node.relation.clone()))
+    record.push("startup_cost", opt_f64_json(node.startup_cost))
+    record.push("total_cost", opt_f64_json(node.total_cost))
+    record.push("estimated_rows", opt_u64_json(node.estimated_rows))
+    record.push("actual_time_ms", opt_f64_json(node.actual_time_ms))
+    record.push("actual_rows", opt_u64_json(node.actual_rows))
+    let detail: std.json.Value = .Null
+    if node.detail is .Some(text) {
+        let parsed = try std.json.Value.parse(text.clone())
+        detail = match move parsed {
+            .Ok(value) => value,
+            .Err(_) => .Str { value: text.clone() },
+        }
+    }
+    record.push("detail", detail)
+    let children = std.buf.new<std.json.Value>()
+    for child in node.children.view_of() {
+        std.buf.push(mut children, node_json(child.clone()))
+    }
+    record.push("children", .List { items: children })
+    record.finish()
+}
+
+/// The plan in what the server answered: MySQL's JSON tree, the indented text of
+/// `EXPLAIN ANALYZE`, or the tabular plan (the only one MariaDB has).
+pub fn plan_from(kind: qdx.core.DriverKind, analyze: bool, move rows: Vec<qdx.core.TabularResult>) -> qdx.core.ExplainPlan {
+    if rows.get_view(0) is .None {
+        return plain_plan("QUERY PLAN", [], .List { items: std.buf.new<std.json.Value>() })
+    }
+    let result = rows[0].clone()
+    let texts: Vec<str> = []
+    for row in result.rows.view_of() {
+        if row.get_view(0) is .Some(cell) {
+            texts.push(qdx.core.DataValue.to_display_string(cell.clone()))
+        }
+    }
+    if kind == .Mysql && !analyze {
+        let text = std.text.join(texts, "\n")
+        let parsed = try std.json.Value.parse(text.trim())
+        if parsed is .Ok(plan) {
+            if plan is .Object { .. } {
+                return json_plan(plan.clone())
+            }
+        }
+    }
+    // A single text column holds an outline: `EXPLAIN ANALYZE` prints one indented step per
+    // line, each with its cost and row count.
+    if result.columns.len() == 1 {
+        return outline_plan(texts)
+    }
+    tabular_plan(result, analyze)
+}
+
+/// Splits a step of `EXPLAIN ANALYZE` into its head and what follows in parentheses: the
+/// cost and row estimates, and the measured time, rows and loops.
+fn split_step(text: str) -> (str, Option<str>) {
+    let text = text.trim()
+    let cut = try text.find("  ")
+    if cut is .Ok(at) {
+        let rest = text[at + 2..].trim()
+        if !rest.is_empty() {
+            return (text[..at].trim().clone(), .Some(rest.clone()))
+        }
+    }
+    let cut = try text.find(" (")
+    if cut is .Ok(at) {
+        let rest = text[at + 1..].trim()
+        if !rest.is_empty() {
+            return (text[..at].trim().clone(), .Some(rest.clone()))
+        }
+    }
+    (text.clone(), .None)
+}

@@ -1,0 +1,428 @@
+/// The reads of the server's `information_schema` catalog: its version, its databases, and the
+/// tables, columns, keys and indexes of each.
+///
+/// Names from the caller reach a statement only as literals built by [`literal`]: a quote is
+/// doubled, and a backslash is written with `CHAR(92)`, because whether a backslash escapes
+/// depends on the server's `sql_mode` (`NO_BACKSLASH_ESCAPES`), which qdx cannot see. A profile
+/// that may not see other databases has each read ask for its own database only, and the rows
+/// that come back are filtered by it once more, compared case-sensitively, so a server that
+/// answered more than it was asked shows nothing it should not.
+namespace qdx.mysql
+
+/// The databases that hold the server's own catalog and configuration. They are left out of the
+/// schema tree unless the profile asks for every database.
+pub const HIDDEN_DATABASES: [str; 4] = ["information_schema", "mysql", "performance_schema", "sys"]
+
+/// Whether `name` is one of [`HIDDEN_DATABASES`], however the server spells its case.
+pub fn is_hidden_database(name: str) -> bool {
+    for hidden in HIDDEN_DATABASES {
+        if std.text.eq_ignore_ascii_case(name, hidden) {
+            return true
+        }
+    }
+    false
+}
+
+/// The database a profile that may not see other databases is confined to, compared the way
+/// MySQL compares names: empty when there is no boundary.
+fn own_database(database: Option<str>, show_all_databases: bool) -> str {
+    if show_all_databases {
+        return ""
+    }
+    if database is .Some(db) {
+        return db.trim()
+    }
+    ""
+}
+
+/// True when a row of the catalog, which names the database `schema`, may be shown: always
+/// when the profile may see every database, otherwise only when it names the profile's own,
+/// exactly.
+fn visible_schema(schema: str, own: str, show_all_databases: bool) -> bool {
+    if show_all_databases {
+        return true
+    }
+    own.is_empty() || schema == own
+}
+
+/// Runs one of the fixed statements the catalog is read with, on a connection of its own
+/// bounded by the metadata deadline and inside a read-only transaction, and returns its rows.
+fn read(config: MysqlConfig, database: Option<str>, move sql: str, max_rows: u64, secret: str) -> Vec<Vec<qdx.core.DataValue>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let one: Vec<str> = [sql]
+    let d = Deadline.after(std.sys.Clock.now(), METADATA_TIMEOUT_MS)
+    call(config, database, METADATA_TIMEOUT_MS, d, secret) { mut conn =>
+        let results = try run_batch(mut conn, one.view_of(), false, max_rows, METADATA_TIMEOUT_MS, d, secret)
+        match move results {
+            .Ok(results) => {
+                let shown = qdx.core.QueryResult.as_tabular(results[0].clone())
+                match move shown {
+                    .Some(tabular) => .Ok(tabular.rows),
+                    .None => .Err(.Query("the server answered a catalog read without a result set")),
+                }
+            },
+            .Err(e) => .Err(e),
+        }
+    }?
+}
+
+/// Asks the server for its version.
+pub fn health_check(config: MysqlConfig, database: Option<str>, secret: str) -> qdx.core.ConnectionHealth needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let start = std.sys.Clock.now()
+    let rows = read(config, database, "SELECT VERSION()", 1, secret)?
+    let version = if rows.get_view(0) is .Some(row) { text(row, 0) ?? "" } else { "" }
+    qdx.core.ConnectionHealth { driver_version: version, latency_ms: (std.sys.Clock.now() - start) / 1_000_000 }
+}
+
+/// Lists the databases a profile is shown: every one it may see but the server's own, unless
+/// the profile asks for all of them; and for a profile that may not see other databases, its
+/// own alone.
+pub fn list_databases(config: MysqlConfig, database: Option<str>, show_all_databases: bool, secret: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let rows = read(config, database, "SHOW DATABASES", MAX_CATALOG_ROWS, secret)?
+    let own = own_database(database, show_all_databases)
+    let out: Vec<str> = []
+    for row in rows {
+        if text(row, 0) is .Some(name) {
+            if (show_all_databases || !is_hidden_database(name.clone())) && visible_schema(name.clone(), own, show_all_databases) {
+                out.push(name)
+            }
+        }
+    }
+    out
+}
+
+/// The kind of object a `TABLE_TYPE` names.
+fn container_kind(table_type: Option<str>) -> qdx.core.ContainerKind {
+    if table_type is .Some(kind) {
+        if kind == "VIEW" || kind == "SYSTEM VIEW" {
+            return .View
+        }
+    }
+    .Table
+}
+
+/// The databases with their tables and views, in the order the server lists them. A profile
+/// that may not see other databases is shown its own alone: the server is asked for that
+/// database only, and what it answers is filtered by it once more.
+pub fn introspect_schema(config: MysqlConfig, database: Option<str>, show_all_databases: bool, secret: str) -> qdx.core.SchemaTree needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let own = own_database(database, show_all_databases)
+    let scope = ""
+    if !show_all_databases && !own.is_empty() {
+        scope = "WHERE TABLE_SCHEMA = ${literal(own)} "
+    } else if !show_all_databases {
+        let hidden: Vec<str> = []
+        for name in HIDDEN_DATABASES {
+            hidden.push(literal(name))
+        }
+        scope = "WHERE TABLE_SCHEMA NOT IN (${std.text.join(hidden, ", ")}) "
+    }
+    let rows = read(
+        config,
+        database,
+        "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, TABLE_ROWS FROM information_schema.TABLES ${scope}ORDER BY TABLE_SCHEMA, TABLE_NAME",
+        MAX_CATALOG_ROWS,
+        secret,
+    )?
+    let namespaces: Vec<qdx.core.NamespaceNode> = []
+    for row in rows {
+        if text(row, 0) is .Some(schema) {
+            if text(row, 1) is .Some(name) {
+                if visible_schema(schema.clone(), own, show_all_databases) {
+                    let container = qdx.core.ContainerNode {
+                        kind: container_kind(text(row, 2)),
+                        estimated_rows: number(row, 3),
+                        name,
+                    }
+                    let attached = false
+                    if namespaces.len() > 0 {
+                        if namespaces[namespaces.len() - 1].name == schema {
+                            namespaces[namespaces.len() - 1].containers.push(container.clone())
+                            attached = true
+                        }
+                    }
+                    if !attached {
+                        namespaces.push(qdx.core.NamespaceNode { name: schema, kind: .Database, containers: [container] })
+                    }
+                }
+            }
+        }
+    }
+    qdx.core.SchemaTree { namespaces }
+}
+
+/// The columns, keys and foreign keys of one table or view, with the indexes over it. Nothing
+/// found is an error, never an empty description.
+pub fn describe_object(config: MysqlConfig, database: Option<str>, r#namespace: str, name: str, secret: str) -> qdx.core.ObjectSchema needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let scope = "TABLE_SCHEMA = ${literal(r#namespace)} AND TABLE_NAME = ${literal(name)}"
+    let columns = read(
+        config,
+        database,
+        "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, COLUMN_COMMENT FROM information_schema.COLUMNS WHERE $scope ORDER BY ORDINAL_POSITION",
+        MAX_CATALOG_ROWS,
+        secret,
+    )?
+    if columns.len() == 0 {
+        fail .Query("object '${echoed(r#namespace)}.${echoed(name)}' has no columns: it does not exist, or this profile may not read it")
+    }
+    let table = read(config, database, "SELECT TABLE_TYPE, TABLE_ROWS FROM information_schema.TABLES WHERE $scope", 1, secret)?
+    let stats = read(
+        config,
+        database,
+        "SELECT INDEX_NAME, COLUMN_NAME, SEQ_IN_INDEX, NON_UNIQUE, INDEX_TYPE FROM information_schema.STATISTICS WHERE $scope ORDER BY INDEX_NAME, SEQ_IN_INDEX",
+        MAX_CATALOG_ROWS,
+        secret,
+    )?
+    let foreign_keys = read(
+        config,
+        database,
+        "SELECT CONSTRAINT_NAME, COLUMN_NAME, ORDINAL_POSITION, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE $scope AND REFERENCED_TABLE_NAME IS NOT NULL ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION",
+        MAX_CATALOG_ROWS,
+        secret,
+    )?
+    let fields: Vec<qdx.core.FieldInfo> = []
+    let primary_key: Vec<str> = []
+    for row in columns {
+        if text(row, 0) is .Some(column) {
+            if text(row, 1) is .Some(data_type) {
+                let is_primary_key = if text(row, 3) is .Some(key) { key == "PRI" } else { false }
+                let nullable = if text(row, 2) is .Some(flag) { flag == "YES" } else { false }
+                let comment = text(row, 5)
+                if comment is .Some(note) {
+                    if note.is_empty() {
+                        comment = .None
+                    }
+                }
+                if is_primary_key {
+                    primary_key.push(column.clone())
+                }
+                fields.push(qdx.core.FieldInfo {
+                    name: column,
+                    data_type,
+                    nullable,
+                    default_value: text(row, 4),
+                    is_primary_key,
+                    comment,
+                })
+            }
+        }
+    }
+    if table.get_view(0) is .None {
+        fail not_found(r#namespace, name)
+    }
+    let row = table[0].clone()
+    let fks: Vec<qdx.core.ForeignKeyInfo> = []
+    for usage in foreign_keys {
+        if foreign_key(usage) is .Some(fk) {
+            fks.push(fk)
+        }
+    }
+    qdx.core.ObjectSchema {
+        r#namespace: r#namespace.clone(),
+        name: name.clone(),
+        kind: container_kind(text(row, 0)),
+        fields,
+        primary_key,
+        foreign_keys: fks,
+        indexes: indexes(stats),
+        estimated_rows: number(row, 1),
+        sampled_docs: .None,
+    }
+}
+
+/// How many rows `namespace.name` holds and how much space they take.
+pub fn object_stats(config: MysqlConfig, database: Option<str>, r#namespace: str, name: str, secret: str) -> qdx.core.ObjectStats needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let rows = read(
+        config,
+        database,
+        "SELECT TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH FROM information_schema.TABLES WHERE TABLE_SCHEMA = ${literal(r#namespace)} AND TABLE_NAME = ${literal(name)}",
+        1,
+        secret,
+    )?
+    if rows.get_view(0) is .None {
+        fail not_found(r#namespace, name)
+    }
+    let row = rows[0].clone()
+    let data = number(row, 1)
+    let index = number(row, 2)
+    let total: Option<u64> = .None
+    if data is .Some(d) {
+        if index is .Some(i) {
+            total = .Some(d + i)
+        }
+    }
+    qdx.core.ObjectStats {
+        r#namespace: r#namespace.clone(),
+        name: name.clone(),
+        estimated_rows: number(row, 0),
+        table_size_bytes: data,
+        index_size_bytes: index,
+        total_size_bytes: total,
+    }
+}
+
+/// The joins the foreign keys of `namespace` (or of every database shown) suggest, narrowed to
+/// the ones that touch `object` when it is named. A profile that may not see other databases
+/// is told only of the foreign keys of its own.
+pub fn suggest_joins(config: MysqlConfig, database: Option<str>, r#namespace: Option<str>, object: Option<str>, show_all_databases: bool, secret: str) -> Vec<qdx.core.JoinSuggestion> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+    let scope: Vec<str> = ["REFERENCED_TABLE_NAME IS NOT NULL"]
+    let own = own_database(database, show_all_databases)
+    if !own.is_empty() {
+        scope.push("TABLE_SCHEMA = ${literal(own)}")
+    }
+    if r#namespace is .Some(named) {
+        let named = named.trim()
+        if !named.is_empty() {
+            scope.push("TABLE_SCHEMA = ${literal(named)}")
+        }
+    }
+    if object is .Some(named) {
+        let named = named.trim()
+        if !named.is_empty() {
+            scope.push("TABLE_NAME = ${literal(named)}")
+        }
+    }
+    let rows = read(
+        config,
+        database,
+        "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, CONSTRAINT_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE ${std.text.join(scope, " AND ")} ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION",
+        MAX_CATALOG_ROWS,
+        secret,
+    )?
+    let out: Vec<qdx.core.JoinSuggestion> = []
+    for row in rows {
+        if join_suggestion(row) is .Some(suggestion) {
+            out.push(suggestion)
+        }
+    }
+    out
+}
+
+fn not_found(r#namespace: str, name: str) -> qdx.core.QdxError {
+    .Query("object '${echoed(r#namespace)}.${echoed(name)}' was not found")
+}
+
+/// One foreign key column of a row of `KEY_COLUMN_USAGE`.
+fn foreign_key(row: Vec<qdx.core.DataValue>) -> Option<qdx.core.ForeignKeyInfo> {
+    let name = text(row, 0)
+    let column = text(row, 1)
+    let referenced_schema = text(row, 3)
+    let referenced_table = text(row, 4)
+    let referenced_column = text(row, 5)
+    if name is .Some(n) {
+        if column is .Some(c) {
+            if referenced_schema is .Some(rs) {
+                if referenced_table is .Some(rt) {
+                    if referenced_column is .Some(rc) {
+                        return .Some(qdx.core.ForeignKeyInfo { name: n, column: c, referenced_schema: rs, referenced_table: rt, referenced_column: rc })
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// The rows of `STATISTICS`, several per composite index, grouped into one index each.
+fn indexes(rows: Vec<Vec<qdx.core.DataValue>>) -> Vec<qdx.core.IndexInfo> {
+    let out: Vec<qdx.core.IndexInfo> = []
+    for row in rows {
+        if text(row, 0) is .Some(name) {
+            if text(row, 1) is .Some(column) {
+                let unique = if text(row, 3) is .Some(non_unique) { non_unique == "0" } else { false }
+                let position = number(row, 2) ?? 0
+                let index_type = text(row, 4)
+                let attached = false
+                if out.len() > 0 {
+                    if out[out.len() - 1].name == name {
+                        let columns = out[out.len() - 1].columns.len()
+                        let at = if position > 0 { position - 1 } else { 0 }
+                        let inserted: Option<()> = try out[out.len() - 1].columns.insert(std.num.min(at, columns), column.clone())
+                        attached = true
+                    }
+                }
+                if !attached {
+                    out.push(qdx.core.IndexInfo { is_primary: name == "PRIMARY", name, columns: [column], is_unique: unique, index_type })
+                }
+            }
+        }
+    }
+    out
+}
+
+fn join_suggestion(row: Vec<qdx.core.DataValue>) -> Option<qdx.core.JoinSuggestion> {
+    let from_namespace = text(row, 0)
+    let from_object = text(row, 1)
+    let from_field = text(row, 2)
+    let constraint_name = text(row, 3)
+    let to_namespace = text(row, 4)
+    let to_object = text(row, 5)
+    let to_field = text(row, 6)
+    if from_namespace is .Some(fns) {
+        if from_object is .Some(fo) {
+            if from_field is .Some(ff) {
+                if constraint_name is .Some(cn) {
+                    if to_namespace is .Some(tns) {
+                        if to_object is .Some(to) {
+                            if to_field is .Some(tf) {
+                                let snippet = "JOIN ${qualified(tns, to)} ON ${qualified_column(fns, fo, ff)} = ${qualified_column(tns, to, tf)}"
+                                return .Some(qdx.core.JoinSuggestion {
+                                    from_namespace: fns,
+                                    from_object: fo,
+                                    from_field: ff,
+                                    to_namespace: tns,
+                                    to_object: to,
+                                    to_field: tf,
+                                    constraint_name: cn,
+                                    snippet,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn qualified_column(r#namespace: str, table: str, column: str) -> str {
+    "${qualified(r#namespace, table)}.${quote_ident(column)}"
+}
+
+/// The text of cell `i` of `row` when it holds one that is not `NULL`.
+fn text(row: Vec<qdx.core.DataValue>, i: u64) -> Option<str> {
+    if row.get_view(i) is .Some(cell) {
+        if cell is .Bytes(bytes) {
+            return .Some(std.text.from_utf8_lossy(bytes))
+        }
+        if !(cell is .Null) {
+            return .Some(qdx.core.DataValue.to_display_string(cell.to_owned()))
+        }
+    }
+    .None
+}
+
+/// The whole number in cell `i` of `row`, or `.None` for a `NULL`.
+fn number(row: Vec<qdx.core.DataValue>, i: u64) -> Option<u64> {
+    if row.get_view(i) is .Some(cell) {
+        if cell is .Int(n) {
+            if n >= 0 {
+                return .Some(n.to_u64())
+            }
+            return .None
+        }
+        if cell is .Float(f) {
+            if f >= 0.0 {
+                return .Some(f.to_u64())
+            }
+            return .None
+        }
+        if cell is .Null {
+            return .None
+        }
+        if text(row, i) is .Some(shown) {
+            let parsed: Option<u64> = try std.num.parse_u64(shown.trim())
+            return parsed
+        }
+    }
+    .None
+}

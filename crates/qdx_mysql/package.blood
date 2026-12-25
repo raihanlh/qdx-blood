@@ -1,0 +1,43 @@
+/// `qdx.mysql`: the MySQL and MariaDB driver `qdx` speaks with, in pure Blood.
+///
+/// The client half of the native protocol lives here (`conn.blood`: HandshakeV10, the
+/// `SSLRequest` upgrade, `caching_sha2_password` and `mysql_native_password`, `COM_QUERY`,
+/// `COM_PING`, `COM_QUIT), so everything the policy depends on stays under this package's
+/// control: the packet a server may send, the bytes one statement may keep, and the deadline
+/// every read waits until. MySQL and MariaDB speak one protocol and share the implementation;
+/// they differ in the statement that bounds a query on the server and in the form of a plan,
+/// which the flavor of the connection decides.
+///
+/// A connection is made per call, with TLS through `qdx.tls` over the same socket once the
+/// server's greeting says it takes an `SSLRequest`, and is let go with the call: nothing it did
+/// (a session setting, an open transaction, a statement abandoned at its deadline) reaches the
+/// next one. Under `Prefer` only a server whose greeting carries no `CLIENT_SSL` at all is
+/// answered in plaintext; a TLS handshake that fails for any other reason is an error, never a
+/// reason to send the credentials in plaintext. A connection that timed out or broke is dropped
+/// without a word and never handed to anyone again.
+///
+/// Nothing a caller types reaches the server before the policy has parsed it: a batch is
+/// validated by `qdx.core.validate_sql_statements_for_driver` for the MySQL dialect, under a
+/// readonly policy unless both the call and the profile may write, so `INTO OUTFILE` /
+/// `INTO DUMPFILE` are refused under every policy. A readonly batch runs inside `START
+/// TRANSACTION READ ONLY`, bounded on the server by `max_execution_time` (MySQL) or
+/// `max_statement_time` (MariaDB) as well as by the client's deadline. A profile that may not
+/// see other databases has every statement confined to its own by
+/// `qdx.core.ensure_sql_confined_for_driver`, compared case-sensitively, and its catalog reads
+/// filtered by database (`query.blood`, `schema.blood`).
+///
+/// `qdx.core` reaches `qdx.crypto` and `qdx.keychain` through their C shims, the scrambles of
+/// the two authentication plugins are `qdx.crypto`'s SHA-256 and a pure-Blood SHA-1, and
+/// `qdx.tls` links libssl, so every edge is opted in with `allow_ffi: true`, and the
+/// capabilities are declared here because the `DatabaseDriver.Mysql` layer names those extern
+/// services in its `needs`. A root provides them beside the layer, as in
+/// `provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, DatabaseDriver.Mysql(driver) }`.
+Package {
+    name: "qdx.mysql"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "qdx.core", source: .Path { path: "../qdx_core" }, allow_ffi: true }
+        Dep { name: "qdx.crypto", source: .Path { path: "../../deps/crypto" }, allow_ffi: true }
+        Dep { name: "qdx.tls", source: .Path { path: "../../deps/tls" }, allow_ffi: true }
+    ]
+}

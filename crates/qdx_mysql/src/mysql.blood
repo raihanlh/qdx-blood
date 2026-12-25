@@ -1,0 +1,229 @@
+/// The MySQL and MariaDB driver: the endpoint its calls share, and the layer that makes a live
+/// driver a `qdx.core.DatabaseDriver`.
+///
+/// A MySQL server holds many databases: each is a namespace of the schema tree, and its tables
+/// and views are the containers. A name in a statement resolves in the database the profile
+/// connects to unless it is qualified. MySQL and MariaDB speak one protocol and share the
+/// implementation; they differ in the settings that bound a statement on the server and in the
+/// form of a query plan, which the flavor of the connection decides.
+///
+/// Nothing a caller types reaches the server before the policy has parsed it: only the
+/// statement the policy hands back runs, exactly as rendered. Readonly is enforced three times
+/// over. The policy refuses every statement but a verified read under a readonly policy, every
+/// such batch runs inside `START TRANSACTION READ ONLY` so that the server refuses a change
+/// itself, and every statement is bounded on the server as well as by the client's deadline.
+/// `INTO OUTFILE` and `INTO DUMPFILE` are refused under every policy, before anything is sent
+/// (`query.blood`).
+///
+/// A connection lives for one call. Nothing it did, a session setting, an open transaction, a
+/// statement abandoned at its deadline, can reach another call; one that timed out or broke is
+/// dropped and never handed to anyone again.
+namespace qdx.mysql
+
+/// A live MySQL or MariaDB driver: the endpoint of the profile. A connection is opened per
+/// call, so the driver holds the configuration alone.
+pub struct MysqlDriver {
+    priv config: MysqlConfig
+    /// The database unqualified names resolve in, and the one a profile that may not see other
+    /// databases is confined to.
+    priv database: Option<str>
+    /// The profile may never change data, whatever policy a call carries.
+    priv profile_readonly: bool
+    /// Whether the profile opted into seeing databases other than its own.
+    priv show_all_databases: bool
+    /// The URI as stored, which is never sent again: it is kept only so that the password in
+    /// it can be kept out of every error message.
+    priv secret: qdx.crypto.SecretString
+}
+
+/// Builds the driver for `config`, reaching the server `secret_uri` names. The URI is kept
+/// only for redaction; an unreachable server is reported by the first call.
+pub fn MysqlDriver.connect(move config: MysqlConfig, move secret_uri: qdx.crypto.SecretString) -> MysqlDriver {
+    MysqlDriver { database: config.database.clone(), profile_readonly: false, show_all_databases: config.show_all_databases, config, secret: secret_uri }
+}
+
+/// Builds the driver of flavor `kind` for `profile` from its stored URI: the URI is read and
+/// the profile's TLS mode enforced here, exactly as a profile saves them. The database is the
+/// profile's own when it names one that is not blank, else the one the URI names.
+pub fn MysqlDriver.open(kind: qdx.core.DriverKind, profile: qdx.core.ConnectionProfile, move secret_uri: qdx.crypto.SecretString) -> MysqlDriver fails { qdx.core.QdxError } {
+    let config = MysqlConfig.from_uri(kind, profile.tls_mode, secret_uri)?
+    // The profile's database wins over the URI's.
+    if profile.database is .Some(named) {
+        if !named.trim().is_empty() {
+            config.database = .Some(named.trim().clone())
+        }
+    }
+    config.show_all_databases = profile.show_all_databases
+    MysqlDriver { database: config.database.clone(), profile_readonly: profile.readonly, show_all_databases: profile.show_all_databases, config, secret: secret_uri }
+}
+
+/// The database unqualified names resolve in for this connection, when one is named.
+pub fn MysqlDriver.database(d: MysqlDriver) -> Option<str> {
+    d.database.clone()
+}
+
+/// The flavor the driver speaks: MySQL or MariaDB.
+pub fn MysqlDriver.kind(d: MysqlDriver) -> qdx.core.DriverKind {
+    d.config.kind
+}
+
+/// True when the profile opted into seeing databases other than its own.
+pub fn MysqlDriver.show_all_databases(d: MysqlDriver) -> bool {
+    d.show_all_databases
+}
+
+/// True when the profile may never change data, whatever policy a call carries.
+pub fn MysqlDriver.profile_readonly(d: MysqlDriver) -> bool {
+    d.profile_readonly
+}
+
+/// True when the connection to the server runs over TLS once the server offers it.
+pub fn MysqlDriver.on_tls(d: MysqlDriver) -> bool {
+    Transport.wants_tls(d.config.tls)
+}
+
+/// The endpoint as a log line may show it: the flavor, the host and the port, and the
+/// database. Neither the credentials nor the URI are printed.
+pub fn MysqlDriver.describe(d: MysqlDriver) -> str {
+    let scheme = if MysqlDriver.on_tls(d) { "mysqls" } else { "mysql" }
+    let own = if d.show_all_databases { "" } else { " (confined to its own database)" }
+    let database = MysqlDriver.describe_database(d)
+    "$scheme://${d.config.host}:${d.config.port}/ database=$database$own"
+}
+
+fn MysqlDriver.describe_database(d: MysqlDriver) -> str {
+    if d.database is .Some(db) {
+        return db.clone()
+    }
+    "<none>"
+}
+
+/// The text every server message is scrubbed of before a caller sees it.
+pub fn secret_of(d: MysqlDriver) -> str {
+    qdx.crypto.SecretString.expose(d.secret).clone()
+}
+
+/// The database a request's namespace names: the namespace itself, or the connection's own
+/// database when the request left it empty.
+fn database_of(d: MysqlDriver, r#namespace: Option<str>) -> Option<str> {
+    if r#namespace is .Some(named) {
+        let named = named.trim()
+        if !named.is_empty() {
+            return .Some(named.clone())
+        }
+    }
+    d.database.clone()
+}
+
+/// What the MySQL driver can do: it speaks SQL, returns execution plans, runs transactions,
+/// has a fixed schema and knows the foreign keys between its tables.
+pub fn mysql_capabilities() -> qdx.core.DriverCapabilities {
+    qdx.core.DriverCapabilities.of(.SQL).with(.EXPLAIN).with(.TRANSACTIONS).with(.SCHEMA_STRICT).with(.FOREIGN_KEYS)
+}
+
+/// What the MySQL and MariaDB driver package offers before any connection is open: the flavor
+/// it opens (`Mysql` unless said otherwise) and what a driver of that kind can do.
+@derive(Copy, Eq, Show)
+pub struct MysqlDriverFactory {
+    pub kind: qdx.core.DriverKind = .Mysql
+}
+
+/// A factory that connects MySQL profiles.
+pub fn MysqlDriverFactory.mysql() -> MysqlDriverFactory {
+    MysqlDriverFactory { kind: .Mysql }
+}
+
+/// A factory that connects MariaDB profiles.
+pub fn MysqlDriverFactory.mariadb() -> MysqlDriverFactory {
+    MysqlDriverFactory { kind: .Mariadb }
+}
+
+impl qdx.core.DriverFactory for MysqlDriverFactory {
+    fn kind(f: MysqlDriverFactory) -> qdx.core.DriverKind {
+        f.kind
+    }
+
+    fn capabilities(f: MysqlDriverFactory) -> qdx.core.DriverCapabilities {
+        mysql_capabilities()
+    }
+}
+
+/// `qdx.core.DatabaseDriver` over a live `MysqlDriver`, for MySQL and for MariaDB alike: the
+/// flavor is the driver's.
+///
+/// A root provides it with the host services its connections need and the transport they are
+/// put on TLS with, as in
+/// `provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, DatabaseDriver.Mysql(driver) }`.
+pub layer qdx.core.DatabaseDriver.Mysql(driver: MysqlDriver): qdx.core.DatabaseDriver needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    fn kind() -> qdx.core.DriverKind {
+        driver.config.kind
+    }
+
+    fn capabilities() -> qdx.core.DriverCapabilities {
+        mysql_capabilities()
+    }
+
+    fn health_check() -> qdx.core.ConnectionHealth fails { qdx.core.QdxError } {
+        health_check(driver.config, driver.database, secret_of(driver))?
+    }
+
+    fn list_databases() -> Vec<str> fails { qdx.core.QdxError } {
+        list_databases(driver.config, driver.database, driver.show_all_databases, secret_of(driver))?
+    }
+
+    fn introspect_schema() -> qdx.core.SchemaTree fails { qdx.core.QdxError } {
+        introspect_schema(driver.config, driver.database, driver.show_all_databases, secret_of(driver))?
+    }
+
+    fn describe_object(r#namespace: str, name: str) -> qdx.core.ObjectSchema fails { qdx.core.QdxError } {
+        ensure_named(name)?
+        let r#namespace = scoped_namespace(r#namespace, driver.database, driver.show_all_databases)?
+        describe_object(driver.config, driver.database, r#namespace, name, secret_of(driver))?
+    }
+
+    fn object_stats(r#namespace: str, name: str) -> qdx.core.ObjectStats fails { qdx.core.QdxError } {
+        ensure_named(name)?
+        let r#namespace = scoped_namespace(r#namespace, driver.database, driver.show_all_databases)?
+        object_stats(driver.config, driver.database, r#namespace, name, secret_of(driver))?
+    }
+
+    fn count_rows(r#namespace: str, name: str, filter: Option<str>, policy: qdx.core.ExecutionPolicy) -> u64 fails { qdx.core.QdxError } {
+        ensure_named(name)?
+        count_rows(driver.config, driver.database, r#namespace, name, filter, policy, driver.show_all_databases, secret_of(driver))?
+    }
+
+    fn suggest_joins(r#namespace: Option<str>, object: Option<str>) -> Vec<qdx.core.JoinSuggestion> fails { qdx.core.QdxError } {
+        // A profile that may not see other databases is told only of the foreign keys of its
+        // own: a request for another database is refused as everywhere else.
+        let scoped: Option<str> = .None
+        if r#namespace is .Some(named) {
+            scoped = .Some(scoped_namespace(named, driver.database, driver.show_all_databases)?)
+        }
+        suggest_joins(driver.config, driver.database, scoped, object, driver.show_all_databases, secret_of(driver))?
+    }
+
+    fn execute_query(query: str, policy: qdx.core.ExecutionPolicy) -> Vec<qdx.core.QueryResult> fails { qdx.core.QdxError } {
+        execute_query(driver.config, driver.database, query, policy, driver.profile_readonly, driver.show_all_databases, secret_of(driver))?
+    }
+
+    fn browse_object(request: qdx.core.BrowseRequest, policy: qdx.core.ExecutionPolicy) -> qdx.core.QueryResult fails { qdx.core.QdxError } {
+        // A request that left the namespace empty browses the connection's own database.
+        let scoped = qdx.core.BrowseRequest {
+            r#namespace: database_of(driver, .Some(request.r#namespace.clone())) ?? "",
+            container: request.container.clone(),
+            filter: request.filter.clone(),
+            order_by: request.order_by.clone(),
+            limit: request.limit,
+            offset: request.offset,
+        }
+        browse_object(driver.config, driver.database, scoped, policy, driver.show_all_databases, secret_of(driver))?
+    }
+
+    fn explain_query(query: str, analyze: bool, policy: qdx.core.ExecutionPolicy) -> qdx.core.ExplainPlan fails { qdx.core.QdxError } {
+        explain_query(driver.config, driver.database, query, analyze, policy, driver.show_all_databases, secret_of(driver))?
+    }
+
+    fn apply_staged_edits(edits: [qdx.core.StagedEdit], policy: qdx.core.ExecutionPolicy) -> qdx.core.MutationResult fails { qdx.core.QdxError } {
+        apply_staged_edits(driver.config, driver.database, edits, policy, driver.profile_readonly, driver.show_all_databases, secret_of(driver))?
+    }
+}

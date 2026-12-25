@@ -11,6 +11,7 @@ Workspace {
         "crates/qdx_redis",
         "crates/qdx_sqlite",
         "crates/qdx_clickhouse",
+        "crates/qdx_mysql",
         "crates/qdx_cli",
         "crates/qdx_mcp",
         "crates/qdx_remote",

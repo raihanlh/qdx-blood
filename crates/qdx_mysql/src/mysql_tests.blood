@@ -1,0 +1,2204 @@
+/// Tests for the MySQL and MariaDB driver: the authentication scrambles and the packet
+/// framing, what a scripted server makes the client send and never send, the TLS rules over a
+/// real loopback server, and the policy a connection enforces on what reaches the wire.
+///
+/// The loopback tests fork a small MySQL stand-in on an ephemeral port and speak to it for real,
+/// over TCP and over `qdx.tls`, wiring `provide { std.sys.Host, qdx.crypto.Openssl,
+/// qdx.tls.OpensslTls }` as a program root does. The stand-in sends a real greeting, checks the
+/// login's scramble against the password it expects, answers each statement with the next
+/// canned reply of the test, and hands back a log of everything it read, so a test proves which
+/// statements reached the wire, which were refused before anything was sent, and whether a
+/// connection ran in plaintext or inside TLS.
+namespace qdx.mysql
+
+/// How long the stand-in waits for its first connection, and for a step of any connection.
+/// They finish in milliseconds, so running out of this is a stall, never a slow machine.
+const T_WAIT_MS: u64 = 10_000
+
+/// How long the stand-in waits for a further connection once the last one closed.
+const T_IDLE_MS: u64 = 500
+
+/// The password every stand-in expects, and the seed every greeting carries.
+const T_PASSWORD: str = "s3cr3t"
+const T_SALT_HEX: str = "0102030405060708090a0b0c0d0e0f1011121314"
+
+/// `CLIENT_MULTI_STATEMENTS`, which the client never asks for.
+const T_MULTI_STATEMENTS: u32 = 65536
+
+/// The capabilities a stand-in advertises beside the ones a test names: what a MySQL 8 server
+/// offers a client that asks for protocol 4.1 and plugin authentication.
+const T_BASE_CAPS: u32 = CLIENT_LONG_PASSWORD | CLIENT_LONG_FLAG | CLIENT_PROTOCOL_41 | CLIENT_TRANSACTIONS | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+
+/// The bytes of `text`.
+fn t_bytes(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+/// The bytes of the hex digits in `text`.
+fn t_hex(text: str) -> Vec<u8> {
+    let decoded = try std.enc.hex_decode_vec(text)
+    match move decoded {
+        .Ok(bytes) => bytes,
+        .Err(_) => [],
+    }
+}
+
+/// True when `bytes` holds the text `text` somewhere.
+fn t_has(bytes: Vec<u8>, text: str) -> bool {
+    std.text.from_utf8_lossy(bytes.view_of()).contains(text)
+}
+
+/// Lowercase hex of `bytes`.
+fn t_hex_str(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}
+
+/// The 20-byte seed every stand-in greeting carries.
+fn t_salt() -> [u8; 20] {
+    let salt: [u8; 20] = [0; 20]
+    let bytes = t_hex(T_SALT_HEX)
+    for i in 0..20 {
+        salt[i] = bytes[i]
+    }
+    salt
+}
+
+/// An execution policy for a test.
+fn t_policy(readonly: bool, max_rows: u64, timeout_ms: u64) -> qdx.core.ExecutionPolicy {
+    qdx.core.ExecutionPolicy { readonly, max_rows, timeout_ms }
+}
+
+/// A local MySQL or MariaDB profile.
+fn t_profile(kind: qdx.core.DriverKind, readonly: bool, show_all_databases: bool, tls_mode: qdx.core.TlsMode, database: Option<str>) -> qdx.core.ConnectionProfile {
+    qdx.core.ConnectionProfile {
+        name: "my",
+        driver: kind,
+        env: .Local,
+        readonly,
+        show_all_databases,
+        host: "127.0.0.1",
+        port: .None,
+        database: database.clone(),
+        username: .None,
+        tls_mode,
+        secret_key: "",
+        remote: .None,
+        created_at: "",
+        updated_at: "",
+    }
+}
+
+/// The URI a test connects with, for the flavor `kind`.
+fn t_uri(kind: qdx.core.DriverKind, port: u16, database: str) -> str {
+    let scheme = if kind == .Mariadb { "mariadb" } else { "mysql" }
+    "$scheme://app:$T_PASSWORD@127.0.0.1:$port/$database"
+}
+
+/// A driver for the stand-in on `port` from a profile, the way a program builds one.
+fn t_driver(kind: qdx.core.DriverKind, port: u16, database: Option<str>, readonly: bool, show_all_databases: bool, tls_mode: qdx.core.TlsMode) -> MysqlDriver fails { qdx.core.QdxError } {
+    let uri = t_uri(kind, port, "shop")
+    MysqlDriver.open(kind, t_profile(kind, readonly, show_all_databases, tls_mode, database), qdx.crypto.SecretString.new(uri))?
+}
+
+/// A `VerifyFull` driver that trusts `cert_pem` beside the system roots.
+fn t_pinned_driver(port: u16, cert_pem: str) -> MysqlDriver fails { qdx.core.QdxError } {
+    let uri = t_uri(.Mysql, port, "shop")
+    let config = MysqlConfig.from_uri(.Mysql, .VerifyFull, qdx.crypto.SecretString.new(uri.clone()))?
+    config.ca_pem = .Some(cert_pem.clone())
+    MysqlDriver.connect(move config, qdx.crypto.SecretString.new(uri))
+}
+
+/// A call's refusal as the CLI prints it, or that it was accepted.
+fn t_err<T>(move ran: Result<T, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(_) => "accepted",
+        .Err(e) => qdx.core.QdxError.display(e),
+    }
+}
+
+/// The value of `ran`, or the test fails: for a step a test has no refusal message for.
+fn t_unwrap<T, E>(move ran: Result<T, E>) -> T {
+    match move ran {
+        .Ok(value) => value,
+        .Err(_) => assert false,
+    }
+}
+
+/// A cell as a test compares it: its kind and its display text.
+fn t_cell(value: qdx.core.DataValue) -> str {
+    "${qdx.core.DataValue.type_label(value)}:${qdx.core.DataValue.to_display_string(value)}"
+}
+
+/// A table as a test compares it: its columns as `name:type`, then each row's cells.
+fn t_table(table: qdx.core.TabularResult) -> str {
+    let out = ""
+    for column in table.columns {
+        out.push("${column.name}:${column.data_type}${if column.nullable { "?" } else { "" }} ")
+    }
+    out.push("|| ")
+    for row in table.rows {
+        for value in row {
+            out.push("${t_cell(value)} | ")
+        }
+        out.push("; ")
+    }
+    out.push("truncated=${if table.truncated { "true" } else { "false" }}")
+    out
+}
+
+/// A result as a test compares it: its rows as a table, or the mutation it reports.
+fn t_result(result: qdx.core.QueryResult) -> str {
+    let shown = qdx.core.QueryResult.as_tabular(result.clone())
+    if shown is .Some(table) {
+        return "rows ${t_table(table)} warnings=[${std.text.join(result.warnings, " / ")}]"
+    }
+    if result.result is .Mutation(m) {
+        return "mutation ${m.affected_rows}: ${m.summary}"
+    }
+    "something else"
+}
+
+fn t_results(move ran: Result<Vec<qdx.core.QueryResult>, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(results) => {
+            let out = ""
+            for r in results {
+                out.push("#${r.statement_index} ${t_result(r)}; ")
+            }
+            out
+        },
+        .Err(e) => "refused ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+fn t_one(move ran: Result<qdx.core.QueryResult, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(r) => t_result(r),
+        .Err(e) => "refused ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+fn t_count(move ran: Result<u64, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(n) => "$n",
+        .Err(e) => "refused ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+fn t_health(move ran: Result<qdx.core.ConnectionHealth, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(h) => "${h.driver_version} latency-under-5s=${if h.latency_ms < 5_000 { "true" } else { "false" }}",
+        .Err(e) => "refused ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+fn t_listed(move ran: Result<Vec<str>, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(names) => "[${std.text.join(names, ", ")}]",
+        .Err(e) => "refused ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+/// A schema tree as a test compares it: each namespace, then its containers.
+fn t_tree_text(tree: qdx.core.SchemaTree) -> str {
+    let out = ""
+    for ns in tree.namespaces {
+        out.push("${ns.name}:")
+        for container in ns.containers {
+            let rows = if container.estimated_rows is .Some(n) { "$n" } else { "-" }
+            out.push(" ${container.name}:${qdx.core.ContainerKind.label(container.kind)}:$rows,")
+        }
+        out.push("; ")
+    }
+    out
+}
+
+fn t_tree(move ran: Result<qdx.core.SchemaTree, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(tree) => t_tree_text(tree),
+        .Err(e) => "refused ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+fn t_stats(move ran: Result<qdx.core.ObjectStats, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(s) => "rows=${s.estimated_rows ?? 0} table=${s.table_size_bytes ?? 0} index=${s.index_size_bytes ?? 0} total=${s.total_size_bytes ?? 0}",
+        .Err(e) => "refused ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+/// A description as a test compares it.
+fn t_described(move ran: Result<qdx.core.ObjectSchema, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(schema) => {
+            let out = "${schema.namespace}.${schema.name} kind=${qdx.core.ContainerKind.label(schema.kind)} rows=${schema.estimated_rows ?? 0} pk=[${std.text.join(schema.primary_key, ", ")}] fields=["
+            for field in schema.fields {
+                out.push("${field.name}:${field.data_type}${if field.is_primary_key { "!" } else { "" }}${if field.nullable { "?" } else { "" }}")
+                if field.default_value is .Some(d) {
+                    out.push("='$d'")
+                }
+                out.push(", ")
+            }
+            out.push("] fks=[")
+            for fk in schema.foreign_keys {
+                out.push("${fk.name}:${fk.column}->${fk.referenced_table}.${fk.referenced_column}, ")
+            }
+            out.push("] indexes=[")
+            for index in schema.indexes {
+                out.push("${index.name}${if index.is_unique { "!" } else { "" }}[${std.text.join(index.columns, ", ")}], ")
+            }
+            out.push("]")
+            out
+        },
+        .Err(e) => "refused ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+/// A plan step as text: its operation, its relation, its description and its children.
+fn t_node(node: qdx.core.ExplainNode) -> str {
+    let out = "${node.operation}(relation=${node.relation ?? "-"}, detail=${node.detail ?? "-"}, children=["
+    for child in node.children {
+        out.push("${t_node(child)}, ")
+    }
+    out.push("])")
+    out
+}
+
+fn t_plan(move ran: Result<qdx.core.ExplainPlan, qdx.core.QdxError>) -> str {
+    match move ran {
+        .Ok(plan) => "${t_node(plan.root)} raw=${std.json.Value.encode(plan.raw_json)}",
+        .Err(e) => "refused ${qdx.core.QdxError.display(e)}",
+    }
+}
+
+/// One packet as the wire frames it: the payload length in three bytes, the sequence number,
+/// then the payload.
+fn t_packet(seq: u8, move payload: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 4)
+    out.push_u24_le(payload.len().to_u32())
+    out.push_byte(seq)
+    out.push_bytes(payload.view_of())
+    out.into_vec()
+}
+
+/// A NUL-ended string.
+fn t_cstr(mut out: Vec<u8>, text: str) {
+    out.push_str(text)
+    out.push_byte(0)
+}
+
+/// A length-encoded string, for one under 251 bytes.
+fn t_lenenc_str(mut out: Vec<u8>, text: str) {
+    out.push_byte(text.len().to_u8())
+    out.push_str(text)
+}
+
+/// A length-encoded integer.
+fn t_lenenc_int(mut out: Vec<u8>, value: u64) {
+    if value < 251 {
+        out.push_byte(value.to_u8())
+    } else if value <= 0xffff {
+        out.push_byte(0xfc)
+        out.push_u16_le(value.to_u16())
+    } else {
+        out.push_byte(0xfd)
+        out.push_u24_le(value.to_u32())
+    }
+}
+
+/// An OK packet's payload: the affected row count, no insert id, autocommit, no warnings.
+fn t_ok_body(affected: u64) -> Vec<u8> {
+    let out: Vec<u8> = [0x00]
+    t_lenenc_int(mut out, affected)
+    t_lenenc_int(mut out, 0)
+    out.push_u16_le(0x0002)
+    out.push_u16_le(0)
+    out
+}
+
+/// An EOF packet's payload.
+fn t_eof_body() -> Vec<u8> {
+    [0xfe, 0x00, 0x00, 0x02, 0x00]
+}
+
+/// An ERR packet's payload.
+fn t_err_body(code: u16, state: str, message: str) -> Vec<u8> {
+    let out: Vec<u8> = [0xff]
+    out.push_u16_le(code)
+    out.push_byte('#')
+    out.push_str(state)
+    out.push_str(message)
+    out
+}
+
+/// A `Column Definition 41` packet's payload.
+fn t_column_body(name: str, column_type: u8, flags: u16, length: u32, decimals: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    t_lenenc_str(mut out, "def")
+    t_lenenc_str(mut out, "")
+    t_lenenc_str(mut out, "")
+    t_lenenc_str(mut out, "")
+    t_lenenc_str(mut out, name)
+    t_lenenc_str(mut out, "")
+    out.push_byte(0x0c)
+    out.push_u16_le(45)
+    out.push_u32_le(length)
+    out.push_byte(column_type)
+    out.push_u16_le(flags)
+    out.push_byte(decimals)
+    out.push_u16_le(0)
+    out
+}
+
+/// A text-protocol row's payload: one length-encoded string per cell, `0xfb` for a `NULL`.
+fn t_row_body(cells: Vec<Option<Vec<u8>>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for cell in cells {
+        if cell is .Some(text) {
+            out.push_byte(text.len().to_u8())
+            out.push_bytes(text.view_of())
+        } else {
+            out.push_byte(0xfb)
+        }
+    }
+    out
+}
+
+/// A row of text cells, none of them `NULL`.
+fn t_srow(cells: Vec<str>) -> Vec<Option<Vec<u8>>> {
+    let out: Vec<Option<Vec<u8>>> = []
+    for cell in cells {
+        out.push(.Some(t_bytes(cell)))
+    }
+    out
+}
+
+/// A text cell.
+fn t_text(text: str) -> Option<Vec<u8>> {
+    .Some(t_bytes(text))
+}
+
+/// A `NULL` cell.
+fn t_null() -> Option<Vec<u8>> {
+    .None
+}
+
+/// A result set as the packets of one answer, framed from sequence number `seq`: the column
+/// count, each definition, an EOF, each row, an EOF. Returns the bytes and how many packets they
+/// are.
+fn t_result_set(seq: u8, columns: Vec<(str, u8, u16)>, rows: Vec<Vec<Option<Vec<u8>>>>) -> (Vec<u8>, u64) {
+    let out: Vec<u8> = []
+    let count: Vec<u8> = []
+    t_lenenc_int(mut count, columns.len())
+    out.append_move(t_packet(seq, count))
+    let n: u64 = 1
+    for column in columns {
+        out.append_move(t_packet(std.u8.wrapping_add(seq, n.to_u8()), t_column_body(column.0, column.1, column.2, 64, 0)))
+        n += 1
+    }
+    out.append_move(t_packet(std.u8.wrapping_add(seq, n.to_u8()), t_eof_body()))
+    n += 1
+    for row in rows {
+        out.append_move(t_packet(std.u8.wrapping_add(seq, n.to_u8()), t_row_body(row)))
+        n += 1
+    }
+    out.append_move(t_packet(std.u8.wrapping_add(seq, n.to_u8()), t_eof_body()))
+    n += 1
+    (out, n)
+}
+
+/// The capabilities a stand-in advertises, with or without `CLIENT_SSL`.
+fn t_caps(ssl: bool) -> u32 {
+    if ssl {
+        return T_BASE_CAPS | CLIENT_SSL
+    }
+    T_BASE_CAPS
+}
+
+/// A `HandshakeV10` from a stand-in that offers `ssl`, asks for `plugin`, and carries the seed
+/// of every stand-in: its first eight bytes in one part, the other twelve in the second.
+fn t_handshake(ssl: bool, plugin: str) -> Vec<u8> {
+    let caps = t_caps(ssl)
+    let body = std.bytes.Bytes.with_capacity(128)
+    body.push_byte(10)
+    body.push_str("8.0.36")
+    body.push_byte(0)
+    body.push_u32_le(4242)
+    body.push_bytes([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08])
+    body.push_byte(0)
+    body.push_u16_le((caps & 0xffff).to_u16())
+    body.push_byte(45)
+    body.push_u16_le(0x0002)
+    body.push_u16_le((caps >> 16).to_u16())
+    body.push_byte(21)
+    for _ in 0..10 {
+        body.push_byte(0)
+    }
+    body.push_bytes([0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14])
+    body.push_byte(0)
+    body.push_str(plugin)
+    body.push_byte(0)
+    t_packet(0, body.into_vec())
+}
+
+/// The packets a scripted session wrote: each payload, in order.
+fn t_packets(bytes: Vec<u8>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at + 4 <= bytes.len() {
+        let len = std.bytes.load_u24_le(bytes.view_of(), at).to_u64()
+        if at + 4 + len > bytes.len() {
+            break
+        }
+        out.push(bytes.view_of()[at + 4..at + 4 + len].to_vec())
+        at += 4 + len
+    }
+    out
+}
+
+/// The sequence numbers of the packets a scripted session wrote, in order.
+fn t_seqs(bytes: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at + 4 <= bytes.len() {
+        let len = std.bytes.load_u24_le(bytes.view_of(), at).to_u64()
+        if at + 4 + len > bytes.len() {
+            break
+        }
+        out.push(bytes[at + 3])
+        at += 4 + len
+    }
+    out
+}
+
+/// The text of the first packet of `sent`, the handshake response, after its fixed head: the
+/// user, the authentication response in hex, the database, and the plugin.
+fn t_parse_hr(payload: [u8]) -> (str, str, str, str) {
+    let caps = std.bytes.load_u32_le(payload, 0)
+    let at: u64 = 32
+    let user = t_nul(payload, mut at)
+    let auth_len = payload[at].to_u64()
+    at += 1
+    let auth = t_hex_str(payload[at..at + auth_len])
+    at += auth_len
+    let database = ""
+    if (caps & CLIENT_CONNECT_WITH_DB) != 0 {
+        database = t_nul(payload, mut at)
+    }
+    let plugin = t_nul(payload, mut at)
+    (user, auth, database, plugin)
+}
+
+/// The NUL-ended text at `at`, which moves past it.
+fn t_nul(payload: [u8], mut at: u64) -> str {
+    let start = at
+    while at < payload.len() && payload[at] != 0 {
+        at += 1
+    }
+    let text = std.text.from_utf8_lossy(payload[start..at])
+    if at < payload.len() {
+        at += 1
+    }
+    text
+}
+
+/// A greeting, the OK that ends a login (sequence 2, after the handshake response at 1), and
+/// whatever the scripted server says next.
+fn t_plain_script(move after_login: Vec<u8>) -> Vec<u8> {
+    let script = t_handshake(false, CACHING_SHA2_PASSWORD)
+    script.append_move(t_packet(2, t_ok_body(0)))
+    script.append_move(after_login)
+    script
+}
+
+/// A greeting from a server that offers `CLIENT_SSL`, the OK that ends a login, and whatever
+/// the scripted server says next: a scripted session takes no TLS, so the handshake the
+/// greeting invites always fails here.
+fn t_tls_script() -> Vec<u8> {
+    let script = t_handshake(true, CACHING_SHA2_PASSWORD)
+    script.append_move(t_packet(2, t_ok_body(0)))
+    script
+}
+
+/// A greeting, the OK that ends a login, the OK that answers the statement bounding the next
+/// one on the server (every statement is preceded by it), and the answer to the query itself,
+/// framed from sequence 1.
+fn t_query_script(move answer: Vec<u8>) -> Vec<u8> {
+    let script = t_plain_script(t_packet(1, t_ok_body(0)))
+    script.append_move(answer)
+    script
+}
+
+test "the scrambles match their vectors, SHA-1 is FIPS 180-1, and a plugin qdx does not speak is refused by name" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let salt = t_salt()
+        assert t_hex_str(native_scramble(t_bytes(T_PASSWORD), salt)) == "5b020dedd7e93970806c75727c9da7392a248157"
+        assert t_hex_str(caching_sha2_scramble(t_bytes(T_PASSWORD), salt)) == "eaaa1f23aa3a7aa171e525c43fe5fe33338896b259c9cd4c8827d484a76382fc"
+        let other: [u8; 20] = [0; 20]
+        for i in 0..20 {
+            other[i] = (0x30 + i).to_u8()
+        }
+        assert t_hex_str(native_scramble(t_bytes(T_PASSWORD), other)) == "0a61d2cc5ef735bec2782c3820771bf1eb32fa97"
+        assert t_hex_str(caching_sha2_scramble(t_bytes(T_PASSWORD), other)) == "4527ebed71eaafcc76e73f6da0ef87cfa852e5876f6590f6762e96d791d8a08f"
+        // A password over one SHA-256 block long, and the empty password, which answers with
+        // nothing.
+        let long = ""
+        for _ in 0..70 {
+            long.push("p")
+        }
+        assert t_hex_str(caching_sha2_scramble(t_bytes(long), salt)) == "0deedb2be2b85f4ea43f29a7d2241946080b1f7888acd7d23788ed587039751f"
+        assert t_hex_str(native_scramble([], salt)) == "0000000000000000000000000000000000000000"
+        assert t_hex_str(caching_sha2_scramble([], salt)) == "0000000000000000000000000000000000000000000000000000000000000000"
+        assert scramble_for(MYSQL_NATIVE_PASSWORD, [], salt)?.len() == 0
+        // SHA-1: the empty message, a short one, one that pads past a block, and one that fills
+        // a block exactly.
+        assert t_hex_str(sha1([])) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+        assert t_hex_str(sha1(t_bytes("abc"))) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+        assert t_hex_str(sha1(t_bytes("The quick brown fox jumps over the lazy dog"))) == "2fd4e1c67a2d28fced849ee1bb76e7391b93eb12"
+        let x56 = ""
+        for _ in 0..56 {
+            x56.push("x")
+        }
+        assert t_hex_str(sha1(t_bytes(x56))) == "901305367c259952f4e7af8323f480d59f81335b"
+        let y64 = ""
+        for _ in 0..64 {
+            y64.push("y")
+        }
+        assert t_hex_str(sha1(t_bytes(y64))) == "b6376ceaac8c20081a513ca7e5b6973ff853c149"
+        // A plugin outside the two qdx speaks is refused before anything is sent for it, by a
+        // name a refusal may repeat.
+        let refused = try scramble_for("sha256_password", t_bytes(T_PASSWORD), salt)
+        match move refused {
+            .Err(.Auth(message)) => assert message == "the server asked for the authentication plugin 'sha256_password', which qdx does not speak",
+            _ => assert false,
+        }
+        let long_name = ""
+        for _ in 0..70 {
+            long_name.push("p")
+        }
+        let refused = try scramble_for(long_name, t_bytes(T_PASSWORD), salt)
+        match move refused {
+            .Err(.Auth(message)) => assert message == "the server asked for the authentication plugin '<name>', which qdx does not speak",
+            _ => assert false,
+        }
+        // The scrambles never carry the password as text.
+        assert !t_hex_str(native_scramble(t_bytes(T_PASSWORD), salt)).contains("7333723337")
+    }
+}
+
+test "over a scripted plaintext session the handshake response carries the scramble, COM_QUERY frames a text result set typed by its column, and PING is framed in turn" {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        let cols: Vec<(str, u8, u16)> = [("id", TYPE_LONG, FLAG_NOT_NULL | FLAG_PRI_KEY), ("u", TYPE_LONGLONG, FLAG_UNSIGNED), ("d", TYPE_DOUBLE, 0), ("n", TYPE_NEWDECIMAL, 0), ("t", TYPE_DATETIME, 0), ("j", TYPE_JSON, 0), ("s", TYPE_VARCHAR, 0), ("b", TYPE_BLOB, FLAG_BLOB | FLAG_BINARY), ("z", TYPE_LONG, 0)]
+        // The first row ends in raw bytes that are not UTF-8 (a binary cell, then a NULL).
+        let first: Vec<Option<Vec<u8>>> = t_srow(["-42", "18446744073709551615", "1.5", "12.30", "2024-01-02 03:04:05.120000", "{\"a\": [1, 2]}", "héllo"])
+        first.push(.Some([0xff, 0x00, 0xfe]))
+        first.push(.None)
+        let second: Vec<Option<Vec<u8>>> = [t_null(), t_text("9"), t_text("2.25"), t_text("-0.5"), t_text("0000-00-00 00:00:00"), t_text("not json"), t_text(""), t_text("0100fe"), t_text("7")]
+        let (rows, _) = t_result_set(1, cols, [first, second])
+        let script = t_query_script(move rows)
+        // Then the OK that answers the PING.
+        script.append_move(t_packet(1, t_ok_body(0)))
+        let conn = MysqlConn.scripted(script)
+        let d = NO_DEADLINE
+        let negotiated = match negotiate_tls(move conn, .Plaintext, .Some("shop"), "127.0.0.1", .None, d) {
+            .Ok(triple) => triple,
+            .Err(_) => assert false,
+        }
+        let conn = negotiated.0
+        let greeting = negotiated.2
+        assert greeting.server_version == "8.0.36" && greeting.connection_id == 4242 && greeting.auth_plugin == CACHING_SHA2_PASSWORD
+        assert t_hex_str(greeting.salt) == T_SALT_HEX && (greeting.capabilities & CLIENT_SSL) == 0
+        let login = Login { username: "app", password: T_PASSWORD, database: .Some("shop") }
+        let outcome = t_unwrap(try MysqlConn.login(mut conn, greeting, login, d))
+        let _ = outcome
+        let budget = ByteBudget.new(MAX_RESULT_BYTES)
+        let outcome = t_unwrap(try MysqlConn.run(mut conn, "SELECT * FROM t WHERE x = 1", 10, mut budget, false, 1_000, d))
+        assert conn.server_version == "8.0.36" && conn.connection_id == 4242 && !conn.tls && !conn.broken
+        let sent = MysqlConn.sent(conn)
+        t_unwrap(try MysqlConn.ping(mut conn, d))
+        let pinged = MysqlConn.sent(conn)
+        MysqlConn.close(move conn)
+        // What went out: the handshake response (sequence 1), the bounding statement, then
+        // the query (sequence 0 each).
+        let packets = t_packets(sent.clone())
+        assert packets.len() == 3 && t_seqs(sent.clone()) == [1, 0, 0]
+        assert std.text.from_utf8_lossy(packets[1].view_of()[1..]) == "SET SESSION max_execution_time = 1000"
+        let (user, auth, database, plugin) = t_parse_hr(packets[0].view_of())
+        assert user == "app" && auth == "eaaa1f23aa3a7aa171e525c43fe5fe33338896b259c9cd4c8827d484a76382fc" && database == "shop" && plugin == CACHING_SHA2_PASSWORD
+        let hr = packets[0].view_of()
+        // Protocol 4.1, plugin auth, a length-encoded response; never LOCAL FILES, never
+        // multi-statements, never SSL on a plaintext transport.
+        let caps = std.bytes.load_u32_le(hr, 0)
+        assert (caps & CLIENT_PROTOCOL_41) != 0 && (caps & CLIENT_PLUGIN_AUTH) != 0 && (caps & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) != 0 && (caps & CLIENT_CONNECT_WITH_DB) != 0
+        assert (caps & CLIENT_LOCAL_FILES) == 0 && (caps & CLIENT_SSL) == 0 && (caps & T_MULTI_STATEMENTS) == 0
+        assert std.bytes.load_u32_le(hr, 4) == MAX_PACKET_BYTES.to_u32() && hr[8] == CHARSET_UTF8MB4
+        assert packets[2] == encode_command(COM_QUERY, t_bytes("SELECT * FROM t WHERE x = 1")) && packets[2][0] == 0x03
+        // The rows decode typed by their column, a NULL is a NULL, and bytes that are not UTF-8
+        // stay bytes.
+        let fetched = match move outcome {
+            .Rows(fetched) => fetched,
+            .Mutation(_) => assert false,
+        }
+        let (table, warnings) = Fetched.into_result(fetched, 10)
+        assert t_table(table) == "id:int u:bigint unsigned? d:double? n:decimal? t:datetime? j:json? s:varchar? b:blob? z:int? || int:-42 | decimal:18446744073709551615 | float:1.5 | decimal:12.30 | timestamp:2024-01-02 03:04:05.120000 | json:{\"a\":[1,2]} | string:héllo | bytes:<3 bytes> | null:NULL | ; null:NULL | int:9 | float:2.25 | decimal:-0.5 | timestamp:0000-00-00 00:00:00 | string:not json | string: | string:0100fe | int:7 | ; truncated=false"
+        assert warnings.is_empty() && table.total_rows is .Some(2)
+        assert table.columns[0].is_primary_key && !table.columns[0].nullable && table.columns[1].nullable
+        // PING is its own command packet, sequence 0 again.
+        let after_ping = t_packets(pinged.clone())
+        assert after_ping.len() == 4 && after_ping[3] == [COM_PING] && t_seqs(pinged.clone()) == [1, 0, 0, 0]
+    }
+}
+
+test "Prefer falls back to plaintext only when the greeting carries no CLIENT_SSL: a TLS attempt that fails for any other reason is final and nothing is sent in plaintext after it" {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        let d = NO_DEADLINE
+        let modes: Vec<qdx.core.TlsMode> = [.Require, .VerifyFull]
+        // A server without TLS, under Prefer: the handshake response goes out in plaintext, at
+        // sequence 1, and the login goes through.
+        let conn = MysqlConn.scripted(t_plain_script([]))
+        let negotiated = match negotiate_tls(move conn, .Preferred, .Some("shop"), "127.0.0.1", .None, d) {
+            .Ok(triple) => triple,
+            .Err(_) => assert false,
+        }
+        assert negotiated.1 == .Plaintext && !negotiated.0.tls
+        t_unwrap(try MysqlConn.login(mut negotiated.0, negotiated.2, Login { username: "app", password: T_PASSWORD, database: .Some("shop") }, d))
+        let sent = MysqlConn.sent(negotiated.0)
+        MysqlConn.close(move negotiated.0)
+        let packets = t_packets(sent.clone())
+        assert packets.len() == 1 && t_seqs(sent.clone()) == [1] && t_parse_hr(packets[0].view_of()).0 == "app"
+        // The same server under Require or VerifyFull is an error, never a plaintext login: the
+        // client refuses as soon as it has read the greeting, and writes nothing.
+        for mode in modes {
+            let conn = MysqlConn.scripted(t_plain_script([]))
+            let refused = try negotiate(mut conn, Transport.from_mode(mode), .Some("shop"), "127.0.0.1", .None, d)
+            let sent = MysqlConn.sent(conn)
+            MysqlConn.discard(move conn)
+            match move refused {
+                .Err(.NoTlsOffered) => (),
+                _ => assert false,
+            }
+            assert sent.is_empty()
+        }
+        // A server that offers TLS, under Prefer, Require and VerifyFull alike: the SSLRequest
+        // goes out, the handshake cannot be made (a scripted session takes no TLS), and that is
+        // the end of it. The handshake response never follows in plaintext.
+        let all_modes: Vec<qdx.core.TlsMode> = [.Prefer, .Require, .VerifyFull]
+        for mode in all_modes {
+            let conn = MysqlConn.scripted(t_tls_script())
+            let refused = try negotiate(mut conn, Transport.from_mode(mode), .Some("shop"), "127.0.0.1", .None, d)
+            let sent = MysqlConn.sent(conn)
+            assert conn.broken
+            MysqlConn.discard(move conn)
+            match move refused {
+                .Err(.Protocol(message)) => assert message == "a scripted session cannot take TLS",
+                _ => assert false,
+            }
+            // Exactly one packet: the 32-byte SSLRequest at sequence 1, and nothing after it.
+            let packets = t_packets(sent.clone())
+            assert packets.len() == 1 && t_seqs(sent.clone()) == [1] && packets[0].len() == 32
+            let ssl_caps = std.bytes.load_u32_le(packets[0].view_of(), 0)
+            assert ssl_caps == std.bytes.load_u32_le(encode_ssl_request(.Some("shop"), true).view_of(), 0)
+            assert (ssl_caps & CLIENT_SSL) != 0 && (ssl_caps & CLIENT_CONNECT_WITH_DB) != 0 && !t_has(sent.clone(), "app")
+        }
+        // Disable never asks, and never sends an SSLRequest.
+        let conn = MysqlConn.scripted(t_plain_script([]))
+        let negotiated = match negotiate_tls(move conn, .Plaintext, .None, "127.0.0.1", .None, d) {
+            .Ok(triple) => triple,
+            .Err(_) => assert false,
+        }
+        t_unwrap(try MysqlConn.login(mut negotiated.0, negotiated.2, Login { username: "app", password: T_PASSWORD }, d))
+        let sent = MysqlConn.sent(negotiated.0)
+        MysqlConn.close(move negotiated.0)
+        let packets = t_packets(sent.clone())
+        assert packets.len() == 1 && (std.bytes.load_u32_le(packets[0].view_of(), 0) & CLIENT_CONNECT_WITH_DB) == 0 && t_parse_hr(packets[0].view_of()).2 == ""
+        // The fallback decision itself, with no server involved: only Preferred may, and only
+        // Preferred and Verified check the peer.
+        assert Transport.may_fall_back(.Preferred) && !Transport.may_fall_back(.Plaintext) && !Transport.may_fall_back(.Unverified) && !Transport.may_fall_back(.Verified)
+        assert Transport.fallback(.Preferred) is .Some(.Plaintext) && Transport.fallback(.Verified) is .None
+        assert Transport.verify_peer(.Preferred) && Transport.verify_peer(.Verified) && !Transport.verify_peer(.Unverified)
+    }
+}
+
+test "an authentication switch is answered in the plugin the server names, the full caching_sha2_password authentication is refused in plaintext, and a refused login is the server's error scrubbed of the credential" {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        let d = NO_DEADLINE
+        // The greeting asks for caching_sha2_password; the server switches to
+        // mysql_native_password with a new seed; the client answers in that plugin; OK.
+        let switch: Vec<u8> = [0xfe]
+        t_cstr(mut switch, MYSQL_NATIVE_PASSWORD)
+        switch.push_bytes(t_hex("303132333435363738393a3b3c3d3e3f4041424344"))
+        switch.push_byte(0)
+        let script = t_handshake(false, CACHING_SHA2_PASSWORD)
+        script.append_move(t_packet(2, switch))
+        script.append_move(t_packet(4, t_ok_body(0)))
+        let conn = MysqlConn.scripted(script)
+        let negotiated = match negotiate_tls(move conn, .Plaintext, .None, "127.0.0.1", .None, d) {
+            .Ok(triple) => triple,
+            .Err(_) => assert false,
+        }
+        t_unwrap(try MysqlConn.login(mut negotiated.0, negotiated.2, Login { username: "app", password: T_PASSWORD }, d))
+        let sent = MysqlConn.sent(negotiated.0)
+        MysqlConn.close(move negotiated.0)
+        let packets = t_packets(sent.clone())
+        assert packets.len() == 2 && t_seqs(sent.clone()) == [1, 3]
+        assert t_hex_str(packets[1].view_of()) == "0a61d2cc5ef735bec2782c3820771bf1eb32fa97"
+        // A switch to a plugin qdx does not speak is refused by name, with nothing sent back.
+        let switch: Vec<u8> = [0xfe]
+        t_cstr(mut switch, "client_ed25519")
+        switch.push_bytes(t_hex("303132333435363738393a3b3c3d3e3f4041424344"))
+        switch.push_byte(0)
+        let script = t_handshake(false, CACHING_SHA2_PASSWORD)
+        script.append_move(t_packet(2, switch))
+        let conn = MysqlConn.scripted(script)
+        let negotiated = match negotiate_tls(move conn, .Plaintext, .None, "127.0.0.1", .None, d) {
+            .Ok(triple) => triple,
+            .Err(_) => assert false,
+        }
+        let refused = try MysqlConn.login(mut negotiated.0, negotiated.2, Login { username: "app", password: T_PASSWORD }, d)
+        let sent = MysqlConn.sent(negotiated.0)
+        MysqlConn.discard(move negotiated.0)
+        match move refused {
+            .Err(.Auth(message)) => assert message.contains("client_ed25519"),
+            _ => assert false,
+        }
+        assert t_packets(sent.clone()).len() == 1
+        // The fast authentication succeeded (0x03), then OK: nothing more is sent.
+        let fast: Vec<u8> = [0x01, 0x03]
+        let script = t_handshake(false, CACHING_SHA2_PASSWORD)
+        script.append_move(t_packet(2, fast))
+        script.append_move(t_packet(3, t_ok_body(0)))
+        let conn = MysqlConn.scripted(script)
+        let negotiated = match negotiate_tls(move conn, .Plaintext, .None, "127.0.0.1", .None, d) {
+            .Ok(triple) => triple,
+            .Err(_) => assert false,
+        }
+        t_unwrap(try MysqlConn.login(mut negotiated.0, negotiated.2, Login { username: "app", password: T_PASSWORD }, d))
+        let sent = MysqlConn.sent(negotiated.0)
+        MysqlConn.close(move negotiated.0)
+        assert t_packets(sent.clone()).len() == 1
+        // The full authentication (0x04) in plaintext: refused, and the password is not sent.
+        let full: Vec<u8> = [0x01, 0x04]
+        let script = t_handshake(false, CACHING_SHA2_PASSWORD)
+        script.append_move(t_packet(2, full))
+        let conn = MysqlConn.scripted(script)
+        let negotiated = match negotiate_tls(move conn, .Plaintext, .None, "127.0.0.1", .None, d) {
+            .Ok(triple) => triple,
+            .Err(_) => assert false,
+        }
+        let refused = try MysqlConn.login(mut negotiated.0, negotiated.2, Login { username: "app", password: T_PASSWORD }, d)
+        let sent = MysqlConn.sent(negotiated.0)
+        MysqlConn.discard(move negotiated.0)
+        match move refused {
+            .Err(.Auth(message)) => assert message == "the server asked for the full caching_sha2_password authentication, which qdx speaks over TLS only",
+            _ => assert false,
+        }
+        // Exactly the handshake response went out, and the password travels in it only as a scramble.
+        assert t_packets(sent.clone()).len() == 1 && !std.text.from_utf8_lossy(sent.view_of()[36..]).contains(T_PASSWORD)
+        // mysql_native_password from the start, and a refused login: the server's own error,
+        // mapped by its code and scrubbed of the credential it quotes.
+        let script = t_handshake(false, MYSQL_NATIVE_PASSWORD)
+        script.append_move(t_packet(2, t_err_body(1045, "28000", "Access denied for user 'app'@'127.0.0.1' (password used: s3cr3t)")))
+        let conn = MysqlConn.scripted(script)
+        let negotiated = negotiate_tls(move conn, .Plaintext, .None, "127.0.0.1", .None, d)?
+        let refused = try MysqlConn.login(mut negotiated.0, negotiated.2, Login { username: "app", password: T_PASSWORD }, d)
+        MysqlConn.discard(move negotiated.0)
+        match move refused {
+            .Err(.Server(err)) => {
+                assert err.code == 1045 && err.state == "28000"
+                let shown = qdx.core.QdxError.display(server_error(.Mysql, "mysql://app:s3cr3t@127.0.0.1/shop", 1_000, err))
+                assert shown == "unauthorized: MySQL rejected the credentials: Access denied for user 'app'@'127.0.0.1' (password used: [REDACTED])"
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "a LOCAL INFILE request is refused with nothing sent back, a row too narrow for its columns is refused, a packet out of sequence is refused, and a call that outlives its budget has its connection thrown away" {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        let d = NO_DEADLINE
+        // LOCAL INFILE: the server asks for a file on this machine after a query; the client
+        // refuses, writes nothing (not even an empty packet), and marks the connection broken.
+        let ask: Vec<u8> = [0xfb]
+        ask.push_str("/etc/passwd")
+        let conn = MysqlConn.scripted(t_plain_script(t_packet(1, ask)))
+        let negotiated = match negotiate_tls(move conn, .Plaintext, .None, "127.0.0.1", .None, d) {
+            .Ok(triple) => triple,
+            .Err(_) => assert false,
+        }
+        t_unwrap(try MysqlConn.login(mut negotiated.0, negotiated.2, Login { username: "app", password: "" }, d))
+        let refused = try MysqlConn.query_start(mut negotiated.0, "SELECT 1", d)
+        let sent = MysqlConn.sent(negotiated.0)
+        assert negotiated.0.broken
+        MysqlConn.discard(move negotiated.0)
+        match move refused {
+            .Err(.LocalInfile) => (),
+            _ => assert false,
+        }
+        let packets = t_packets(sent.clone())
+        assert packets.len() == 2 && packets[1][0] == 0x03
+        assert qdx.core.QdxError.display(wire_failure(.LocalInfile, .Mariadb, "", 1)) == "query error: the MariaDB server asked for a file on this machine, which qdx never sends"
+        // A row with fewer cells than the columns it was described with cannot be read past.
+        let (head, _) = t_result_set(1, [("a", TYPE_LONG, 0), ("b", TYPE_LONG, 0)], [])
+        let short = t_handshake(false, MYSQL_NATIVE_PASSWORD)
+        short.append_move(t_packet(2, t_ok_body(0)))
+        short.append_move(t_packet(1, t_ok_body(0)))
+        short.append_move(head)
+        // The final EOF (nine bytes) gives way to a one-cell row, and then nothing.
+        short.truncate(short.len() - 9)
+        short.append_move(t_packet(5, t_row_body(t_srow(["1"]))))
+        let conn = MysqlConn.scripted(short)
+        let negotiated = match negotiate_tls(move conn, .Plaintext, .None, "127.0.0.1", .None, d) {
+            .Ok(triple) => triple,
+            .Err(_) => assert false,
+        }
+        t_unwrap(try MysqlConn.login(mut negotiated.0, negotiated.2, Login { username: "app", password: "" }, d))
+        let budget = ByteBudget.new(MAX_RESULT_BYTES)
+        let refused = try MysqlConn.run(mut negotiated.0, "SELECT a, b FROM t", 10, mut budget, false, 1_000, d)
+        assert negotiated.0.broken
+        MysqlConn.discard(move negotiated.0)
+        match move refused {
+            .Err(.Protocol(message)) => assert message == "a row carries fewer cells than the result set has columns",
+            _ => assert false,
+        }
+        // A frame whose sequence number is not the one expected is refused before it is read.
+        let conn = MysqlConn.scripted(t_plain_script(t_packet(7, t_ok_body(0))))
+        let negotiated = match negotiate_tls(move conn, .Plaintext, .None, "127.0.0.1", .None, d) {
+            .Ok(triple) => triple,
+            .Err(_) => assert false,
+        }
+        t_unwrap(try MysqlConn.login(mut negotiated.0, negotiated.2, Login { username: "app", password: "" }, d))
+        let refused = try MysqlConn.query_start(mut negotiated.0, "SELECT 1", d)
+        MysqlConn.discard(move negotiated.0)
+        match move refused {
+            .Err(.Protocol(message)) => assert message == "a packet arrived out of sequence: expected 1, got 7",
+            _ => assert false,
+        }
+        // A scripted server that stops answering: the read waits for its deadline, then the call
+        // reports the timeout and the connection is marked as one to drop, never to reuse.
+        let conn = MysqlConn.stalling(t_plain_script([]))
+        let by = Deadline.after(std.sys.Clock.now(), 200)
+        let negotiated = match negotiate_tls(move conn, .Plaintext, .None, "127.0.0.1", .None, by) {
+            .Ok(triple) => triple,
+            .Err(_) => assert false,
+        }
+        t_unwrap(try MysqlConn.login(mut negotiated.0, negotiated.2, Login { username: "app", password: "" }, by))
+        let refused = try MysqlConn.query_start(mut negotiated.0, "SELECT SLEEP(5)", by)
+        assert negotiated.0.timed_out && negotiated.0.broken
+        MysqlConn.discard(move negotiated.0)
+        match move refused {
+            .Err(.TimedOut) => (),
+            _ => assert false,
+        }
+        assert qdx.core.QdxError.display(wire_failure(.TimedOut, .Mysql, "", 200)) == "query timed out after 200 ms"
+    }
+}
+
+test "cells are capped at the per-cell limit on a character boundary and said so, rows at the row cap and at the shared byte budget, and the plan outline is read within its caps without recursing" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        // A text cell over the limit is cut on a character boundary, a blob cell is cut, and
+        // a JSON cell too large to keep is replaced by a note of its size; the result counts them.
+        let long = std.text.repeat("é", MAX_CELL_BYTES / 2 + 10)
+        let blob = std.text.repeat("x", MAX_CELL_BYTES + 1)
+        let text_col = ColumnDef { name: "t", table: "", schema: "", charset: 45, length: 64, column_type: TYPE_VARCHAR, flags: 0, decimals: 0 }
+        let blob_col = ColumnDef { name: "b", table: "", schema: "", charset: 63, length: 64, column_type: TYPE_BLOB, flags: FLAG_BLOB | FLAG_BINARY, decimals: 0 }
+        let json_col = ColumnDef { name: "j", table: "", schema: "", charset: 45, length: 64, column_type: TYPE_JSON, flags: 0, decimals: 0 }
+        let big_json = "[${std.text.repeat("\"x\",", 300_000)}\"y\"]"
+        let values: Vec<Option<Vec<u8>>> = [.Some(t_bytes(long)), .Some(t_bytes(blob)), .Some(t_bytes(big_json))]
+        let capped: u64 = 0
+        let cells = decode_cells(move values, [text_col.clone(), blob_col.clone(), json_col.clone()], mut capped)
+        assert capped == 3
+        let kept = qdx.core.DataValue.to_display_string(cells[0].clone())
+        assert kept.len() <= MAX_CELL_BYTES && kept.starts_with("ééé") && kept.ends_with("…[truncated from 1048596 bytes]")
+        assert std.text.is_char_boundary(kept, kept.len())
+        // Text that is valid UTF-8 is kept as text whatever its column, cut at the limit.
+        let kept_blob = qdx.core.DataValue.to_display_string(cells[1].clone())
+        assert kept_blob.starts_with("xxxx") && kept_blob.ends_with("…[truncated from 1048577 bytes]") && kept_blob.len() <= MAX_CELL_BYTES
+        let note = qdx.core.DataValue.to_display_string(cells[2].clone())
+        assert note.starts_with("<json of ") && note.ends_with(TRUNCATED_SUFFIX) && note.len() < 64
+        // A cell exactly at the limit is kept whole.
+        let values: Vec<Option<Vec<u8>>> = [.Some(t_bytes(std.text.repeat("a", MAX_CELL_BYTES)))]
+        let capped: u64 = 0
+        let cells = decode_cells(move values, [text_col.clone()], mut capped)
+        assert capped == 0 && qdx.core.DataValue.to_display_string(cells[0].clone()).len() == MAX_CELL_BYTES
+        // Rows are capped: a full cap reads as truncated, exactly the cap may be more, and one
+        // that does not fit the shared budget is dropped and says so.
+        let defs: Vec<ColumnDef> = [ColumnDef { name: "n", table: "", schema: "", charset: 45, length: 64, column_type: TYPE_LONG, flags: 0, decimals: 0 }]
+        let budget = ByteBudget.new(1_000)
+        let fetched = Fetched.new(column_metas(defs.view_of()), 2)
+        for ix in 0..10 {
+            Fetched.keep(mut fetched, t_srow(["$ix"]), defs.view_of(), mut budget)
+        }
+        assert Fetched.full(fetched)
+        let (table, warnings) = Fetched.into_result(fetched, 2)
+        assert table.rows.len() == 2 && table.total_rows is .None && table.truncated && warnings == ["Result truncated at 2 row limit"]
+        let budget = ByteBudget.new(decoded_row_bytes([.Int(0)]) * 2)
+        let fetched = Fetched.new(column_metas(defs.view_of()), 100)
+        for _ in 0..5 {
+            Fetched.keep(mut fetched, t_srow(["7"]), defs.view_of(), mut budget)
+        }
+        assert Fetched.full(fetched)
+        let (table, warnings) = Fetched.into_result(fetched, 100)
+        assert table.rows.len() == 2 && table.truncated && warnings[0].contains("16 MiB result-size limit")
+        // Within both caps, the result is complete and says so; a row wider than the columns is
+        // fitted to them.
+        let budget = ByteBudget.new(MAX_RESULT_BYTES)
+        let fetched = Fetched.new(column_metas(defs.view_of()), 10)
+        Fetched.keep(mut fetched, t_srow(["4", "extra"]), defs.view_of(), mut budget)
+        let (table, warnings) = Fetched.into_result(fetched, 10)
+        assert table.rows.len() == 1 && table.rows[0].len() == 1 && table.total_rows is .Some(1) && !table.truncated && warnings.is_empty()
+    }
+}
+
+/// The outline of an `EXPLAIN ANALYZE`: one step per level, each indented two spaces more than
+/// the one before.
+fn t_nested(levels: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    for ix in 0..levels {
+        let line = "${std.text.repeat(" ", ix * 2)}step $ix"
+        lines.push(line)
+    }
+    lines
+}
+
+/// The operations along the chain of first children of `node`, outermost first.
+fn t_first_children(node: qdx.core.ExplainNode) -> Vec<str> {
+    let chain: Vec<str> = []
+    let at = node.clone()
+    let walking = true
+    while walking {
+        chain.push(at.operation.clone())
+        if at.children.len() > 0 {
+            at = at.children[0].clone()
+        } else {
+            walking = false
+        }
+    }
+    chain
+}
+
+/// How many steps the tree under `node` holds, counted without recursion.
+fn t_steps_in(node: qdx.core.ExplainNode) -> u64 {
+    let stack: Vec<qdx.core.ExplainNode> = [node.clone()]
+    let count: u64 = 0
+    while stack.len() > 0 {
+        let taken = try stack.pop()
+        if taken is .Ok(at) {
+            count += 1
+            for child in at.children {
+                stack.push(child.clone())
+            }
+        }
+    }
+    count
+}
+
+test "deeply indented plan steps are hung within the depth cap, lines past the line cap are left out and counted, and irregular indentation loses no step" {
+    // More levels than any plan has, and more than a parse that recursed once per level could
+    // rely on the call stack for.
+    let plan = outline_plan(t_nested(600))
+    assert plan.root.operation == "QUERY PLAN" && plan.root.children.len() == 2
+    let tree = plan.root.children[0].clone()
+    let chain = t_first_children(tree)
+    assert chain.len() == MAX_OUTLINE_DEPTH && chain[MAX_OUTLINE_DEPTH - 1] == "step ${MAX_OUTLINE_DEPTH - 1}"
+    // Every step is kept: those past the cap are siblings of the deepest one, hung under its parent.
+    assert t_steps_in(plan.root) == 602
+    let node = tree
+    for _ in 0..MAX_OUTLINE_DEPTH - 2 {
+        node = node.children[0].clone()
+    }
+    assert node.operation == "step ${MAX_OUTLINE_DEPTH - 2}" && node.children.len() == 600 - MAX_OUTLINE_DEPTH + 1
+    assert node.children[0].operation == "step ${MAX_OUTLINE_DEPTH - 1}" && node.children[0].children.is_empty()
+    assert node.children[1].operation == "step $MAX_OUTLINE_DEPTH"
+    let note = plan.root.children[1].clone()
+    assert note.operation == "… ${600 - MAX_OUTLINE_DEPTH} step(s) are nested deeper than $MAX_OUTLINE_DEPTH levels, and hang at that level instead" && note.children.is_empty()
+    // The raw outline keeps every line, but claims no depth beyond the cap.
+    let raw = plan.raw_json
+    assert raw.len() == 600
+    let i: u64 = 0
+    while i < raw.len() {
+        let item = raw.at_view(i)
+        if item is .Some(step) {
+            let depth = step.get_view("depth")
+            if depth is .Some(d) {
+                assert (d.as_u64() ?? 99) < MAX_OUTLINE_DEPTH
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        i += 1
+    }
+    // As deep as the cap: every step under the one before it, and nothing to note.
+    let plan = outline_plan(t_nested(MAX_OUTLINE_DEPTH))
+    assert plan.root.operation == "step 0" && t_first_children(plan.root).len() == MAX_OUTLINE_DEPTH && t_steps_in(plan.root) == MAX_OUTLINE_DEPTH
+    // One level more is hung at the deepest level, and the plan says so.
+    let plan = outline_plan(t_nested(MAX_OUTLINE_DEPTH + 1))
+    assert plan.root.operation == "QUERY PLAN" && plan.root.children.len() == 2
+    assert plan.root.children[1].operation == "… 1 step(s) are nested deeper than $MAX_OUTLINE_DEPTH levels, and hang at that level instead"
+    assert t_steps_in(plan.root) == MAX_OUTLINE_DEPTH + 3
+    // Lines past the line cap are left out, counted in the step that ends the plan.
+    let lines: Vec<str> = []
+    for ix in 0..10_000 {
+        lines.push("step $ix")
+    }
+    let plan = outline_plan(lines)
+    assert plan.root.operation == "QUERY PLAN" && plan.root.children.len() == MAX_OUTLINE_LINES + 1
+    assert plan.root.children[0].operation == "step 0" && plan.root.children[MAX_OUTLINE_LINES - 1].operation == "step ${MAX_OUTLINE_LINES - 1}"
+    let note = plan.root.children[MAX_OUTLINE_LINES].clone()
+    assert note.operation == "… ${10_000 - MAX_OUTLINE_LINES} more plan line(s) are not shown: a plan is read up to $MAX_OUTLINE_LINES lines" && note.detail is .None
+    assert plan.raw_json.len() == MAX_OUTLINE_LINES
+    // Blank lines are not steps, and irregular indentation loses no step: one indented less
+    // than the step before it is that step's sibling.
+    let plan = outline_plan(["a", "      b", "   c", "", "   d"])
+    assert plan.root.operation == "a"
+    let names: Vec<str> = []
+    for child in plan.root.children {
+        names.push(child.operation.clone())
+    }
+    assert names == ["b", "c", "d"] && plan.raw_json.len() == 4
+    // A step splits into its head and the cost and timing that follow it.
+    let (head, detail) = split_step("-> Nested loop inner join  (cost=12 rows=10) (actual time=0.2..1.5 rows=8 loops=1)")
+    assert head == "-> Nested loop inner join" && detail is .Some("(cost=12 rows=10) (actual time=0.2..1.5 rows=8 loops=1)")
+    let (head, detail) = split_step("Limit (actual time=1 rows=5)")
+    assert head == "Limit" && detail is .Some("(actual time=1 rows=5)")
+    let (head, detail) = split_step("Sort  ")
+    assert head == "Sort" && detail is .None
+}
+
+test "a plan is read from MySQL's JSON tree, from an EXPLAIN ANALYZE outline, and from the tabular plan MariaDB answers with" {
+    let json_text = "{\"query_block\": {\"select_id\": 1, \"cost_info\": {\"query_cost\": \"1.00\"}, \"nested_loop\": [{\"table\": {\"table_name\": \"orders\", \"access_type\": \"ALL\", \"rows_examined_per_scan\": 10, \"cost_info\": {\"read_cost\": \"0.25\"}}}, {\"table\": {\"table_name\": \"customers\", \"access_type\": \"eq_ref\", \"key\": \"PRIMARY\"}}]}}"
+    let json_rows = qdx.core.TabularResult {
+        columns: [qdx.core.ColumnMeta { name: "EXPLAIN", data_type: "text", nullable: false, is_primary_key: false }],
+        rows: [[.String(json_text.clone())]],
+        total_rows: .Some(1),
+        truncated: false,
+    }
+    let plan = plan_from(.Mysql, false, [json_rows])
+    assert plan.root.operation == "query_block" && plan.root.children.len() == 2
+    let orders = plan.root.children[0].clone()
+    assert orders.operation == "ALL" && (orders.relation ?? "") == "orders" && (orders.estimated_rows ?? 0) == 10 && (orders.total_cost ?? 0.0) == 0.25
+    assert orders.detail is .Some(d) && d.contains("rows_examined_per_scan")
+    assert plan.root.detail is .Some(d) && d.contains("query_cost") && d.contains("select_id")
+    assert plan.total_cost is .None && plan.execution_time_ms is .None
+    // The same JSON as the text of an EXPLAIN ANALYZE is read as an outline (analyze reads no JSON).
+    let outline_rows = qdx.core.TabularResult {
+        columns: [qdx.core.ColumnMeta { name: "EXPLAIN", data_type: "text", nullable: false, is_primary_key: false }],
+        rows: [
+            [.String("-> Nested loop inner join  (cost=12 rows=10) (actual time=0.2..1.5 rows=8 loops=1)")],
+            [.String("    -> Table scan on orders  (actual time=0.1 rows=8 loops=1)")],
+            [.String("    -> Single index lookup on customers  (actual time=0.1 rows=1 loops=8)")],
+        ],
+        total_rows: .Some(3),
+        truncated: false,
+    }
+    let plan = plan_from(.Mysql, true, [outline_rows])
+    assert plan.root.operation == "-> Nested loop inner join" && plan.root.detail is .Some(d) && d.contains("actual time")
+    assert plan.root.children.len() == 2 && plan.root.children[1].operation == "-> Single index lookup on customers"
+    // The tabular plan, with the measured columns MariaDB's ANALYZE adds.
+    let tabular = qdx.core.TabularResult {
+        columns: [
+            qdx.core.ColumnMeta { name: "id", data_type: "int", nullable: false, is_primary_key: false },
+            qdx.core.ColumnMeta { name: "select_type", data_type: "varchar", nullable: false, is_primary_key: false },
+            qdx.core.ColumnMeta { name: "table", data_type: "varchar", nullable: false, is_primary_key: false },
+            qdx.core.ColumnMeta { name: "type", data_type: "varchar", nullable: false, is_primary_key: false },
+            qdx.core.ColumnMeta { name: "rows", data_type: "bigint", nullable: true, is_primary_key: false },
+            qdx.core.ColumnMeta { name: "r_rows", data_type: "double", nullable: true, is_primary_key: false },
+            qdx.core.ColumnMeta { name: "r_total_time_ms", data_type: "double", nullable: true, is_primary_key: false },
+        ],
+        rows: [[.Int(1), .String("SIMPLE"), .String("orders"), .String("ref"), .Int(10), .String("8.0"), .String("1.25")]],
+        total_rows: .Some(1),
+        truncated: false,
+    }
+    let plan = plan_from(.Mariadb, true, [tabular])
+    assert plan.root.operation == "QUERY PLAN" && plan.root.children.len() == 1
+    let node = plan.root.children[0].clone()
+    assert node.operation == "ref" && (node.relation ?? "") == "orders" && (node.estimated_rows ?? 0) == 10 && (node.actual_rows ?? 0) == 8 && (node.actual_time_ms ?? 0.0) == 1.25
+    assert node.detail is .Some(d) && d.contains("select_type")
+    // Nothing answered: an empty plan, never a crash.
+    let plan = plan_from(.Mysql, false, [])
+    assert plan.root.operation == "QUERY PLAN" && plan.root.children.is_empty()
+}
+
+/// What the stand-in answers to one statement.
+struct TAnswer {
+    /// The statement this answers, exactly; `*` answers any statement that found no answer of its own.
+    sql: str = "*"
+    /// `ok`, `err` or `rows`.
+    kind: str = "ok"
+    affected: u64 = 0
+    code: u16 = 1064
+    state: str = "42000"
+    message: str = "You have an error in your SQL syntax"
+    columns: Vec<(str, u8, u16)> = []
+    rows: Vec<Vec<Option<Vec<u8>>>> = []
+    /// Never answer: sleep longer than any deadline a test brings, then drop the connection.
+    stall: bool = false
+}
+
+fn t_ok(move sql: str, affected: u64) -> TAnswer {
+    TAnswer { sql, affected }
+}
+
+fn t_rows(move sql: str, columns: [(str, u8, u16)], rows: [Vec<Option<Vec<u8>>>]) -> TAnswer {
+    TAnswer { sql, kind: "rows", columns: std.slice.to_vec(columns), rows: std.slice.to_vec(rows) }
+}
+
+fn t_refused(move sql: str, code: u16, move state: str, move message: str) -> TAnswer {
+    TAnswer { sql, kind: "err", code, state, message }
+}
+
+/// How the stand-in behaves on the connections of one test: the i-th connection is served by
+/// the i-th server, and the last one serves every connection after.
+struct TServer {
+    /// Advertise `CLIENT_SSL`.
+    ssl: bool = false
+    /// Take TLS when a client asks for it; `.None` with `ssl` set means the handshake is broken.
+    tls: Option<qdx.tls.TlsServerConfig> = .None
+    plugin: str = CACHING_SHA2_PASSWORD
+    /// The password the login must prove; empty for none.
+    password: str = T_PASSWORD
+    /// Close the connection without a word.
+    silent: bool = false
+    answers: Vec<TAnswer> = []
+}
+
+/// The answer to `sql`: the first one naming it, else the first wildcard, else a syntax error.
+fn t_answer_for(server: TServer, sql: str) -> TAnswer {
+    for answer in server.answers.view_of() {
+        if answer.sql == sql {
+            return answer.clone()
+        }
+    }
+    for answer in server.answers.view_of() {
+        if answer.sql == "*" {
+            return answer.clone()
+        }
+    }
+    TAnswer { sql: sql.clone(), kind: "err", code: 1064, message: "You have an error in your SQL syntax near '$sql'" }
+}
+
+/// The packets of `answer` framed from sequence number `seq`, and how many packets they are.
+fn t_render(answer: TAnswer, seq: u8) -> (Vec<u8>, u64) {
+    if answer.kind == "rows" {
+        return t_result_set(seq, answer.columns.clone(), answer.rows.clone())
+    }
+    let body = if answer.kind == "err" { t_err_body(answer.code, answer.state, answer.message) } else { t_ok_body(answer.affected) }
+    (t_packet(seq, body), 1)
+}
+
+/// One end of the stand-in's connection: the socket, the TLS session once made, and the
+/// sequence number of the next packet.
+struct TLink {
+    fd: std.os.Fd
+    tls: Option<qdx.tls.TlsConn> = .None
+    seq: u8 = 0
+    by: Deadline
+    /// Bytes read from the client and not yet consumed: a read may carry more than one packet.
+    pending: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192)
+}
+
+/// Ends the stand-in's end: the TLS session released, then the socket.
+fn t_link_close(move link: TLink) needs { std.sys.Net, qdx.tls.OpensslTls } {
+    release_tls(move link.tls, true)
+    std.sys.Net.close_quiet(move link.fd)
+}
+
+/// Reads more of what the client sent into the link's pending bytes. Returns `false` at the
+/// end of the stream.
+fn t_link_fill(mut link: TLink) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    if link.tls is .Some(_) {
+        let held = std.mem.take(mut link.tls)
+        match move held {
+            .Some(session) => {
+                let chunk: [u8; 16384] = [0; 16384]
+                let got = try qdx.tls.tls_read(mut session, mut chunk, T_WAIT_MS)
+                release_tls(move std.mem.replace(mut link.tls, .Some(session)), true)
+                match move got {
+                    .Ok(count) => {
+                        link.pending.push_bytes(chunk[0..count])
+                        count > 0
+                    },
+                    .Err(_) => false,
+                }
+            },
+            .None => false,
+        }
+    } else {
+        let filled = false
+        let running = true
+        while running {
+            link.pending.reserve(65_536)
+            let got = try std.sys.Net.recv(link.fd, mut link.pending)
+            match move got {
+                .Ok(0) => return false,
+                .Ok(_) => {
+                    filled = true
+                    running = false
+                },
+                .Err(e) => {
+                    if !(e.kind is std.sys.IoKind.WouldBlock || std.sys.IoError.is_interrupted(e)) {
+                        return false
+                    }
+                },
+            }
+            if running {
+                let ready = try wait_ready(link.fd, false, link.by)
+                if !(ready is .Ok(true)) {
+                    return false
+                }
+            }
+        }
+        filled
+    }
+}
+
+/// Takes exactly `n` bytes off the link's pending bytes, reading as long as the deadline
+/// allows. Fewer, and the client closed the connection or the deadline passed: `.None`, then.
+fn t_link_exact(mut link: TLink, n: u64) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(n, 65_536))
+    let taking = true
+    while taking {
+        if link.pending.len() > 0 {
+            let take = std.num.min(n - out.len(), link.pending.len())
+            out.push_bytes(link.pending.view_range(0, take))
+            link.pending.consume(take)
+            if out.len() == n {
+                taking = false
+            }
+            continue
+        }
+        if !t_link_fill(mut link) {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+/// Reads one whole packet the client sent, joining its frames, and moves the sequence number
+/// past it. Nothing, and the stream ended or broke.
+fn t_link_packet(mut link: TLink) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    let header = t_link_exact(mut link, 4)
+    let header = match move header {
+        .Some(h) => h,
+        .None => return [],
+    }
+    let len = std.bytes.load_u24_le(header.view_of(), 0).to_u64()
+    link.seq = std.u8.wrapping_add(header.byte(3), 1)
+    if len > MAX_PACKET_BYTES {
+        return []
+    }
+    let payload = t_link_exact(mut link, len)
+    match move payload {
+        .Some(p) => p.into_vec(),
+        .None => [],
+    }
+}
+
+/// Writes every byte of `data` to the client. Returns `false` when it went away first.
+fn t_link_write(mut link: TLink, move data: Vec<u8>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+    let held = std.mem.take(mut link.tls)
+    match move held {
+        .Some(session) => {
+            let sent = try qdx.tls.tls_write_all(mut session, data.view_of(), T_WAIT_MS)
+            release_tls(move std.mem.replace(mut link.tls, .Some(session)), true)
+            match move sent {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        },
+        .None => {
+            let tx = std.bytes.Bytes.from_vec(move data)
+            let sent: u64 = 0
+            while sent < tx.len() {
+                let n = try std.sys.Net.send_from(link.fd, tx, sent)
+                let blocked = false
+                match move n {
+                    .Ok(0) => blocked = true,
+                    .Ok(count) => sent += count,
+                    .Err(e) => {
+                        if !(e.kind is std.sys.IoKind.WouldBlock || std.sys.IoError.is_interrupted(e)) {
+                            return false
+                        }
+                        blocked = true
+                    },
+                }
+                if blocked {
+                    let ready = try wait_ready(link.fd, true, link.by)
+                    if !(ready is .Ok(true)) {
+                        return false
+                    }
+                }
+            }
+            true
+        },
+    }
+}
+
+/// Serves one connection: the greeting, the SSLRequest when the client sends one, the login
+/// checked against the password the server expects, then every command until the goodbye or the
+/// end of the stream. Appends what it saw to `log`.
+fn t_serve_conn(move fd: std.os.Fd, server: TServer, mut log: Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls, qdx.crypto.Openssl } {
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let link = TLink { fd, by: Deadline.after(std.sys.Clock.now(), T_WAIT_MS) }
+    defer t_link_close(move link)
+    log.push_str("conn\n")
+    if server.silent {
+        return
+    }
+    link.seq = 0
+    if !t_link_write(mut link, t_handshake(server.ssl, server.plugin.clone())) {
+        return
+    }
+    let first = t_link_packet(mut link)
+    if first.len() < 32 {
+        return
+    }
+    let caps = std.bytes.load_u32_le(first.view_of(), 0)
+    let response = first.clone()
+    if first.len() == 32 && (caps & CLIENT_SSL) != 0 {
+        log.push_str("sslrequest\n")
+        if server.tls is .Some(cfg) {
+            let accepted = try qdx.tls.tls_accept_fd(link.fd.borrow().raw_fd(), cfg, T_WAIT_MS)
+            match move accepted {
+                .Ok(session) => {
+                    release_tls(move std.mem.replace(mut link.tls, .Some(session)), true)
+                    log.push_str("tls\n")
+                },
+                .Err(_) => {
+                    log.push_str("tls-refused\n")
+                    return
+                },
+            }
+        } else {
+            // The server offers CLIENT_SSL but breaks the handshake: it closes right here, and
+            // reads nothing more, in plaintext or otherwise.
+            return
+        }
+        // Inside TLS, the handshake response is a packet of its own.
+        response = t_link_packet(mut link)
+        if response.len() < 32 {
+            return
+        }
+    }
+    // The handshake response, in plaintext or inside TLS; the greeting's seed scrambles the password.
+    let (user, auth, database, plugin) = t_parse_hr(response.view_of())
+    let expected = try scramble_for(plugin.clone(), t_bytes(server.password).view_of(), t_salt())
+    let expected_hex = match move expected {
+        .Ok(e) => t_hex_str(e.view_of()),
+        .Err(_) => "<unsupported>",
+    }
+    let auth_ok = auth == expected_hex
+    let over_tls = if link.tls is .Some(_) { "true" } else { "false" }
+    log.push_str("login user=$user db=$database plugin=$plugin tls=$over_tls auth=${if auth_ok { "ok" } else { "bad" }}\n")
+    if !auth_ok {
+        let _ = t_link_write(mut link, t_packet(link.seq, t_err_body(1045, "28000", "Access denied for user '$user'")))
+        return
+    }
+    if !t_link_write(mut link, t_packet(link.seq, t_ok_body(0))) {
+        return
+    }
+    let serving = true
+    while serving {
+        let packet = t_link_packet(mut link)
+        if packet.is_empty() {
+            serving = false
+            continue
+        }
+        let cmd = packet[0]
+        if cmd == COM_QUIT {
+            log.push_str("quit\n")
+            serving = false
+            continue
+        }
+        if cmd == COM_PING {
+            log.push_str("ping\n")
+            let seq = link.seq
+            t_link_write(mut link, t_packet(seq, t_ok_body(0)))
+            continue
+        }
+        if cmd != COM_QUERY {
+            log.push_str("unknown\n")
+            let seq = link.seq
+            t_link_write(mut link, t_packet(seq, t_err_body(1047, "08S01", "Unknown command")))
+            continue
+        }
+        let sql = std.text.from_utf8_lossy(packet.view_of()[1..])
+        log.push_str("query $sql\n")
+        let answer = t_answer_for(server.clone(), sql.clone())
+        if answer.stall {
+            // Longer than any deadline a test brings; then the connection is dropped.
+            std.time.sleep(std.time.millis(700))
+            return
+        }
+        let (bytes, count) = t_render(answer, link.seq)
+        if !t_link_write(mut link, bytes) {
+            return
+        }
+        link.seq = std.u8.wrapping_add(link.seq, count.to_u8())
+    }
+    log.push_str("closed\n")
+}
+
+/// The first connection to `listener` before `by`, or nothing.
+fn t_accept_within(listener: std.os.Fd, by: Deadline) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    loop {
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        match move accepted {
+            .Ok(fd) => return .Some(fd),
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.WouldBlock || std.sys.IoError.is_interrupted(e)) {
+                    return .None
+                }
+            },
+        }
+        let ready = try wait_ready(listener, false, by)
+        if !(ready is .Ok(true)) {
+            return .None
+        }
+    }
+}
+
+/// A listener on an ephemeral local port, and that port.
+fn t_listen() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})
+    let opened = match move listener {
+        .Err(e) => fail e,
+        .Ok(listener) => listener,
+    }
+    let named = try std.sys.Net.local_port(opened)
+    match move named {
+        .Err(e) => {
+            std.sys.Net.close_quiet(move opened)
+            fail e
+        },
+        .Ok(port) => (opened, port),
+    }
+}
+
+/// Serves every connection to `listener` until `T_IDLE_MS` passes after the last one closed
+/// (`T_WAIT_MS` for the first), the i-th connection as `plan` says, and returns the log of
+/// everything it read.
+fn t_serve(move listener: std.os.Fd, move plan: Vec<TServer>) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, qdx.tls.OpensslTls, qdx.crypto.Openssl } {
+    // A client that times out drops its socket while the stand-in may still be writing to it:
+    // that must end the write, not the process.
+    std.sys.Process.ignore_sigpipe()
+    let log: Vec<u8> = []
+    let served: u64 = 0
+    let any = false
+    let running = true
+    while running {
+        let wait = if any { T_IDLE_MS } else { T_WAIT_MS }
+        let by = Deadline.after(std.sys.Clock.now(), wait)
+        let peer = t_accept_within(listener, by)
+        match move peer {
+            .Some(fd) => {
+                any = true
+                let server = if served < plan.len() { plan[served].clone() } else { plan[plan.len() - 1].clone() }
+                t_serve_conn(move fd, server, mut log)
+                served += 1
+            },
+            .None => running = false,
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    log
+}
+
+/// The stand-in's log as text.
+fn t_log_text(log: Vec<u8>) -> str {
+    std.text.from_utf8_lossy(log.view_of())
+}
+
+/// The statements the stand-in read, in the order it read them.
+fn t_queries(log: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.lines(log) {
+        if line.starts_with("query ") {
+            out.push(line[6..].clone())
+        }
+    }
+    out
+}
+
+/// How many connections the stand-in took.
+fn t_connections(log: str) -> u64 {
+    std.text.count(log, "conn\n")
+}
+
+test "over TCP the driver logs in with the scramble, health reads the version, a SELECT comes back typed by its column, and the goodbye ends the call" {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        let (listener, port) = t_listen()?
+        scope {
+            let raw = std.os.into_raw(move listener)
+            let server = TServer {
+                answers: [
+                    t_rows("SELECT VERSION()", [("VERSION()", TYPE_VAR_STRING, FLAG_NOT_NULL)], [t_srow(["8.0.36"])]),
+                    t_rows(
+                        "SELECT id, name FROM orders",
+                        [("id", TYPE_LONG, FLAG_NOT_NULL | FLAG_PRI_KEY), ("name", TYPE_VARCHAR, 0)],
+                        [t_srow(["1", "ann"]), [t_text("2"), t_null()]],
+                    ),
+                    t_ok("INSERT INTO orders (id) VALUES (3)", 1),
+                    t_refused("SELECT * FROM nope", 1146, "42S02", "Table 'shop.nope' doesn't exist"),
+                    t_ok("*", 0),
+                ],
+            }
+            let driver = t_driver(.Mysql, port, .None, false, true, .Disable)?
+            let peer = fork { t_serve(std.os.from_raw(raw), [server.clone()]) }
+            provide { qdx.core.DatabaseDriver.Mysql(driver) } {
+                assert t_health(try qdx.core.DatabaseDriver.health_check()) == "8.0.36 latency-under-5s=true"
+                let results = try qdx.core.DatabaseDriver.execute_query("SELECT id, name FROM orders", t_policy(true, 100, 5_000))
+                assert t_results(move results) == "#0 rows id:int name:varchar? || int:1 | string:ann | ; int:2 | null:NULL | ; truncated=false warnings=[]; "
+                let written = try qdx.core.DatabaseDriver.execute_query("INSERT INTO orders (id) VALUES (3)", t_policy(false, 100, 5_000))
+                assert t_results(move written) == "#0 mutation 1: 1 row(s) affected; "
+                let refused = try qdx.core.DatabaseDriver.execute_query("SELECT * FROM nope", t_policy(true, 100, 5_000))
+                assert t_results(move refused) == "refused query error: MySQL error 1146 (42S02): Table 'shop.nope' doesn't exist"
+                assert MysqlDriver.kind(driver) == .Mysql && (MysqlDriver.database(driver) ?? "") == "shop" && !MysqlDriver.on_tls(driver)
+                assert MysqlDriver.describe(driver) == "mysql://127.0.0.1:$port/ database=shop"
+            }
+            let log = t_log_text(std.tasks.Task.join_ok(move peer))
+            // Every call opened a connection of its own, logged in with the scramble the seed
+            // asks for, and ended with the goodbye; the policy bounds each statement on the server.
+            assert t_connections(log) == 4 && std.text.count(log, "login user=app db=shop plugin=caching_sha2_password tls=false auth=ok\n") == 4 && std.text.count(log, "quit\n") == 4
+            assert !log.contains("auth=bad") && !log.contains("sslrequest")
+            // The timeout is re-asserted before every statement, the transaction's own included.
+            let set = "SET SESSION max_execution_time = 5000"
+            assert t_queries(log.clone()) == [
+                set.clone(),
+                "START TRANSACTION READ ONLY",
+                set.clone(),
+                "SELECT VERSION()",
+                set.clone(),
+                "COMMIT",
+                set.clone(),
+                "START TRANSACTION READ ONLY",
+                set.clone(),
+                "SELECT id, name FROM orders",
+                set.clone(),
+                "COMMIT",
+                set.clone(),
+                "INSERT INTO orders (id) VALUES (3)",
+                set.clone(),
+                "COMMIT",
+                set.clone(),
+                "START TRANSACTION READ ONLY",
+                set.clone(),
+                "SELECT * FROM nope",
+                set.clone(),
+                "COMMIT",
+            ]
+        }
+    }
+}
+
+test "a profile that may not see other databases confines every statement to its own, compared case-sensitively, and filters the catalog by it" {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        let (listener, port) = t_listen()?
+        scope {
+            let raw = std.os.into_raw(move listener)
+            let server = TServer {
+                answers: [
+                    t_ok("*", 0),
+                    t_rows("SHOW DATABASES", [("Database", TYPE_VAR_STRING, FLAG_NOT_NULL)], [t_srow(["information_schema"]), t_srow(["mysql"]), t_srow(["Sales"]), t_srow(["sales"]), t_srow(["other"])]),
+                    t_rows(
+                        "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'Sales' ORDER BY TABLE_SCHEMA, TABLE_NAME",
+                        [("TABLE_SCHEMA", TYPE_VAR_STRING, 0), ("TABLE_NAME", TYPE_VAR_STRING, 0), ("TABLE_TYPE", TYPE_VAR_STRING, 0), ("TABLE_ROWS", TYPE_LONGLONG, 0)],
+                        [t_srow(["Sales", "customers", "BASE TABLE", "120"]), t_srow(["sales", "leak", "BASE TABLE", "1"]), [t_text("Sales"), t_text("orders"), t_text("VIEW"), t_null()]],
+                    ),
+                    t_rows("SELECT COUNT(*) FROM `Sales`.`orders`", [("COUNT(*)", TYPE_LONGLONG, FLAG_NOT_NULL)], [t_srow(["42"])]),
+                ],
+            }
+            let driver = t_driver(.Mysql, port, .Some("Sales"), false, false, .Disable)?
+            let open = t_driver(.Mysql, port, .None, false, true, .Disable)?
+            let peer = fork { t_serve(std.os.from_raw(raw), [server.clone()]) }
+            provide { qdx.core.DatabaseDriver.Mysql(driver) } {
+                // `sales` is not `Sales`: the statement is confined before anything is sent.
+                let refused = try qdx.core.DatabaseDriver.execute_query("SELECT * FROM sales.t", t_policy(true, 10, 5_000))
+                assert t_err(move refused) == "operation blocked by readonly policy: query references database 'sales' outside the profile's allowed database 'Sales'"
+                let refused = try qdx.core.DatabaseDriver.execute_query("SELECT * FROM Sales.t; SELECT * FROM other.u", t_policy(false, 10, 5_000))
+                assert t_err(move refused).starts_with("operation blocked by readonly policy: query references database 'other'")
+                let refused = try qdx.core.DatabaseDriver.explain_query("SELECT * FROM sales.t", false, t_policy(true, 10, 5_000))
+                assert t_plan(move refused).starts_with("refused operation blocked by readonly policy: query references database 'sales'")
+                let refused = try qdx.core.DatabaseDriver.describe_object("other", "t")
+                assert t_err(move refused) == "operation blocked by readonly policy: query references database 'other' outside the profile's allowed database 'Sales'"
+                let refused = try qdx.core.DatabaseDriver.count_rows("sales", "orders", .None, t_policy(true, 10, 5_000))
+                assert t_err(move refused) == "operation blocked by readonly policy: query references database 'sales' outside the profile's allowed database 'Sales'"
+                // The profile's own database, exactly, goes through; a blank namespace is its own.
+                let counted = try qdx.core.DatabaseDriver.count_rows("", "orders", .None, t_policy(true, 10, 5_000))
+                assert t_count(move counted) == "42"
+                // The catalog asks for the one database only, and what comes back is filtered by
+                // it once more: the `sales` rows the server answered anyway are not shown.
+                assert t_tree(try qdx.core.DatabaseDriver.introspect_schema()) == "Sales: customers:table:120, orders:view:-,; "
+                assert t_listed(try qdx.core.DatabaseDriver.list_databases()) == "[Sales]"
+            }
+            provide { qdx.core.DatabaseDriver.Mysql(open) } {
+                // A profile that may see everything is confined to nothing, and is shown the
+                // server's own databases too.
+                assert t_listed(try qdx.core.DatabaseDriver.list_databases()) == "[information_schema, mysql, Sales, sales, other]"
+            }
+            let log = t_log_text(std.tasks.Task.join_ok(move peer))
+            // Four connections, each bound to the profile's database except the one of the
+            // profile that names none; every refused call opened none.
+            assert t_connections(log) == 4 && std.text.count(log, "db=Sales ") == 3
+            let set = "SET SESSION max_execution_time = 5000"
+            assert t_queries(log.clone()) == [
+                set.clone(),
+                "START TRANSACTION READ ONLY",
+                set.clone(),
+                "SELECT COUNT(*) FROM `Sales`.`orders`",
+                set.clone(),
+                "COMMIT",
+                set.clone(),
+                "START TRANSACTION READ ONLY",
+                set.clone(),
+                "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'Sales' ORDER BY TABLE_SCHEMA, TABLE_NAME",
+                set.clone(),
+                "COMMIT",
+                set.clone(),
+                "START TRANSACTION READ ONLY",
+                set.clone(),
+                "SHOW DATABASES",
+                set.clone(),
+                "COMMIT",
+                set.clone(),
+                "START TRANSACTION READ ONLY",
+                set.clone(),
+                "SHOW DATABASES",
+                set.clone(),
+                "COMMIT",
+            ]
+            assert !log.contains("NOT IN")
+        }
+    }
+}
+
+test "under a readonly policy the batch runs inside START TRANSACTION READ ONLY with the timeout asserted before every statement, a write batch is one transaction, and a readonly profile sends nothing writable" {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        let (listener, port) = t_listen()?
+        scope {
+            let raw = std.os.into_raw(move listener)
+            let server = TServer {
+                answers: [
+                    t_rows("SELECT n FROM t", [("n", TYPE_LONG, 0)], [t_srow(["1"]), t_srow(["2"]), t_srow(["3"])]),
+                    t_rows("SELECT n FROM t LIMIT 2", [("n", TYPE_LONG, 0)], [t_srow(["1"]), t_srow(["2"]), t_srow(["3"])]),
+                    t_ok("UPDATE t SET n = 1 WHERE n = 2", 1),
+                    t_ok("DELETE FROM t WHERE n = 3", 1),
+                    t_ok("*", 0),
+                ],
+            }
+            let driver = t_driver(.Mariadb, port, .None, false, true, .Disable)?
+            let locked = t_driver(.Mariadb, port, .None, true, true, .Disable)?
+            let peer = fork { t_serve(std.os.from_raw(raw), [server.clone()]) }
+            provide { qdx.core.DatabaseDriver.Mysql(driver) } {
+                // A readonly batch: two verified reads inside one read-only transaction, the
+                // server-side bound (seconds, for MariaDB) re-asserted before each statement.
+                let results = try qdx.core.DatabaseDriver.execute_query("SELECT n FROM t; SELECT n FROM t LIMIT 2", t_policy(true, 2, 5_000))
+                assert t_results(move results) == "#0 rows n:int? || int:1 | ; int:2 | ; truncated=true warnings=[Result truncated at 2 row limit]; #1 rows n:int? || int:1 | ; int:2 | ; truncated=true warnings=[Result truncated at 2 row limit]; "
+                // A write under a readonly policy refuses the whole batch before anything is sent.
+                let refused = try qdx.core.DatabaseDriver.execute_query("SELECT 1; INSERT INTO t VALUES (1)", t_policy(true, 10, 5_000))
+                assert t_err(move refused).starts_with("operation blocked by readonly policy:")
+                // A write batch is one transaction, rolled back when a statement fails; the
+                // statements the policy hands back run exactly as rendered.
+                let results = try qdx.core.DatabaseDriver.execute_query("UPDATE t SET n = 1 WHERE n = 2; DELETE FROM t WHERE n = 3", t_policy(false, 10, 5_000))
+                assert t_results(move results) == "#0 mutation 1: 1 row(s) affected; #1 mutation 1: 1 row(s) affected; "
+                assert MysqlDriver.kind(driver) == .Mariadb && MysqlDriver.describe(driver) == "mysql://127.0.0.1:$port/ database=shop"
+            }
+            provide { qdx.core.DatabaseDriver.Mysql(locked) } {
+                assert MysqlDriver.profile_readonly(locked) && !MysqlDriver.profile_readonly(driver)
+                // Whatever policy a call carries, a readonly profile sends nothing writable.
+                let refused = try qdx.core.DatabaseDriver.execute_query("UPDATE t SET n = 1", t_policy(false, 10, 5_000))
+                assert t_err(move refused) == "operation blocked by readonly policy: cannot run a write on a readonly connection profile"
+                let refused = try qdx.core.DatabaseDriver.apply_staged_edits([], t_policy(false, 10, 5_000))
+                assert t_err(move refused) == "operation blocked by readonly policy: cannot apply staged edits: the connection profile is readonly"
+            }
+            let log = t_log_text(std.tasks.Task.join_ok(move peer))
+            // Two connections. The readonly batch's last statement stopped at the row cap with
+            // rows left behind, so its connection was let go without a COMMIT (the server rolls
+            // the read-only transaction back) and without a goodbye; the write batch ended
+            // with both.
+            assert t_connections(log) == 2 && std.text.count(log, "quit\n") == 1
+            let set = "SET SESSION max_statement_time = 5"
+            assert t_queries(log.clone()) == [
+                set.clone(),
+                "START TRANSACTION READ ONLY",
+                set.clone(),
+                "SELECT n FROM t",
+                set.clone(),
+                "SELECT n FROM t LIMIT 2",
+                set.clone(),
+                "START TRANSACTION",
+                set.clone(),
+                "UPDATE t SET n = 1 WHERE n = 2",
+                set.clone(),
+                "DELETE FROM t WHERE n = 3",
+                set.clone(),
+                "COMMIT",
+            ]
+        }
+    }
+}
+
+test "INTO OUTFILE and INTO DUMPFILE are refused under a readonly and under a write policy alike, with nothing sent, and so is every other way off the database" {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        let (listener, port) = t_listen()?
+        scope {
+            let raw = std.os.into_raw(move listener)
+            let server = TServer { answers: [t_ok("*", 0)] }
+            let driver = t_driver(.Mysql, port, .None, false, true, .Disable)?
+            let peer = fork { t_serve(std.os.from_raw(raw), [server.clone()]) }
+            provide { qdx.core.DatabaseDriver.Mysql(driver) } {
+                for sql in [
+                    "SELECT 1 INTO OUTFILE '/tmp/x'",
+                    "SELECT 1 INTO DUMPFILE '/tmp/x'",
+                    "select * from t into outfile '/tmp/x'",
+                    "SELECT * FROM t INTO OUTFILE '/tmp/x' FIELDS TERMINATED BY ','",
+                    "SELECT 1; SELECT 2 INTO DUMPFILE '/tmp/y'",
+                    "SELECT * FROM t WHERE a IN (SELECT b FROM u INTO OUTFILE '/tmp/x')",
+                ] {
+                    for policy in [t_policy(true, 10, 5_000), t_policy(false, 10, 5_000)] {
+                        let shown = t_err(try qdx.core.DatabaseDriver.execute_query(sql.clone(), policy))
+                        assert shown.starts_with("operation blocked by readonly policy: ") && shown.contains("INTO")
+                    }
+                    let shown = t_plan(try qdx.core.DatabaseDriver.explain_query(sql.clone(), false, t_policy(false, 10, 5_000)))
+                    assert shown.starts_with("refused operation blocked by readonly policy: ") && shown.contains("INTO")
+                }
+                // The driver is none the worse: the next call goes through.
+                let results = try qdx.core.DatabaseDriver.execute_query("SELECT 1", t_policy(true, 10, 5_000))
+                assert t_results(move results) == "#0 mutation 0: 0 row(s) affected; "
+            }
+            let log = t_log_text(std.tasks.Task.join_ok(move peer))
+            // One connection, for the one statement that was allowed through.
+            let set = "SET SESSION max_execution_time = 5000"
+            assert t_connections(log) == 1 && t_queries(log.clone()) == [set.clone(), "START TRANSACTION READ ONLY", set.clone(), "SELECT 1", set.clone(), "COMMIT"]
+            assert !log.contains("OUTFILE") && !log.contains("outfile") && !log.contains("DUMPFILE")
+        }
+    }
+}
+
+test "staged edits are UPDATEs with every value a literal that reads the same under either backslash reading, validated as a whole and applied in one transaction" {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        // The literal itself, under either reading.
+        assert literal("shop") == "'shop'"
+        assert literal("it's") == "'it''s'"
+        assert literal("a\\nb") == "CONCAT('a', CHAR(92), 'nb')"
+        assert literal("C:\\new") == "CONCAT('C:', CHAR(92), 'new')"
+        assert literal("\\") == "CONCAT(CHAR(92))"
+        assert literal("\\\\") == "CONCAT(CHAR(92), CHAR(92))"
+        assert literal("it'\\s") == "CONCAT('it''', CHAR(92), 's')"
+        assert literal_value(.Null)? == "NULL" && literal_value(.Bool(true))? == "1" && literal_value(.Int(7))? == "7" && literal_value(.Float(1.5))? == "1.5" && literal_value(.Float(2.0))? == "2.0"
+        assert literal_value(.Bytes([0x0a, 0xff]))? == "X'0aff'"
+        let json = std.json.Value.parse("{\"a\": 1}")?
+        assert literal_value(.Json(json))? == "'{\"a\":1}'"
+        let refused = try literal_value(.Float(std.f64.INFINITY))
+        match move refused {
+            .Err(.Query(message)) => assert message == "a floating-point cell that is not a finite number cannot be written as a literal",
+            _ => assert false,
+        }
+        let (listener, port) = t_listen()?
+        scope {
+            let raw = std.os.into_raw(move listener)
+            let server = TServer { answers: [t_ok("*", 1), t_refused("UPDATE `shop`.`gone` SET `note` = 'x' WHERE `id` = 9", 0, "", "")] }
+            let driver = t_driver(.Mysql, port, .None, false, true, .Disable)?
+            let confined = t_driver(.Mysql, port, .Some("shop"), false, false, .Disable)?
+            let peer = fork { t_serve(std.os.from_raw(raw), [server.clone()]) }
+            provide { qdx.core.DatabaseDriver.Mysql(driver) } {
+                let edit = qdx.core.StagedEdit {
+                    id: std.Uuid.nil(),
+                    r#namespace: "shop",
+                    container: "order`s",
+                    primary_key: [("id", .Int(7)), ("tenant", .String("a'b"))],
+                    column: "note",
+                    old_value: .Null,
+                    new_value: .String("it's \\ fine"),
+                }
+                // A readonly policy is told so before anything is sent; an empty batch is a no-op;
+                // an edit without a key is refused.
+                let refused = try qdx.core.DatabaseDriver.apply_staged_edits([edit.clone()], t_policy(true, 10, 5_000))
+                assert t_err(move refused) == "operation blocked by readonly policy: cannot apply staged edits while connection is readonly"
+                let none = try qdx.core.DatabaseDriver.apply_staged_edits([], t_policy(false, 10, 5_000))
+                let _ = none
+                let keyless = qdx.core.StagedEdit { primary_key: [], ..edit.clone() }
+                let refused = try qdx.core.DatabaseDriver.apply_staged_edits([keyless], t_policy(false, 10, 5_000))
+                assert t_err(move refused) == "query error: table 'shop.order`s' has no primary key for safe row update"
+                // An edit that would not stay in the profile's database is refused as a whole.
+                let elsewhere = qdx.core.StagedEdit { r#namespace: "other", ..edit.clone() }
+                provide { qdx.core.DatabaseDriver.Mysql(confined) } {
+                    let refused = try qdx.core.DatabaseDriver.apply_staged_edits([elsewhere], t_policy(false, 10, 5_000))
+                    assert t_err(move refused).starts_with("operation blocked by readonly policy: query references database 'other'")
+                }
+            }
+            let log = t_log_text(std.tasks.Task.join_ok(move peer))
+            // Nothing was sent for any of the refused batches, and the no-op opened no connection.
+            assert t_connections(log) == 0
+        }
+        // The edit that runs: one transaction, the statement exactly as rendered, every row matched.
+        let (listener, port) = t_listen()?
+        scope {
+            let raw = std.os.into_raw(move listener)
+            let server = TServer { answers: [t_ok("*", 1)] }
+            let driver = t_driver(.Mysql, port, .None, false, true, .Disable)?
+            let peer = fork { t_serve(std.os.from_raw(raw), [server.clone()]) }
+            provide { qdx.core.DatabaseDriver.Mysql(driver) } {
+                let edits: Vec<qdx.core.StagedEdit> = []
+                for ix in 0..2 {
+                    edits.push(qdx.core.StagedEdit {
+                        id: std.Uuid.nil(),
+                        r#namespace: "shop",
+                        container: "orders",
+                        primary_key: [("id", .Int(7))],
+                        column: "note",
+                        old_value: .Null,
+                        new_value: .String("it's \\ fine"),
+                    })
+                }
+                let applied = t_unwrap(try qdx.core.DatabaseDriver.apply_staged_edits(edits.view_of(), t_policy(false, 10, 5_000)))
+                assert applied.affected_rows == 2 && applied.summary == "2 row(s) updated from 2 staged edit(s)"
+            }
+            let log = t_log_text(std.tasks.Task.join_ok(move peer))
+            let expected = "UPDATE `shop`.`orders` SET `note` = CONCAT('it''s ', CHAR(92), ' fine') WHERE `id` = 7"
+            let set = "SET SESSION max_execution_time = 5000"
+            assert std.text.join(t_queries(log.clone()), "; ") == "$set; START TRANSACTION; $set; $expected; $set; $expected; $set; COMMIT"
+        }
+        // An edit that matches no row rolls the whole batch back and says so.
+        let (listener, port) = t_listen()?
+        scope {
+            let raw = std.os.into_raw(move listener)
+            let gone = "UPDATE `shop`.`gone` SET `note` = 'x' WHERE `id` = 9"
+            let server = TServer { answers: [t_ok(gone.clone(), 0), t_ok("*", 1)] }
+            let driver = t_driver(.Mysql, port, .None, false, true, .Disable)?
+            let peer = fork { t_serve(std.os.from_raw(raw), [server.clone()]) }
+            provide { qdx.core.DatabaseDriver.Mysql(driver) } {
+                let edit = qdx.core.StagedEdit {
+                    id: std.Uuid.nil(),
+                    r#namespace: "shop",
+                    container: "gone",
+                    primary_key: [("id", .Int(9))],
+                    column: "note",
+                    old_value: .Null,
+                    new_value: .String("x"),
+                }
+                let refused = try qdx.core.DatabaseDriver.apply_staged_edits([edit], t_policy(false, 10, 5_000))
+                assert t_err(move refused) == "query error: a staged edit matched no row: it was deleted, or its key changed, since it was read; nothing was applied"
+            }
+            let log = t_log_text(std.tasks.Task.join_ok(move peer))
+            let set = "SET SESSION max_execution_time = 5000"
+            assert t_queries(log.clone()) == [set.clone(), "START TRANSACTION", set.clone(), gone, set.clone(), "ROLLBACK"]
+        }
+    }
+}
+
+test "explain sends EXPLAIN FORMAT=JSON to MySQL and plain EXPLAIN or ANALYZE to MariaDB, each inside a read-only transaction, and reads the plan from what comes back" {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        let (listener, port) = t_listen()?
+        scope {
+            let raw = std.os.into_raw(move listener)
+            let json_text = "{\"query_block\": {\"select_id\": 1, \"cost_info\": {\"query_cost\": \"1.00\"}, \"nested_loop\": [{\"table\": {\"table_name\": \"orders\", \"access_type\": \"ALL\", \"rows_examined_per_scan\": 10}}]}}"
+            let plan_col: Vec<(str, u8, u16)> = [("EXPLAIN", TYPE_LONG_BLOB, FLAG_BLOB)]
+            let server = TServer {
+                answers: [
+                    t_rows("EXPLAIN FORMAT=JSON SELECT * FROM orders", plan_col.clone(), [t_srow([json_text.clone()])]),
+                    t_rows(
+                        "EXPLAIN ANALYZE SELECT * FROM orders",
+                        plan_col.clone(),
+                        [t_srow(["-> Nested loop inner join  (cost=12 rows=10) (actual time=0.2..1.5 rows=8 loops=1)"]), t_srow(["    -> Table scan on orders  (actual time=0.1 rows=8 loops=1)"])],
+                    ),
+                    t_refused("EXPLAIN FORMAT=JSON SELECT 1", 1064, "42000", "You have an error in your SQL syntax; check the manual that corresponds to your MySQL version for the right syntax to use near 'FORMAT=JSON'"),
+                    t_rows("EXPLAIN SELECT 1", [("id", TYPE_LONG, 0), ("select_type", TYPE_VAR_STRING, 0), ("table", TYPE_VAR_STRING, 0), ("type", TYPE_VAR_STRING, 0)], [[t_text("1"), t_text("SIMPLE"), t_null(), t_null()]]),
+                    t_ok("*", 0),
+                ],
+            }
+            let driver = t_driver(.Mysql, port, .None, false, true, .Disable)?
+            let peer = fork { t_serve(std.os.from_raw(raw), [server.clone()]) }
+            provide { qdx.core.DatabaseDriver.Mysql(driver) } {
+                // `EXPLAIN ANALYZE` runs what it explains, so nothing but a read is ever
+                // explained, whatever policy the caller carries.
+                let shown = t_plan(try qdx.core.DatabaseDriver.explain_query("SELECT * FROM orders", false, t_policy(true, 100, 5_000)))
+                assert shown.starts_with("query_block(relation=-, detail={\"select_id\":1,\"query_cost\":\"1.00\"}, children=[ALL(relation=orders, detail={\"rows_examined_per_scan\":10}, children=[]), ]) raw=")
+                let shown = t_plan(try qdx.core.DatabaseDriver.explain_query("SELECT * FROM orders", true, t_policy(false, 100, 5_000)))
+                assert shown.starts_with("-> Nested loop inner join(relation=-, detail=(cost=12 rows=10) (actual time=0.2..1.5 rows=8 loops=1), children=[-> Table scan on orders(relation=-, detail=(actual time=0.1 rows=8 loops=1), children=[]), ]) raw=")
+                for sql in ["INSERT INTO orders VALUES (1)", "SELECT 1 INTO OUTFILE '/tmp/x'", "SELECT * FROM orders PROCEDURE ANALYSE()"] {
+                    let shown = t_plan(try qdx.core.DatabaseDriver.explain_query(sql.clone(), true, t_policy(false, 100, 5_000)))
+                    assert shown.starts_with("refused ")
+                }
+                // A server too old for FORMAT=JSON gets the plain EXPLAIN, and its tabular plan is read.
+                let shown = t_plan(try qdx.core.DatabaseDriver.explain_query("SELECT 1", false, t_policy(true, 100, 5_000)))
+                assert shown == "QUERY PLAN(relation=-, detail=-, children=[table(relation=-, detail={\"select_type\":\"SIMPLE\"}, children=[]), ]) raw=[{\"operation\":\"table\",\"relation\":null,\"startup_cost\":null,\"total_cost\":null,\"estimated_rows\":null,\"actual_time_ms\":null,\"actual_rows\":null,\"detail\":{\"select_type\":\"SIMPLE\"},\"children\":[]}]"
+                assert t_plan(try qdx.core.DatabaseDriver.explain_query("   ", false, t_policy(true, 100, 5_000))) == "refused query error: SQL query must not be empty"
+            }
+            let log = t_log_text(std.tasks.Task.join_ok(move peer))
+            let set = "SET SESSION max_execution_time = 5000"
+            assert std.text.join(t_queries(log.clone()), "; ") == "$set; START TRANSACTION READ ONLY; $set; EXPLAIN FORMAT=JSON SELECT * FROM orders; $set; COMMIT; $set; START TRANSACTION READ ONLY; $set; EXPLAIN ANALYZE SELECT * FROM orders; $set; COMMIT; $set; START TRANSACTION READ ONLY; $set; EXPLAIN FORMAT=JSON SELECT 1; $set; EXPLAIN SELECT 1; $set; COMMIT"
+            assert t_connections(log) == 3 && log.contains("tls=false auth=ok")
+        }
+        // MariaDB: a plain EXPLAIN, and ANALYZE for the measured plan.
+        let (listener, port) = t_listen()?
+        scope {
+            let raw = std.os.into_raw(move listener)
+            let tabular_cols: Vec<(str, u8, u16)> = [("id", TYPE_LONG, 0), ("select_type", TYPE_VAR_STRING, 0), ("table", TYPE_VAR_STRING, 0), ("type", TYPE_VAR_STRING, 0), ("rows", TYPE_LONGLONG, 0), ("r_rows", TYPE_DOUBLE, 0), ("r_total_time_ms", TYPE_DOUBLE, 0)]
+            let server = TServer {
+                answers: [
+                    t_rows("EXPLAIN SELECT * FROM shop.orders", tabular_cols.clone(), [[t_text("1"), t_text("SIMPLE"), t_text("orders"), t_text("ref"), t_text("10"), t_null(), t_null()]]),
+                    t_rows("ANALYZE SELECT * FROM shop.orders", tabular_cols.clone(), [t_srow(["1", "SIMPLE", "orders", "ref", "10", "8", "1.25"])]),
+                    t_ok("*", 0),
+                ],
+            }
+            let driver = t_driver(.Mariadb, port, .None, false, true, .Disable)?
+            let peer = fork { t_serve(std.os.from_raw(raw), [server.clone()]) }
+            provide { qdx.core.DatabaseDriver.Mysql(driver) } {
+                let shown = t_plan(try qdx.core.DatabaseDriver.explain_query("SELECT * FROM shop.orders", false, t_policy(true, 100, 5_000)))
+                assert shown.starts_with("QUERY PLAN(relation=-, detail=-, children=[ref(relation=orders, detail={\"select_type\":\"SIMPLE\",\"rows\":10}, children=[]), ]) raw=")
+                let shown = t_plan(try qdx.core.DatabaseDriver.explain_query("SELECT * FROM shop.orders", true, t_policy(true, 100, 5_000)))
+                assert shown.starts_with("QUERY PLAN(relation=-, detail=-, children=[ref(relation=orders, detail={\"select_type\":\"SIMPLE\",\"rows\":10,\"r_rows\":8") && shown.contains("\"r_total_time_ms\":1.25")
+            }
+            let log = t_log_text(std.tasks.Task.join_ok(move peer))
+            let set = "SET SESSION max_statement_time = 5"
+            assert t_queries(log.clone()) == [
+                set.clone(),
+                "START TRANSACTION READ ONLY",
+                set.clone(),
+                "EXPLAIN SELECT * FROM shop.orders",
+                set.clone(),
+                "COMMIT",
+                set.clone(),
+                "START TRANSACTION READ ONLY",
+                set.clone(),
+                "ANALYZE SELECT * FROM shop.orders",
+                set.clone(),
+                "COMMIT",
+            ]
+        }
+    }
+}
+
+test "a call that outlives its budget has its connection thrown away and its statement cancelled on a connection of its own" {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        let (listener, port) = t_listen()?
+        scope {
+            let raw = std.os.into_raw(move listener)
+            let stalling = TServer { answers: [TAnswer { sql: "SELECT 1", stall: true }, t_ok("*", 0)] }
+            let killing = TServer { answers: [t_ok("KILL QUERY 4242", 0), t_ok("*", 0)] }
+            let plan: Vec<TServer> = [stalling.clone(), killing.clone(), stalling.clone(), killing.clone()]
+            let driver = t_driver(.Mysql, port, .None, false, true, .Disable)?
+            let peer = fork { t_serve(std.os.from_raw(raw), plan.clone()) }
+            provide { qdx.core.DatabaseDriver.Mysql(driver) } {
+                let refused = try qdx.core.DatabaseDriver.execute_query("SELECT 1", t_policy(true, 10, 300))
+                assert t_err(move refused) == "query timed out after 300 ms"
+                // The driver is none the worse: the next call opens a connection of its own.
+                let refused = try qdx.core.DatabaseDriver.execute_query("SELECT 1", t_policy(true, 10, 300))
+                assert t_err(move refused) == "query timed out after 300 ms"
+            }
+            let log = t_log_text(std.tasks.Task.join_ok(move peer))
+            // Four connections: each one that stalled, then the one that asked the server to
+            // stop its statement, by the id the greeting gave.
+            assert t_connections(log) == 4
+            assert t_queries(log.clone()) == [
+                "SET SESSION max_execution_time = 300",
+                "START TRANSACTION READ ONLY",
+                "SET SESSION max_execution_time = 300",
+                "SELECT 1",
+                "SET SESSION max_execution_time = 5000",
+                "KILL QUERY 4242",
+                "SET SESSION max_execution_time = 300",
+                "START TRANSACTION READ ONLY",
+                "SET SESSION max_execution_time = 300",
+                "SELECT 1",
+                "SET SESSION max_execution_time = 5000",
+                "KILL QUERY 4242",
+            ]
+            assert std.text.count(log, "quit\n") == 2 && !log.contains("COMMIT")
+        }
+    }
+}
+
+test "over TLS the session is made on the SSLRequest before anything of the login is sent: Require takes a self-signed certificate, VerifyFull refuses one nobody vouched for and accepts a pinned CA, and Prefer falls back only when no TLS is offered" {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, std.tasks.PoolTasks, std.os.Libc } {
+        let pair = qdx.crypto.generate_self_signed_cert_pem(["localhost", "127.0.0.1"])?
+        let server_cfg = qdx.tls.TlsServerConfig { cert_pem: pair.cert_pem.clone(), key_pem: pair.key_pem.clone() }
+        let version = t_rows("SELECT VERSION()", [("VERSION()", TYPE_VAR_STRING, FLAG_NOT_NULL)], [t_srow(["8.0.36"])])
+        scope {
+            let (listener, port) = t_listen()?
+            let raw = std.os.into_raw(move listener)
+            let secure = TServer { ssl: true, tls: .Some(server_cfg.clone()), answers: [version.clone(), t_ok("*", 0)] }
+            let plain = TServer { ssl: false, answers: [version.clone(), t_ok("*", 0)] }
+            let broken = TServer { ssl: true, tls: .None, answers: [version.clone(), t_ok("*", 0)] }
+            let silent = TServer { silent: true, answers: [version.clone(), t_ok("*", 0)] }
+            // Connections, in order: Require (TLS), VerifyFull untrusted (refused handshake),
+            // VerifyFull pinned (TLS), Prefer against a server without TLS (plaintext), Require
+            // against a server without TLS (refused), Prefer against a server that breaks the
+            // handshake (refused; nothing in plaintext), Disable against a server that breaks
+            // the handshake (plaintext, as Disable asks), and a server that says nothing.
+            let plan: Vec<TServer> = [secure.clone(), secure.clone(), secure.clone(), secure.clone(), plain.clone(), plain.clone(), broken.clone(), broken.clone(), silent.clone(), silent.clone(), silent.clone(), silent.clone()]
+            let lax = t_driver(.Mysql, port, .None, false, true, .Require)?
+            let strict = t_driver(.Mysql, port, .None, false, true, .VerifyFull)?
+            let pinned = t_pinned_driver(port, pair.cert_pem.clone())?
+            let prefer = t_driver(.Mysql, port, .None, false, true, .Prefer)?
+            let disable = t_driver(.Mysql, port, .None, false, true, .Disable)?
+            let plain_drivers: Vec<MysqlDriver> = [t_driver(.Mysql, port, .None, false, true, .Disable)?, t_driver(.Mysql, port, .None, false, true, .Prefer)?, t_driver(.Mysql, port, .None, false, true, .Require)?, t_driver(.Mysql, port, .None, false, true, .VerifyFull)?]
+            let peer = fork { t_serve(std.os.from_raw(raw), plan.clone()) }
+            provide { qdx.core.DatabaseDriver.Mysql(lax) } {
+                assert t_health(try qdx.core.DatabaseDriver.health_check()) == "8.0.36 latency-under-5s=true"
+                assert MysqlDriver.on_tls(lax) && MysqlDriver.describe(lax) == "mysqls://127.0.0.1:$port/ database=shop"
+            }
+            provide { qdx.core.DatabaseDriver.Mysql(strict) } {
+                // The chain did not verify: the handshake is refused, the login is never sent,
+                // and the server reads nothing inside TLS.
+                let refused = try qdx.core.DatabaseDriver.health_check()
+                assert t_health(move refused) == "refused connection error: the TLS handshake with the MySQL server failed: the server's certificate chain or host name did not verify"
+                let refused = try qdx.core.DatabaseDriver.execute_query("SELECT 1", t_policy(true, 10, 5_000))
+                assert t_results(move refused) == "refused connection error: the TLS handshake with the MySQL server failed: the server's certificate chain or host name did not verify"
+            }
+            provide { qdx.core.DatabaseDriver.Mysql(pinned) } {
+                assert t_health(try qdx.core.DatabaseDriver.health_check()) == "8.0.36 latency-under-5s=true" && MysqlDriver.on_tls(pinned)
+            }
+            provide { qdx.core.DatabaseDriver.Mysql(prefer) } {
+                // A server whose greeting carries no CLIENT_SSL: the one case Prefer answers in
+                // plaintext, and the one connection here that logged in without TLS.
+                assert t_health(try qdx.core.DatabaseDriver.health_check()) == "8.0.36 latency-under-5s=true"
+            }
+            provide { qdx.core.DatabaseDriver.Mysql(strict) } {
+                // Require and VerifyFull never fall back: a server without TLS is refused.
+                let refused = try qdx.core.DatabaseDriver.health_check()
+                assert t_health(move refused) == "refused connection error: the MySQL server offers no TLS"
+            }
+            provide { qdx.core.DatabaseDriver.Mysql(prefer) } {
+                // The server offers TLS but the handshake cannot be made: Prefer fails closed,
+                // and the credentials are never sent in plaintext after it.
+                let refused = try qdx.core.DatabaseDriver.health_check()
+                assert t_health(move refused).starts_with("refused connection error: the TLS handshake with the MySQL server failed: ")
+            }
+            provide { qdx.core.DatabaseDriver.Mysql(disable) } {
+                // Disable asked for plaintext, and plaintext is what it gets.
+                assert t_health(try qdx.core.DatabaseDriver.health_check()) == "8.0.36 latency-under-5s=true"
+            }
+            // A server that says nothing and closes: every TLS mode fails, one connection each,
+            // and none is followed by another attempt.
+            for driver in plain_drivers {
+                provide { qdx.core.DatabaseDriver.Mysql(driver) } {
+                    let refused = try qdx.core.DatabaseDriver.health_check()
+                    let shown = t_health(move refused)
+                    assert shown.starts_with("refused connection error: MySQL could not be reached or closed the connection: ")
+                    assert !shown.contains(T_PASSWORD)
+                }
+            }
+            let log = t_log_text(std.tasks.Task.join_ok(move peer))
+            assert t_connections(log) == 12
+            let connections = std.text.split(log, "conn\n")
+            // Five SSLRequests (Require, VerifyFull twice, VerifyFull pinned, Prefer against the
+            // broken server); two handshakes made, and those two logins read inside TLS; two
+            // handshakes refused by the client; two plaintext logins, the ones Prefer and
+            // Disable asked for; four goodbyes.
+            assert std.text.count(log, "sslrequest\n") == 5 && std.text.count(log, "tls\n") == 2 && std.text.count(log, "tls=true") == 2
+            assert std.text.count(log, "tls-refused\n") == 2 && std.text.count(log, "tls=false") == 2 && std.text.count(log, "auth=ok") == 4 && std.text.count(log, "quit\n") == 4
+            // A connection whose handshake was refused or never made read nothing but the
+            // SSLRequest, or nothing at all: no login ever reached the server in plaintext there.
+            let logins = std.text.count(log, "login user=")
+            assert logins == 4
+            for connection in connections.view_of() {
+                if connection.contains("sslrequest") && !connection.contains("tls\n") {
+                    assert !connection.contains("login")
+                }
+            }
+        }
+    }
+}
+
+test "a URI is read into an address and credentials, the profile's TLS mode and database win over it, and a URI of another flavor is refused without one byte of its password" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        for kind in [qdx.core.DriverKind.Mysql, .Mariadb] {
+            let cfg = MysqlConfig.from_uri(kind, .VerifyFull, qdx.crypto.SecretString.new("mysql://root:p%40ss@db.internal:3307/shop?socket=/tmp/other.sock&pool_min=50"))?
+            assert cfg.host == "db.internal" && cfg.port == 3307 && cfg.database is .Some("shop") && cfg.tls == .Verified && cfg.kind == kind
+            assert cfg.username is .Some("root") && qdx.crypto.SecretString.expose(cfg.password) == "p@ss"
+            let bare = MysqlConfig.from_uri(kind, .Disable, qdx.crypto.SecretString.new("mysql://db.internal/my%20db"))?
+            assert bare.port == 3306 && bare.username is .None && bare.database is .Some("my db") && bare.tls is .Plaintext
+            let v6 = MysqlConfig.from_uri(kind, .Require, qdx.crypto.SecretString.new("mysql://[::1]/x"))?
+            assert v6.host == "::1" && v6.tls == .Unverified
+        }
+        let parsed = parse_mysql_uri(.Mariadb, "mariadb://u:p@h/db")?
+        assert parsed.username is .Some("u") && parsed.password == ""
+        let refused = try parse_mysql_uri(.Mariadb, "mysql://a:b%FFc@127.0.0.1")
+        match move refused {
+            .Err(e) => assert qdx.core.QdxError.display(e) == "configuration error: invalid MariaDB URI: carries a password that is not valid UTF-8 once decoded",
+            .Ok(_) => assert false,
+        }
+        // A URI saved for the other flavor, without a host, or of another driver, is refused
+        // before anything is sent, and the refusal never repeats the password.
+        let cases: Vec<(qdx.core.DriverKind, str)> = [
+            (.Mysql, "mariadb://db.internal/shop"),
+            (.Mariadb, "mariadbs://db.internal/shop"),
+            (.Mysql, "postgres://db.internal/shop"),
+            (.Mysql, "mysql:///shop"),
+            (.Mysql, "mysql://root:s3cr3t@"),
+        ]
+        for case in cases {
+            let refused = try MysqlConfig.from_uri(case.0, .Disable, qdx.crypto.SecretString.new(case.1))
+            match move refused {
+                .Ok(_) => assert false,
+                .Err(e) => assert !qdx.core.QdxError.display(e).contains("s3cr3t"),
+            }
+        }
+        // The profile names the database and the TLS mode over the URI; a blank one defers to it.
+        let opened = MysqlDriver.open(.Mysql, t_profile(.Mysql, true, false, .Disable, .Some("sales")), qdx.crypto.SecretString.new("mysql://alice:s3cr3t@127.0.0.1/analytics"))?
+        assert MysqlDriver.database(opened) is .Some("sales") && MysqlDriver.profile_readonly(opened) && !MysqlDriver.show_all_databases(opened)
+        let blank = MysqlDriver.open(.Mariadb, t_profile(.Mariadb, false, true, .Require, .Some("  ")), qdx.crypto.SecretString.new("mariadb://127.0.0.1/analytics"))?
+        assert MysqlDriver.database(blank) is .Some("analytics") && MysqlDriver.show_all_databases(blank) && MysqlDriver.on_tls(blank)
+        let none = MysqlDriver.open(.Mysql, t_profile(.Mysql, false, false, .Disable, .None), qdx.crypto.SecretString.new("mysql://127.0.0.1"))?
+        assert MysqlDriver.database(none) is .None && MysqlDriver.describe(none).ends_with(" (confined to its own database)")
+        // The factory offers both flavors under their own kind.
+        assert qdx.core.DriverFactory.kind(MysqlDriverFactory.mysql()) == .Mysql && qdx.core.DriverFactory.kind(MysqlDriverFactory.mariadb()) == .Mariadb
+        assert qdx.core.DriverFactory.kind(MysqlDriverFactory {}) == .Mysql
+        assert qdx.core.DriverCapabilities.label(mysql_capabilities()) == "SQL | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT | FOREIGN_KEYS"
+        // The statement that bounds a query on the server, per flavor.
+        assert timeout_statement(.Mysql, 10_000) is .Some("SET SESSION max_execution_time = 10000")
+        assert timeout_statement(.Mysql, 0) is .Some("SET SESSION max_execution_time = 1")
+        assert timeout_statement(.Mysql, 18_446_744_073_709_551_615) is .Some("SET SESSION max_execution_time = 4294967295")
+        assert timeout_statement(.Mariadb, 10_000) is .Some("SET SESSION max_statement_time = 10")
+        assert timeout_statement(.Mariadb, 10_001) is .Some("SET SESSION max_statement_time = 11")
+        assert timeout_statement(.Mariadb, 18_446_744_073_709_551_615) is .Some("SET SESSION max_statement_time = 31536000")
+        assert timeout_statement(.Postgres, 1) is .None
+        // Error text is cut on a character boundary and freed of the credentials, and each
+        // server code is reported by what it says.
+        let secret = "mysql://root:s3cr3t@db.internal/shop"
+        assert truncate_utf8("abc", 10) == "abc" && truncate_utf8("abcdef", 3) == TRUNCATED_SUFFIX
+        let cut = truncate_utf8(std.text.repeat("é", 1_000), MAX_ERROR_BYTES)
+        assert cut.len() <= MAX_ERROR_BYTES && cut.ends_with(TRUNCATED_SUFFIX) && std.text.is_char_boundary(cut, cut.len() - TRUNCATED_SUFFIX.len())
+        let long = std.text.repeat("é", 2_000)
+        let shown = qdx.core.QdxError.display(server_error(.Mysql, secret, 1, ServerError { code: 1064, state: "28000", message: "You have an error near 's3cr3t' $long" }))
+        assert shown.contains("1064 (28000)") && !shown.contains("s3cr3t") && shown.contains("[REDACTED]") && shown.ends_with(TRUNCATED_SUFFIX) && shown.len() < MAX_ERROR_BYTES + 128
+        assert qdx.core.QdxError.display(server_error(.Mariadb, secret, 7_500, ServerError { code: 1969, state: "", message: "" })) == "query timed out after 7500 ms"
+        assert qdx.core.QdxError.display(server_error(.Mysql, secret, 7_500, ServerError { code: 3024, state: "", message: "" })) == "query timed out after 7500 ms"
+        assert qdx.core.QdxError.display(server_error(.Mysql, secret, 1, ServerError { code: 1792, state: "25006", message: "Cannot execute statement in a READ ONLY transaction." })) == "operation blocked by readonly policy: MySQL refused a change under a read-only transaction: Cannot execute statement in a READ ONLY transaction."
+        assert qdx.core.QdxError.display(server_error(.Mysql, secret, 1, ServerError { code: 1142, state: "42000", message: "SELECT command denied" })) == "query error: MySQL refused access: SELECT command denied"
+        assert qdx.core.QdxError.display(server_error(.Mysql, secret, 1, ServerError { code: 1049, state: "42000", message: "Unknown database 'nope'" })) == "connection error: MySQL has no database to connect to: Unknown database 'nope'"
+        assert qdx.core.QdxError.display(wire_failure(.NoTlsOffered, .Mariadb, "", 1)) == "connection error: the MariaDB server offers no TLS"
+        assert qdx.core.QdxError.display(wire_failure(.TooLarge { len: 17_825_793 }, .Mysql, "", 1)) == "query error: a packet from the MySQL server was 17825793 bytes, over the 17 MiB limit; narrow the query"
+        assert qdx.core.QdxError.display(wire_failure(.Io("refused by http://alice:s3cr3t@127.0.0.1/"), .Mysql, "http://alice:s3cr3t@127.0.0.1/", 1)).starts_with("connection error: MySQL could not be reached or closed the connection: refused by ")
+        assert qdx.core.QdxError.display(wire_failure(.Protocol("x"), .Mysql, "", 1)) == "connection error: MySQL broke the protocol: x"
+        assert qdx.core.QdxError.display(wire_failure(.Auth("a plugin qdx does not speak"), .Mysql, "", 1)) == "unauthorized: a plugin qdx does not speak"
+        // Names from the catalog are quoted and doubled, hidden databases are hidden whatever
+        // their case, and an unreachable server is a connection error without the password.
+        assert quote_ident("a`b") == "`a``b`" && qualified("shop", "order`s") == "`shop`.`order``s`"
+        for hidden in ["information_schema", "MySQL", "PERFORMANCE_SCHEMA", "sys"] {
+            assert is_hidden_database(hidden)
+        }
+        for shown in ["shop", "mysql_backup", "system", "Sales"] {
+            assert !is_hidden_database(shown)
+        }
+        // A server that cannot be reached, with a credential in its URI, is a connection error
+        // that never shows it, on every call.
+        let unreachable = MysqlConfig.from_uri(.Mariadb, .Disable, qdx.crypto.SecretString.new("mariadb://root:s3cr3t@127.0.0.1:9/shop"))?
+        let far = MysqlDriver.connect(move unreachable, qdx.crypto.SecretString.new("mariadb://root:s3cr3t@127.0.0.1:9/shop"))
+        provide { qdx.core.DatabaseDriver.Mysql(far) } {
+            let refused = try qdx.core.DatabaseDriver.health_check()
+            let shown = t_health(move refused)
+            assert shown.starts_with("refused connection error: MariaDB could not be reached or closed the connection: ") && !shown.contains("s3cr3t")
+            let refused = try qdx.core.DatabaseDriver.execute_query("SELECT 1", t_policy(true, 10, 5_000))
+            let shown = t_results(move refused)
+            assert shown.starts_with("refused connection error: MariaDB could not be reached or closed the connection: ") && !shown.contains("s3cr3t")
+            assert t_tree(try qdx.core.DatabaseDriver.introspect_schema()).starts_with("refused connection error: ")
+            assert t_count(try qdx.core.DatabaseDriver.count_rows("shop", "t", .None, t_policy(true, 10, 5_000))).starts_with("refused connection error: ")
+        }
+    }
+}
+

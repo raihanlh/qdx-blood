@@ -1,0 +1,416 @@
+/// The client half of the driver: how a stored URI is read, how the profile's TLS mode is
+/// enforced over it, the bounds every call runs under, and the errors a caller sees.
+///
+/// Credentials come from the user information of the URI alone. Every query pair of the URI is
+/// dropped: the pairs a client library accepts are settings of its own (`ssl-mode`, `socket`,
+/// `compress`, `pool_min`, ...) that would ride along with, and possibly against, the ones set
+/// here for every connection. Whether a connection encrypts comes from the profile's `tls_mode`
+/// alone: under `Prefer` only a server whose greeting carries no `CLIENT_SSL` gets a plaintext
+/// connection, and a TLS attempt that fails for any other reason is an error.
+///
+/// A refusal of a URI says what is wrong with it and never repeats it, since it carries the
+/// password. A message from the server is bounded on a character boundary and redacted of the
+/// stored URI before a caller sees it.
+namespace qdx.mysql
+
+/// Largest amount of decoded rows kept for one batch of statements, however large a result the
+/// server would send: a row that does not fit is dropped and the result is marked truncated at
+/// this limit.
+///
+/// One bound is the protocol's: a whole row packet is buffered before it is decoded, so the
+/// per-cell limit below applies to a row no larger than [`MAX_PACKET_BYTES`], and a larger one
+/// is refused as a packet error.
+pub const MAX_RESULT_BYTES: u64 = 16 * 1024 * 1024
+
+/// Longest `String` or `Json` cell kept; anything larger is cut down to this size.
+pub const MAX_CELL_BYTES: u64 = 1024 * 1024
+
+/// Largest packet read from or written to the server. A row is one packet, so this is also the
+/// largest row that can be decoded: the whole result budget, with room for the protocol's
+/// framing. What the client announces as its `max_packet_size`.
+pub const MAX_PACKET_BYTES: u64 = MAX_RESULT_BYTES + 1024 * 1024
+
+/// Deadline, in milliseconds, of the calls that take no policy (`health_check`, schema
+/// introspection, ...).
+pub const METADATA_TIMEOUT_MS: u64 = 5_000
+
+/// Longest one attempt to open a connection, the TLS handshake and the login included, may take.
+pub const CONNECT_TIMEOUT_MS: u64 = 10_000
+
+/// Most time spent on the connection that asks the server to stop a statement abandoned at its
+/// deadline.
+pub const CANCEL_TIMEOUT_MS: u64 = 5_000
+
+/// Most rows a listing of the `information_schema` catalog, or a query plan, asks the server for.
+pub const MAX_CATALOG_ROWS: u64 = 100_000
+
+/// Longest error text handed back, so a small statement cannot make qdx allocate a huge message.
+pub const MAX_ERROR_BYTES: u64 = 1024
+
+/// The port a server listens on when the URI names none.
+pub const DEFAULT_PORT: u16 = 3306
+
+/// The authentication plugins qdx speaks. Any other the server asks for is refused cleanly.
+pub const MYSQL_NATIVE_PASSWORD: str = "mysql_native_password"
+pub const CACHING_SHA2_PASSWORD: str = "caching_sha2_password"
+
+/// Largest `max_statement_time` MariaDB accepts, in seconds: one year.
+const MAX_MARIADB_STATEMENT_SECS: u64 = 31_536_000
+
+/// What ends a text that was cut, so a caller can tell it is not whole.
+pub const TRUNCATED_SUFFIX: str = "… [truncated]"
+
+/// Server error codes qdx reads as something other than a failed query.
+pub const ERR_DB_ACCESS_DENIED: u16 = 1044
+pub const ERR_UNKNOWN_DATABASE: u16 = 1049
+pub const ERR_ACCESS_DENIED: u16 = 1045
+pub const ERR_TABLE_ACCESS_DENIED: u16 = 1142
+pub const ERR_COLUMN_ACCESS_DENIED: u16 = 1143
+pub const ERR_ACCESS_DENIED_NO_PASSWORD: u16 = 1698
+pub const ERR_QUERY_INTERRUPTED: u16 = 1317
+/// MariaDB: the statement outlived `max_statement_time`.
+pub const ERR_STATEMENT_TIMEOUT: u16 = 1969
+/// MySQL: the statement outlived `max_execution_time`.
+pub const ERR_QUERY_TIMEOUT: u16 = 3024
+pub const ERR_READ_ONLY_TRANSACTION: u16 = 1792
+
+/// How a call connects over TLS.
+///
+/// `Disable` is plaintext. `Prefer` and `VerifyFull` verify the certificate chain and the host
+/// name. `Require` encrypts without authenticating the server, as it does for PostgreSQL and
+/// MongoDB: it is the mode of the self-signed deployment.
+@derive(Copy, Eq, Show)
+pub enum Transport {
+    /// Plaintext.
+    Plaintext
+    /// TLS when the server offers it; plaintext only when the server's greeting carries no
+    /// `CLIENT_SSL` at all. The one transport that may fall back, and only for that reason.
+    Preferred
+    /// TLS without authenticating the server: the self-signed deployment.
+    Unverified
+    /// TLS with the certificate chain and the host name verified.
+    Verified
+}
+
+/// The transport `tls_mode` mandates for a profile. The URI alone is never trusted to carry it:
+/// a MySQL URI never says whether it encrypts, since the protocol starts in plaintext whatever
+/// follows.
+pub fn Transport.from_mode(tls_mode: qdx.core.TlsMode) -> Transport {
+    match tls_mode {
+        .Disable => .Plaintext,
+        .Prefer => .Preferred,
+        .Require => .Unverified,
+        .VerifyFull => .Verified,
+    }
+}
+
+/// True when a transport puts the connection on TLS once the server offers it.
+pub fn Transport.wants_tls(t: Transport) -> bool {
+    t is .Preferred | .Unverified | .Verified
+}
+
+/// True when a transport verifies the peer's certificate chain and host name.
+pub fn Transport.verify_peer(t: Transport) -> bool {
+    t is .Preferred | .Verified
+}
+
+/// True when a transport may be answered in plaintext because the server offered no TLS at all.
+/// Only `Preferred`: for every other transport a server without TLS is an error, and a TLS
+/// attempt that failed for any other reason is never followed by a plaintext one.
+pub fn Transport.may_fall_back(t: Transport) -> bool {
+    t is .Preferred
+}
+
+/// The transport `t` continues with once the server's greeting carried no `CLIENT_SSL`: plaintext
+/// under `Preferred`, and nothing anywhere else.
+pub fn Transport.fallback(t: Transport) -> Option<Transport> {
+    if t is .Preferred {
+        return .Some(.Plaintext)
+    }
+    .None
+}
+
+/// The TLS session a transport of `server_name` makes: one that verifies the peer's chain and
+/// host name exactly when the transport does, and trusts `ca_pem` beside the system roots.
+pub fn Transport.client_config(t: Transport, server_name: str, ca_pem: Option<str>) -> qdx.tls.TlsClientConfig {
+    let verify = Transport.verify_peer(t)
+    qdx.tls.TlsClientConfig { server_name: server_name.clone(), verify_peer: verify, verify_hostname: verify, ca_pem: ca_pem.clone() }
+}
+
+/// The refusal of a connection URI for a profile of `kind`. It says what is wrong and never
+/// repeats the URI: the URI carries the password.
+pub fn bad_uri(kind: qdx.core.DriverKind, detail: str) -> qdx.core.QdxError {
+    .Config("invalid ${qdx.core.DriverKind.display_name(kind)} URI: $detail")
+}
+
+/// A MySQL or MariaDB connection URI once read: where it points, and the credentials it carries.
+/// The password never lives in a config: it goes straight into a `qdx.crypto.SecretString`.
+pub struct ReadUri {
+    pub host: str
+    pub port: u16
+    /// The database the path names, when it names one.
+    pub database: Option<str>
+    pub username: Option<str> = .None
+    /// The password as the URI carried it, decoded; empty when none.
+    pub password: str = ""
+}
+
+/// The value of a hex digit, or 255 for a byte that is not one.
+priv fn hex_value(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        return b - '0'
+    }
+    if b >= 'a' && b <= 'f' {
+        return b - 'a' + 10
+    }
+    if b >= 'A' && b <= 'F' {
+        return b - 'A' + 10
+    }
+    255
+}
+
+/// Percent-decodes the userinfo part or the path segment `value`, exactly once, to the text the
+/// server will see. A `%` that starts no escape is kept as written; bytes that do not decode to
+/// valid UTF-8 are refused by `label`, never by their own text.
+fn percent_decode(kind: qdx.core.DriverKind, value: str, label: str) -> str fails { qdx.core.QdxError } {
+    if !value.contains("%") {
+        return value.clone()
+    }
+    let out: Vec<u8> = Vec.with_capacity(value.len())
+    let i: u64 = 0
+    while i < value.len() {
+        if value.byte(i) == '%' && i + 2 < value.len() {
+            let hi = hex_value(value.byte(i + 1))
+            let lo = hex_value(value.byte(i + 2))
+            if hi != 255 && lo != 255 {
+                out.push_byte(hi * 16 + lo)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(value.byte(i))
+        i += 1
+    }
+    let decoded = try std.text.from_utf8(out)
+    match move decoded {
+        .Ok(text) => text,
+        .Err(_) => fail bad_uri(kind, "carries a $label that is not valid UTF-8 once decoded"),
+    }
+}
+
+/// `text` cut at its first `separator`, and what follows it, or `.None` when there is none.
+priv fn cut_first(text: str, separator: u8) -> (str, Option<str>) {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == separator {
+            return (text[..i].clone(), .Some(text[i + 1..].clone()))
+        }
+        i += 1
+    }
+    (text.clone(), .None)
+}
+
+/// The first path segment of `path`, when it names one.
+fn first_path_segment(path: str) -> Option<str> {
+    let start: u64 = 0
+    while start < path.len() && path.byte(start) == '/' {
+        start += 1
+    }
+    let end = std.text.find_byte_in(path, start, path.len(), '/')
+    let segment = path[start..end]
+    if segment.is_empty() {
+        return .None
+    }
+    .Some(segment.clone())
+}
+
+/// The host without the brackets an IPv6 address is written between.
+fn strip_brackets(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") && host.len() >= 2 {
+        return host[1..host.len() - 1].clone()
+    }
+    host.clone()
+}
+
+/// True when `scheme` is one a profile of `kind` connects with. Both speak one protocol, so a
+/// MariaDB profile accepts the `mysql://` URI every tool writes for it as well as its own
+/// scheme; a MySQL profile keeps to `mysql://`, so a URI saved for MariaDB is not run against a
+/// MySQL server by mistake.
+fn scheme_matches(kind: qdx.core.DriverKind, scheme: str) -> bool {
+    match kind {
+        .Mysql => scheme == "mysql",
+        .Mariadb => scheme == "mariadb" || scheme == "mysql",
+        _ => false,
+    }
+}
+
+/// Reads a MySQL or MariaDB connection URI with the same rules that accept it for a profile:
+/// the first path segment is the database, and the user information is percent-decoded exactly
+/// once. Every query pair is a client library setting and is dropped, never passed through.
+pub fn read_uri(kind: qdx.core.DriverKind, raw: str) -> ReadUri fails { qdx.core.QdxError } {
+    if !(kind is .Mysql | .Mariadb) {
+        fail .InvalidInput("${qdx.core.DriverKind.display_name(kind)} is not spoken over the MySQL protocol")
+    }
+    let text = raw.trim()
+    let parsed = try { std.url.parse(text)? } catch { std.Malformed { .. } => fail bad_uri(kind, "is malformed") }
+    let scheme = std.text.ascii_lower_str(parsed.scheme.clone())
+    if !scheme_matches(kind, scheme) {
+        let expected = if kind == .Mariadb { "mariadb:// or mysql://" } else { "mysql://" }
+        fail bad_uri(kind, "must start with $expected")
+    }
+    let host = strip_brackets(parsed.host)
+    if host.is_empty() {
+        fail bad_uri(kind, "is missing a host")
+    }
+    let port = if parsed.port is .Some(port) { port } else { qdx.core.DriverKind.default_port(kind) }
+    let (user_part, pass_part) = cut_first(parsed.userinfo, ':')
+    let username: Option<str> = if user_part.is_empty() { .None } else { .Some(percent_decode(kind, user_part, "user name")?) }
+    let password = if pass_part is .Some(encoded) { percent_decode(kind, encoded, "password")? } else { "" }
+    let database: Option<str> = .None
+    if first_path_segment(parsed.path) is .Some(segment) {
+        database = .Some(percent_decode(kind, segment, "database name")?)
+    }
+    ReadUri { host, port, database, username, password }
+}
+
+/// Where the URI `raw` points, without its password.
+pub fn parse_mysql_uri(kind: qdx.core.DriverKind, raw: str) -> ReadUri fails { qdx.core.QdxError } {
+    let read = read_uri(kind, raw)?
+    // The decoded password is not needed here: wiped, not dropped.
+    std.text.zeroize(mut read.password)
+    read
+}
+
+/// How one connection is made: what it connects to, as whom, with which TLS, and how long
+/// opening the connection may take.
+pub struct MysqlConfig {
+    /// The flavor spoken, which decides the server-side timeout setting and the form of a plan.
+    pub kind: qdx.core.DriverKind = .Mysql
+    pub host: str
+    pub port: u16 = DEFAULT_PORT
+    /// The database unqualified names resolve in, when one is named.
+    pub database: Option<str> = .None
+    pub username: Option<str> = .None
+    /// The password as the connection URI carried it, decoded.
+    pub password: qdx.crypto.SecretString
+    /// How the connection is encrypted, always what the profile's TLS mode maps to.
+    pub tls: Transport = .Plaintext
+    /// PEM `CERTIFICATE`s to trust beside the system roots when TLS verifies the peer, such as
+    /// the self-signed certificate of a host that has no other.
+    pub ca_pem: Option<str> = .None
+    pub connect_timeout_ms: u64 = CONNECT_TIMEOUT_MS
+    /// Whether the profile opted into seeing databases other than its own.
+    pub show_all_databases: bool = false
+}
+
+/// The configuration of the endpoint `secret_uri` names, for a profile of `kind` and
+/// `tls_mode`. A URI that cannot be read is refused without one byte of its password in the
+/// refusal.
+pub fn MysqlConfig.from_uri(kind: qdx.core.DriverKind, tls_mode: qdx.core.TlsMode, secret_uri: qdx.crypto.SecretString) -> MysqlConfig fails { qdx.core.QdxError } {
+    let read = read_uri(kind, qdx.crypto.SecretString.expose(secret_uri))?
+    let password = qdx.crypto.SecretString.new(if read.password.is_empty() { "" } else { read.password.clone() })
+    // The decoded copy the reader kept has done its work.
+    std.text.zeroize(mut read.password)
+    MysqlConfig {
+        kind,
+        host: read.host.clone(),
+        port: read.port,
+        database: read.database.clone(),
+        username: read.username.clone(),
+        password,
+        tls: Transport.from_mode(tls_mode),
+        ca_pem: .None,
+        connect_timeout_ms: CONNECT_TIMEOUT_MS,
+        show_all_databases: false,
+    }
+}
+
+/// The statement that bounds the next one on the server itself. MySQL takes milliseconds and
+/// binds `SELECT` statements only; MariaDB takes whole seconds and binds every statement, so
+/// the milliseconds are rounded up: a statement never gets less time than what is left.
+pub fn timeout_statement(kind: qdx.core.DriverKind, timeout_ms: u64) -> Option<str> {
+    match kind {
+        .Mysql => .Some("SET SESSION max_execution_time = ${std.num.clamp(timeout_ms, 1, 4_294_967_295)}"),
+        .Mariadb => .Some("SET SESSION max_statement_time = ${mariadb_seconds(timeout_ms)}"),
+        _ => .None,
+    }
+}
+
+/// The whole seconds of `max_statement_time` that cover `timeout_ms` milliseconds: rounded up,
+/// never less than one, and never more than MariaDB takes.
+fn mariadb_seconds(timeout_ms: u64) -> u64 {
+    let ceiling = MAX_MARIADB_STATEMENT_SECS * 1000
+    if timeout_ms >= ceiling {
+        return MAX_MARIADB_STATEMENT_SECS
+    }
+    std.num.max((timeout_ms + 999) / 1000, 1)
+}
+
+/// `text` cut to at most `max_bytes`, on a UTF-8 character boundary, and marked when something
+/// was cut. A text that already fits is returned untouched.
+pub fn truncate_utf8(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let kept = if max_bytes > TRUNCATED_SUFFIX.len() { max_bytes - TRUNCATED_SUFFIX.len() } else { 0 }
+    "${text[..std.text.floor_char_boundary(text, kept)]}$TRUNCATED_SUFFIX"
+}
+
+/// `message` with the stored URI and its password removed. A server message is not qdx's to
+/// trust for content: it is scrubbed of every form of the credential before a caller sees it.
+pub fn redacted(message: str, secret: str) -> str {
+    qdx.core.redact_secrets(message, [secret.clone()])
+}
+
+/// A refusal the server sent, in an ERR packet.
+@derive(Eq, Show)
+pub struct ServerError {
+    pub code: u16
+    /// The five-character SQLSTATE the server named, or empty when it named none.
+    pub state: str
+    pub message: str
+}
+
+/// A server message as a caller may see it: redacted of the credential and the URI it came
+/// from, then cut to a bounded length on a character boundary.
+fn clean(text: str, secret: str) -> str {
+    truncate_utf8(redacted(text, secret), MAX_ERROR_BYTES)
+}
+
+/// The error qdx reports for a refusal the server sent: mapped by what its code says, with the
+/// message freed of the credentials and bounded.
+pub fn server_error(kind: qdx.core.DriverKind, secret: str, timeout_ms: u64, err: ServerError) -> qdx.core.QdxError {
+    let name = qdx.core.DriverKind.display_name(kind)
+    let message = clean(err.message, secret)
+    if err.code == ERR_ACCESS_DENIED || err.code == ERR_ACCESS_DENIED_NO_PASSWORD {
+        return .Auth("$name rejected the credentials: $message")
+    }
+    if err.code == ERR_DB_ACCESS_DENIED || err.code == ERR_TABLE_ACCESS_DENIED || err.code == ERR_COLUMN_ACCESS_DENIED {
+        return .Query("$name refused access: $message")
+    }
+    if err.code == ERR_UNKNOWN_DATABASE {
+        return .Connection("$name has no database to connect to: $message")
+    }
+    if err.code == ERR_QUERY_TIMEOUT || err.code == ERR_STATEMENT_TIMEOUT || err.code == ERR_QUERY_INTERRUPTED {
+        return .Timeout(timeout_ms)
+    }
+    if err.code == ERR_READ_ONLY_TRANSACTION {
+        return .ReadOnlyViolation("$name refused a change under a read-only transaction: $message")
+    }
+    .Query("$name error ${err.code} (${err.state}): $message")
+}
+
+/// What a TLS refusal says, by its cause alone: `qdx.tls.Error` carries no key, certificate
+/// or peer material, and neither does this.
+pub fn tls_failure_text(e: qdx.tls.Error) -> str {
+    match e {
+        .InvalidArg => "the server name cannot be used for TLS",
+        .Config => "the TLS trust configuration was refused",
+        .TrustStore => "the system CA store could not be loaded",
+        .VerifyFailed => "the server's certificate chain or host name did not verify",
+        .HandshakeFailed => "the TLS handshake was refused or broke down",
+        .Io => "the TLS connection broke",
+        .Timeout => "the TLS session ran out of time",
+        .Closed => "the TLS session is closed",
+    }
+}

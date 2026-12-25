@@ -1,0 +1,416 @@
+/// Decoding rows: cells typed by their column, the per-cell and per-batch size caps, and the
+/// shape the caps leave on a result.
+///
+/// Statements run over the text protocol, so a cell arrives as the bytes the server prints for
+/// it, and is typed here by the column it is in. A cell is cut to `MAX_CELL_BYTES` before it is
+/// kept, a row that would not fit in the batch's `MAX_RESULT_BYTES` is dropped, and the result
+/// says what was cut and why, so a truncated result never looks like a whole one.
+namespace qdx.mysql
+
+/// The column types as the wire numbers them.
+pub const TYPE_DECIMAL: u8 = 0x00
+pub const TYPE_TINY: u8 = 0x01
+pub const TYPE_SHORT: u8 = 0x02
+pub const TYPE_LONG: u8 = 0x03
+pub const TYPE_FLOAT: u8 = 0x04
+pub const TYPE_DOUBLE: u8 = 0x05
+pub const TYPE_NULL: u8 = 0x06
+pub const TYPE_TIMESTAMP: u8 = 0x07
+pub const TYPE_LONGLONG: u8 = 0x08
+pub const TYPE_INT24: u8 = 0x09
+pub const TYPE_DATE: u8 = 0x0a
+pub const TYPE_TIME: u8 = 0x0b
+pub const TYPE_DATETIME: u8 = 0x0c
+pub const TYPE_YEAR: u8 = 0x0d
+pub const TYPE_NEWDATE: u8 = 0x0e
+pub const TYPE_VARCHAR: u8 = 0x0f
+pub const TYPE_BIT: u8 = 0x10
+pub const TYPE_TIMESTAMP2: u8 = 0x11
+pub const TYPE_DATETIME2: u8 = 0x12
+pub const TYPE_TIME2: u8 = 0x13
+pub const TYPE_TYPED_ARRAY: u8 = 0x14
+pub const TYPE_VECTOR: u8 = 242
+pub const TYPE_INVALID: u8 = 243
+pub const TYPE_BOOL: u8 = 244
+pub const TYPE_JSON: u8 = 245
+pub const TYPE_NEWDECIMAL: u8 = 246
+pub const TYPE_ENUM: u8 = 247
+pub const TYPE_SET: u8 = 248
+pub const TYPE_TINY_BLOB: u8 = 249
+pub const TYPE_MEDIUM_BLOB: u8 = 250
+pub const TYPE_LONG_BLOB: u8 = 251
+pub const TYPE_BLOB: u8 = 252
+pub const TYPE_VAR_STRING: u8 = 253
+pub const TYPE_STRING: u8 = 254
+pub const TYPE_GEOMETRY: u8 = 255
+
+/// The column flags as the wire packs them.
+pub const FLAG_NOT_NULL: u16 = 1
+pub const FLAG_PRI_KEY: u16 = 2
+pub const FLAG_UNIQUE_KEY: u16 = 4
+pub const FLAG_MULTIPLE_KEY: u16 = 8
+pub const FLAG_BLOB: u16 = 16
+pub const FLAG_UNSIGNED: u16 = 32
+pub const FLAG_ZEROFILL: u16 = 64
+pub const FLAG_BINARY: u16 = 128
+pub const FLAG_ENUM: u16 = 256
+pub const FLAG_AUTO_INCREMENT: u16 = 512
+pub const FLAG_TIMESTAMP: u16 = 1024
+pub const FLAG_SET: u16 = 2048
+pub const FLAG_NO_DEFAULT_VALUE: u16 = 4096
+pub const FLAG_ON_UPDATE_NOW: u16 = 8192
+pub const FLAG_NUM: u16 = 32768
+
+/// The heap slot one decoded cell takes next to its content, so the byte budget tracks real
+/// memory rather than only the large payloads.
+pub const DATA_VALUE_SLOT_BYTES: u64 = 32
+
+/// Marker that closes a text cell cut down to the cell limit, naming the original size.
+const TRUNCATED_CELL_MARKER: str = "…[truncated from {} bytes]"
+
+/// True when `flags` carries `flag`.
+pub fn has_flag(flags: u16, flag: u16) -> bool {
+    (flags & flag) == flag
+}
+
+/// The name of what a column holds, from its wire type and flags.
+pub fn type_name(column_type: u8, flags: u16) -> str {
+    let binary = has_flag(flags, FLAG_BINARY)
+    if column_type == TYPE_TINY_BLOB {
+        return blob_or_text("tiny", binary)
+    }
+    if column_type == TYPE_MEDIUM_BLOB {
+        return blob_or_text("medium", binary)
+    }
+    if column_type == TYPE_LONG_BLOB {
+        return blob_or_text("long", binary)
+    }
+    if column_type == TYPE_BLOB {
+        return blob_or_text("", binary)
+    }
+    let base = "unknown"
+    if column_type == TYPE_DECIMAL || column_type == TYPE_NEWDECIMAL {
+        base = "decimal"
+    } else if column_type == TYPE_TINY {
+        base = "tinyint"
+    } else if column_type == TYPE_SHORT {
+        base = "smallint"
+    } else if column_type == TYPE_INT24 {
+        base = "mediumint"
+    } else if column_type == TYPE_LONG {
+        base = "int"
+    } else if column_type == TYPE_LONGLONG {
+        base = "bigint"
+    } else if column_type == TYPE_YEAR {
+        base = "year"
+    } else if column_type == TYPE_FLOAT {
+        base = "float"
+    } else if column_type == TYPE_DOUBLE {
+        base = "double"
+    } else if column_type == TYPE_BIT {
+        base = "bit"
+    } else if column_type == TYPE_TIMESTAMP || column_type == TYPE_TIMESTAMP2 {
+        base = "timestamp"
+    } else if column_type == TYPE_DATETIME || column_type == TYPE_DATETIME2 {
+        base = "datetime"
+    } else if column_type == TYPE_DATE || column_type == TYPE_NEWDATE {
+        base = "date"
+    } else if column_type == TYPE_TIME || column_type == TYPE_TIME2 {
+        base = "time"
+    } else if column_type == TYPE_JSON {
+        base = "json"
+    } else if column_type == TYPE_ENUM {
+        base = "enum"
+    } else if column_type == TYPE_SET {
+        base = "set"
+    } else if column_type == TYPE_VECTOR {
+        base = "vector"
+    } else if column_type == TYPE_GEOMETRY {
+        base = "geometry"
+    } else if column_type == TYPE_NULL {
+        base = "null"
+    } else if column_type == TYPE_VARCHAR || column_type == TYPE_VAR_STRING {
+        base = "varchar"
+    } else if column_type == TYPE_STRING {
+        if binary {
+            base = "binary"
+        } else {
+            base = "char"
+        }
+    }
+    if has_flag(flags, FLAG_UNSIGNED) {
+        return "$base unsigned"
+    }
+    base
+}
+
+/// A blob or a text of `size` (`tiny`, `medium`, `long` or none): binary when flagged so.
+fn blob_or_text(size: str, binary: bool) -> str {
+    if binary {
+        "${size}blob"
+    } else {
+        "${size}text"
+    }
+}
+
+/// The columns of a result set as qdx describes them.
+pub fn column_metas(defs: [ColumnDef]) -> Vec<qdx.core.ColumnMeta> {
+    let out: Vec<qdx.core.ColumnMeta> = Vec.with_capacity(defs.len())
+    for def in defs {
+        out.push(qdx.core.ColumnMeta {
+            name: def.name.clone(),
+            data_type: type_name(def.column_type, def.flags),
+            nullable: !has_flag(def.flags, FLAG_NOT_NULL),
+            is_primary_key: has_flag(def.flags, FLAG_PRI_KEY),
+        })
+    }
+    out
+}
+
+/// Memory budget shared by every statement of one batch: a batch of N statements keeps at
+/// most `MAX_RESULT_BYTES` of rows in total rather than N times that.
+pub struct ByteBudget {
+    pub remaining: u64
+}
+
+/// A budget of `limit` bytes.
+pub fn ByteBudget.new(limit: u64) -> ByteBudget {
+    ByteBudget { remaining: limit }
+}
+
+/// Charges `row_bytes`, or returns `false` when the row would not fit in what is left; the
+/// caller then keeps nothing more, and nothing is charged.
+pub fn ByteBudget.charge(mut b: ByteBudget, row_bytes: u64) -> bool {
+    if row_bytes > b.remaining {
+        return false
+    }
+    b.remaining -= row_bytes
+    true
+}
+
+/// Heap bytes one decoded row occupies: every cell's content plus its slot, so the budget
+/// tracks real memory rather than only the large payloads.
+pub fn decoded_row_bytes(cells: Vec<qdx.core.DataValue>) -> u64 {
+    let total: u64 = 0
+    for cell in cells {
+        total += cell_bytes(cell) + DATA_VALUE_SLOT_BYTES
+    }
+    total
+}
+
+/// The heap bytes of one cell's content.
+fn cell_bytes(cell: qdx.core.DataValue) -> u64 {
+    match cell {
+        .Null => 0,
+        .Bool(_) => 0,
+        .Int(_) => 0,
+        .Float(_) => 0,
+        .Decimal(s) => s.len(),
+        .String(s) => s.len(),
+        .Timestamp(s) => s.len(),
+        .Uuid(s) => s.len(),
+        .ObjectId(s) => s.len(),
+        .Bytes(bytes) => bytes.len(),
+        .Json(value) => std.json.Value.encode(value).len(),
+    }
+}
+
+/// The rows one statement returned, measured as they arrived and before the row cap is applied.
+/// They were charged against the `ByteBudget` the whole batch shares.
+pub struct Fetched {
+    pub columns: Vec<qdx.core.ColumnMeta>
+    /// Rows kept before the row cap is proven to be hit: `max_rows + 1`.
+    pub rows: Vec<Vec<qdx.core.DataValue>> = []
+    pub cap: u64 = 1
+    /// A row was dropped because the batch's byte budget could not fit it.
+    pub exhausted: bool = false
+    /// Cells cut down to `MAX_CELL_BYTES`.
+    pub capped_cells: u64 = 0
+}
+
+/// The empty result of a statement allowed to keep `max_rows` rows: one row more is kept,
+/// since finding it proves the cap was hit.
+pub fn Fetched.new(move columns: Vec<qdx.core.ColumnMeta>, max_rows: u64) -> Fetched {
+    let cap = if max_rows == 18_446_744_073_709_551_615 { max_rows } else { max_rows + 1 }
+    Fetched { columns, cap }
+}
+
+/// Whether nothing more is kept: the row cap is reached or the byte budget ran out.
+pub fn Fetched.full(f: Fetched) -> bool {
+    f.rows.len() >= f.cap || f.exhausted
+}
+
+/// Decodes `values`, typed by `defs`, charges the row against `budget` and keeps it. A row that
+/// does not fit is dropped and marks the result exhausted; one narrower or wider than the
+/// columns is fitted to them, since a later result set of a stored program may be shaped
+/// differently.
+pub fn Fetched.keep(mut f: Fetched, move values: Vec<Option<Vec<u8>>>, defs: [ColumnDef], mut budget: ByteBudget) {
+    if Fetched.full(f) {
+        return
+    }
+    let width = f.columns.len()
+    let cells = decode_cells(move values, defs, mut f.capped_cells)
+    cells.truncate(width)
+    while cells.len() < width {
+        cells.push(.Null)
+    }
+    if !ByteBudget.charge(mut budget, decoded_row_bytes(cells)) {
+        f.exhausted = true
+        return
+    }
+    f.rows.push(cells)
+}
+
+/// The rows without the cap logic, for catalog reads that are small by nature.
+pub fn Fetched.into_rows(move f: Fetched) -> Vec<Vec<qdx.core.DataValue>> {
+    f.rows
+}
+
+/// The result of a call that kept one row more than `max_rows`: keeping `max_rows + 1` rows
+/// proves the cap was hit, and every reason the result is incomplete is spelled out.
+pub fn Fetched.into_result(move f: Fetched, max_rows: u64) -> (qdx.core.TabularResult, Vec<str>) {
+    let warnings: Vec<str> = []
+    if f.capped_cells > 0 {
+        warnings.push("${f.capped_cells} cell(s) exceeded the ${MAX_CELL_BYTES / (1024 * 1024)} MiB per-cell limit and were truncated")
+    }
+    if f.exhausted {
+        warnings.push("Result truncated at the ${MAX_RESULT_BYTES / (1024 * 1024)} MiB result-size limit for the batch; narrow the queries")
+    }
+    let row_truncated = f.rows.len() > max_rows
+    if row_truncated {
+        warnings.push("Result truncated at $max_rows row limit")
+    }
+    let take_count = std.num.min(f.rows.len(), max_rows)
+    f.rows.truncate(take_count)
+    let truncated = f.exhausted || row_truncated
+    let total_rows: Option<u64> = if truncated { .None } else { .Some(take_count) }
+    (
+        qdx.core.TabularResult {
+            columns: f.columns,
+            rows: f.rows,
+            total_rows,
+            truncated,
+        },
+        warnings,
+    )
+}
+
+/// What the server answered to one statement.
+pub enum Outcome {
+    /// A result set, read up to the caps of the call.
+    Rows(Fetched)
+    /// A statement that changed something, with the rows it reports having written.
+    Mutation(u64)
+}
+
+/// Decodes the values of one row, typed by the columns the server described for them. A value
+/// without a column to type it is kept as its text.
+pub fn decode_cells(move values: Vec<Option<Vec<u8>>>, defs: [ColumnDef], mut capped_cells: u64) -> Vec<qdx.core.DataValue> {
+    let cells: Vec<qdx.core.DataValue> = Vec.with_capacity(values.len())
+    let i: u64 = 0
+    for value in move values {
+        let column_type: Option<u8> = .None
+        if i < defs.len() {
+            column_type = .Some(defs[i].column_type)
+        }
+        cells.push(decode_value(move value, column_type, mut capped_cells))
+        i += 1
+    }
+    cells
+}
+
+/// One cell: `.Null` for a `NULL`, otherwise the bytes the server printed, read as what the
+/// column holds.
+fn decode_value(move value: Option<Vec<u8>>, column_type: Option<u8>, mut capped_cells: u64) -> qdx.core.DataValue {
+    match move value {
+        .None => .Null,
+        .Some(bytes) => decode_bytes(move bytes, column_type, mut capped_cells),
+    }
+}
+
+/// The bytes of a text-protocol cell, read as what a column of `column_type` holds. Anything
+/// the column's type cannot read is kept as the text the server printed.
+fn decode_bytes(move bytes: Vec<u8>, column_type: Option<u8>, mut capped_cells: u64) -> qdx.core.DataValue {
+    let text = try std.text.from_utf8_slice(bytes.view_of())
+    let as_text: Option<str> = match move text {
+        .Ok(t) => .Some(t),
+        .Err(_) => .None,
+    }
+    let t: Option<u8> = column_type
+    if t is .Some(ty) {
+        if ty == TYPE_TINY || ty == TYPE_SHORT || ty == TYPE_INT24 || ty == TYPE_LONG || ty == TYPE_LONGLONG || ty == TYPE_YEAR {
+            let parsed: Option<i64> = try std.num.parse_i64_bytes(bytes.view_of())
+            if parsed is .Some(number) {
+                return .Int(number)
+            }
+            // An unsigned value beyond i64 is kept as the digits the server printed.
+            return .Decimal(cap_text(as_text ?? "", mut capped_cells))
+        }
+        if ty == TYPE_FLOAT || ty == TYPE_DOUBLE {
+            if as_text is .Some(text) {
+                let parsed: Option<f64> = try std.num.parse_f64(text.trim())
+                if parsed is .Some(number) {
+                    return .Float(number)
+                }
+                return .String(cap_text(text, mut capped_cells))
+            }
+            return .Bytes(cap_bytes(move bytes, mut capped_cells))
+        }
+        if ty == TYPE_DECIMAL || ty == TYPE_NEWDECIMAL {
+            // The scale the server printed is kept as it is.
+            return .Decimal(cap_text(as_text ?? "", mut capped_cells))
+        }
+        if ty == TYPE_DATE || ty == TYPE_DATETIME || ty == TYPE_TIMESTAMP || ty == TYPE_NEWDATE {
+            return .Timestamp(cap_text(as_text ?? "", mut capped_cells))
+        }
+        if ty == TYPE_BIT {
+            return .Bytes(cap_bytes(move bytes, mut capped_cells))
+        }
+        if ty == TYPE_JSON {
+            if as_text is .Some(text) {
+                let parsed = try std.json.Value.parse(text)
+                if parsed is .Ok(json) {
+                    return cap_json(json, mut capped_cells)
+                }
+            }
+        }
+    }
+    // Text of any kind, and anything without a column to say otherwise.
+    match move as_text {
+        .Some(text) => .String(cap_text(text, mut capped_cells)),
+        .None => .Bytes(cap_bytes(move bytes, mut capped_cells)),
+    }
+}
+
+/// A bytes cell, cut to `MAX_CELL_BYTES` when it is longer.
+fn cap_bytes(move bytes: Vec<u8>, mut capped_cells: u64) -> Vec<u8> {
+    if bytes.len() <= MAX_CELL_BYTES {
+        return bytes
+    }
+    capped_cells += 1
+    bytes.truncate(MAX_CELL_BYTES)
+    bytes
+}
+
+/// A text cell, cut to `MAX_CELL_BYTES` when it is longer; the marker says how long the
+/// original was.
+fn cap_text(text: str, mut capped_cells: u64) -> str {
+    if text.len() <= MAX_CELL_BYTES {
+        return text.clone()
+    }
+    capped_cells += 1
+    let marker = TRUNCATED_CELL_MARKER.replace("{}", "${text.len()}")
+    let kept = MAX_CELL_BYTES - marker.len()
+    "${text[..std.text.floor_char_boundary(text, kept)]}$marker"
+}
+
+/// A JSON cell kept whole, unless it is too large: one that would take more than
+/// `MAX_CELL_BYTES` is replaced by a note of its size.
+fn cap_json(move value: std.json.Value, mut capped_cells: u64) -> qdx.core.DataValue {
+    let size = std.json.Value.encode(value).len()
+    if size <= MAX_CELL_BYTES {
+        return .Json(value)
+    }
+    capped_cells += 1
+    .String("<json of $size bytes>$TRUNCATED_SUFFIX")
+}
