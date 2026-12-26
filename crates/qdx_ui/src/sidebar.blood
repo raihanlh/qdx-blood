@@ -5,12 +5,17 @@
 /// The zone is one function that draws into the `ui.View<Msg>` it is handed, in the colors of
 /// the `Palette` it is given. Nothing here owns state or talks to a database: a tree is the
 /// one a driver handed back, and what a row was pressed for comes back as a message. The
-/// tree is one for every driver: a PostgreSQL schema and a MongoDB database are both a
-/// namespace, and a table, a view and a collection are all listed under theirs the same way.
+/// tree is one for every driver: a PostgreSQL schema, a MySQL database and a MongoDB database
+/// are all a namespace, and a table, a view, a collection and a Redis key prefix are all
+/// listed under theirs the same way. What differs is only what the labels say: a Redis
+/// namespace is a numbered keyspace (`db 0`), and its containers are key prefixes.
 namespace qdx.ui
 
 /// The height of one row of the schema tree, in points.
 pub const TREE_ROW_HEIGHT: f32 = 24.0
+
+/// The container of a keyspace that names every key of the database.
+pub const ALL_KEYS: str = "*"
 
 /// One namespace of the schema tree as the sidebar lists it.
 pub struct TreeNamespace {
@@ -62,8 +67,28 @@ pub fn namespace_kind_label(kind: qdx.core.NamespaceKind) -> str {
     }
 }
 
+/// What a namespace of `kind` is called in the tree of a connection on `driver`. A Redis
+/// namespace is a numbered keyspace rather than a database of documents or tables, so it is
+/// called what it is; every other driver keeps the name of its kind.
+pub fn namespace_label(driver: qdx.core.DriverKind, kind: qdx.core.NamespaceKind) -> str {
+    if driver == .Redis {
+        return "keyspace"
+    }
+    namespace_kind_label(kind)
+}
+
+/// The name a namespace of a connection on `driver` is listed under. A Redis driver names its
+/// one namespace by the index of the database alone (`0`), which says little on a line of its
+/// own: it is listed as `db 0`. Every other name is the one the driver gave.
+pub fn namespace_display_name(driver: qdx.core.DriverKind, name: str) -> str {
+    if driver == .Redis {
+        return "db $name"
+    }
+    name.clone()
+}
+
 /// The glyph a container of `kind` is listed under: a grid for what holds rows, a framed pane
-/// for a view, a diamond for documents.
+/// for a view, a diamond for documents, and a stream of waves for a key prefix.
 pub fn container_glyph(kind: qdx.core.ContainerKind) -> str {
     match kind {
         .Table => "▦"
@@ -74,6 +99,26 @@ pub fn container_glyph(kind: qdx.core.ContainerKind) -> str {
     }
 }
 
+/// What a container of `kind` is called in the tree. The container of a keyspace that names
+/// every key says so, rather than being one more prefix; a prefix a server sent is a prefix.
+pub fn container_kind_label(kind: qdx.core.ContainerKind, name: str) -> str {
+    if kind is .KeyPrefix && name == ALL_KEYS {
+        return "all keys"
+    }
+    qdx.core.ContainerKind.label(kind)
+}
+
+/// What the object `container` of the namespace `namespace` is called where a browse tab
+/// names it: its title and its bar. SQL and MongoDB write the two as one dotted name, as
+/// their own tools do. A Redis namespace is a number and its container a key prefix, which
+/// read as nothing together (`0.users`): the keyspace and the prefix are named apart.
+pub fn browse_object_label(driver: qdx.core.DriverKind, r#namespace: str, container: str) -> str {
+    if driver == .Redis {
+        return "${namespace_display_name(driver, r#namespace)} · $container"
+    }
+    "${r#namespace}.$container"
+}
+
 /// What the filter over the schema tree asks for, by what the connection holds.
 pub fn filter_placeholder(driver: qdx.core.DriverKind) -> str {
     match driver {
@@ -81,6 +126,25 @@ pub fn filter_placeholder(driver: qdx.core.DriverKind) -> str {
         .Mongo => "Filter collections…"
         .Redis => "Filter key prefixes…"
         .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => "Filter tables…"
+    }
+}
+
+/// What the tree says when a filter leaves nothing, by what the connection holds.
+pub fn nothing_matches_hint(driver: qdx.core.DriverKind) -> str {
+    match driver {
+        .Mongo => "No collection is named like that."
+        .Redis => "No key prefix is named like that."
+        .Postgres | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => "No table or view is named like that."
+    }
+}
+
+/// What the tree says when no schema was loaded, by what the connection holds: a keyspace is
+/// sampled rather than read from a catalog, so that is what it says.
+pub fn no_schema_hint(driver: qdx.core.DriverKind) -> str {
+    match driver {
+        .Redis => "The keyspace of this connection was not sampled."
+        .Mongo => "The databases and collections of this connection were not introspected."
+        .Postgres | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => "The schema of this connection was not introspected."
     }
 }
 
@@ -115,9 +179,9 @@ pub fn sidebar(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
             }
             lock_row(mut v, "lock-row", p, c)
             filter_row(mut v, "filter-row", p, s, c.driver)
-            schema_tree(mut v, "tree", p, s)
+            schema_tree(mut v, "tree", p, s, c.driver)
         } else {
-            empty_state(mut v, "none", p, "No connections", "Add one to browse its tables or collections.")
+            empty_state(mut v, "none", p, "No connections", "Add one to browse its tables, collections or keys.")
             v.row("new-row", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
                 v.button_styled("new", "New connection…", add, Msg.Action(Action.NewConnection))
             }
@@ -128,23 +192,25 @@ pub fn sidebar(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
     }
 }
 
-/// The pill of the connection switcher: the dot of the connection's environment, its name and
-/// environment, and a mark that says whether the list is open. Pressing it opens or closes
-/// the list.
+/// The pill of the connection switcher: the dot of the connection's environment, its name, its
+/// driver and environment, and a mark that says whether the list is open. The driver is what
+/// tells connections apart now that eight of them can be open at once; it gives way first when
+/// the pane is too narrow for all of it. Pressing the pill opens or closes the list.
 priv fn switcher(mut v: ui.View<Msg>, key: str, p: Palette, c: ConnectionSummary, open: bool) {
     let name = v.style(Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM))
     let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let driver = v.style(ui.Style { text_trim: .Cap, ..Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR) })
     let pill = v.style(Palette.button(p, p.button, p.text))
     let dot = v.style(Palette.dot(p, environment_tone(c.env)))
     v.row(key, ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
         v.row("switcher", ui.Box { w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 5.0), style: pill }) { mut v =>
             v.rect("env", ui.Box.fixed(8.0, 8.0).with_style(dot))
             v.text("name", c.name, name)
+            v.text_box("driver", qdx.core.DriverKind.display_name(c.driver), .Fill, .Hug, driver)
             v.text("env", qdx.core.EnvironmentTag.label(c.env), quiet)
-            v.spacer("gap", .Fill, .Hug)
             v.text("caret", caret_glyph(open), quiet)
         }
-        // On the row, once it is closed: inside it the press would be taken by the last leaf.
+        // On the row, once it is closed: inside it the press would be taken by the leaf that fills it.
         v.on_click(Msg.ToggleSwitcher)
     }
 }
@@ -201,8 +267,9 @@ priv fn filter_row(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState, driver
 
 /// The schema tree: a namespace to a group, its header a row that opens or closes it when
 /// pressed, and under an open one a row per container. Pressing a container opens it in a
-/// browse tab.
-priv fn schema_tree(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
+/// browse tab. The labels are the driver's: a keyspace is `db 0` of key prefixes, a MongoDB
+/// database one of collections, a schema one of tables.
+priv fn schema_tree(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState, driver: qdx.core.DriverKind) {
     let name = v.style(Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM))
     let body = v.style(Palette.text(p, TEXT_BODY, ui.FACE_REGULAR))
     let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
@@ -214,10 +281,10 @@ priv fn schema_tree(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
             v.col("none", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.all(12.0) }) { mut v =>
                 if filtered {
                     v.text("title", "Nothing matches", body)
-                    v.text("hint", "No table, view or collection is named like that.", quiet)
+                    v.text("hint", nothing_matches_hint(driver), quiet)
                 } else {
                     v.text("title", "No schema loaded", body)
-                    v.text("hint", "The schema of this connection was not introspected.", quiet)
+                    v.text("hint", no_schema_hint(driver), quiet)
                 }
             }
         }
@@ -227,8 +294,8 @@ priv fn schema_tree(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
             v.col_at("namespace", i, ui.Box { w: .Fill }) { mut v =>
                 v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: TREE_ROW_HEIGHT }, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: ground }) { mut v =>
                     v.text("caret", caret_glyph(ns.open), quiet)
-                    v.text("name", ns.name, name)
-                    v.text("kind", namespace_kind_label(ns.kind), faint)
+                    v.text("name", namespace_display_name(driver, ns.name), name)
+                    v.text("kind", namespace_label(driver, ns.kind), faint)
                     v.text("count", "${ns.containers.len()}", faint)
                 }
                 v.on_click(Msg.ToggleNamespace(ns.name.clone()))
@@ -239,7 +306,7 @@ priv fn schema_tree(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
                         v.row_at("container", j, ui.Box { w: .Fill, h: .Fixed { pt: TREE_ROW_HEIGHT }, gap: 6.0, align: .Center, pad: ui.Insets.xy(20.0, 0.0), style: ground }) { mut v =>
                             v.text("glyph", container_glyph(c.kind), quiet)
                             v.text("name", c.name, body)
-                            v.text("kind", qdx.core.ContainerKind.label(c.kind), faint)
+                            v.text("kind", container_kind_label(c.kind, c.name.clone()), faint)
                         }
                         v.on_click(Msg.OpenContainer { r#namespace: ns.name.clone(), container: c.name.clone() })
                     }

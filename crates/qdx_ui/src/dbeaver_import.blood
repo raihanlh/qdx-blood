@@ -26,20 +26,36 @@ pub fn candidate_list_height(count: u64) -> f32 {
     (std.num.min(count, MAX_SHOWN_CANDIDATES) * CANDIDATE_ROW_HEIGHT).to_f32()
 }
 
+/// What one connection of the list says under its name: its driver, and where it is reached.
+/// A server driver names its host and port; a file-based one, SQLite or DuckDB, has no host
+/// to reach and names the database file instead. A connection this build cannot open is
+/// listed for the driver DBeaver wrote and takes no press.
+pub fn candidate_detail(c: qdx.core.DbeaverConnectionCandidate) -> str {
+    if c.driver_kind is .Some(kind) {
+        let driver = qdx.core.DriverKind.display_name(kind)
+        if qdx.core.DriverKind.is_file_based(kind) {
+            let file = if c.database is .Some(path) { path } else { "a database file on this computer" }
+            return "$driver · $file"
+        }
+        let endpoint = if c.port is .Some(port) { "${c.host}:$port" } else { c.host.clone() }
+        return "$driver · $endpoint"
+    }
+    "driver '${c.raw_driver}' is not supported for import"
+}
+
 /// One connection of the list, as the scan found it: a mark that says whether it is checked
 /// for import, the profile name it would be imported under, its driver and endpoint, the
 /// pill of its environment, and a word when DBeaver saved a password for it. A connection
-/// this build cannot open is listed for what it is and takes no press.
+/// this build cannot open is listed for what it is and takes no press. Every driver of the
+/// catalog is one this build opens, so a connection of any of the eight is checked.
 priv fn candidate_row(mut v: ui.View<Msg>, p: Palette, ix: u64, c: qdx.core.DbeaverConnectionCandidate, checked: bool) {
     let supported = c.driver_kind is .Some(_)
-    let driver = if c.driver_kind is .Some(kind) { qdx.core.DriverKind.display_name(kind) } else { c.raw_driver.clone() }
-    let endpoint = if c.port is .Some(port) { "${c.host}:$port" } else { c.host.clone() }
     let ground = v.style(ui.Style.plain().with_bg(if checked { p.selection } else { p.table }).with_hover_bg(if supported { p.table_hover } else { p.table }).with_radius(RADIUS))
     let mark = v.style(Palette.ink_text(p, if supported { p.success.ink } else { p.text_faint }, TEXT_BODY, ui.FACE_MEDIUM))
     let name = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM))
-    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let quiet = v.style(ui.Style { text_trim: .Cap, ..Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR) })
     let env = v.style(Palette.pill(p, environment_tone(c.env)))
-    let detail = if supported { "$driver · $endpoint" } else { "driver '$driver' is not supported for import" }
+    let detail = candidate_detail(c)
     v.row_at("candidate", ix, ui.Box { w: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 4.0), style: ground }) { mut v =>
         v.text("check", if checked { "☑" } else { "☐" }, mark)
         v.col("text", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
@@ -82,7 +98,7 @@ pub fn dbeaver_import_sheet(mut v: ui.View<Msg>, key: str, p: Palette, s: UiStat
             v.col("card", ui.Box { w: .Fixed { pt: SHEET_WIDTH }, max_h: SHEET_MAX_HEIGHT, gap: 12.0, style: card }) { mut v =>
                 v.describe_dialog()
                 sheet_heading(mut v, p, "Import from DBeaver", Msg.SheetClosed)
-                v.text_box("intro", "Reads the connections a DBeaver workspace keeps in data-sources.json. PostgreSQL and MongoDB connections import; a connection of any other driver is listed and skipped.", .Fill, .Hug, quiet)
+                v.text_box("intro", "Reads the connections a DBeaver workspace keeps in data-sources.json. PostgreSQL, MongoDB, SQLite, MySQL, MariaDB, Redis, ClickHouse and DuckDB connections import; a connection of any other driver is listed and skipped.", .Fill, .Hug, quiet)
                 labeled_field(mut v, "path", p, "Workspace folder", "Leave blank to look where DBeaver keeps it by default", sheet.path, false, import_path)
                 v.row("scan-row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
                     v.button_styled("scan", if scanned { "Scan again" } else { "Scan" }, scan, Msg.ImportScan)

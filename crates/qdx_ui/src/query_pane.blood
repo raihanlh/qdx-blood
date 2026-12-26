@@ -1,6 +1,7 @@
 /// The middle zone of the workbench: the tab strip, and under it the open tab, which is the
 /// banner of a draft under review, the toolbar with the live risk badge, the hints a foreign
-/// key makes possible, the `:param` strip, the editor, and the results under all of it.
+/// key makes possible, the quick templates of the driver, the `:param` strip, the editor, the
+/// browse bar with its inline filter, and the results under all of it.
 ///
 /// The zone is one function that draws into the `ui.View<Msg>` it is handed, in the colors of
 /// the `Palette` it is given. Nothing here owns state or talks to a database: a risk is the
@@ -17,6 +18,71 @@ pub const GUTTER_WIDTH: f32 = 34.0
 /// The most hint chips, and the most parameters, a tab lists.
 pub const MAX_HINTS: u64 = 8
 pub const MAX_PARAMS: u64 = 16
+
+/// The quick templates of `driver`, a title and a query each, for every driver of the catalog:
+/// SQL for the relational, embedded and analytical ones, a find and a `$lookup` pipeline for
+/// MongoDB, and Redis commands.
+///
+/// Every template is a read, on what every database of its driver has (its catalog, the clock,
+/// the session), so one runs on a connection locked to readonly too. A `:param` stands where
+/// a person puts a value of their own; the value is written exactly as given, so the templates
+/// that name one are SQL and Redis, where a value needs no quotes of its own.
+pub fn query_templates(driver: qdx.core.DriverKind) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match driver {
+        .Postgres => {
+            out.push(("Multi-table JOIN", "SELECT u.id, u.email, o.id AS order_id, o.total_cents\nFROM public.users u\nJOIN public.orders o ON o.user_id = u.id\nWHERE u.active = :active\nORDER BY o.created_at DESC\nLIMIT 50;"))
+            out.push(("CTE aggregation", "WITH recent_orders AS (\n  SELECT user_id, COUNT(*) AS order_count, SUM(total_cents) AS revenue\n  FROM public.orders\n  WHERE created_at >= now() - interval '30 days'\n  GROUP BY user_id\n)\nSELECT u.email, r.order_count, r.revenue\nFROM public.users u\nJOIN recent_orders r ON r.user_id = u.id\nORDER BY r.revenue DESC;"))
+            out.push(("Multi-statement inspection", "SELECT COUNT(*) AS total_users FROM public.users;\nSELECT status, COUNT(*) AS count FROM public.orders GROUP BY status;"))
+        }
+        .Mongo => {
+            out.push(("Find with filter & sort", "{\n  \"find\": \"orders\",\n  \"filter\": { \"status\": \"paid\" },\n  \"sort\": { \"created_at\": -1 },\n  \"limit\": 50\n}"))
+            out.push(("$$lookup aggregation pipeline", "{\n  \"aggregate\": \"orders\",\n  \"pipeline\": [\n    { \"$$match\": { \"status\": \"paid\" } },\n    { \"$$lookup\": {\n      \"from\": \"users\",\n      \"localField\": \"user_id\",\n      \"foreignField\": \"_id\",\n      \"as\": \"customer\"\n    } },\n    { \"$$limit\": 50 }\n  ]\n}"))
+        }
+        .Sqlite => {
+            out.push(("Tables and views", "SELECT type, name\nFROM sqlite_master\nWHERE type IN ('table', 'view') AND substr(name, 1, 7) <> 'sqlite_'\nORDER BY type, name;"))
+            out.push(("How each table was created", "SELECT name, sql\nFROM sqlite_master\nWHERE type = 'table' AND sql IS NOT NULL\nORDER BY name;"))
+            out.push(("Walk a JSON document", "SELECT key, value, type\nFROM json_each(:document);"))
+            out.push(("The clock, in SQLite terms", "SELECT date('now') AS today,\n       datetime('now') AS now_utc,\n       unixepoch() AS now_epoch,\n       sqlite_version() AS sqlite_version;"))
+        }
+        .Duckdb => {
+            out.push(("Server and session", "SELECT version() AS duckdb_version,\n       current_database() AS database,\n       current_schema() AS schema;"))
+            out.push(("Tables and their sizes", "SELECT schema_name, table_name, estimated_size AS row_count\nFROM duckdb_tables()\nORDER BY schema_name, table_name;"))
+            out.push(("Views", "SELECT schema_name, view_name\nFROM duckdb_views()\nORDER BY schema_name, view_name;"))
+            out.push(("Foreign keys", "SELECT schema_name, table_name, constraint_column_names, referenced_table, referenced_column_names\nFROM duckdb_constraints()\nWHERE constraint_type = 'FOREIGN KEY'\nORDER BY schema_name, table_name;"))
+        }
+        .Redis => {
+            out.push(("Server and keyspace", "PING\nINFO server\nINFO keyspace\nDBSIZE"))
+            out.push(("Find keys by pattern", "SCAN 0 MATCH :pattern COUNT 100"))
+            out.push(("Look at one key", "TYPE :key\nTTL :key\nGET :key"))
+            out.push(("Hash, list, set, sorted set", "HGETALL users:1\nLRANGE queue 0 19\nSMEMBERS tags\nZRANGE leaderboard 0 19 WITHSCORES"))
+        }
+        .Mysql | .Mariadb => {
+            out.push(("Server and session", "SELECT VERSION() AS version,\n       DATABASE() AS database,\n       CURRENT_USER() AS current_user;"))
+            out.push(("Databases", "SELECT SCHEMA_NAME AS `database`\nFROM information_schema.SCHEMATA\nWHERE SCHEMA_NAME NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')\nORDER BY SCHEMA_NAME;"))
+            out.push(("Tables and their sizes", "SELECT TABLE_SCHEMA AS `database`,\n       TABLE_NAME AS name,\n       TABLE_TYPE AS kind,\n       TABLE_ROWS AS row_count\nFROM information_schema.TABLES\nWHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')\nORDER BY TABLE_SCHEMA, TABLE_NAME;"))
+            out.push(("Largest tables", "SELECT TABLE_SCHEMA AS `database`, TABLE_NAME AS name, TABLE_ROWS AS row_count\nFROM information_schema.TABLES\nORDER BY TABLE_ROWS DESC\nLIMIT 20;"))
+        }
+        .Clickhouse => {
+            out.push(("Server and session", "SELECT version() AS version,\n       currentDatabase() AS database,\n       currentUser() AS \"user\";"))
+            out.push(("Databases", "SELECT name\nFROM system.databases\nORDER BY name;"))
+            out.push(("Tables and their sizes", "SELECT database, name, engine, total_rows, total_bytes\nFROM system.tables\nWHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema')\nORDER BY database, name;"))
+            out.push(("Largest tables", "SELECT database, name, total_rows\nFROM system.tables\nORDER BY total_rows DESC\nLIMIT 20;"))
+        }
+    }
+    out
+}
+
+/// What the inline filter of a browse bar asks for, in the words of the driver: a `WHERE`
+/// predicate without its keyword for SQL, a document filter for MongoDB, and a key glob for
+/// Redis, whose driver filters the keys it sampled.
+pub fn browse_filter_placeholder(driver: qdx.core.DriverKind) -> str {
+    match driver {
+        .Mongo => "Document filter, e.g. {\"status\": \"active\"}"
+        .Redis => "Key glob, e.g. user:*"
+        .Postgres | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => "WHERE predicate, e.g. id = 42"
+    }
+}
 
 /// What the tab strip says. The strip knows a tab only by its position, counted from the
 /// first; `tab_id_at` is what turns a position into the id the model knows a tab by.
@@ -85,16 +151,39 @@ pub fn quote_ident(ident: str) -> str {
     out
 }
 
+/// `ident` quoted the way MySQL and MariaDB read a name: in backticks, an embedded backtick
+/// doubled. Their servers read a double-quoted name as a string literal unless `ANSI_QUOTES`
+/// is set, so the quote of PostgreSQL would not keep a crafted name one identifier there.
+pub fn quote_mysql_ident(ident: str) -> str {
+    "`${ident.replace("`", "``")}`"
+}
+
+/// The `SCAN` that lists the keys of the Redis container `container`, the way `Open in query`
+/// writes it: the connection is already on its database, `*` names every key, and any other
+/// container the keys below the prefix. The pattern is a prefix with its pattern syntax
+/// neutralised, and quoted as the command parser reads one argument back, so a key prefix a
+/// server sent can never end the pattern and append a command of its own. `KEYS`, which walks
+/// the whole keyspace at once, is never written.
+pub fn redis_scan_template(container: str) -> str {
+    let pattern = if container == "*" { "*" } else { "${qdx.core.redis_glob_escape(container)}:*" }
+    "SCAN 0 MATCH ${qdx.core.redis_quote_arg(pattern)} COUNT 100"
+}
+
 /// The text a query tab opens with for the container `container` of the namespace
 /// `namespace`: a read of its first rows, with every name quoted or serialized so a name a
-/// server sent cannot break out of it. A keyspace has no query to template, and comes back
-/// empty; so does a driver this build speaks to with a quoting of its own (MySQL, MariaDB
-/// quote names in backticks), which it cannot open a tab for anyway.
+/// server sent cannot break out of it, for every driver of the catalog. SQL names are quoted
+/// as their dialect reads them, a MongoDB collection is serialized into a `find`, and a Redis
+/// key prefix becomes the pattern of a `SCAN`.
 pub fn container_query_template(driver: qdx.core.DriverKind, r#namespace: str, container: str) -> str {
     match driver {
         .Postgres | .Sqlite | .Clickhouse | .Duckdb => {
             let from = quote_ident(r#namespace)
             let name = quote_ident(container)
+            "SELECT *\nFROM $from.$name\nLIMIT 100;"
+        }
+        .Mysql | .Mariadb => {
+            let from = quote_mysql_ident(r#namespace)
+            let name = quote_mysql_ident(container)
             "SELECT *\nFROM $from.$name\nLIMIT 100;"
         }
         .Mongo => {
@@ -104,20 +193,25 @@ pub fn container_query_template(driver: qdx.core.DriverKind, r#namespace: str, c
             find.push("limit", std.json.Value.from_u64(100))
             json_pretty(find.finish())
         }
-        .Redis | .Mysql | .Mariadb => ""
+        .Redis => redis_scan_template(container)
     }
 }
 
 /// The query a hint opens on the container `container` of the namespace `namespace`: the
 /// object's first rows, joined as the hint says. An SQL hint is a `JOIN` clause, and goes
-/// between the table and the limit; a MongoDB hint is a `$lookup` stage, and goes into an
-/// aggregation over the collection. Every name is quoted or serialized as the template for a
-/// plain read is.
+/// between the table and the limit, quoted as the dialect of the driver reads a name; a
+/// MongoDB hint is a `$lookup` stage, and goes into an aggregation over the collection. A
+/// keyspace has no join, so a Redis hint is the command as it was.
 pub fn join_query_template(driver: qdx.core.DriverKind, r#namespace: str, container: str, snippet: str) -> str {
     match driver {
         .Postgres | .Sqlite | .Clickhouse | .Duckdb => {
             let from = quote_ident(r#namespace)
             let name = quote_ident(container)
+            "SELECT *\nFROM $from.$name\n$snippet\nLIMIT 100;"
+        }
+        .Mysql | .Mariadb => {
+            let from = quote_mysql_ident(r#namespace)
+            let name = quote_mysql_ident(container)
             "SELECT *\nFROM $from.$name\n$snippet\nLIMIT 100;"
         }
         .Mongo => {
@@ -133,22 +227,29 @@ pub fn join_query_template(driver: qdx.core.DriverKind, r#namespace: str, contai
             aggregate.push("cursor", std.json.object().finish())
             json_pretty(aggregate.finish())
         }
-        .Redis | .Mysql | .Mariadb => snippet.clone()
+        .Redis => snippet.clone()
     }
 }
 
 /// The hint chips of a tab: one per foreign key of the object it browses, a label and the
 /// join the key makes possible, as SQL a person can paste into the editor with every
-/// identifier quoted. A collection gets a `$lookup` to each other collection of its database
-/// instead, at most four, since documents refer by field rather than by key. A tab that
-/// browses nothing, or an object that was not described, has no hints.
+/// identifier quoted as its driver reads a name. A collection gets a `$lookup` to each other
+/// collection of its database instead, at most four, since documents refer by field rather
+/// than by key. A keyspace has no foreign keys to suggest, nor has an OLAP store: ClickHouse
+/// declares no references between its tables. A tab that browses nothing, or an object that
+/// was not described, has no hints.
 pub fn build_join_hints(driver: qdx.core.DriverKind, schema: Option<qdx.core.ObjectSchema>, tree: Option<view qdx.core.SchemaTree>) -> Vec<(str, str)> {
     let chips: Vec<(str, str)> = []
     if schema is .Some(schema) {
         match driver {
-            .Postgres | .Sqlite | .Clickhouse | .Duckdb => {
+            .Postgres | .Sqlite | .Duckdb => {
                 for fk in schema.foreign_keys {
                     chips.push(("+ JOIN ${fk.referenced_table}.${fk.referenced_column}", "JOIN ${quote_ident(fk.referenced_schema)}.${quote_ident(fk.referenced_table)} ON ${quote_ident(schema.name)}.${quote_ident(fk.column)} = ${quote_ident(fk.referenced_table)}.${quote_ident(fk.referenced_column)}"))
+                }
+            }
+            .Mysql | .Mariadb => {
+                for fk in schema.foreign_keys {
+                    chips.push(("+ JOIN ${fk.referenced_table}.${fk.referenced_column}", "JOIN ${quote_mysql_ident(fk.referenced_schema)}.${quote_mysql_ident(fk.referenced_table)} ON ${quote_mysql_ident(schema.name)}.${quote_mysql_ident(fk.column)} = ${quote_mysql_ident(fk.referenced_table)}.${quote_mysql_ident(fk.referenced_column)}"))
                 }
             }
             .Mongo => {
@@ -168,7 +269,7 @@ pub fn build_join_hints(driver: qdx.core.DriverKind, schema: Option<qdx.core.Obj
                     }
                 }
             }
-            .Redis | .Mysql | .Mariadb => ()
+            .Redis | .Clickhouse => ()
         }
     }
     chips
@@ -212,13 +313,14 @@ pub fn query_pane(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
                 draft_banner(mut v, "draft", p, d)
             }
             toolbar(mut v, "toolbar", p, s)
+            if tab.kind is .Browse(b) {
+                browse_bar(mut v, "browse", p, tab.driver, b)
+            }
             hints_row(mut v, "hints", p, UiState.hints(s))
+            templates_row(mut v, "templates", p, tab.driver)
             if ActiveTab.editor(tab.kind) is .Some(q) {
                 params_strip(mut v, "params", p, q)
                 query_editor(mut v, "editor", p, q, s.editor.size)
-            }
-            if tab.kind is .Browse(b) {
-                browse_bar(mut v, "browse", p, b)
             }
             results_grid(mut v, "results", p, s)
         } else {
@@ -302,6 +404,26 @@ priv fn hints_row(mut v: ui.View<Msg>, key: str, p: Palette, hints: Vec<(str, st
     }
 }
 
+/// The quick templates of the open tab's driver, each one a chip. Pressing a chip puts its
+/// template into the editor in place of what is there, and on a tab that browses an object it
+/// opens a query tab on the same connection with nothing but the template. The chips are the
+/// templates of the driver the tab runs on, so a PostgreSQL tab offers SQL, a MongoDB tab a
+/// `find` and a `$lookup` pipeline, and a Redis tab its commands.
+priv fn templates_row(mut v: ui.View<Msg>, key: str, p: Palette, driver: qdx.core.DriverKind) {
+    let templates = query_templates(driver)
+    if templates.is_empty() {
+        return
+    }
+    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let chip = v.style(ui.Style { font: ui.Font.sized(TEXT_SMALL, ui.FACE_REGULAR), ..Palette.compact_button(p, p.well, p.info.ink) })
+    v.row(key, ui.Box { w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 4.0) }) { mut v =>
+        v.text("label", "Templates:", quiet)
+        for ix in 0..templates.len() {
+            v.button_styled("template$ix", templates[ix].0, chip, Msg.UseTemplate(ix))
+        }
+    }
+}
+
 /// The `:param` strip of the open tab's query: a field per placeholder, for the value it is
 /// given before the query runs.
 priv fn params_strip(mut v: ui.View<Msg>, key: str, p: Palette, q: QueryTabState) {
@@ -324,13 +446,33 @@ priv fn params_strip(mut v: ui.View<Msg>, key: str, p: Palette, q: QueryTabState
     }
 }
 
-/// The bar of a browse tab: which object it shows.
-priv fn browse_bar(mut v: ui.View<Msg>, key: str, p: Palette, b: BrowseTabState) {
+priv fn browse_filter_changed(move text: str) -> Msg {
+    Msg.BrowseFilter(move text)
+}
+
+/// The bar of a browse tab: which object it shows, and under that the inline filter over the
+/// rows of the object, asking for what the driver reads (a `WHERE` predicate, a document
+/// filter, a key glob), with `Filter` to ask for the object again as the filter reads. Return
+/// in the field does the same, and is bound to the field itself, so it is Return in the filter
+/// only while the filter has the focus and never in the editor.
+///
+/// Typing changes the filter of the tab and nothing else: the rows stay as they are until
+/// `Filter` is pressed, so a filter half typed never blanks what the tab shows.
+priv fn browse_bar(mut v: ui.View<Msg>, key: str, p: Palette, driver: qdx.core.DriverKind, b: BrowseTabState) {
     let name = v.style(Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM))
     let hint = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
-    v.row(key, ui.Box { w: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
-        v.text("object", "${b.namespace}.${b.container}", name)
-        v.text("hint", "The first rows of the object, as the sidebar opened it.", hint)
+    let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, font: .Some(ui.Font.sized(TEXT_SMALL, ui.FACE_MONO)), style: v.style(Palette.field(p)) }
+    let filter = v.style(Palette.compact_button(p, p.primary, p.on_accent))
+    v.col(key, ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.xy(10.0, 6.0), style: v.style(Palette.surface(p, p.table_head)) }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.text("object", browse_object_label(driver, b.namespace, b.container), name)
+            v.text("hint", "The rows of the object, as the sidebar opened it, that match the filter.", hint)
+        }
+        v.row("filter-row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.field("filter", browse_filter_placeholder(driver), b.filter, spec, browse_filter_changed)
+            v.on_key(.Enter, ui.Mods {}, Msg.BrowseApply)
+            v.button_styled("apply", "Filter", filter, Msg.BrowseApply)
+        }
     }
 }
 

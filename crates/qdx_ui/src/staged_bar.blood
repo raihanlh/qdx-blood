@@ -13,12 +13,13 @@ namespace qdx.ui
 /// cannot grow past the window.
 pub const MAX_PREVIEW_BYTES: u64 = 2400
 
-/// What the `Preview` button is called for `driver`: the edits run as SQL, or as MongoDB
-/// commands.
+/// What the `Preview` button is called for `driver`: the edits run as SQL in the dialect of
+/// the driver, as MongoDB commands, or as Redis commands.
 pub fn preview_label(driver: qdx.core.DriverKind) -> str {
     match driver {
         .Mongo => "Preview MQL"
-        .Postgres | .Redis | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => "Preview SQL"
+        .Redis => "Preview commands"
+        .Postgres | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => "Preview SQL"
     }
 }
 
@@ -53,17 +54,30 @@ pub fn staged_target(s: UiState) -> str {
     }
 }
 
+/// The Redis commands the batch would run: each edit sets one string key to its new value and
+/// keeps its time to live, exactly as the driver applies it. Key and value are quoted the way
+/// the command parser reads them back, so a key a server sent can never end its argument and
+/// append a command of its own.
+pub fn preview_redis(batch: qdx.core.StagedEditBatch) -> str {
+    let commands: Vec<str> = []
+    for edit in batch.edits {
+        let key = if edit.primary_key.get_view(0) is .Some(pair) { pair.1.to_display_string() } else { "" }
+        commands.push("SET ${qdx.core.redis_quote_arg(key)} ${qdx.core.redis_quote_arg(edit.new_value.to_display_string())} KEEPTTL")
+    }
+    std.text.join(commands, "\n")
+}
+
 /// The statements the staged edits of `s` would run, for a person to read before confirming
-/// them: one per edit, as `qdx.core` renders them for the driver of their connection.
+/// them: one per edit, as `qdx.core` renders them for the driver of their connection. MySQL
+/// and MariaDB quote their names in backticks, MongoDB writes `updateOne` commands, Redis
+/// writes `SET` commands, and every other driver quotes its names as PostgreSQL does.
 pub fn staged_preview(s: UiState) -> str {
     let driver = staged_driver(s)
-    let text = if driver == .Mongo {
-        qdx.core.StagedEditBatch.preview_mql(s.staged)
-    } else if driver == .Mysql || driver == .Mariadb {
-        // MySQL and MariaDB quote their names in backticks.
-        qdx.core.StagedEditBatch.preview_mysql_sql(s.staged)
-    } else {
-        qdx.core.StagedEditBatch.preview_sql(s.staged)
+    let text = match driver {
+        .Mongo => qdx.core.StagedEditBatch.preview_mql(s.staged)
+        .Mysql | .Mariadb => qdx.core.StagedEditBatch.preview_mysql_sql(s.staged)
+        .Redis => preview_redis(s.staged)
+        .Postgres | .Sqlite | .Clickhouse | .Duckdb => qdx.core.StagedEditBatch.preview_sql(s.staged)
     }
     capped(text, MAX_PREVIEW_BYTES)
 }

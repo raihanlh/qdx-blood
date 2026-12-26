@@ -28,9 +28,10 @@ namespace qdx
 
 /// What a run on a live connection brought back, as the tab that asked for it shows it.
 pub enum UiRun {
-    /// The rows of a run: those of the first statement that brought some, or a line per
-    /// statement that changed data and brought none.
-    Rows(qdx.core.TabularResult)
+    /// What every statement of the run brought back, one per statement in order. The tab
+    /// shows the first statement that brought rows, and lists a sub-tab per statement when
+    /// there are several, a write saying what it changed where its rows would be.
+    Results(Vec<qdx.core.QueryResult>)
     /// The plan of an explain.
     Plan(qdx.core.ExplainPlan)
 }
@@ -54,11 +55,12 @@ pub struct RunOutcome {
 ///
 /// `.None` does nothing. `SaveConnection` writes the profile and its credential, and opens the
 /// sheet again with the reason when it cannot. `Run` runs the query of a tab, or plans it, and
-/// gives the tab its rows, its plan or its error, with the run kept in the tab's history and
-/// in the query history. `ApplyStaged` runs the staged edits in one batch and makes the tabs
-/// of the connection ask for their rows again. `DraftDismissed` marks the draft dismissed.
-/// `ScanDbeaver` and `ImportDbeaver` read a DBeaver workspace and import what was checked.
-/// `ExportRows` writes the file of an export. `SaveSettings` keeps the settings.
+/// gives the tab what every statement brought back, its plan or its error, with the run kept
+/// in the tab's history and in the query history. `Browse` asks for the rows of the browse tab
+/// again as its filter now reads. `ApplyStaged` runs the staged edits in one batch and makes
+/// the tabs of the connection ask for their rows again. `DraftDismissed` marks the draft
+/// dismissed. `ScanDbeaver` and `ImportDbeaver` read a DBeaver workspace and import what was
+/// checked. `ExportRows` writes the file of an export. `SaveSettings` keeps the settings.
 /// `InstallMcpClient` writes the MCP server's entry into a coding agent's configuration, or
 /// takes it out when `remove` is set.
 ///
@@ -67,6 +69,7 @@ pub fn execute_ui_effects(mut app: App, mut s: qdx.ui.UiState, move effect: qdx.
     match move effect {
         .None => ()
         .Run { tab_id, query, explain } => run_tab_query(mut app, mut s, tab_id, move query, explain),
+        .Browse { tab_id } => browse_tab(mut app, mut s, tab_id),
         .ApplyStaged { connection, database, edits } => apply_staged_edits(mut app, mut s, connection, database, move edits),
         .DraftDismissed { draft_id } => dismiss_draft(mut app, mut s, draft_id),
         .SaveConnection { sheet } => save_connection(mut app, mut s, move sheet),
@@ -207,14 +210,17 @@ fn run_on_connection(mut app: App, connection: str, database: Option<str>, asked
     let results = query(conn, text.clone(), policy)?
     // A history that cannot be written is no failure of the query.
     app.remember(profile, text, results)
-    let shown = shown_rows(results.view_of())
-    let row_count = if all_mutations(results.view_of()) { changed_rows(results.view_of()) } else { shown.rows.len() }
+    // The tab shows the first statement that brought rows; when every statement changed data
+    // it shows how many rows they changed.
+    let row_count = if all_mutations(results.view_of()) { changed_rows(results.view_of()) } else { first_row_count(results.view_of()) }
+    let elapsed = total_elapsed(results.view_of())
+    let latency = first_elapsed(results.view_of()) ?? elapsed_ms_since(started)
     RunOutcome {
-        shown: .Rows(shown),
+        shown: .Results(results),
         classification: judged,
         row_count: row_count,
-        elapsed_ms: total_elapsed(results.view_of()),
-        latency_ms: first_elapsed(results.view_of()) ?? elapsed_ms_since(started),
+        elapsed_ms: elapsed,
+        latency_ms: latency,
     }
 }
 
@@ -222,7 +228,7 @@ fn run_on_connection(mut app: App, connection: str, database: Option<str>, asked
 fn show_run(mut app: App, mut s: qdx.ui.UiState, tab_id: u64, query: str, move ran: RunOutcome, explain: bool, connection: str, draft: Option<str>) needs { std.sys.Fs, std.sys.Clock } {
     let RunOutcome { shown, classification, row_count, elapsed_ms, latency_ms } = move ran
     match move shown {
-        .Rows(rows) => qdx.ui.UiState.set_rows(mut s, tab_id, move rows),
+        .Results(results) => qdx.ui.UiState.set_results(mut s, tab_id, move results),
         .Plan(plan) => qdx.ui.UiState.set_plan(mut s, tab_id, move plan),
     }
     qdx.ui.UiState.record_run(mut s, tab_id, query, classification.risk, row_count, elapsed_ms)
@@ -255,31 +261,15 @@ fn mark_draft_run(mut app: App, mut s: qdx.ui.UiState, id: str) needs { std.sys.
     }
 }
 
-/// What a run shows: the rows of the first statement that brought some, and otherwise a line
-/// per statement that changed data.
-priv fn shown_rows(results: [qdx.core.QueryResult]) -> qdx.core.TabularResult {
+/// How many rows the first statement that brought some holds, and `0` when every statement
+/// changed data and brought none.
+priv fn first_row_count(results: [qdx.core.QueryResult]) -> u64 {
     for r in results {
         if qdx.core.QueryResult.as_tabular(r) is .Some(t) {
-            return t
+            return t.rows.len()
         }
     }
-    mutation_rows(results)
-}
-
-/// One row per statement that changed data: which statement, how many rows, and what the
-/// server said of it.
-priv fn mutation_rows(results: [qdx.core.QueryResult]) -> qdx.core.TabularResult {
-    let columns: Vec<qdx.core.ColumnMeta> = []
-    columns.push(qdx.core.ColumnMeta { name: "statement", data_type: "int4", nullable: false, is_primary_key: false })
-    columns.push(qdx.core.ColumnMeta { name: "affected_rows", data_type: "int8", nullable: false, is_primary_key: false })
-    columns.push(qdx.core.ColumnMeta { name: "summary", data_type: "text", nullable: false, is_primary_key: false })
-    let rows: Vec<Vec<qdx.core.DataValue>> = []
-    for r in results {
-        if r.result is .Mutation(m) {
-            rows.push(std.slice.to_vec([.Int(r.statement_index.to_i64() + 1), .Int(m.affected_rows.to_i64()), .String(m.summary.clone())]))
-        }
-    }
-    qdx.core.TabularResult { columns: move columns, rows: move rows }
+    0
 }
 
 /// True when every statement of a run changed data and brought no rows.
@@ -381,6 +371,8 @@ fn stale_browse_tabs(mut s: qdx.ui.UiState, connection: str) {
             tab.result.rows = .None
             tab.result.selected = .None
             tab.result.last_error = .None
+            tab.result.statements.clear()
+            tab.result.shown = 0
             tab.schema = .None
         }
     }
@@ -433,30 +425,42 @@ fn load_schema(mut app: App, mut s: qdx.ui.UiState, connection: str) needs { std
     }
 }
 
-/// Asks for the first page of the object the browse tab `tab_id` is open on, and for the
-/// structure of that object, and gives both to the tab. Browsing only reads: the policy is the
-/// profile's own, with the page size of the tab as its row cap.
+/// What the browse tab asked for, taken out of the state before anything is written back.
+priv struct BrowseAsked {
+    priv connection: str
+    priv database: Option<str>
+    priv request: qdx.core.BrowseRequest
+}
+
+/// Asks for the first page of the object the browse tab `tab_id` is open on, as the filter
+/// and the order of the tab ask, and for the structure of that object, and gives both to the
+/// tab. Browsing only reads: the policy is the profile's own, with the page size of the tab as
+/// its row cap. The filter is whatever the driver reads, a `WHERE` predicate, a document
+/// filter or a key glob; the driver refuses what it will not run, and the refusal is the error
+/// of the tab.
 fn browse_tab(mut app: App, mut s: qdx.ui.UiState, tab_id: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } {
     let timeout_ms = s.settings.general.default_timeout_ms
-    let asked: Option<(str, Option<str>, str, str, u64)> = if qdx.ui.UiState.tab(s, tab_id) is .Some(tab) {
+    let asked: Option<BrowseAsked> = if qdx.ui.UiState.tab(s, tab_id) is .Some(tab) {
         if tab.kind is .Browse(b) {
-            .Some((tab.connection.clone(), tab.database.clone(), b.namespace.clone(), b.container.clone(), b.page_size))
+            .Some(BrowseAsked { connection: tab.connection.clone(), database: tab.database.clone(), request: browse_request(b) })
         } else {
             .None
         }
     } else {
         .None
     }
-    let .Some((connection, database, r#namespace, container, page_size)) = asked else { return }
+    let .Some(asked) = asked else { return }
+    let BrowseAsked { connection, database, request } = move asked
     let loaded = try {
         let profile = app.profile(connection.clone())?
-        let policy = qdx.core.ExecutionPolicy.for_profile(profile.clone(), false, .Some(page_size), .Some(timeout_ms))
+        let policy = qdx.core.ExecutionPolicy.for_profile(profile.clone(), false, .Some(request.limit), .Some(timeout_ms))
         let conn = app.connect(profile.clone(), database.clone())?
         defer Conn.close(move conn)
-        let request = qdx.core.BrowseRequest { r#namespace: r#namespace.clone(), container: container.clone(), limit: page_size }
+        let r#namespace = request.r#namespace.clone()
+        let container = request.container.clone()
         let result = browse(conn, request, policy)?
         // The structure is what lets a cell be edited: without it the rows are still shown.
-        let described: Option<qdx.core.ObjectSchema> = match try { object_schema(conn, r#namespace.clone(), container.clone())? } {
+        let described: Option<qdx.core.ObjectSchema> = match try { object_schema(conn, r#namespace, container)? } {
             .Ok(schema) => .Some(schema),
             .Err(_) => .None,
         }
@@ -475,6 +479,29 @@ fn browse_tab(mut app: App, mut s: qdx.ui.UiState, tab_id: u64) needs { std.sys.
                 .None => qdx.ui.UiState.set_error(mut s, tab_id, "The object brought no rows back."),
             }
         },
+    }
+}
+
+/// What the browse tab holding `b` asks its driver for: the object, its first page, and the
+/// filter and the order the tab holds. A blank filter is none.
+fn browse_request(b: qdx.ui.BrowseTabState) -> qdx.core.BrowseRequest {
+    qdx.core.BrowseRequest {
+        r#namespace: b.r#namespace.clone(),
+        container: b.container.clone(),
+        filter: trimmed_or_none(b.filter.clone()),
+        order_by: trimmed_or_none(b.order_by.clone().unwrap_or("")),
+        limit: b.page_size,
+        offset: b.page * b.page_size,
+    }
+}
+
+/// `text` without the spaces around it, and `.None` when nothing is left.
+fn trimmed_or_none(text: str) -> Option<str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(trimmed.clone())
     }
 }
 
@@ -553,7 +580,8 @@ fn save_connection(mut app: App, mut s: qdx.ui.UiState, move sheet: qdx.ui.Conne
 
 /// What the sheet drew up as a request to the store: the URI typed into it, or the credential
 /// already stored for the connection it edits when its own is blank. The TLS mode is the one
-/// the sheet shows, and the lock the one it holds.
+/// the sheet saves with, the lock the one it holds, and the switch for the other databases of
+/// the server the one it holds.
 fn profile_request(mut app: App, sheet: qdx.ui.ConnectionSheet, editing: Option<str>) -> qdx.core.AddProfileRequest needs { std.sys.Fs, qdx.core.SecretStore } fails { qdx.core.QdxError } {
     let typed = sheet.uri.trim()
     let uri = if typed.is_empty() {
@@ -562,7 +590,7 @@ fn profile_request(mut app: App, sheet: qdx.ui.ConnectionSheet, editing: Option<
     } else {
         qdx.crypto.SecretString.new(typed)
     }
-    qdx.core.AddProfileRequest { name: sheet.name.trim().clone(), driver: sheet.driver, uri: uri, env: sheet.env, readonly: .Some(sheet.readonly), tls_mode: .Some(sheet.tls_mode), replace: false }
+    qdx.core.AddProfileRequest { name: sheet.name.trim().clone(), driver: sheet.driver, uri: uri, env: sheet.env, readonly: .Some(sheet.readonly), show_all_databases: sheet.show_all_databases, tls_mode: .Some(sheet.tls_mode), replace: false }
 }
 
 /// Makes the connection the workbench lists under `under` exactly the profile that was

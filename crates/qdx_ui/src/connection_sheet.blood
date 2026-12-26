@@ -1,6 +1,8 @@
-/// The sheet of a connection, a new one or one being changed: its name, its driver, its
-/// environment, its TLS mode, whether it may only read, and its URI, with `Save` and `Cancel`,
-/// and a way over to the sheet that imports the connections of a DBeaver workspace.
+/// The sheet of a connection, a new one or one being changed: its name, its driver out of the
+/// whole catalog, its environment, its TLS mode, whether it may only read, whether it may
+/// reach every database of its server, and its URI, or the path of its database file for
+/// SQLite or DuckDB, with `Save` and `Cancel`, and a way over to the sheet that imports the
+/// connections of a DBeaver workspace.
 ///
 /// The sheet is a modal over the workbench. It is one function that draws into the
 /// `ui.View<Msg>` it is handed, in the colors of the `Palette` it is given, from the fields
@@ -28,6 +30,15 @@ pub fn env_short_label(env: qdx.core.EnvironmentTag) -> str {
     }
 }
 
+/// What the sheet says under a blank URI while a connection is edited: the credential stored
+/// for it is kept, and for a database file the file stored for it.
+pub fn kept_label(file_based: bool, name: str) -> str {
+    if file_based {
+        return "The database file that is stored for '$name' is kept."
+    }
+    "The credential that is stored for '$name' is kept."
+}
+
 /// One environment on the switch that picks it, with the dot the status bar gives it: green
 /// for what is local, amber for staging and red for production. Pressing it picks the
 /// environment, and nothing else.
@@ -43,10 +54,13 @@ priv fn env_segment(mut v: ui.View<Msg>, key: str, p: Palette, env: qdx.core.Env
     v.on_click(Msg.ConnectionEnv(env))
 }
 
-/// The sheet of the connection: under its title a word about where the credential goes, then
-/// the name, the driver, the environment, the TLS mode with a line on what the mode does, the
-/// readonly switch and the URI; under the URI the redacted form it is saved in; and at the
-/// bottom `Import from DBeaver…` for a new connection, `Cancel` and `Save`.
+/// The sheet of the connection: under its title a word about where the credential or the
+/// file goes, then the name, the driver out of the whole catalog with a line on the one
+/// picked, the environment, the TLS mode with a line on what the mode does (none of that for
+/// a database file), the readonly switch, the switch that lets the connection reach every
+/// database of its server (a file has the one), the URI or the path, and under the URI the
+/// redacted form it is saved in; and at the bottom `Import from DBeaver…` for a new
+/// connection, `Cancel` and `Save`.
 ///
 /// Picking production turns the readonly switch on by itself, and moves the TLS mode to the
 /// one production fails closed to for as long as it was not picked by hand: the state does
@@ -55,13 +69,20 @@ priv fn env_segment(mut v: ui.View<Msg>, key: str, p: Palette, env: qdx.core.Env
 pub fn connection_sheet(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
     let sheet = s.connection
     let editing = ConnectionSheet.is_editing(sheet)
+    let file_based = ConnectionSheet.is_file_based(sheet)
     let name = sheet.name.trim()
     let intro = if editing {
-        "Change '$name'. Leave the URI blank to keep the credential that is stored for it."
+        if file_based {
+            "Change '$name'. Leave the path blank to keep the database file that is stored for it."
+        } else {
+            "Change '$name'. Leave the URI blank to keep the credential that is stored for it."
+        }
+    } else if file_based {
+        "The database is a file on this computer: give its path, or :memory: for one that lives only in this session. Nothing travels over a network, so there is no credential, no port and no TLS."
     } else {
         "The URI names the host, the port, the database and the user. Its password goes to the OS keychain: qdx keeps no credential on disk."
     }
-    let uri = sheet.uri.trim()
+    let uri = ConnectionSheet.uri_text(sheet)
     let shown = if uri.is_empty() { "" } else { qdx.core.sanitize_uri(uri) }
     let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
     let fact = v.style(Palette.ink_text(p, p.info.ink, TEXT_SMALL, ui.FACE_REGULAR))
@@ -83,11 +104,21 @@ pub fn connection_sheet(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
                 sheet_heading(mut v, p, ConnectionSheet.title(sheet), Msg.SheetClosed)
                 v.text_box("intro", intro, .Fill, .Hug, quiet)
                 labeled_field(mut v, "name", p, "Name", "lower-case letters, digits, - and _", sheet.name, false, connection_name)
+                // Every driver of the catalog, three to a row, and under them the family of
+                // the one picked and where its database lives.
                 v.row("driver", ui.Box { w: .Fill, gap: 12.0, align: .Start }) { mut v =>
                     choice_label(mut v, p, "Driver")
                     v.col("choices", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-                        segment(mut v, "postgres", p, "PostgreSQL", sheet.driver == .Postgres, Msg.ConnectionDriver(.Postgres))
-                        segment(mut v, "mongo", p, "MongoDB", sheet.driver == .Mongo, Msg.ConnectionDriver(.Mongo))
+                        v.grid("catalog", ui.Box { w: .Fill, gap: 6.0 }, [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]) { mut v =>
+                            for entry in qdx.core.driver_catalog() {
+                                if entry.driver_kind is .Some(kind) {
+                                    v.col(entry.id.clone(), ui.Box { w: .Fill }) { mut v =>
+                                        segment(mut v, "segment", p, entry.label.clone(), sheet.driver == kind, Msg.ConnectionDriver(kind))
+                                    }
+                                }
+                            }
+                        }
+                        v.text("hint", driver_hint(sheet.driver), quiet)
                     }
                 }
                 v.row("env", ui.Box { w: .Fill, gap: 12.0, align: .Start }) { mut v =>
@@ -101,25 +132,35 @@ pub fn connection_sheet(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
                         }
                     }
                 }
-                v.row("tls", ui.Box { w: .Fill, gap: 12.0, align: .Start }) { mut v =>
-                    choice_label(mut v, p, "TLS")
-                    v.col("choices", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-                        segment(mut v, "disable", p, tls_short_label(.Disable), sheet.tls_mode == .Disable, Msg.ConnectionTls(.Disable))
-                        segment(mut v, "prefer", p, tls_short_label(.Prefer), sheet.tls_mode == .Prefer, Msg.ConnectionTls(.Prefer))
-                        segment(mut v, "require", p, tls_short_label(.Require), sheet.tls_mode == .Require, Msg.ConnectionTls(.Require))
-                        segment(mut v, "verify-full", p, tls_short_label(.VerifyFull), sheet.tls_mode == .VerifyFull, Msg.ConnectionTls(.VerifyFull))
-                        v.text("hint", tls_hint(sheet.tls_mode), quiet)
+                // A database file has no transport to encrypt: there is no TLS to pick, and
+                // the connection is saved with TLS disabled.
+                if !file_based {
+                    v.row("tls", ui.Box { w: .Fill, gap: 12.0, align: .Start }) { mut v =>
+                        choice_label(mut v, p, "TLS")
+                        v.col("choices", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                            v.row("modes", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                                segment(mut v, "disable", p, tls_short_label(.Disable), sheet.tls_mode == .Disable, Msg.ConnectionTls(.Disable))
+                                segment(mut v, "prefer", p, tls_short_label(.Prefer), sheet.tls_mode == .Prefer, Msg.ConnectionTls(.Prefer))
+                                segment(mut v, "require", p, tls_short_label(.Require), sheet.tls_mode == .Require, Msg.ConnectionTls(.Require))
+                                segment(mut v, "verify-full", p, tls_short_label(.VerifyFull), sheet.tls_mode == .VerifyFull, Msg.ConnectionTls(.VerifyFull))
+                            }
+                            v.text_box("hint", tls_hint(sheet.tls_mode), .Fill, .Hug, quiet)
+                        }
                     }
                 }
                 switch_row(mut v, "readonly", p, "Readonly", "Nothing that changes data runs on this connection.", sheet.readonly, Msg.ConnectionReadonly)
-                labeled_field(mut v, "uri", p, "Connection URI", uri_placeholder(sheet.driver), sheet.uri, true, connection_uri)
+                // A server holds several databases; a file is the one database.
+                if !file_based {
+                    switch_row(mut v, "show-all", p, "Show all databases", "Discover and switch between the databases this server holds. Off, the connection stays in the database it was saved with.", sheet.show_all_databases, Msg.ConnectionShowAllDatabases)
+                }
+                labeled_field(mut v, "uri", p, uri_field_label(sheet.driver), uri_placeholder(sheet.driver), sheet.uri, true, connection_uri)
                 if !shown.is_empty() {
                     v.col("preview", ui.Box { w: .Fill, gap: 2.0, style: well }) { mut v =>
                         v.text("label", "Saves as", quiet)
                         v.text("uri", shown, mono)
                     }
                 } else if editing {
-                    v.text("kept", "The credential that is stored for '$name' is kept.", fact)
+                    v.text("kept", kept_label(file_based, name), fact)
                 }
                 if sheet.error is .Some(reason) {
                     v.text_box("error", reason, .Fill, .Hug, refusal)

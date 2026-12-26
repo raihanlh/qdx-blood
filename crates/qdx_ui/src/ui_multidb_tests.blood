@@ -1,0 +1,972 @@
+/// Tests for the workbench with every driver of the catalog behind it: the sheet of a
+/// connection offering all eight drivers and asking a file-based one for a path and nothing
+/// else, the browse tab with its inline filter and its quick templates, the results of a run
+/// of several statements as sub-tabs, a Redis keyspace in the sidebar, the DBeaver import of
+/// every driver, and the staged bar previewing in the dialect of the connection.
+///
+/// The workbench is drawn from an `Md` and told things through `workbench_update`, as a window
+/// loop tells it, and what each message asked for is kept. A frame is stepped into
+/// `ui.Window.headless`, which encodes it as a window on a display would, with
+/// `ui.OutlineText` so it comes out the same on every machine. What a frame presents is read
+/// back from the window's accessibility tree, which says anything outside ASCII as a `?` for
+/// each of its bytes. Nothing here reaches a database: a template is checked against the
+/// policy of `qdx.core` alone.
+namespace qdx.ui
+
+priv struct Md {
+    s: UiState = UiState {}
+    effects: Vec<Effect> = []
+}
+
+priv fn md_draw(b: Md, mut v: ui.View<Msg>) {
+    workbench_draw(b.s, mut v)
+}
+
+priv fn md_on(mut b: Md, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let effect = workbench_update(mut b.s, move msg)
+    b.effects.push(move effect)
+    cmds
+}
+
+/// True when `a` and `b` are within a hundredth of a point of each other.
+priv fn md_near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.01
+}
+
+priv fn md_len(text: str) -> u64 {
+    text.len()
+}
+
+/// `text` as the accessibility tree says it: anything outside ASCII a `?` for each of its
+/// bytes, so what a label was drawn with can be compared with what was read back.
+priv fn md_said(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let point = c.to_u64()
+        if point < 0x80 {
+            out.push_scalar(c)
+        } else {
+            let bytes: u64 = if point < 0x800 { 2 } else if point < 0x10000 { 3 } else { 4 }
+            for _ in 0..bytes {
+                out.push("?")
+            }
+        }
+    }
+    out
+}
+
+// The nodes of the workbench, by where they are drawn.
+priv fn md_root() -> ui.Id {
+    ui.key("workbench")
+}
+
+priv fn md_sidebar() -> ui.Id {
+    md_root().child("shell").child("main").child("sidebar")
+}
+
+priv fn md_pane() -> ui.Id {
+    md_root().child("shell").child("main").child("center").child("pane")
+}
+
+priv fn md_tree() -> ui.Id {
+    md_sidebar().child("tree")
+}
+
+priv fn md_filter() -> ui.Id {
+    md_sidebar().child("filter-row").child("filter")
+}
+
+priv fn md_results() -> ui.Id {
+    md_pane().child("results")
+}
+
+/// The card of the sheet called `sheet`.
+priv fn md_card(sheet: str) -> ui.Id {
+    sheet_card_id(sheet)
+}
+
+/// The rect of `id` as the last frame presented it. Fails the test when nothing was.
+priv fn md_rect<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect needs { std.test.Asserts } {
+    if w.rect_of(id) is .Some(r) {
+        return r
+    }
+    std.test.assert_msg(false, "nothing was presented for the node")
+    ui.Rect.zero()
+}
+
+/// The middle of `id` as the last frame presented it.
+priv fn md_center<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> (f32, f32) needs { std.test.Asserts } {
+    let r = md_rect(w, id)
+    (r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+/// The text of the node `id`, as the accessibility tree of the last frame says it without the
+/// role that follows it. `.None` when the frame has no such node.
+priv fn md_text<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<str> {
+    if w.a11y.node(id) is .None {
+        return .None
+    }
+    let said = w.a11y.speak(id)
+    // The tree says the role after the text, and the text itself may hold a comma: the role is what follows the last comma.
+    let cut = said.len()
+    let at = try { said.find(", ")? } catch { std.NotFound { .. } => said.len() }
+    while at < said.len() {
+        cut = at
+        at = try { said.find_from(", ", at + 2)? } catch { std.NotFound { .. } => said.len() }
+    }
+    .Some(said[..cut].clone())
+}
+
+/// Steps one frame of the workbench into the windowless window `sh`, drawn from the state as
+/// it is now: a change made outside a message is not anything the scene knows about.
+priv fn md_frame(mut w: ui.Scene<Msg>, b: Md, mut sh: ui.Window) {
+    w.invalidate()
+    let _ = w.step_with(b, mut sh, ui.OutlineText {}, md_draw)
+}
+
+/// Presses and releases the pointer at `at` over the workbench.
+priv fn md_click(mut w: ui.Scene<Msg>, mut b: Md, at: (f32, f32)) {
+    let (x, y) = at
+    w.input_with(mut b, .Move { x, y }, md_draw, md_on)
+    w.input_with(mut b, .Down { x, y }, md_draw, md_on)
+    w.input_with(mut b, .Up { x, y }, md_draw, md_on)
+}
+
+/// Presses the node `id`, then steps the frame the press changed, so that the next press finds
+/// things where they are now.
+priv fn md_tap(mut w: ui.Scene<Msg>, mut b: Md, mut sh: ui.Window, id: ui.Id) needs { std.test.Asserts } {
+    let at = md_center(w, id)
+    md_click(mut w, mut b, at)
+    md_frame(mut w, b, mut sh)
+}
+
+/// Sends `key` pressed with `mods` to the workbench.
+priv fn md_key(mut w: ui.Scene<Msg>, mut b: Md, key: ui.KeyIn, mods: ui.Mods) {
+    w.input_with(mut b, ui.Input.Key { key, mods }, md_draw, md_on)
+}
+
+/// Puts `text` in the field `id` in place of the `held` bytes it shows, as a person pasting
+/// over all of it. The field is given the focus first: an unfocused field takes no edit.
+priv fn md_paste(mut w: ui.Scene<Msg>, mut b: Md, id: ui.Id, held: u64, move text: str) {
+    w.input_with(mut b, .Focus { id: id }, md_draw, md_on)
+    let _ = w.edit_field_with(mut b, id, ui.FieldChange { operation: .Paste, text: move text, selection: ui.FieldSelection { anchor: 0u64, caret: held } }, md_draw, md_on)
+}
+
+/// A scene and a windowless window with one frame of the workbench drawn from `b`.
+priv fn md_shown(b: Md) -> (ui.Scene<Msg>, ui.Window) {
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(b, mut sh, ui.OutlineText {}, md_draw)
+    (w, sh)
+}
+
+/// Draws one frame of the workbench from `b` into a windowless window and into the counting
+/// shell, and fails the test when either comes out idle or empty.
+priv fn md_draws(b: Md) needs { std.test.Asserts } {
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let kind = w.step_with(b, mut sh, ui.OutlineText {}, md_draw)
+    assert !(kind is ui.engine.FrameKind.Idle) && sh.core.fb.quads.len() > 0 && sh.core.fb.runs.len() > 0
+    let counted = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    counted.prefer(.Instant)
+    let fake = ui.FakeShell {}
+    let counted_kind = counted.step_with(b, mut fake, ui.OutlineText {}, md_draw)
+    assert !(counted_kind is ui.engine.FrameKind.Idle) && fake.quads > 0 && fake.runs > 0
+}
+
+/// How many of the effects so far asked for something beyond the state.
+priv fn md_asked(b: Md) -> u64 {
+    let n: u64 = 0
+    for e in b.effects {
+        if !(e is .None) {
+            n += 1
+        }
+    }
+    n
+}
+
+/// The effect number `n` among those that asked for something, counted from the first.
+priv fn md_asked_at(b: Md, n: u64) -> Option<Effect> {
+    let seen: u64 = 0
+    for e in b.effects {
+        if !(e is .None) {
+            if seen == n {
+                return .Some(e.clone())
+            }
+            seen += 1
+        }
+    }
+    .None
+}
+
+/// The text of the editor of the open tab, and an empty text for a tab without one.
+priv fn md_query(b: Md) -> str {
+    if UiState.active(b.s) is .Some(tab) {
+        if ActiveTab.editor(tab.kind) is .Some(q) {
+            return q.query_text.clone()
+        }
+    }
+    ""
+}
+
+/// The filter of the open browse tab, and `.None` when the open tab browses nothing.
+priv fn md_browse_filter(b: Md) -> Option<str> {
+    if UiState.active(b.s) is .Some(tab) {
+        if tab.kind is .Browse(b) {
+            return .Some(b.filter.clone())
+        }
+    }
+    .None
+}
+
+// Fixtures.
+
+priv fn md_connection(move name: str, driver: qdx.core.DriverKind, env: qdx.core.EnvironmentTag) -> ConnectionSummary {
+    ConnectionSummary { name: move name, driver: driver, env: env }
+}
+
+priv fn md_container(move name: str, kind: qdx.core.ContainerKind, estimated: Option<u64>) -> qdx.core.ContainerNode {
+    qdx.core.ContainerNode { name: move name, kind: kind, estimated_rows: estimated }
+}
+
+/// The keyspace of a Redis connection on database `0`: every key, and the `user` and `session`
+/// prefixes, as the driver groups a sample of the keys.
+priv fn md_redis_tree() -> qdx.core.SchemaTree {
+    qdx.core.SchemaTree {
+        namespaces: [
+            qdx.core.NamespaceNode {
+                name: "0",
+                kind: .Database,
+                containers: [md_container("*", .KeyPrefix, .Some(1200)), md_container("user", .KeyPrefix, .Some(40)), md_container("session", .KeyPrefix, .None)],
+            },
+        ],
+    }
+}
+
+/// `public` with a `users` table and an `orders` view.
+priv fn md_pg_tree() -> qdx.core.SchemaTree {
+    qdx.core.SchemaTree {
+        namespaces: [
+            qdx.core.NamespaceNode {
+                name: "public",
+                kind: .Schema,
+                containers: [md_container("users", .Table, .Some(3)), md_container("orders", .View, .None)],
+            },
+        ],
+    }
+}
+
+/// Three users: an `id` and a name.
+priv fn md_users() -> qdx.core.TabularResult {
+    let columns: Vec<qdx.core.ColumnMeta> = []
+    columns.push(qdx.core.ColumnMeta { name: "id", data_type: "int8", nullable: false, is_primary_key: true })
+    columns.push(qdx.core.ColumnMeta { name: "name", data_type: "text", nullable: false, is_primary_key: false })
+    let rows: Vec<Vec<qdx.core.DataValue>> = []
+    rows.push(std.slice.to_vec([.Int(1), .String("ada")]))
+    rows.push(std.slice.to_vec([.Int(2), .String("grace")]))
+    rows.push(std.slice.to_vec([.Int(3), .String("alan")]))
+    qdx.core.TabularResult { columns: move columns, rows: move rows }
+}
+
+/// One column of one value, as a statement that answers with a single cell.
+priv fn md_one_cell(move name: str, move value: str) -> qdx.core.QueryResult {
+    let columns: Vec<qdx.core.ColumnMeta> = [qdx.core.ColumnMeta { name: move name, data_type: "text", nullable: false, is_primary_key: false }]
+    let rows: Vec<Vec<qdx.core.DataValue>> = [std.slice.to_vec([.String(move value)])]
+    qdx.core.QueryResult { elapsed_ms: 3, result: .Tabular(qdx.core.TabularResult { columns: move columns, rows: move rows }) }
+}
+
+/// What a write answers: how many rows it changed and what the server said of it.
+priv fn md_mutation(affected: u64, move summary: str) -> qdx.core.QueryResult {
+    qdx.core.QueryResult { elapsed_ms: 12, result: .Mutation(qdx.core.MutationResult { affected_rows: affected, summary: move summary }) }
+}
+
+/// One connection of a DBeaver workspace, as a scan lists it.
+priv fn md_candidate(move id: str, move profile: str, kind: Option<qdx.core.DriverKind>, move raw_driver: str, move host: str, port: Option<u16>, database: Option<str>) -> qdx.core.DbeaverConnectionCandidate {
+    qdx.core.DbeaverConnectionCandidate {
+        id: move id,
+        name: profile.clone(),
+        suggested_profile_name: move profile,
+        raw_driver: move raw_driver,
+        catalog_id: "x",
+        driver_kind: kind,
+        env: .Local,
+        host: move host,
+        port: port,
+        database: database.clone(),
+        username: .None,
+        uri_template: .None,
+        has_saved_password: false,
+        show_all_databases: false,
+        tls_mode: .Require,
+        tls_mode_explicit: true,
+        selected: kind is .Some(_),
+    }
+}
+
+/// A scan of a workspace with one connection of every driver of the catalog and one of a
+/// driver this build cannot open.
+priv fn md_discovery() -> qdx.core.DbeaverDiscoveryResult {
+    qdx.core.DbeaverDiscoveryResult {
+        workspace_dir: "/Users/ada/DBeaverData/workspace6/General/.dbeaver",
+        candidates: [
+            md_candidate("pg1", "app-postgres", .Some(.Postgres), "PostgreSQL", "db.internal", .Some(5432), .None),
+            md_candidate("mongo1", "events-mongo", .Some(.Mongo), "MongoDB", "mongo.stage", .Some(27017), .None),
+            md_candidate("sqlite1", "notes-sqlite", .Some(.Sqlite), "SQLite", "localhost", .None, .Some("/app/notes.db")),
+            md_candidate("mysql1", "shop-mysql", .Some(.Mysql), "MySQL 8", "shop.internal", .Some(3306), .None),
+            md_candidate("maria1", "legacy-mariadb", .Some(.Mariadb), "MariaDB", "legacy.internal", .None, .None),
+            md_candidate("redis1", "cache-redis", .Some(.Redis), "Redis", "cache.internal", .Some(6379), .None),
+            md_candidate("ch1", "analytics-clickhouse", .Some(.Clickhouse), "ClickHouse", "analytics.internal", .Some(8123), .None),
+            md_candidate("duck1", "reports-duckdb", .Some(.Duckdb), "DuckDB", "localhost", .None, .Some(":memory:")),
+            md_candidate("ora1", "erp-oracle", .None, "Oracle", "erp.internal", .Some(1521), .None),
+        ],
+        credentials_readable: false,
+        credentials_note: .None,
+    }
+}
+
+/// A policy that only reads, as a connection locked to readonly runs one.
+priv fn md_readonly() -> qdx.core.ExecutionPolicy {
+    qdx.core.ExecutionPolicy { readonly: true, max_rows: 100, timeout_ms: 1000 }
+}
+
+/// The values of the `:param` placeholders the templates name, each one written as its
+/// statement reads a value: a boolean, a JSON document and Redis arguments.
+priv fn md_template_values() -> Map<str, str> {
+    let values = Map.new<str, str>()
+    values.insert("active", "true")
+    values.insert("document", "{\"a\": 1}")
+    values.insert("pattern", "users:*")
+    values.insert("key", "users:1")
+    values
+}
+
+/// True when `text` reads under the policy of `driver` as one or more statements that only
+/// read: checked the way the program checks what a tab asks to run, before anything is sent.
+priv fn md_validates(driver: qdx.core.DriverKind, text: str) -> bool {
+    let policy = md_readonly()
+    let checked = try {
+        if driver == .Mongo {
+            let _ = qdx.core.parse_and_validate_mongo_command(text, policy)?
+        } else if driver == .Redis {
+            let _ = qdx.core.parse_and_validate_redis_commands(text, policy)?
+        } else {
+            let _ = qdx.core.validate_sql_statements_for_driver(driver, text, policy)?
+        }
+        true
+    } catch {
+        _ => false
+    }
+    checked
+}
+
+/// The staged edit of the `name` of the row `2` of `shop.users` to `Ada`.
+priv fn md_staged_edit() -> qdx.core.StagedEdit {
+    qdx.core.StagedEdit {
+        id: std.Uuid.v7_from(1, 0, 0),
+        r#namespace: "shop",
+        container: "users",
+        primary_key: [("id", .Int(2))],
+        column: "name",
+        old_value: .String("Grace"),
+        new_value: .String("Ada Lovelace"),
+    }
+}
+
+// The sheet of a connection.
+
+test "the sheet of a connection offers every driver of the catalog, asks a file-based one for a path alone, and turns readonly on for production" {
+    let b = Md {}
+    b.s.connections.push(md_connection("local", qdx.core.DriverKind.Postgres, .Local))
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    md_frame(mut w, b, mut sh)
+
+    // ⇧⌘N opens the sheet of a new connection, with the whole catalog under its label: three
+    // segments to a row, each saying its driver, and a line on the family of the one picked.
+    md_key(mut w, mut b, .Char { ch: 'n' }, ui.Mods { cmd: true, shift: true })
+    assert b.s.connection_sheet_open && b.s.connection.driver == .Postgres
+    md_frame(mut w, b, mut sh)
+    let card = md_card("connection-sheet")
+    let drivers = card.child("driver").child("choices").child("catalog")
+    assert md_text(w, drivers.child("postgres").child("segment")) is .Some("PostgreSQL")
+    assert md_text(w, drivers.child("mongo").child("segment")) is .Some("MongoDB")
+    assert md_text(w, drivers.child("sqlite").child("segment")) is .Some("SQLite")
+    assert md_text(w, drivers.child("mysql").child("segment")) is .Some("MySQL")
+    assert md_text(w, drivers.child("mariadb").child("segment")) is .Some("MariaDB")
+    assert md_text(w, drivers.child("redis").child("segment")) is .Some("Redis")
+    assert md_text(w, drivers.child("clickhouse").child("segment")) is .Some("ClickHouse")
+    assert md_text(w, drivers.child("duckdb").child("segment")) is .Some("DuckDB")
+    assert w.rect_of(drivers.child("oracle")) is .None
+    // The catalog is three to a row: PostgreSQL, MongoDB and SQLite share a row, and MySQL
+    // starts the next.
+    assert md_near(md_rect(w, drivers.child("postgres")).y, md_rect(w, drivers.child("sqlite")).y)
+    assert md_rect(w, drivers.child("mysql")).y > md_rect(w, drivers.child("postgres")).y
+    // The line under the catalog names the family of the driver picked and where it lives.
+    assert md_text(w, card.child("driver").child("choices").child("hint")) is .Some(hint) && hint == md_said(driver_hint(.Postgres)) && hint.starts_with("Relational")
+    // A server driver has a TLS switch, a switch for the other databases of its server, and a URI field.
+    assert w.rect_of(card.child("tls")) is .Some(_) && w.rect_of(card.child("show-all")) is .Some(_)
+    assert md_text(w, card.child("uri").child("label")) is .Some("Connection URI")
+    // The whole card is inside the window, and so is its Save.
+    let whole = md_rect(w, card)
+    assert whole.y >= 0.0 && whole.y + whole.h <= 800.0 && md_rect(w, card.child("buttons").child("save")).y + md_rect(w, card.child("buttons").child("save")).h <= 800.0
+
+    // SQLite: the field asks for the path of the database file, and the TLS switch and the
+    // switch for the other databases of a server are gone, since a file has no transport to
+    // encrypt and the one database.
+    md_tap(mut w, mut b, mut sh, drivers.child("sqlite").child("segment"))
+    assert b.s.connection.driver == .Sqlite
+    assert w.rect_of(card.child("tls")) is .None && w.rect_of(card.child("show-all")) is .None
+    assert md_text(w, card.child("uri").child("label")) is .Some("Database path")
+    assert md_text(w, card.child("driver").child("choices").child("hint")) is .Some(hint) && hint == md_said(driver_hint(.Sqlite)) && hint.contains("Embedded") && hint.contains("no TLS")
+    // DuckDB is a file as well.
+    md_tap(mut w, mut b, mut sh, drivers.child("duckdb").child("segment"))
+    assert b.s.connection.driver == .Duckdb && w.rect_of(card.child("tls")) is .None && w.rect_of(card.child("show-all")) is .None
+    // Back to a server driver, both switches are back, and the TLS mode nobody picked by hand
+    // is the one the environment fails closed to.
+    md_tap(mut w, mut b, mut sh, drivers.child("redis").child("segment"))
+    assert b.s.connection.driver == .Redis && w.rect_of(card.child("tls")) is .Some(_) && w.rect_of(card.child("show-all")) is .Some(_)
+    assert md_text(w, card.child("driver").child("choices").child("hint")) is .Some(hint) && hint == md_said(driver_hint(.Redis)) && hint.contains("Key-Value") && hint.contains("6379")
+    // The switch for the other databases of the server turns on and off, and a production
+    // connection is readonly by itself, its TLS mode Verify Full while nobody picked one.
+    md_tap(mut w, mut b, mut sh, card.child("show-all"))
+    assert b.s.connection.show_all_databases
+    md_tap(mut w, mut b, mut sh, card.child("show-all"))
+    assert !b.s.connection.show_all_databases
+    md_tap(mut w, mut b, mut sh, card.child("env").child("choices").child("prod"))
+    assert b.s.connection.env is .Prod && b.s.connection.readonly && b.s.connection.tls_mode == .VerifyFull && !b.s.connection.tls_chosen
+
+    // A file-based driver saved as production is readonly too, and its TLS is disabled
+    // whatever the sheet held: there is no transport to encrypt. The path typed is saved as
+    // the driver's URI, and the connection joins the workbench with the file as its database.
+    md_tap(mut w, mut b, mut sh, drivers.child("sqlite").child("segment"))
+    md_paste(mut w, mut b, card.child("name").child("field"), 0, "notes")
+    md_paste(mut w, mut b, card.child("uri").child("field"), 0, " /Users/ada/notes.db ")
+    md_frame(mut w, b, mut sh)
+    assert md_text(w, card.child("preview").child("uri")) is .Some("sqlite:///Users/ada/notes.db")
+    // The card with everything it can show is still inside the window.
+    let tall = md_rect(w, card)
+    assert tall.y >= 0.0 && tall.y + tall.h <= 800.0
+    md_tap(mut w, mut b, mut sh, card.child("buttons").child("save"))
+    assert !b.s.connection_sheet_open && b.s.connections.len() == 2 && md_asked(b) == 1
+    let .Some(effect) = md_asked_at(b, 0) else {
+        assert false
+        return
+    }
+    assert effect is .SaveConnection { sheet: asked } && asked.driver == .Sqlite && asked.uri == "sqlite:///Users/ada/notes.db" && asked.tls_mode == .Disable && asked.readonly && !asked.show_all_databases
+    if UiState.connection(b.s, "notes") is .Some(saved) {
+        assert saved.driver == .Sqlite && saved.tls_mode == .Disable && saved.readonly && !saved.show_all_databases
+        assert saved.database is .Some(file) && file == "/Users/ada/notes.db"
+    } else {
+        assert false
+    }
+
+    // A server driver keeps the switch as it was left: on for a connection that may reach
+    // every database, and saved with it.
+    let _ = workbench_update(mut b.s, Msg.Action(Action.NewConnection))
+    let _ = workbench_update(mut b.s, Msg.ConnectionName("shop"))
+    let _ = workbench_update(mut b.s, Msg.ConnectionDriver(.Mariadb))
+    let _ = workbench_update(mut b.s, Msg.ConnectionShowAllDatabases)
+    assert b.s.connection.show_all_databases
+    let _ = workbench_update(mut b.s, Msg.ConnectionUri("mariadb://ada:secret@db.internal:3306/shop"))
+    let saved_shop = workbench_update(mut b.s, Msg.ConnectionSave)
+    assert saved_shop is .SaveConnection { sheet: asked } && asked.show_all_databases && asked.tls_mode == .Require && !asked.readonly
+    assert UiState.connection(b.s, "shop") is .Some(summary) && summary.show_all_databases && summary.driver == .Mariadb
+
+    // The tallest the sheet gets: a server driver, production and its note, both switches, a
+    // URI and its preview, and a refusal over the buttons. All of it stays inside the window,
+    // Save with it.
+    let _ = workbench_update(mut b.s, Msg.Action(Action.NewConnection))
+    let _ = workbench_update(mut b.s, Msg.ConnectionName("prod-pg"))
+    let _ = workbench_update(mut b.s, Msg.ConnectionEnv(.Prod))
+    let _ = workbench_update(mut b.s, Msg.ConnectionShowAllDatabases)
+    let _ = workbench_update(mut b.s, Msg.ConnectionUri("mongodb://ada:secret@db.internal:27017/app"))
+    let _ = workbench_update(mut b.s, Msg.ConnectionSave)
+    assert b.s.connection_sheet_open && b.s.connection.error is .Some(_) && b.s.connection.readonly && b.s.connection.show_all_databases
+    md_frame(mut w, b, mut sh)
+    assert w.rect_of(card.child("env").child("choices").child("note")) is .Some(_) && w.rect_of(card.child("preview")) is .Some(_) && w.rect_of(card.child("error")) is .Some(_)
+    let tallest = md_rect(w, card)
+    let save = md_rect(w, card.child("buttons").child("save"))
+    assert tallest.y >= 0.0 && tallest.y + tallest.h <= 800.0 && tallest.h < SHEET_MAX_HEIGHT
+    assert save.y >= tallest.y && save.y + save.h <= tallest.y + tallest.h && save.x + save.w <= tallest.x + tallest.w
+    // The preview never shows the password.
+    assert md_text(w, card.child("preview").child("uri")) is .Some(shown) && shown == "mongodb://ada:***@db.internal:27017/app"
+}
+
+test "a path typed for a file-based driver is saved as its URI, and whatever is no file name is left for the core to refuse" {
+    // A plain path, absolute or relative, goes behind the driver's scheme; the in-memory
+    // database is spelled as the core reads it.
+    assert file_uri_from_path(.Sqlite, "/Users/ada/app.db") == "sqlite:///Users/ada/app.db"
+    assert file_uri_from_path(.Sqlite, " data/app.db ") == "sqlite://data/app.db"
+    assert file_uri_from_path(.Duckdb, ":memory:") == "duckdb://:memory:"
+    assert file_uri_from_path(.Duckdb, "reports.duckdb") == "duckdb://reports.duckdb"
+    // The driver's own URI is kept, in any letter case, with its `//` or in the shortest
+    // spelling of the in-memory database; a path behind the scheme alone is given its `//`.
+    assert file_uri_from_path(.Sqlite, "SQLite:///Users/ada/app.db") == "SQLite:///Users/ada/app.db"
+    assert file_uri_from_path(.Sqlite, "sqlite::memory:") == "sqlite::memory:"
+    assert file_uri_from_path(.Duckdb, "duckdb:/abs/reports.duckdb") == "duckdb:///abs/reports.duckdb"
+    assert file_uri_from_path(.Sqlite, "") == ""
+    // The sheet saves what the field holds: trimmed for a server driver, and the URI for a
+    // file-based one. Its refusal reads the same text, so a path with a query string, a port
+    // or a scheme of another kind is refused as the core refuses it, never waved through.
+    let sheet = ConnectionSheet { driver: .Sqlite, uri: " /Users/ada/app.db " }
+    assert ConnectionSheet.uri_text(sheet) == "sqlite:///Users/ada/app.db"
+    assert ConnectionSheet.saved_tls_mode(sheet) == .Disable && !ConnectionSheet.saved_show_all_databases(ConnectionSheet { driver: .Sqlite, show_all_databases: true })
+    let server = ConnectionSheet { driver: .Redis, uri: " redis://host:6379 ", show_all_databases: true, tls_mode: .Prefer }
+    assert ConnectionSheet.uri_text(server) == "redis://host:6379" && ConnectionSheet.saved_tls_mode(server) == .Prefer && ConnectionSheet.saved_show_all_databases(server)
+    assert uri_field_label(.Sqlite) == "Database path" && uri_field_label(.Duckdb) == "Database path" && uri_field_label(.Clickhouse) == "Connection URI"
+    assert uri_placeholder(.Duckdb).contains("duckdb") && uri_placeholder(.Sqlite).contains(".db")
+    assert ConnectionSheet.refusal(ConnectionSheet { name: "notes", driver: .Sqlite }, []) is .Some(reason) && reason.contains("path of the database file")
+    assert ConnectionSheet.refusal(ConnectionSheet { name: "notes", driver: .Sqlite, uri: "/Users/ada/app.db" }, []) is .None
+    assert ConnectionSheet.refusal(ConnectionSheet { name: "notes", driver: .Duckdb, uri: "reports.duckdb" }, []) is .None
+    assert ConnectionSheet.refusal(ConnectionSheet { name: "notes", driver: .Sqlite, uri: "/Users/ada/app.db?mode=ro" }, []) is .Some(reason) && reason.contains("query parameters")
+    assert ConnectionSheet.refusal(ConnectionSheet { name: "notes", driver: .Sqlite, uri: "we:ird.db" }, []) is .Some(reason) && reason.contains("port")
+    // Every driver of the catalog saves, each under a URI of its own.
+    assert ConnectionSheet.refusal(ConnectionSheet { name: "cache", driver: .Redis, uri: "redis://host:6379" }, []) is .None
+    assert ConnectionSheet.refusal(ConnectionSheet { name: "shop", driver: .Mysql, uri: "mysql://root@localhost/app" }, []) is .None
+    assert ConnectionSheet.refusal(ConnectionSheet { name: "legacy", driver: .Mariadb, uri: "mariadb://root@localhost/app" }, []) is .None
+    assert ConnectionSheet.refusal(ConnectionSheet { name: "analytics", driver: .Clickhouse, uri: "clickhouse://default@localhost/analytics" }, []) is .None
+    assert ConnectionSheet.refusal(ConnectionSheet { name: "cache", driver: .Redis, uri: "postgres://ada@db/internal" }, []) is .Some(reason) && reason.starts_with("invalid input: invalid connection URI: expected redis://")
+    // The family of each driver is the one the catalog names it by.
+    assert driver_category(.Postgres) == "Relational" && driver_category(.Mongo) == "Document" && driver_category(.Sqlite) == "Embedded"
+    assert driver_category(.Redis) == "Key-Value" && driver_category(.Clickhouse) == "Analytical" && driver_category(.Duckdb) == "Analytical" && driver_category(.Mysql) == "Relational" && driver_category(.Mariadb) == "Relational"
+    assert kept_label(false, "local") == "The credential that is stored for 'local' is kept." && kept_label(true, "notes") == "The database file that is stored for 'notes' is kept."
+}
+
+// The browse tab.
+
+test "the browse tab filters its object through the inline filter, which asks for nothing until Filter, and offers the templates of its driver" {
+    let b = Md {}
+    b.s.connections.push(md_connection("local", qdx.core.DriverKind.Postgres, .Local))
+    UiState.set_schema_tree(mut b.s, "local", md_pg_tree())
+    let .Some(browse_id) = UiState.open_container(mut b.s, "public", "users") else {
+        assert false
+        return
+    }
+    UiState.set_rows(mut b.s, browse_id, md_users())
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    md_frame(mut w, b, mut sh)
+
+    // The bar names the object and asks, in the words of the driver, for a filter.
+    let bar = md_pane().child("browse")
+    assert md_text(w, bar.child("head").child("object")) is .Some("public.users")
+    let field = bar.child("filter-row").child("filter")
+    assert w.rect_of(field) is .Some(_) && w.rect_of(bar.child("filter-row").child("apply")) is .Some(_)
+    assert md_text(w, bar.child("filter-row").child("apply")) is .Some("Filter")
+    assert browse_filter_placeholder(.Postgres).starts_with("WHERE") && browse_filter_placeholder(.Mongo).starts_with("Document filter") && browse_filter_placeholder(.Redis).starts_with("Key glob")
+    assert browse_filter_placeholder(.Mysql) == browse_filter_placeholder(.Postgres) && browse_filter_placeholder(.Mariadb) == browse_filter_placeholder(.Postgres)
+
+    // Typing changes the filter of the tab and nothing else: the rows stay, nothing is asked.
+    md_paste(mut w, mut b, field, 0, " id = 42 ")
+    assert md_browse_filter(b) is .Some(filter) && filter == " id = 42 "
+    assert b.s.tabs[0].result.rows is .Some(rows) && rows.rows.len() == 3 && !b.s.tabs[0].result.loading && md_asked(b) == 0
+    // Filter asks for the object again as the filter reads, trimmed and from the first row,
+    // and the tab says it is waiting; the program then gives the rows back.
+    md_tap(mut w, mut b, mut sh, bar.child("filter-row").child("apply"))
+    assert md_asked(b) == 1 && b.s.tabs[0].result.loading && md_browse_filter(b) is .Some(filter) && filter == "id = 42"
+    let .Some(effect) = md_asked_at(b, 0) else {
+        assert false
+        return
+    }
+    assert effect is .Browse { tab_id } && tab_id == browse_id
+    assert w.rect_of(md_results().child("rows").child("title")) is .Some(_) && md_text(w, md_results().child("rows").child("title")) is .Some("Running???")
+    UiState.set_rows(mut b.s, browse_id, qdx.core.TabularResult { columns: md_users().columns, rows: [std.slice.to_vec([.Int(42), .String("douglas")])] })
+    assert !b.s.tabs[0].result.loading
+    // Return in the field does the same, and is bound to the field itself.
+    md_frame(mut w, b, mut sh)
+    md_paste(mut w, mut b, field, md_len("id = 42"), "name LIKE 'a%'")
+    md_frame(mut w, b, mut sh)
+    md_key(mut w, mut b, .Enter, ui.Mods {})
+    assert md_asked(b) == 2
+    assert md_browse_filter(b) is .Some(filter) && filter == "name LIKE 'a%'" && b.s.tabs[0].result.loading
+    let .Some(again) = md_asked_at(b, 1) else {
+        assert false
+        return
+    }
+    assert again is .Browse { tab_id } && tab_id == browse_id
+    // A blank filter asks for every row again.
+    let _ = workbench_update(mut b.s, Msg.BrowseFilter("   "))
+    let cleared = workbench_update(mut b.s, Msg.BrowseApply)
+    assert cleared is .Browse { tab_id } && tab_id == browse_id
+    assert md_browse_filter(b) is .Some(filter) && filter == ""
+    // A tab with an editor has no browse filter to apply: the message asks for nothing.
+    let .Some(query_id) = UiState.new_query_tab(mut b.s) else {
+        assert false
+        return
+    }
+    let _ = workbench_update(mut b.s, Msg.BrowseFilter("x = 1"))
+    assert md_browse_filter(b) is .None
+    assert workbench_update(mut b.s, Msg.BrowseApply) is .None && md_asked(b) == 2
+
+    // The templates of the driver are chips under the bar: pressing one opens a query tab on
+    // the same connection with the template in its editor, in place of anything.
+    UiState.select_tab(mut b.s, browse_id)
+    md_frame(mut w, b, mut sh)
+    let templates = md_pane().child("templates")
+    assert md_text(w, templates.child("template0")) is .Some("Multi-table JOIN")
+    assert w.rect_of(templates.child("template2")) is .Some(_) && w.rect_of(templates.child("template3")) is .None
+    md_tap(mut w, mut b, mut sh, templates.child("template2"))
+    assert b.s.tabs.len() == 3 && b.s.active_tab is .Some(open) && open != browse_id && open != query_id
+    assert b.s.tabs[2].connection == "local" && b.s.tabs[2].driver == .Postgres
+    assert md_query(b) == "SELECT COUNT(*) AS total_users FROM public.users;\nSELECT status, COUNT(*) AS count FROM public.orders GROUP BY status;"
+    // On a tab with an editor the template takes the editor's place.
+    let _ = ActiveTab.set_query_text(mut b.s.tabs[2].kind, "SELECT 1")
+    md_frame(mut w, b, mut sh)
+    md_tap(mut w, mut b, mut sh, templates.child("template0"))
+    assert b.s.tabs.len() == 3 && md_query(b).starts_with("SELECT u.id, u.email")
+    // A template number the driver does not have opens nothing.
+    let _ = workbench_update(mut b.s, Msg.UseTemplate(9))
+    assert b.s.tabs.len() == 3
+}
+
+test "every driver's templates are reads that run on a locked connection, and each driver names its filter and its object its own way" {
+    let values = md_template_values()
+    let drivers: Vec<qdx.core.DriverKind> = [.Postgres, .Mongo, .Sqlite, .Mysql, .Mariadb, .Redis, .Clickhouse, .Duckdb]
+    for driver in drivers {
+        let templates = query_templates(driver)
+        assert templates.len() >= 2
+        for held in templates {
+            let rendered = qdx.core.substitute_named_params(held.1.clone(), values.clone())
+            assert qdx.core.extract_named_params(rendered.clone()).is_empty()
+            std.test.assert_msg(md_validates(driver, rendered.clone()), "the template '${held.0}' of ${qdx.core.DriverKind.display_name(driver)} does not read under a readonly policy")
+            assert qdx.core.classify_query(driver, rendered.clone(), qdx.core.EnvironmentTag.Prod).risk == .SafeRead
+        }
+    }
+    // A driver's templates are its own: SQL for the relational, embedded and analytical ones,
+    // a find and a `$lookup` pipeline for MongoDB, and Redis commands, several to a line.
+    let mongo = query_templates(.Mongo)
+    assert mongo[1].0 == "$$lookup aggregation pipeline" && mongo[1].1.contains("$$lookup") && mongo[1].1.contains("\"from\": \"users\"")
+    assert qdx.core.classify_query(.Mongo, mongo[0].1.clone(), qdx.core.EnvironmentTag.Local).risk == .SafeRead
+    let redis = query_templates(.Redis)
+    assert redis[0].1 == "PING\nINFO server\nINFO keyspace\nDBSIZE" && redis[1].1 == "SCAN 0 MATCH :pattern COUNT 100"
+    assert redis[2].1.contains("TTL :key") && redis[3].1.contains("ZRANGE leaderboard 0 19 WITHSCORES")
+    // MySQL and MariaDB quote the alias a server would read as a word in backticks.
+    assert query_templates(.Mysql)[1].1.contains("`database`") && query_templates(.Mariadb).len() == query_templates(.Mysql).len()
+    assert query_templates(.Clickhouse)[0].1.contains("currentDatabase()") && query_templates(.Duckdb)[0].1.contains("duckdb_version")
+    assert query_templates(.Sqlite).len() == 4 && query_templates(.Sqlite)[2].1 == "SELECT key, value, type\nFROM json_each(:document);"
+    // The object of a browse tab and its filter are named as the driver reads them.
+    assert browse_object_label(.Postgres, "public", "users") == "public.users" && browse_object_label(.Mongo, "app", "users") == "app.users"
+    assert browse_object_label(.Mysql, "shop", "users") == "shop.users" && browse_object_label(.Clickhouse, "default", "events") == "default.events"
+    assert browse_object_label(.Redis, "0", "user") == "db 0 · user" && browse_object_label(.Redis, "0", "*") == "db 0 · *"
+    assert namespace_display_name(.Redis, "0") == "db 0" && namespace_display_name(.Mongo, "app") == "app" && namespace_display_name(.Postgres, "public") == "public"
+    assert namespace_label(.Redis, .Database) == "keyspace" && namespace_label(.Mongo, .Database) == "database" && namespace_label(.Postgres, .Schema) == "schema"
+    assert container_kind_label(.KeyPrefix, "*") == "all keys" && container_kind_label(.KeyPrefix, "user") == "prefix" && container_kind_label(.Table, "*") == "table"
+    assert filter_placeholder(.Redis) == "Filter key prefixes…" && filter_placeholder(.Sqlite) == "Filter tables…" && filter_placeholder(.Mysql) == "Filter tables…"
+    assert nothing_matches_hint(.Redis) == "No key prefix is named like that." && no_schema_hint(.Redis).contains("sampled")
+    // The query a Redis prefix opens in lists its keys with a SCAN, never KEYS, and a prefix
+    // that is itself pattern syntax stays one argument.
+    let crafted = container_query_template(.Redis, "0", "user*?")
+    assert crafted == "SCAN 0 MATCH user\\*\\?:* COUNT 100"
+    let commands = try { qdx.core.parse_and_validate_redis_commands(crafted, md_readonly())? }
+    if commands is .Ok(list) {
+        assert list.len() == 1 && list[0].len() == 6 && list[0][0] == "SCAN" && list[0][3] == "user\\*\\?:*" && list[0][5] == "100"
+    } else {
+        assert false
+    }
+    // MySQL and MariaDB offer a join per foreign key, quoted in backticks.
+    let orders = qdx.core.ObjectSchema {
+        r#namespace: "shop",
+        name: "orders",
+        kind: .Table,
+        fields: [],
+        primary_key: ["id"],
+        foreign_keys: [qdx.core.ForeignKeyInfo { name: "orders_user_fkey", column: "user_id", referenced_schema: "shop", referenced_table: "users", referenced_column: "id" }],
+    }
+    let hints = build_join_hints(.Mysql, .Some(orders.clone()), .None)
+    assert hints.len() == 1 && hints[0].0 == "+ JOIN users.id"
+    assert hints[0].1 == "JOIN `shop`.`users` ON `orders`.`user_id` = `users`.`id`"
+    assert join_query_template(.Mysql, "shop", "orders", hints[0].1.clone()) == "SELECT *\nFROM `shop`.`orders`\nJOIN `shop`.`users` ON `orders`.`user_id` = `users`.`id`\nLIMIT 100;"
+    assert join_query_template(.Mariadb, "shop", "orders", hints[0].1.clone()) == "SELECT *\nFROM `shop`.`orders`\nJOIN `shop`.`users` ON `orders`.`user_id` = `users`.`id`\nLIMIT 100;"
+    // A keyspace and an OLAP store declare no references: there is nothing to suggest.
+    assert build_join_hints(.Redis, .Some(orders.clone()), .None).is_empty() && build_join_hints(.Clickhouse, .Some(orders), .None).is_empty()
+}
+
+// The results of several statements.
+
+test "a run of several statements lists a sub-tab per result, each showing its own rows or what it changed" {
+    let b = Md {}
+    b.s.connections.push(md_connection("local", qdx.core.DriverKind.Postgres, .Local))
+    let .Some(tab_id) = UiState.new_query_tab(mut b.s) else {
+        assert false
+        return
+    }
+    // Three statements: rows, a write, and rows again. The tab shows the first that brought
+    // rows, and the head names a sub-tab per statement in place of the one `Results`.
+    let results: Vec<qdx.core.QueryResult> = [md_one_cell("total_users", "3"), md_mutation(2, "UPDATE 2"), md_one_cell("status", "paid")]
+    UiState.set_results(mut b.s, tab_id, move results)
+    assert b.s.tabs[0].result.statements.len() == 3 && b.s.tabs[0].result.shown == 0 && !b.s.tabs[0].result.loading
+    assert b.s.tabs[0].result.rows is .Some(rows) && rows.columns[0].name == "total_users" && rows.rows.len() == 1 && b.s.tabs[0].view == .Rows
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    md_frame(mut w, b, mut sh)
+    let head = md_results().child("head")
+    assert w.rect_of(head.child("results")) is .None
+    assert md_text(w, head.child("result0")) is .Some("Result 1") && md_text(w, head.child("result1")) is .Some("Result 2") && md_text(w, head.child("result2")) is .Some("Result 3")
+    assert w.rect_of(head.child("result3")) is .None
+    assert md_text(w, head.child("explain")) is .Some("Explain plan") && md_text(w, head.child("history")) is .Some("History")
+    assert md_text(w, head.child("count")) is .Some("1 rows")
+    assert md_text(w, md_results().child("rows").child("grid").child("head").index(0).child("name")) is .Some("total_users")
+
+    // The second statement changed data: its sub-tab says what the server said of it and how
+    // long it took, where the rows would be.
+    md_tap(mut w, mut b, mut sh, head.child("result1"))
+    assert b.s.tabs[0].result.shown == 1 && b.s.tabs[0].result.rows is .None && b.s.tabs[0].view == .Rows
+    assert w.rect_of(head.child("count")) is .None && w.rect_of(md_results().child("rows").child("grid")) is .None
+    assert md_text(w, md_results().child("rows").child("title")) is .Some("UPDATE 2") && md_text(w, md_results().child("rows").child("hint")) is .Some("Completed in 12 ms")
+    // The third statement's rows, and back to the first; a selection made in one is not kept
+    // for the next.
+    md_tap(mut w, mut b, mut sh, head.child("result2"))
+    assert b.s.tabs[0].result.shown == 2 && b.s.tabs[0].result.rows is .Some(rows) && rows.columns[0].name == "status"
+    assert md_text(w, head.child("count")) is .Some("1 rows")
+    md_tap(mut w, mut b, mut sh, head.child("result0"))
+    assert b.s.tabs[0].result.shown == 0 && b.s.tabs[0].result.rows is .Some(rows) && rows.columns[0].name == "total_users"
+    // The sub-tabs give way to the plan and the history, and come back.
+    md_tap(mut w, mut b, mut sh, head.child("history"))
+    assert b.s.tabs[0].view == .History
+    md_tap(mut w, mut b, mut sh, head.child("result2"))
+    assert b.s.tabs[0].view == .Rows && b.s.tabs[0].result.shown == 2
+    // A statement no run brought leaves the tab as it was.
+    let _ = workbench_update(mut b.s, Msg.SelectResult(7))
+    assert b.s.tabs[0].result.shown == 2
+
+    // A run whose first statement changed data shows the first statement that brought rows.
+    let later: Vec<qdx.core.QueryResult> = [md_mutation(1, "INSERT 0 1"), md_one_cell("version", "16.1")]
+    UiState.set_results(mut b.s, tab_id, move later)
+    assert b.s.tabs[0].result.statements.len() == 2 && b.s.tabs[0].result.shown == 1 && b.s.tabs[0].result.rows is .Some(rows) && rows.columns[0].name == "version"
+    // A run of writes alone shows the first, saying what it changed.
+    let writes: Vec<qdx.core.QueryResult> = [md_mutation(1, "DELETE 1"), md_mutation(4, "UPDATE 4")]
+    UiState.set_results(mut b.s, tab_id, move writes)
+    assert b.s.tabs[0].result.shown == 0 && b.s.tabs[0].result.rows is .None
+    md_frame(mut w, b, mut sh)
+    assert md_text(w, md_results().child("rows").child("title")) is .Some("DELETE 1")
+    assert first_with_rows(b.s.tabs[0].result.statements.clone()) == 0
+    // A single result is the plain `Results` again, and a browse or a run of one statement
+    // clears what the run of several left.
+    UiState.set_results(mut b.s, tab_id, [md_one_cell("one", "1")])
+    assert b.s.tabs[0].result.statements.len() == 1 && b.s.tabs[0].result.shown == 0
+    md_frame(mut w, b, mut sh)
+    assert md_text(w, head.child("results")) is .Some("Results") && w.rect_of(head.child("result0")) is .None
+    UiState.set_results(mut b.s, tab_id, [md_mutation(1, "UPDATE 1")])
+    assert b.s.tabs[0].result.rows is .None
+    md_frame(mut w, b, mut sh)
+    assert md_text(w, md_results().child("rows").child("title")) is .Some("UPDATE 1")
+    let _ = workbench_update(mut b.s, Msg.ShowResults(.Explain))
+    UiState.set_rows(mut b.s, tab_id, md_users())
+    assert b.s.tabs[0].result.statements.is_empty() && b.s.tabs[0].result.shown == 0 && b.s.tabs[0].view == .Rows
+    // No result at all, or no tab, changes nothing.
+    let before = b.s.tabs[0].result.rows is .Some(rows) && rows.rows.len() == 3
+    assert before
+    UiState.set_results(mut b.s, tab_id, [])
+    UiState.set_results(mut b.s, NO_TAB, [md_one_cell("x", "y")])
+    assert b.s.tabs[0].result.rows is .Some(rows) && rows.rows.len() == 3
+}
+
+// The sidebar.
+
+test "the sidebar lists a Redis keyspace as a numbered keyspace of key prefixes, and opens a prefix in a browse tab that names it the same way" {
+    let b = Md {}
+    b.s.connections.push(md_connection("cache", qdx.core.DriverKind.Redis, .Local))
+    b.s.connections.push(md_connection("app", qdx.core.DriverKind.Mongo, .Staging))
+    UiState.set_schema_tree(mut b.s, "cache", md_redis_tree())
+    let .Some(browse_id) = UiState.open_container(mut b.s, "0", "*") else {
+        assert false
+        return
+    }
+    assert b.s.tabs[0].title == "db 0 · *" && b.s.tabs[0].driver == .Redis
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    md_draws(b)
+    md_frame(mut w, b, mut sh)
+
+    // The tree: one namespace, `db 0`, a keyspace of three prefixes, `*` being every key.
+    let tree = md_tree()
+    let ns = tree.child("namespace")
+    assert w.rect_of(ns.index(0)) is .Some(_) && w.rect_of(ns.index(1)) is .None
+    assert md_text(w, ns.index(0).child("header").child("name")) is .Some("db 0")
+    assert md_text(w, ns.index(0).child("header").child("kind")) is .Some("keyspace")
+    assert md_text(w, ns.index(0).child("header").child("count")) is .Some("3")
+    let prefix = ns.index(0).child("container")
+    assert md_text(w, prefix.index(0).child("name")) is .Some("*") && md_text(w, prefix.index(0).child("kind")) is .Some("all keys")
+    assert md_text(w, prefix.index(1).child("name")) is .Some("user") && md_text(w, prefix.index(1).child("kind")) is .Some("prefix")
+    assert md_text(w, prefix.index(2).child("name")) is .Some("session") && md_text(w, prefix.index(2).child("kind")) is .Some("prefix")
+    assert md_text(w, prefix.index(1).child("glyph")) is .Some("???") && container_glyph(.KeyPrefix) == "≋"
+    assert w.rect_of(prefix.index(3)) is .None
+    // The filter asks for key prefixes, and narrows the tree to the prefixes named like it.
+    assert w.rect_of(md_filter()) is .Some(_)
+    md_paste(mut w, mut b, md_filter(), 0, "sess")
+    md_frame(mut w, b, mut sh)
+    assert b.s.sidebar_filter == "sess" && w.rect_of(prefix.index(1)) is .None
+    assert md_text(w, prefix.index(0).child("name")) is .Some("session")
+    md_paste(mut w, mut b, md_filter(), md_len("sess"), "zzz")
+    md_frame(mut w, b, mut sh)
+    assert md_text(w, tree.child("none").child("title")) is .Some("Nothing matches") && md_text(w, tree.child("none").child("hint")) is .Some("No key prefix is named like that.")
+    let _ = workbench_update(mut b.s, Msg.FilterChanged(""))
+    md_frame(mut w, b, mut sh)
+    // A namespace folds its prefixes away, and brings them back.
+    md_tap(mut w, mut b, mut sh, ns.index(0).child("header"))
+    assert w.rect_of(prefix.index(0)) is .None && b.s.collapsed.len() == 1
+    md_tap(mut w, mut b, mut sh, ns.index(0).child("header"))
+    assert w.rect_of(prefix.index(2)) is .Some(_)
+
+    // The switcher names the driver of the connection it shows.
+    let pill = md_sidebar().child("switcher-row").child("switcher")
+    assert md_text(w, pill.child("name")) is .Some("cache") && md_text(w, pill.child("driver")) is .Some("Redis")
+
+    // The browse tab of every key: its bar names the keyspace and the prefix apart, the
+    // filter asks for a key glob, and the templates are the Redis commands. Pressing a
+    // template opens a query tab on the same connection with the command in its editor.
+    let bar = md_pane().child("browse")
+    assert md_text(w, bar.child("head").child("object")) is .Some("db 0 ?? *")
+    assert w.rect_of(bar.child("filter-row").child("filter")) is .Some(_)
+    let templates = md_pane().child("templates")
+    assert md_text(w, templates.child("template0")) is .Some("Server and keyspace")
+    assert md_text(w, templates.child("template1")) is .Some("Find keys by pattern")
+    assert md_text(w, templates.child("template3")) is .Some("Hash, list, set, sorted set")
+    assert w.rect_of(templates.child("template4")) is .None
+    md_tap(mut w, mut b, mut sh, templates.child("template1"))
+    assert b.s.tabs.len() == 2 && b.s.active_tab is .Some(open) && open != browse_id && b.s.tabs[1].connection == "cache" && b.s.tabs[1].driver == .Redis
+    assert md_query(b) == "SCAN 0 MATCH :pattern COUNT 100"
+    // Pressing a prefix opens it in a browse tab of its own, and `Open in query` writes the
+    // SCAN that lists its keys.
+    md_tap(mut w, mut b, mut sh, ns.index(0).child("container").index(1))
+    assert b.s.tabs.len() == 3 && b.s.active_tab is .Some(open) && open == 3 && b.s.tabs[2].title == "db 0 · user"
+    assert md_text(w, bar.child("head").child("object")) is .Some("db 0 ?? user")
+    md_tap(mut w, mut b, mut sh, md_pane().child("toolbar").child("open-in-query"))
+    assert b.s.tabs.len() == 4 && b.s.active_tab is .Some(open) && open == 4 && md_query(b) == "SCAN 0 MATCH user:* COUNT 100"
+    // A keyspace offers no join hints.
+    assert w.rect_of(md_pane().child("hints")) is .None
+
+    // A MongoDB database beside it is still a database of collections, under its driver's name.
+    md_tap(mut w, mut b, mut sh, pill)
+    let list = md_sidebar().child("connections").child("connection")
+    assert md_text(w, list.index(1).child("name")) is .Some("app")
+    md_tap(mut w, mut b, mut sh, list.index(1))
+    assert b.s.selected_connection is .Some(shown) && shown == "app"
+    assert md_text(w, pill.child("driver")) is .Some("MongoDB") && md_text(w, tree.child("none").child("title")) is .Some("No schema loaded")
+    assert md_text(w, tree.child("none").child("hint")) is .Some("The databases and collections of this connection were not introspected.")
+}
+
+// The DBeaver import.
+
+test "the DBeaver sheet lists a connection of every driver, each checked for import, a file-based one by its file, and skips a driver it cannot open" {
+    let b = Md {}
+    UiState.open_dbeaver_import(mut b.s)
+    UiState.dbeaver_scanned(mut b.s, md_discovery())
+    // Every connection this build opens is checked: all eight drivers are this build's.
+    assert b.s.dbeaver.selected.len() == 8 && UiState.dbeaver_selection(b.s).len() == 8 && !UiState.dbeaver_checked(b.s, "ora1")
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    md_draws(b)
+    md_frame(mut w, b, mut sh)
+    let card = md_card("dbeaver-import")
+    let list = card.child("candidates").child("candidate")
+    assert md_text(w, card.child("summary")) is .Some("9 connections in /Users/ada/DBeaverData/workspace6/General/.dbeaver")
+    assert md_text(w, card.child("buttons").child("import")) is .Some("Import (8)")
+    // The list lays out all nine, the most it shows before it scrolls being eight.
+    assert w.rect_of(list.index(7)) is .Some(_) && w.rect_of(list.index(8)) is .Some(_) && md_near(md_rect(w, card.child("candidates")).h, candidate_list_height(9))
+    assert md_text(w, list.index(0).child("text").child("name")) is .Some("app-postgres") && md_text(w, list.index(0).child("text").child("detail")) is .Some("PostgreSQL ?? db.internal:5432")
+    assert md_text(w, list.index(1).child("text").child("detail")) is .Some("MongoDB ?? mongo.stage:27017")
+    // A file-based driver has no host to reach: its file is named instead. A server driver
+    // that names no port is reached on the one its driver listens on by default, which the
+    // scan fills in; one that names none here is listed by its host alone.
+    assert md_text(w, list.index(2).child("text").child("detail")) is .Some("SQLite ?? /app/notes.db")
+    assert md_text(w, list.index(3).child("text").child("detail")) is .Some("MySQL ?? shop.internal:3306")
+    assert md_text(w, list.index(4).child("text").child("detail")) is .Some("MariaDB ?? legacy.internal")
+    assert md_text(w, list.index(5).child("text").child("detail")) is .Some("Redis ?? cache.internal:6379")
+    assert md_text(w, list.index(6).child("text").child("detail")) is .Some("ClickHouse ?? analytics.internal:8123")
+    assert md_text(w, list.index(7).child("text").child("detail")) is .Some("DuckDB ?? :memory:")
+    assert md_text(w, list.index(8).child("text").child("detail")) is .Some("driver 'Oracle' is not supported for import")
+    assert md_text(w, list.index(0).child("check")) is .Some("???") && md_text(w, list.index(8).child("check")) is .Some("???")
+    // Every checked one can be unchecked, and one that cannot be opened is never checked,
+    // whichever way its row is pressed.
+    md_tap(mut w, mut b, mut sh, list.index(7))
+    assert !UiState.dbeaver_checked(b.s, "duck1") && md_text(w, card.child("buttons").child("import")) is .Some("Import (7)")
+    md_tap(mut w, mut b, mut sh, list.index(7))
+    assert UiState.dbeaver_checked(b.s, "duck1") && md_text(w, card.child("buttons").child("import")) is .Some("Import (8)")
+    let _ = workbench_update(mut b.s, Msg.ImportToggle("ora1"))
+    assert !UiState.dbeaver_checked(b.s, "ora1") && UiState.dbeaver_selection(b.s).len() == 8 && !b.s.dbeaver.import_passwords && !b.s.dbeaver.replace
+    // Import hands the eight over, in the order the scan listed them.
+    md_tap(mut w, mut b, mut sh, card.child("buttons").child("import"))
+    assert !b.s.import_sheet_open && md_asked(b) == 1
+    let .Some(effect) = md_asked_at(b, 0) else {
+        assert false
+        return
+    }
+    if effect is .ImportDbeaver { discovery: found, selected, import_passwords, replace } {
+        assert found.candidates.len() == 9 && selected.len() == 8
+        assert selected[0] == "pg1" && selected[6] == "ch1" && selected[7] == "duck1" && !import_passwords && !replace
+    } else {
+        assert false
+    }
+    // What one connection of the list says, apart from any window.
+    assert candidate_detail(md_discovery().candidates[2]) == "SQLite · /app/notes.db"
+    let fileless = md_candidate("x1", "x-sqlite", .Some(.Sqlite), "SQLite", "localhost", .None, .None)
+    assert candidate_detail(fileless) == "SQLite · a database file on this computer"
+}
+
+// The staged bar.
+
+test "the staged bar previews the edits in the dialect of their connection: backticks for MySQL and MariaDB, commands for Redis" {
+    // MySQL: every name in backticks, an embedded one doubled, and a plain string literal.
+    let mysql = Md {}
+    mysql.s.connections.push(md_connection("shop", qdx.core.DriverKind.Mysql, .Local))
+    mysql.s.staged = qdx.core.StagedEditBatch { edits: [md_staged_edit()], profile_name: .Some("shop"), database: .None }
+    assert staged_driver(mysql.s) == .Mysql && preview_label(.Mysql) == "Preview SQL"
+    assert staged_preview(mysql.s) == "UPDATE `shop`.`users` SET `name` = 'Ada Lovelace' WHERE `id` = 2;"
+    // MariaDB reads the same statements.
+    let maria = Md {}
+    maria.s.connections.push(md_connection("legacy", qdx.core.DriverKind.Mariadb, .Prod))
+    maria.s.staged = qdx.core.StagedEditBatch { edits: [md_staged_edit()], profile_name: .Some("legacy"), database: .None }
+    assert staged_preview(maria.s) == "UPDATE `shop`.`users` SET `name` = 'Ada Lovelace' WHERE `id` = 2;" && staged_target(maria.s) == "legacy"
+    // PostgreSQL, SQLite, ClickHouse and DuckDB quote with double quotes; a batch bound to no
+    // connection is read as PostgreSQL's.
+    let pg = Md {}
+    pg.s.staged = qdx.core.StagedEditBatch { edits: [md_staged_edit()], profile_name: .None, database: .None }
+    assert staged_driver(pg.s) == .Postgres && staged_preview(pg.s) == "UPDATE \"shop\".\"users\" SET \"name\" = 'Ada Lovelace' WHERE \"id\" = 2;"
+    // Redis: each edit is the SET the driver applies, key and value quoted as the command
+    // parser reads them back, keeping the time to live of the key.
+    let redis = Md {}
+    redis.s.connections.push(md_connection("cache", qdx.core.DriverKind.Redis, .Local))
+    let keyed = qdx.core.StagedEdit {
+        id: std.Uuid.v7_from(2, 0, 0),
+        r#namespace: "0",
+        container: "user",
+        primary_key: [("key", .String("user:1"))],
+        column: "value",
+        old_value: .Null,
+        new_value: .String("first key\n\"quoted\""),
+    }
+    redis.s.staged = qdx.core.StagedEditBatch { edits: [keyed], profile_name: .Some("cache"), database: .None }
+    assert staged_driver(redis.s) == .Redis && preview_label(.Redis) == "Preview commands"
+    let preview = staged_preview(redis.s)
+    assert preview == "SET user:1 \"first key\\n\\\"quoted\\\"\" KEEPTTL"
+    // The preview is one command, and the one the driver applies: the policy reads it back.
+    let commands = try { qdx.core.parse_and_validate_redis_commands(preview, qdx.core.ExecutionPolicy { readonly: false, max_rows: 100, timeout_ms: 1000 })? }
+    if commands is .Ok(list) {
+        assert list.len() == 1 && list[0].len() == 4 && list[0][0] == "SET" && list[0][1] == "user:1" && list[0][2] == "first key\n\"quoted\"" && list[0][3] == "KEEPTTL"
+    } else {
+        assert false
+    }
+    assert preview_redis(qdx.core.StagedEditBatch {}) == ""
+    // The bar itself names the preview for the driver, and shows what it would run.
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    md_frame(mut w, redis, mut sh)
+    let bar = md_root().child("staged").child("float").child("bar")
+    assert md_text(w, bar.child("count")) is .Some("1 staged edit") && md_text(w, bar.child("preview")) is .Some("Preview commands")
+    md_tap(mut w, mut redis, mut sh, bar.child("preview"))
+    assert redis.s.staged_preview_open && md_text(w, md_root().child("staged").child("float").child("preview").child("sql")) is .Some(preview)
+    // MongoDB writes updateOne commands, one per edit.
+    let mongo = Md {}
+    mongo.s.connections.push(md_connection("app", qdx.core.DriverKind.Mongo, .Staging))
+    mongo.s.staged = qdx.core.StagedEditBatch { edits: [md_staged_edit()], profile_name: .Some("app"), database: .None }
+    assert preview_label(.Mongo) == "Preview MQL" && staged_preview(mongo.s).contains("updateOne") && staged_preview(mongo.s).contains("\"Ada Lovelace\"")
+}

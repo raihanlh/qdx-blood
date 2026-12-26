@@ -444,10 +444,12 @@ test "the sheet of a connection saves a new connection and changes one, and turn
     sh_frame(mut w, b, mut sh)
     let card = sh_card("connection-sheet")
     assert sh_text(w, sh_title("connection-sheet")) is .Some("New Connection")
-    // A new connection can come from DBeaver, and is to PostgreSQL or to MongoDB.
-    assert sh_text(w, card.child("buttons").child("import")) is .Some("Import from DBeaver???")
-    assert sh_text(w, card.child("driver").child("choices").child("postgres")) is .Some("PostgreSQL")
-    assert sh_text(w, card.child("driver").child("choices").child("mongo")) is .Some("MongoDB")
+    // A new connection can come from DBeaver, and is to any driver of the catalog, each one a
+    // segment of the grid under the driver label.
+    assert sh_text(w, sh_card("connection-sheet").child("buttons").child("import")) is .Some("Import from DBeaver???")
+    let drivers = card.child("driver").child("choices").child("catalog")
+    assert sh_text(w, drivers.child("postgres").child("segment")) is .Some("PostgreSQL")
+    assert sh_text(w, drivers.child("mongo").child("segment")) is .Some("MongoDB")
     assert sh_text(w, card.child("env").child("choices").child("local").child("label")) is .Some("Local")
 
     // Save with nothing typed says what is missing and stays.
@@ -458,7 +460,7 @@ test "the sheet of a connection saves a new connection and changes one, and turn
     // A name, MongoDB, and production: readonly turns on by itself, the sheet says so, and
     // the TLS mode nobody picked by hand goes to the one production fails closed to.
     sh_paste(mut w, mut b, card.child("name").child("field"), 0, "prod-mongo")
-    sh_tap(mut w, mut b, mut sh, card.child("driver").child("choices").child("mongo"))
+    sh_tap(mut w, mut b, mut sh, drivers.child("mongo").child("segment"))
     assert b.s.connection.name == "prod-mongo" && b.s.connection.driver == .Mongo && w.rect_of(card.child("error")) is .None
     sh_tap(mut w, mut b, mut sh, card.child("env").child("choices").child("prod"))
     assert b.s.connection.env is .Prod && b.s.connection.readonly && b.s.connection.tls_mode == .VerifyFull && !b.s.connection.tls_chosen
@@ -477,7 +479,7 @@ test "the sheet of a connection saves a new connection and changes one, and turn
     assert b.s.connection.readonly
     // A TLS mode picked by hand stays where it was put, whatever the environment, and the
     // line under the switch says what it does.
-    sh_tap(mut w, mut b, mut sh, card.child("tls").child("choices").child("prefer"))
+    sh_tap(mut w, mut b, mut sh, card.child("tls").child("choices").child("modes").child("prefer"))
     assert b.s.connection.tls_mode == .Prefer && b.s.connection.tls_chosen
     assert sh_text(w, card.child("tls").child("choices").child("hint")) is .Some(hint) && hint == tls_hint(.Prefer)
     sh_tap(mut w, mut b, mut sh, card.child("env").child("choices").child("prod"))
@@ -981,7 +983,7 @@ test "the settings change a draft of the settings, read the ports back when they
     sh_tap(mut w, mut b, mut sh, pages.index(6))
     assert b.s.settings_category == .About && w.rect_of(page.child("enabled")) is .None
     assert sh_text(w, page.child("name")) is .Some("qdx")
-    assert sh_text(w, page.child("about")) is .Some("Version 0.1.0. Fast, safe universal database connector for PostgreSQL and MongoDB.")
+    assert sh_text(w, page.child("about")) is .Some("Version 0.1.0. Fast, safe universal database connector for PostgreSQL, MongoDB, SQLite, MySQL, MariaDB, Redis, ClickHouse and DuckDB.")
     for (at, key) in [(1u64, "line-numbers"), (2u64, "compact"), (3u64, "approval")] {
         sh_tap(mut w, mut b, mut sh, pages.index(at))
         assert w.rect_of(page.child(key)) is .Some(_)

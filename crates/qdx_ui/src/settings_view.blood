@@ -140,7 +140,7 @@ priv fn about_page(mut v: ui.View<Msg>, p: Palette, version: str) {
     let title = v.style(Palette.text(p, TEXT_TITLE, ui.FACE_SEMIBOLD))
     let body = v.style(Palette.text(p, TEXT_BODY, ui.FACE_REGULAR))
     let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
-    let said = if version.is_empty() { "Fast, safe universal database connector for PostgreSQL and MongoDB." } else { "Version $version. Fast, safe universal database connector for PostgreSQL and MongoDB." }
+    let said = if version.is_empty() { "Fast, safe universal database connector for PostgreSQL, MongoDB, SQLite, MySQL, MariaDB, Redis, ClickHouse and DuckDB." } else { "Version $version. Fast, safe universal database connector for PostgreSQL, MongoDB, SQLite, MySQL, MariaDB, Redis, ClickHouse and DuckDB." }
     v.text("name", "qdx", title)
     v.text_box("about", said, .Fill, .Hug, body)
     v.text_box("keeps", "Profiles stay in connections.toml; credentials stay in the OS keychain. A statement is judged before a driver hears of it.", .Fill, .Hug, quiet)

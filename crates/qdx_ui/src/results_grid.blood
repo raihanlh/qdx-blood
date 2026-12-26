@@ -105,12 +105,13 @@ priv fn segment(mut v: ui.View<Msg>, key: str, p: Palette, label: str, chosen: b
 
 /// What the tab shows under its editor: a switch between its results, its explain plan and
 /// its history, the Table / JSON switch when it has rows, and below it whichever of the three
-/// is shown.
+/// is shown. A run of several statements lists a sub-tab per statement in place of the one
+/// `Results`.
 pub fn results_grid(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
     v.col(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
         if UiState.active(s) is .Some(tab) {
             let rows: Option<u64> = if tab.result.rows is .Some(t) { .Some(t.rows.len()) } else { .None }
-            results_head(mut v, "head", p, tab.view, tab.history.len(), rows, tab.result.as_json)
+            results_head(mut v, "head", p, tab.view, tab.history.len(), rows, tab.result.as_json, tab.result.statements.len(), tab.result.shown)
             match tab.view {
                 .History => history_list(mut v, "history", p, tab.history)
                 .Explain => explain_plan(mut v, "explain", p, tab.plan)
@@ -121,12 +122,20 @@ pub fn results_grid(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
 }
 
 /// The switch over the results, with the Table / JSON switch on its right when there are rows
-/// to show either way.
-priv fn results_head(mut v: ui.View<Msg>, key: str, p: Palette, shown: ResultsView, runs: u64, rows: Option<u64>, as_json: bool) {
+/// to show either way. With `statements` results of one run, `Result 1` to `Result n` take the
+/// place of `Results`, the one `shown` lit; pressing another makes the tab show it.
+priv fn results_head(mut v: ui.View<Msg>, key: str, p: Palette, shown: ResultsView, runs: u64, rows: Option<u64>, as_json: bool, statements: u64, statement: u64) {
     let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
     let history = if runs == 0 { "History" } else { "History ($runs)" }
     v.row(key, ui.Box { w: .Fill, gap: 4.0, align: .Center, pad: ui.Insets.xy(10.0, 4.0), style: v.style(Palette.surface(p, p.table_head)) }) { mut v =>
-        segment(mut v, "results", p, "Results", shown == .Rows, Msg.ShowResults(.Rows))
+        if statements > 1 {
+            for ix in 0..statements {
+                let number = ix + 1
+                segment(mut v, "result$ix", p, "Result $number", shown == .Rows && statement == ix, Msg.SelectResult(ix))
+            }
+        } else {
+            segment(mut v, "results", p, "Results", shown == .Rows, Msg.ShowResults(.Rows))
+        }
         segment(mut v, "explain", p, "Explain plan", shown == .Explain, Msg.ShowResults(.Explain))
         segment(mut v, "history", p, history, shown == .History, Msg.ShowResults(.History))
         v.spacer("gap", .Fill, .Hug)
@@ -138,8 +147,9 @@ priv fn results_head(mut v: ui.View<Msg>, key: str, p: Palette, shown: ResultsVi
     }
 }
 
-/// The rows of a tab as its state leaves them: a line while the server is waited for; the
-/// error on its own when nothing came back with it; a hint when nothing has run yet; and
+/// The results of a tab as its state leaves them: a line while the server is waited for; the
+/// error on its own when nothing came back with it; what a statement changed when the one
+/// shown brought no rows because it was a write; a hint when nothing has run yet; and
 /// otherwise the documents or the grid, with the error over them when the last run failed
 /// after an earlier one brought rows.
 priv fn results_body(mut v: ui.View<Msg>, key: str, p: Palette, r: ResultState) {
@@ -149,8 +159,20 @@ priv fn results_body(mut v: ui.View<Msg>, key: str, p: Palette, r: ResultState) 
             v.text("title", "Running…", waiting)
         }
     } else if r.rows is .None {
+        // The statement shown changed data and brought no rows: it says what it changed.
+        let changed: Option<(str, u64)> = if ResultState.shown_statement(r) is .Some(shown) {
+            if shown.outcome is .Mutation(m) {
+                .Some((m.summary.clone(), shown.elapsed_ms))
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
         if r.last_error is .Some(message) {
             error_state(mut v, key, p, message)
+        } else if changed is .Some(done) {
+            mutation_state(mut v, key, p, done.0, done.1)
         } else {
             empty_state(mut v, key, p, "No rows returned", "Run a query or select a table or collection.")
         }
@@ -166,6 +188,12 @@ priv fn results_body(mut v: ui.View<Msg>, key: str, p: Palette, r: ResultState) 
             }
         }
     }
+}
+
+/// What a statement that changed data says in place of rows: what the server said of it, and
+/// how long it took.
+priv fn mutation_state(mut v: ui.View<Msg>, key: str, p: Palette, summary: str, elapsed_ms: u64) {
+    empty_state(mut v, key, p, summary, "Completed in $elapsed_ms ms")
 }
 
 /// Why the last run or browse came back with nothing, and nothing else.

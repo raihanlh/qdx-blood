@@ -45,8 +45,12 @@ pub struct ConnectionSummary {
     pub database: Option<str> = .None
     /// True when the profile may only read.
     pub readonly: bool = false
+    /// True when the connection may reach every database of its server, and false when it
+    /// stays in the one it was saved with. A file-based driver has the one database, its file.
+    pub show_all_databases: bool = false
     /// The TLS the connection was saved with, and `Require` when nothing says: the fail-closed
-    /// default of every environment but production.
+    /// default of every environment but production. A file-based driver has no transport to
+    /// encrypt and is saved with `Disable`.
     pub tls_mode: qdx.core.TlsMode = .Require
     /// How long the last round trip took, in milliseconds, once the server answered one.
     pub latency_ms: Option<u64> = .None
@@ -63,6 +67,7 @@ pub fn ConnectionSummary.of(profile: qdx.core.ConnectionProfile) -> ConnectionSu
         env: profile.env,
         database: profile.database.clone(),
         readonly: profile.readonly,
+        show_all_databases: profile.show_all_databases,
         tls_mode: profile.tls_mode,
     }
 }
@@ -82,9 +87,25 @@ pub fn ConnectionSummary.display_name(c: ConnectionSummary) -> str {
     "${c.name} ($env)"
 }
 
+/// What one statement of a run of several brought back: rows, or what it changed.
+pub enum StatementOutcome {
+    /// The rows or documents of the statement, documents projected on a table view.
+    Rows(qdx.core.TabularResult)
+    /// What a write or a DDL statement changed, which brings no rows.
+    Mutation(qdx.core.MutationResult)
+}
+
+/// One statement's result, as the results of a tab list one sub-tab per statement.
+pub struct StatementResult {
+    pub outcome: StatementOutcome
+    /// How long the statement took, in milliseconds.
+    pub elapsed_ms: u64 = 0
+}
+
 /// What a run or a browse brought back, as the results pane of a tab shows it.
 pub struct ResultState {
-    /// The rows, once something came back.
+    /// The rows, once something came back. While a run of several statements is shown, they
+    /// are the rows of the statement `shown` names.
     pub rows: Option<qdx.core.TabularResult> = .None
     /// The row that is selected, counted from the first row.
     pub selected: Option<u64> = .None
@@ -94,6 +115,19 @@ pub struct ResultState {
     pub last_error: Option<str> = .None
     /// True when the rows are shown as JSON documents rather than as a grid.
     pub as_json: bool = false
+    /// What each statement of the last run brought back, one per statement in order, while a
+    /// run of several was given at once. The results then list a sub-tab per statement.
+    pub statements: Vec<StatementResult> = []
+    /// Which statement of `statements` the tab shows, counted from the first.
+    pub shown: u64 = 0
+}
+
+/// The statement the results of `r` show, when a run of several is listed.
+pub fn ResultState.shown_statement(r: ResultState) -> Option<view StatementResult> {
+    if r.shown < r.statements.len() {
+        return .Some(r.statements[r.shown])
+    }
+    .None
 }
 
 /// An open tab on one table, view or collection.
@@ -376,6 +410,11 @@ pub enum Effect {
     /// `workbench_update` has been judged already: it is a safe read, or one the
     /// confirmation was given for; the classifier judges it again before anything is sent.
     Run { tab_id: u64, query: str, explain: bool }
+    /// Browse the object of the browse tab `tab_id` again, as its filter and its order now ask:
+    /// the tab says it is waiting, and the program gives the rows back through
+    /// `UiState.set_rows`, or the reason through `UiState.set_error`. The filter of the tab is
+    /// the one it holds, trimmed, a blank one meaning none.
+    Browse { tab_id: u64 }
     /// Apply `edits` on `connection`, and on `database` when it is not the profile's own, in
     /// one batch under the write policy. They are no longer staged: nothing stays that could
     /// be applied twice.
@@ -463,6 +502,18 @@ pub enum Msg {
     /// The object of the open browse tab was asked for in a query: a query tab opens with a
     /// template for its first rows.
     OpenInQuery
+    /// `text` was typed into the inline filter of the open browse tab. Nothing is asked for
+    /// until `BrowseApply`.
+    BrowseFilter(str)
+    /// `Filter` of the browse bar, or Return in its field: the object of the open browse tab is
+    /// asked for again as the filter now reads.
+    BrowseApply
+    /// The template chip `ix` of the open tab was pressed: the template goes into the editor
+    /// in place of what is there, and a browse tab gets a query tab of its own for it.
+    UseTemplate(u64)
+    /// The results of several statements: the sub-tab `ix`, counted from the first statement,
+    /// was pressed, and the tab shows that statement's result.
+    SelectResult(u64)
     /// The rows of the open tab are to be shown as JSON documents rather than as a grid
     /// (`true`), or the other way round.
     ShowJson(bool)
@@ -515,6 +566,9 @@ pub enum Msg {
     ConnectionTls(qdx.core.TlsMode)
     /// The readonly switch of the connection was pressed.
     ConnectionReadonly
+    /// The switch that lets the connection reach every database of its server was pressed. A
+    /// file-based driver has one database, its file, and is saved with the switch off.
+    ConnectionShowAllDatabases
     /// `text` was typed or pasted into the URI of the connection.
     ConnectionUri(str)
     /// `Save` was pressed: the connection is kept, and asked to be saved.
@@ -731,13 +785,14 @@ pub fn UiState.new_query_tab(mut s: UiState) -> Option<u64> {
 }
 
 /// Opens the container `container` of the namespace `namespace` of the connection the sidebar
-/// shows in a browse tab, and makes it the open one. `.None` when there is no connection to
-/// browse.
+/// shows in a browse tab, titled as its driver names the object, and makes it the open one.
+/// `.None` when there is no connection to browse.
 pub fn UiState.open_container(mut s: UiState, r#namespace: str, container: str) -> Option<u64> {
     if UiState.selected(s) is .Some(c) {
         let summary = c.to_owned()
+        let title = browse_object_label(c.driver, r#namespace, container)
         let browse = BrowseTabState { r#namespace: r#namespace.clone(), container: container.clone() }
-        return .Some(push_tab(mut s, summary, "${r#namespace}.$container", .Browse(browse)))
+        return .Some(push_tab(mut s, summary, move title, .Browse(browse)))
     }
     .None
 }
@@ -948,15 +1003,90 @@ pub fn UiState.set_error(mut s: UiState, tab_id: u64, message: str) {
     }
 }
 
-/// Makes the tab `tab_id` show `rows`: what a run or a browse brought back. The error of the
-/// tab, the row it had selected and the cell being edited go, and the rows are what it shows
-/// rather than a plan or its history.
+/// Makes the tab `tab_id` show `rows`: what a run of one statement or a browse brought back.
+/// The error of the tab, the row it had selected, the cell being edited and the results of an
+/// earlier run of several statements go, and the rows are what it shows rather than a plan or
+/// its history.
 pub fn UiState.set_rows(mut s: UiState, tab_id: u64, move rows: qdx.core.TabularResult) {
     if tab_index(s, tab_id) is .Some(at) {
         s.tabs[at].result.rows = .Some(move rows)
         s.tabs[at].result.selected = .None
         s.tabs[at].result.loading = false
         s.tabs[at].result.last_error = .None
+        s.tabs[at].result.statements.clear()
+        s.tabs[at].result.shown = 0
+        s.tabs[at].view = .Rows
+        s.editing = .None
+    }
+}
+
+/// The statement result `r` stands for: its rows, documents projected on a table view, or what
+/// it changed.
+pub fn StatementResult.of(move r: qdx.core.QueryResult) -> StatementResult {
+    let elapsed_ms = r.elapsed_ms
+    let outcome: StatementOutcome = match move r.result {
+        .Tabular(t) => .Rows(t)
+        .Documents(d) => .Rows(d.to_tabular())
+        .Mutation(m) => .Mutation(m)
+    }
+    StatementResult { outcome: outcome, elapsed_ms: elapsed_ms }
+}
+
+/// Makes the tab `tab_id` show what every statement of `results` brought back, one per
+/// statement in order: the results list a sub-tab per statement when there are several, and
+/// the tab shows the first statement that brought rows, or the first when none did. The error
+/// of the tab, the row it had selected and the cell being edited go, and the results are what
+/// it shows rather than a plan or its history. No result at all, or no tab, leaves the state
+/// as it was.
+pub fn UiState.set_results(mut s: UiState, tab_id: u64, move results: Vec<qdx.core.QueryResult>) {
+    if results.is_empty() {
+        return
+    }
+    let found = tab_index(s, tab_id)
+    let .Some(at) = found else { return }
+    let statements: Vec<StatementResult> = []
+    for r in move results {
+        statements.push(StatementResult.of(r))
+    }
+    let shown = first_with_rows(statements.view_of())
+    s.tabs[at].result.rows = statement_rows(statements[shown])
+    s.tabs[at].result.statements = move statements
+    s.tabs[at].result.shown = shown
+    s.tabs[at].result.selected = .None
+    s.tabs[at].result.loading = false
+    s.tabs[at].result.last_error = .None
+    s.tabs[at].view = .Rows
+    s.editing = .None
+}
+
+/// The first statement of `statements` that brought rows, and the first when every one
+/// changed data and brought none.
+pub fn first_with_rows(statements: [StatementResult]) -> u64 {
+    for i in 0..statements.len() {
+        if statements[i].outcome is .Rows(_) {
+            return i
+        }
+    }
+    0
+}
+
+/// The rows of `statement`, and `.None` for one that changed data and brought none.
+priv fn statement_rows(statement: view StatementResult) -> Option<qdx.core.TabularResult> {
+    if statement.outcome is .Rows(t) {
+        return .Some(t.clone())
+    }
+    .None
+}
+
+/// Makes the open tab show the result of its statement `ix`, counted from the first, when a
+/// run of several statements is listed: the rows become that statement's, the selected row and
+/// the cell being edited go with the ones before, and the results are shown rather than a plan
+/// or the history. An ix no statement holds leaves the tab as it was.
+pub fn UiState.select_result(mut s: UiState, ix: u64) {
+    if s.active_tab is .Some(id) && tab_index(s, id) is .Some(at) && ix < s.tabs[at].result.statements.len() {
+        s.tabs[at].result.shown = ix
+        s.tabs[at].result.rows = statement_rows(s.tabs[at].result.statements[ix])
+        s.tabs[at].result.selected = .None
         s.tabs[at].view = .Rows
         s.editing = .None
     }
@@ -1205,6 +1335,56 @@ pub fn UiState.open_in_query(mut s: UiState) -> Option<u64> {
         let id = s.next_tab_id
         let editor = QueryTabState { query_text: template, caret_line: 0 }
         return .Some(push_tab(mut s, c, "Query $id", .Query(editor)))
+    }
+    .None
+}
+
+// The browse filter and the templates.
+
+/// Writes `text` into the inline filter of the open browse tab, where nothing is asked for
+/// until `UiState.apply_browse_filter`. A tab of another kind takes nothing.
+pub fn UiState.set_browse_filter(mut s: UiState, move text: str) {
+    if s.active_tab is .Some(id) && tab_index(s, id) is .Some(at) {
+        let held = std.mem.replace(mut s.tabs[at].kind, ActiveTab.Query(QueryTabState {}))
+        s.tabs[at].kind = match move held {
+            .Browse(b) => .Browse(BrowseTabState { filter: move text, ..b })
+            other => other
+        }
+    }
+}
+
+/// `Filter` of the browse bar: the open browse tab asks for its object again as its filter now
+/// reads, without the spaces around it and from its first row, and says it is waiting until
+/// the program gives the rows or the reason back. `.None` when the open tab browses nothing.
+///
+/// The filter is whatever the driver reads: a `WHERE` predicate without its keyword for SQL, a
+/// document filter for MongoDB, a key glob for Redis. Nothing is judged here; the program
+/// hands it to the driver under the policy of the connection, which refuses what it will not
+/// run, and the refusal comes back as the error of the tab.
+pub fn UiState.apply_browse_filter(mut s: UiState) -> Effect {
+    if s.active_tab is .Some(id) && tab_index(s, id) is .Some(at) && s.tabs[at].kind is .Browse(_) {
+        let held = std.mem.replace(mut s.tabs[at].kind, ActiveTab.Query(QueryTabState {}))
+        s.tabs[at].kind = match move held {
+            .Browse(b) => .Browse(BrowseTabState { filter: b.filter.trim(), page: 0, total_rows: .None, ..b })
+            other => other
+        }
+        s.tabs[at].result.loading = true
+        s.tabs[at].result.last_error = .None
+        return .Browse { tab_id: id }
+    }
+    .None
+}
+
+/// The template chip `ix` of the open tab: the template of its driver goes into the editor in
+/// place of what is there, and a browse tab gets a query tab of its own for it, on the same
+/// connection. `.None` when the driver of the open tab has no such template, or there is no
+/// connection to query.
+pub fn UiState.use_template(mut s: UiState, ix: u64) -> Option<u64> {
+    if UiState.active(s) is .Some(tab) {
+        let templates = query_templates(tab.driver)
+        if templates.get_view(ix) is .Some(held) {
+            return UiState.insert_snippet(mut s, held.1.clone(), true)
+        }
     }
     .None
 }
@@ -1577,6 +1757,7 @@ pub fn sheet_message(msg: Msg) -> bool {
         Msg.ConnectionEnv(_) => true
         Msg.ConnectionTls(_) => true
         Msg.ConnectionReadonly => true
+        Msg.ConnectionShowAllDatabases => true
         Msg.ConnectionUri(_) => true
         Msg.ConnectionSave => true
         Msg.ImportPath(_) => true
@@ -1615,17 +1796,25 @@ pub struct ConnectionSheet {
     /// that does not exist yet.
     pub editing: Option<str> = .None
     pub name: str = ""
-    /// The database the connection is to. This build connects to PostgreSQL and MongoDB.
+    /// The database the connection is to. Every driver of the catalog is offered: PostgreSQL,
+    /// MongoDB, SQLite, MySQL, MariaDB, Redis, ClickHouse and DuckDB.
     pub driver: qdx.core.DriverKind = .Postgres
     pub env: qdx.core.EnvironmentTag = .Local
     /// True when the connection may only read. Picking production turns it on, and only the
     /// switch turns it off: a change of environment never loosens a lock.
     pub readonly: bool = false
+    /// True when the connection may reach every database of its server. The switch is offered
+    /// for a server driver only: a file-based driver has the one database, its file, and is
+    /// saved with the switch off.
+    pub show_all_databases: bool = false
     /// The TLS the connection is made with, and true once it was picked by hand. Until then
-    /// it follows the environment, to the mode that environment fails closed to.
+    /// it follows the environment, to the mode that environment fails closed to. A file-based
+    /// driver has no transport to encrypt: its switch is not drawn, and `saved_tls_mode` is
+    /// `Disable` whatever this holds.
     pub tls_mode: qdx.core.TlsMode = .Require
     pub tls_chosen: bool = false
-    /// The connection URI as it was typed or pasted, its credential included. It lives only
+    /// The connection URI as it was typed or pasted, its credential included; for a file-based
+    /// driver, its database path, which `uri_text` writes as that driver's URI. It lives only
     /// as long as the sheet is open and is wiped when the sheet closes. Blank while a
     /// connection is edited keeps the credential that is stored for it.
     pub uri: str = ""
@@ -1642,14 +1831,93 @@ pub fn ConnectionSheet.editing(c: ConnectionSummary) -> ConnectionSheet {
         driver: c.driver,
         env: c.env,
         readonly: c.readonly,
+        show_all_databases: c.show_all_databases,
         tls_mode: c.tls_mode,
         tls_chosen: true,
     }
 }
 
-/// True when the sheet is for a connection that exists already.
+/// True while the sheet is for a connection that exists already.
 pub fn ConnectionSheet.is_editing(sheet: ConnectionSheet) -> bool {
     sheet.editing is .Some(_)
+}
+
+/// True when the sheet is for a file-based driver, SQLite or DuckDB: its database is a file on
+/// this computer, so the sheet asks for a path, draws no TLS switch and no switch for the
+/// other databases of a server, and saves the connection with TLS disabled.
+pub fn ConnectionSheet.is_file_based(sheet: ConnectionSheet) -> bool {
+    qdx.core.DriverKind.is_file_based(sheet.driver)
+}
+
+/// The TLS mode the connection is saved with, whatever the sheet draws: `Disable` for a
+/// file-based driver, which has no transport to encrypt, and the mode of the sheet otherwise.
+pub fn ConnectionSheet.saved_tls_mode(sheet: ConnectionSheet) -> qdx.core.TlsMode {
+    if ConnectionSheet.is_file_based(sheet) {
+        return .Disable
+    }
+    sheet.tls_mode
+}
+
+/// Whether the connection is saved with the switch that lets it reach every database of its
+/// server: off for a file-based driver, which has the one database, and as the sheet holds it
+/// otherwise.
+pub fn ConnectionSheet.saved_show_all_databases(sheet: ConnectionSheet) -> bool {
+    !ConnectionSheet.is_file_based(sheet) && sheet.show_all_databases
+}
+
+/// The URI scheme a file-based driver is written with (`sqlite`, `duckdb`), for the path of
+/// its database file.
+pub fn file_uri_scheme(driver: qdx.core.DriverKind) -> str {
+    for entry in qdx.core.driver_catalog() {
+        if entry.driver_kind is .Some(kind) && kind == driver {
+            let scheme = entry.uri_scheme.clone()
+            // The catalog writes the scheme with its `://`, which is put back below.
+            return scheme.replace("://", "")
+        }
+    }
+    "sqlite"
+}
+
+/// The URI a file-based driver is saved under for `text`, the path typed into its field: the
+/// text as it is when it is already the driver's URI, and otherwise the path behind the
+/// driver's scheme, so a person gives a plain path and never the URI syntax. `:memory:` is the
+/// database that lives only in a session. Whatever is no file name is left for the core to
+/// refuse, with the forms it takes.
+pub fn file_uri_from_path(driver: qdx.core.DriverKind, text: str) -> str {
+    let path = text.trim()
+    if path.is_empty() {
+        return ""
+    }
+    let scheme = file_uri_scheme(driver)
+    if path == ":memory:" {
+        return "${scheme}://:memory:"
+    }
+    let colon = path.find(":") ?? path.len()
+    if colon < path.len() {
+        let given = std.text.ascii_lower_str(path[..colon].clone())
+        if given == scheme {
+            // The driver's own scheme, in any letter case: what follows is kept when it is the
+            // `//` of a URI or the shortest spelling of the in-memory database, and is a path
+            // behind the scheme otherwise (`sqlite:app.db`, `sqlite:/abs/app.db`).
+            let rest = path[colon + 1..].clone()
+            if rest.starts_with("//") || rest == ":memory:" {
+                return path.clone()
+            }
+            return "${scheme}://$rest"
+        }
+    }
+    "${scheme}://$path"
+}
+
+/// The URI of the sheet as it is saved and parsed: what was typed, without the spaces around
+/// it, and for a file-based driver its database path written as that driver's URI. Blank when
+/// nothing was typed.
+pub fn ConnectionSheet.uri_text(sheet: ConnectionSheet) -> str {
+    let typed = sheet.uri.trim()
+    if typed.is_empty() || !ConnectionSheet.is_file_based(sheet) {
+        return typed.clone()
+    }
+    file_uri_from_path(sheet.driver, typed)
 }
 
 /// What the sheet is called.
@@ -1661,18 +1929,48 @@ pub fn ConnectionSheet.title(sheet: ConnectionSheet) -> str {
     }
 }
 
+/// The label over the URI field for `driver`: a path for a database file, and a URI for a
+/// server.
+pub fn uri_field_label(driver: qdx.core.DriverKind) -> str {
+    if qdx.core.DriverKind.is_file_based(driver) {
+        return "Database path"
+    }
+    "Connection URI"
+}
+
 /// The placeholder of the URI field for `driver`.
 pub fn uri_placeholder(driver: qdx.core.DriverKind) -> str {
     match driver {
         .Postgres => "postgres://user@host:5432/database"
         .Mongo => "mongodb://user@host:27017/database"
         .Redis => "redis://host:6379"
-        .Sqlite => "sqlite:///path/to/database.db"
+        .Sqlite => "/path/to/app.db or :memory:"
         .Clickhouse => "clickhouse://user@host:8123/database"
         .Mysql => "mysql://user@host:3306/database"
         .Mariadb => "mariadb://user@host:3306/database"
-        .Duckdb => "duckdb:///path/to/database.duckdb"
+        .Duckdb => "/path/to/app.duckdb or :memory:"
     }
+}
+
+/// The family a driver belongs to, as the driver catalog names it (`Relational`, `Document`,
+/// `Embedded`, `Key-Value`, `Analytical`), for the sheet's line under the driver selector.
+pub fn driver_category(driver: qdx.core.DriverKind) -> str {
+    for entry in qdx.core.driver_catalog() {
+        if entry.driver_kind is .Some(kind) && kind == driver {
+            return entry.category.clone()
+        }
+    }
+    "Database"
+}
+
+/// What the sheet says under the switch that picks the driver: the family it belongs to and
+/// where its database lives, so the line changes with the driver picked and says when there is
+/// no server, no port and no TLS to think about.
+pub fn driver_hint(driver: qdx.core.DriverKind) -> str {
+    if qdx.core.DriverKind.is_file_based(driver) {
+        return "${driver_category(driver)} · a database file on this computer: nothing travels over a network, so there is no TLS."
+    }
+    "${driver_category(driver)} · a server on the network, reached on port ${qdx.core.DriverKind.default_port(driver)}."
 }
 
 /// What a TLS mode does, as the sheet says under the switch that picks it.
@@ -1696,8 +1994,9 @@ pub fn tls_short_label(mode: qdx.core.TlsMode) -> str {
 }
 
 /// Why the sheet cannot be saved, when it cannot: a name that is missing, that is no profile
-/// name or that another connection has; a driver this build does not speak to; or a URI that
-/// a new connection is missing or that is not one of its driver's. `.None` when it can.
+/// name or that another connection has; or a URI that a new connection is missing or that is
+/// not one of its driver's, a path that is no database file for a file-based one. `.None` when
+/// it can. Every driver of the catalog saves.
 pub fn ConnectionSheet.refusal(sheet: ConnectionSheet, connections: [ConnectionSummary]) -> Option<str> {
     let name = sheet.name.trim()
     if name.is_empty() {
@@ -1715,12 +2014,12 @@ pub fn ConnectionSheet.refusal(sheet: ConnectionSheet, connections: [ConnectionS
             }
         }
     }
-    if sheet.driver is .Redis | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb {
-        return .Some("This build connects to PostgreSQL and MongoDB only.")
-    }
-    let uri = sheet.uri.trim()
+    let uri = ConnectionSheet.uri_text(sheet)
     if uri.is_empty() {
         if !ConnectionSheet.is_editing(sheet) {
+            if ConnectionSheet.is_file_based(sheet) {
+                return .Some("Give the path of the database file, or :memory: for one that lives only in this session.")
+            }
             return .Some("Paste the connection URI: it names the host, the port, the database and the user, and its password goes to the OS keychain.")
         }
         return .None
@@ -1767,7 +2066,9 @@ pub fn UiState.set_connection_name(mut s: UiState, move text: str) {
     }
 }
 
-/// Picks the driver `driver`, and with it the URI field's placeholder.
+/// Picks the driver `driver`, and with it the URI field's label and placeholder. A file-based
+/// driver needs no TLS: the switch is not drawn for it, and the connection is saved with TLS
+/// disabled whatever the sheet held.
 pub fn UiState.pick_connection_driver(mut s: UiState, driver: qdx.core.DriverKind) {
     if s.connection_sheet_open {
         s.connection.driver = driver
@@ -1809,6 +2110,16 @@ pub fn UiState.toggle_connection_readonly(mut s: UiState) {
     }
 }
 
+/// Pressing the switch that lets the connection reach every database of its server. It is the
+/// switch of a server driver only: one for a file-based driver is left off, since its
+/// database is the one file.
+pub fn UiState.toggle_connection_show_all(mut s: UiState) {
+    if s.connection_sheet_open && !ConnectionSheet.is_file_based(s.connection) {
+        s.connection.show_all_databases = !s.connection.show_all_databases
+        s.connection.error = .None
+    }
+}
+
 /// Writes `text` into the URI of the connection.
 pub fn UiState.set_connection_uri(mut s: UiState, move text: str) {
     if s.connection_sheet_open {
@@ -1836,19 +2147,23 @@ pub fn UiState.save_connection(mut s: UiState) -> Effect {
     let driver = s.connection.driver
     let env = s.connection.env
     let readonly = s.connection.readonly
-    let tls_mode = s.connection.tls_mode
+    let show_all_databases = ConnectionSheet.saved_show_all_databases(s.connection)
+    let tls_mode = ConnectionSheet.saved_tls_mode(s.connection)
     let saved = ConnectionSheet {
         editing: editing.clone(),
         name: name.clone(),
         driver: driver,
         env: env,
         readonly: readonly,
+        show_all_databases: show_all_databases,
         tls_mode: tls_mode,
         tls_chosen: true,
-        uri: s.connection.uri.trim(),
+        // The URI as it is saved: a path typed for a file-based driver is that driver's URI.
+        uri: ConnectionSheet.uri_text(s.connection),
     }
-    // The database the connection is for: the one the URI names, and otherwise the one the
-    // connection kept, since a blank URI keeps its credential and all.
+    // The database the connection is for: the one the URI names (the file, for a file-based
+    // driver), and otherwise the one the connection kept, since a blank URI keeps its
+    // credential and all.
     let parsed = try { qdx.core.parse_connection_uri(driver, saved.uri.clone())? }
     let from_uri: Option<str> = if parsed is .Ok(meta) { meta.database.clone() } else { .None }
     let kept: Option<str> = if editing is .Some(own) {
@@ -1862,6 +2177,7 @@ pub fn UiState.save_connection(mut s: UiState) -> Effect {
         env: env,
         database: if from_uri is .None { kept } else { from_uri },
         readonly: readonly,
+        show_all_databases: show_all_databases,
         tls_mode: tls_mode,
     }
     let at: Option<u64> = .None
@@ -2753,6 +3069,7 @@ pub fn UiState.set_connections(mut s: UiState, move connections: Vec<ConnectionS
             env: c.env,
             database: c.database,
             readonly: c.readonly,
+            show_all_databases: c.show_all_databases,
             tls_mode: c.tls_mode,
             latency_ms: latency_ms,
             driver_version: driver_version,
@@ -2917,6 +3234,19 @@ pub fn UiState.update(mut s: UiState, move msg: Msg) -> Effect {
             let _ = UiState.open_in_query(mut s)
             .None
         }
+        Msg.BrowseFilter(text) => {
+            UiState.set_browse_filter(mut s, move text)
+            .None
+        }
+        Msg.BrowseApply => UiState.apply_browse_filter(mut s),
+        Msg.UseTemplate(ix) => {
+            let _ = UiState.use_template(mut s, ix)
+            .None
+        }
+        Msg.SelectResult(ix) => {
+            UiState.select_result(mut s, ix)
+            .None
+        }
         Msg.ShowJson(as_json) => {
             UiState.show_json(mut s, as_json)
             .None
@@ -3012,6 +3342,10 @@ pub fn UiState.update(mut s: UiState, move msg: Msg) -> Effect {
         }
         Msg.ConnectionReadonly => {
             UiState.toggle_connection_readonly(mut s)
+            .None
+        }
+        Msg.ConnectionShowAllDatabases => {
+            UiState.toggle_connection_show_all(mut s)
             .None
         }
         Msg.ConnectionUri(text) => {

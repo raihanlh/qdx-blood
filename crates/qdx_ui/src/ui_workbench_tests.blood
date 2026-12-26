@@ -580,7 +580,7 @@ test "the workbench draws its three zones in a windowless window and in the coun
     assert w.rect_of(wb_tree().child("namespace").index(0).child("container").index(2)) is .Some(_) && w.rect_of(wb_tree().child("namespace").index(0).child("container").index(3)) is .None
     assert w.rect_of(wb_sidebar().child("drafts").child("draft").index(0)) is .Some(_)
     // The browse tab: its bar over the results, the grid with three rows, and the inspector on the selected row.
-    assert w.rect_of(wb_pane().child("browse").child("object")) is .Some(_) && w.rect_of(wb_pane().child("editor")) is .None
+    assert w.rect_of(wb_pane().child("browse").child("head").child("object")) is .Some(_) && w.rect_of(wb_pane().child("browse").child("filter-row").child("filter")) is .Some(_) && w.rect_of(wb_pane().child("editor")) is .None
     let grid = wb_results().child("rows").child("grid")
     assert w.rect_of(grid.child("body").index(2)) is .Some(_) && w.rect_of(grid.child("body").index(3)) is .None
     assert wb_text(w, wb_fields().index(1).child("cell").child("value")) is .Some("grace")
@@ -1166,7 +1166,7 @@ test "the query pane reviews a draft, follows a hint into a query, restores a ru
     // A browse tab is offered its object in a query: a query tab with a template for its first rows.
     UiState.select_tab(mut b.s, browse_id)
     wb_frame(mut w, b, mut sh)
-    assert wb_text(w, wb_pane().child("browse").child("object")) is .Some("public.users")
+    assert wb_text(w, wb_pane().child("browse").child("head").child("object")) is .Some("public.users")
     wb_tap(mut w, mut b, mut sh, wb_pane().child("toolbar").child("open-in-query"))
     assert b.s.tabs.len() == 7 && b.s.active_tab is .Some(open) && open == 8 && b.s.tabs[6].connection == "local"
     assert wb_query(b) == "SELECT *\nFROM \"public\".\"users\"\nLIMIT 100;"
@@ -1216,7 +1216,14 @@ test "the joins a hint offers, the queries it opens, and the cell values the ins
     assert quote_ident("od\"ds") == "\"od\"\"ds\""
     assert container_query_template(.Postgres, "od\"ds", "users") == "SELECT *\nFROM \"od\"\"ds\".\"users\"\nLIMIT 100;"
     assert container_query_template(.Sqlite, "main", "users") == "SELECT *\nFROM \"main\".\"users\"\nLIMIT 100;"
-    assert container_query_template(.Redis, "0", "users") == ""
+    // MySQL and MariaDB quote their names in backticks, an embedded one doubled, and a Redis
+    // key prefix becomes the pattern of a SCAN, the connection being on its database already.
+    assert quote_mysql_ident("od`ds") == "`od``ds`"
+    assert container_query_template(.Mysql, "shop", "users") == "SELECT *\nFROM `shop`.`users`\nLIMIT 100;"
+    assert container_query_template(.Mariadb, "shop", "users") == "SELECT *\nFROM `shop`.`users`\nLIMIT 100;"
+    assert container_query_template(.Mariadb, "od`ds", "users") == "SELECT *\nFROM `od``ds`.`users`\nLIMIT 100;"
+    assert container_query_template(.Redis, "0", "users") == "SCAN 0 MATCH users:* COUNT 100"
+    assert container_query_template(.Redis, "0", "*") == "SCAN 0 MATCH * COUNT 100"
 
     // A collection offers a `$lookup` to each other collection of its database, and the query
     // it opens is an aggregation over the collection with the stage in its pipeline.
@@ -1240,9 +1247,10 @@ test "the joins a hint offers, the queries it opens, and the cell values the ins
     // What the bars and the plan say.
     assert staged_count_label(1) == "1 staged edit" && staged_count_label(3) == "3 staged edits"
     assert preview_label(.Postgres) == "Preview SQL" && preview_label(.Mongo) == "Preview MQL"
-    // Every driver that stages cell edits as SQL previews them as SQL, the new ones included.
+    // Every driver that stages cell edits as SQL previews them as SQL, the new ones included;
+    // Redis, whose edits are SET commands, previews its commands.
     assert preview_label(.Sqlite) == "Preview SQL" && preview_label(.Clickhouse) == "Preview SQL" && preview_label(.Duckdb) == "Preview SQL"
-    assert preview_label(.Mysql) == "Preview SQL" && preview_label(.Mariadb) == "Preview SQL" && preview_label(.Redis) == "Preview SQL"
+    assert preview_label(.Mysql) == "Preview SQL" && preview_label(.Mariadb) == "Preview SQL" && preview_label(.Redis) == "Preview commands"
     assert target_label("local", .None, .Local, false) == "local · local · rw" && target_label("prod", .Some("app"), .Prod, true) == "prod / app · prod · readonly"
     let plan = wb_plan()
     let root_cost: f64 = 24.5
