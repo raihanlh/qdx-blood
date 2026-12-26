@@ -5,15 +5,14 @@
 /// cannot be reached.
 namespace qdx
 
-/// An app over the stores of `config_dir`, with both drivers registered.
+/// An app over the stores of `config_dir`, with every driver registered.
 priv fn desktop_app(config_dir: str) -> App {
     let app = App {
         store: qdx.core.ProfileStore.with_path(std.path.join(config_dir, "connections.toml")),
         remotes: qdx.core.RemoteHostStore.with_path(std.path.join(config_dir, "remotes.yaml")),
         registry: qdx.core.DriverRegistry.new<Factory>(),
     }
-    app.registry.register(.Postgres)
-    app.registry.register(.Mongo)
+    register_all_drivers(mut app.registry)
     app
 }
 
@@ -43,7 +42,7 @@ priv fn desktop_unreachable(mut app: App, move name: str) -> () needs { std.sys.
 test "SaveConnection writes the profile and its credential, keeps the credential of an edit that has no URI, and opens the sheet again when nothing can be saved" {
     let mem = qdx.core.MemorySecretStore.new()
     defer qdx.core.MemorySecretStore.release(move mem)
-    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
         let dir = std.test.TempDir.with_prefix("qdx-desktop-save")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { std.sys.Env.Test, std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
@@ -140,7 +139,7 @@ test "SaveConnection writes the profile and its credential, keeps the credential
 test "ExportRows writes what the tab shows in the layout asked for, and a file that cannot be written is said on the tab" {
     let mem = qdx.core.MemorySecretStore.new()
     defer qdx.core.MemorySecretStore.release(move mem)
-    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
         let dir = std.test.TempDir.with_prefix("qdx-desktop-export")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { std.sys.Env.Test, std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
@@ -191,7 +190,7 @@ test "ExportRows writes what the tab shows in the layout asked for, and a file t
 test "SaveSettings keeps the settings where the program reads them, and settings that cannot be written leave the sheet open on the reason" {
     let mem = qdx.core.MemorySecretStore.new()
     defer qdx.core.MemorySecretStore.release(move mem)
-    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
         let dir = std.test.TempDir.with_prefix("qdx-desktop-settings")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { std.sys.Env.Test, std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
@@ -233,7 +232,7 @@ test "SaveSettings keeps the settings where the program reads them, and settings
 test "DraftDismissed marks the draft dismissed in the store, and the sidebar lists only what still waits" {
     let mem = qdx.core.MemorySecretStore.new()
     defer qdx.core.MemorySecretStore.release(move mem)
-    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
         let dir = std.test.TempDir.with_prefix("qdx-desktop-drafts")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { std.sys.Env.Test, std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
@@ -271,7 +270,7 @@ test "DraftDismissed marks the draft dismissed in the store, and the sidebar lis
 test "a schema, a browse, a run and a plan reach the driver of the connection, what cannot be reached is said once, and a value that would raise the risk is refused" {
     let mem = qdx.core.MemorySecretStore.new()
     defer qdx.core.MemorySecretStore.release(move mem)
-    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
         let dir = std.test.TempDir.with_prefix("qdx-desktop-driver")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { std.sys.Env.Test, std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {

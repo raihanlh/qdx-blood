@@ -11,15 +11,19 @@
 ///
 /// A driver is a service in Blood, so a live connection is lent to the code that needs it: one
 /// closed `enum` holds a connection of any driver this build links, and a job runs on it under
-/// the layer of that driver. A connection is opened for the one request that needs it and closed
-/// when that request is answered.
+/// the layer of that driver. All eight are linked here, PostgreSQL, MongoDB, Redis, SQLite,
+/// ClickHouse, MySQL, MariaDB and DuckDB: each is a package of its own, with a factory in the
+/// registry and a variant in `Conn`. A connection is opened for the one request that needs it
+/// and closed when that request is answered.
 ///
 /// Every dependency reaches FFI, directly or through the C shims of `qdx.crypto`,
-/// `qdx.keychain` and `qdx.tls`, so every edge is opted in with `allow_ffi: true`. The two
+/// `qdx.keychain` and `qdx.tls`, or, for SQLite and DuckDB, through the shims that link
+/// `libsqlite3` and `libduckdb`, so every edge is opted in with `allow_ffi: true`. The two
 /// daemons read the peer of a connection through `getpeername`, which is `std.os.Libc`, so the
 /// package declares an empty `ffi`. The root wires the services once, in `main`:
 /// `provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.keychain.Security,
-/// qdx.tls.OpensslTls, qdx.core.SecretStore.OsKeychain(..), qdx.core.QueryClassifier.Policy }`.
+/// qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine,
+/// qdx.core.SecretStore.OsKeychain(..), qdx.core.QueryClassifier.Policy }`.
 /// The window host of the desktop, `ui.WindowHost`, is an extern service, which only a root can
 /// provide: `main` provides it on its no-argument branch alone, so that a headless command, the
 /// MCP server and the remote API run without it. This package compiles no C of its own.
@@ -34,6 +38,11 @@ Package {
         Dep { name: "qdx.tls", source: .Path { path: "../../deps/tls" }, allow_ffi: true }
         Dep { name: "qdx.pg", source: .Path { path: "../qdx_pg" }, allow_ffi: true }
         Dep { name: "qdx.mongo", source: .Path { path: "../qdx_mongo" }, allow_ffi: true }
+        Dep { name: "qdx.sqlite", source: .Path { path: "../qdx_sqlite" }, allow_ffi: true }
+        Dep { name: "qdx.redis", source: .Path { path: "../qdx_redis" }, allow_ffi: true }
+        Dep { name: "qdx.clickhouse", source: .Path { path: "../qdx_clickhouse" }, allow_ffi: true }
+        Dep { name: "qdx.mysql", source: .Path { path: "../qdx_mysql" }, allow_ffi: true }
+        Dep { name: "qdx.duckdb", source: .Path { path: "../qdx_duckdb" }, allow_ffi: true }
         Dep { name: "qdx.cli", source: .Path { path: "../qdx_cli" }, allow_ffi: true }
         Dep { name: "qdx.mcp", source: .Path { path: "../qdx_mcp" }, allow_ffi: true }
         Dep { name: "qdx.remote", source: .Path { path: "../qdx_remote" }, allow_ffi: true }

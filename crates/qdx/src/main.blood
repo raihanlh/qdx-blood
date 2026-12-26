@@ -9,14 +9,17 @@
 ///
 /// A driver is a service in Blood, so a live connection is lent to the code that needs it:
 /// `Conn` holds one connection of any driver this build links, and `lend` runs a job on it under
-/// the layer of its driver. A connection is opened for the one request that needs it and closed
-/// when that request is answered, and nothing is recycled across requests: a session a
-/// timed-out call left mid-statement never reaches the next caller, and a map in Blood holds
-/// only values it may copy, which a driver holding a socket is not.
+/// the layer of its driver. All eight drivers are linked: PostgreSQL, MongoDB, Redis, SQLite,
+/// ClickHouse, MySQL, MariaDB and DuckDB, each with a factory in the registry. A connection is
+/// opened for the one request that needs it and closed when that request is answered, and
+/// nothing is recycled across requests: a session a timed-out call left mid-statement never
+/// reaches the next caller, and a map in Blood holds only values it may copy, which a driver
+/// holding a socket is not.
 ///
 /// The services are wired once, in `main`: the host services, libcrypto and libssl through their
-/// shims, the OS keychain under the secret store, and the policy behind the classifier. A
-/// failure is reported on stderr and becomes the status `qdx.cli.exit_code_for_error` gives.
+/// shims, the SQLite and DuckDB engines through theirs, the OS keychain under the secret store,
+/// and the policy behind the classifier. A failure is reported on stderr and becomes the status
+/// `qdx.cli.exit_code_for_error` gives.
 namespace qdx
 
 /// Largest stdin read for a query, a connection URI or a key, in bytes.
@@ -26,11 +29,18 @@ pub const MAX_STDIN_BYTES: u64 = 1024 * 1024
 pub const DAEMON_WAIT_MS: u64 = 1_000
 
 /// What a driver package offers before any connection is open: one variant per package this
-/// build links, as `qdx.core.DriverRegistry` keeps one factory per kind.
+/// build links, as `qdx.core.DriverRegistry` keeps one factory per kind. MySQL and MariaDB are
+/// one package with two flavors, so they are two factories of it.
 @derive(Copy, Eq, Show)
 pub enum Factory {
     Postgres
     Mongo
+    Sqlite
+    Redis
+    Clickhouse
+    Mysql
+    Mariadb
+    Duckdb
 }
 
 impl qdx.core.DriverFactory for Factory {
@@ -38,6 +48,12 @@ impl qdx.core.DriverFactory for Factory {
         match f {
             .Postgres => .Postgres
             .Mongo => .Mongo
+            .Sqlite => .Sqlite
+            .Redis => .Redis
+            .Clickhouse => .Clickhouse
+            .Mysql => .Mysql
+            .Mariadb => .Mariadb
+            .Duckdb => .Duckdb
         }
     }
 
@@ -45,23 +61,57 @@ impl qdx.core.DriverFactory for Factory {
         match f {
             .Postgres => qdx.pg.pg_capabilities()
             .Mongo => qdx.mongo.mongo_capabilities()
+            .Sqlite => qdx.sqlite.sqlite_capabilities()
+            .Redis => qdx.redis.redis_capabilities()
+            .Clickhouse => qdx.clickhouse.clickhouse_capabilities()
+            .Mysql | .Mariadb => qdx.mysql.mysql_capabilities()
+            .Duckdb => qdx.duckdb.duckdb_capabilities()
         }
     }
+}
+
+/// Registers a factory for every driver this build links, so the registry can open a profile
+/// of any of the eight kinds: what `App.open` does for a run, and what a test over the root
+/// does for its own registry.
+pub fn register_all_drivers(mut registry: qdx.core.DriverRegistry<Factory>) {
+    registry.register(.Postgres)
+    registry.register(.Mongo)
+    registry.register(.Sqlite)
+    registry.register(.Redis)
+    registry.register(.Clickhouse)
+    registry.register(.Mysql)
+    registry.register(.Mariadb)
+    registry.register(.Duckdb)
 }
 
 /// A live connection of any driver this build links.
 pub enum Conn {
     Pg(qdx.pg.PgDriver)
     Mongo(qdx.mongo.MongoDriver)
+    Sqlite(qdx.sqlite.SqliteDriver)
+    Redis(qdx.redis.RedisDriver)
+    Clickhouse(qdx.clickhouse.ClickhouseDriver)
+    /// MySQL and MariaDB alike: one package speaks the protocol of both, and the driver knows
+    /// which flavor it was opened for.
+    Mysql(qdx.mysql.MysqlDriver)
+    Duckdb(qdx.duckdb.DuckdbDriver)
     /// A federated connection: every operation is forwarded to a remote `qdx` host.
     Remote(qdx.remote.HttpRemoteDriver)
 }
 
-/// Closes the connection. A federated one holds no socket, so there is nothing to close.
-pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls } {
+/// Closes the connection. A federated one holds no socket, so there is nothing to close, and
+/// neither does a ClickHouse or a MySQL one: both open a connection per call and hold the
+/// configuration alone. A SQLite, DuckDB or Redis driver is `linear`, so this is what releases
+/// it, exactly once.
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
     match move c {
         .Pg(driver) => qdx.pg.PgDriver.close(move driver),
         .Mongo(driver) => qdx.mongo.MongoDriver.close(move driver),
+        .Sqlite(driver) => qdx.sqlite.SqliteDriver.close(move driver),
+        .Redis(driver) => qdx.redis.RedisDriver.close(move driver),
+        .Clickhouse(_) => (),
+        .Mysql(_) => (),
+        .Duckdb(driver) => qdx.duckdb.DuckdbDriver.close(move driver),
         .Remote(_) => (),
     }
 }
@@ -123,17 +173,23 @@ priv fn perform(move job: Job) -> Reply needs { qdx.core.DatabaseDriver, std.sys
     }
 }
 
-/// Lends `conn` as the driver and runs `job` on it, under the layer of its driver.
-pub fn lend(move job: Job, conn: view Conn) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+/// Lends `conn` as the driver and runs `job` on it, under the layer of its driver. The layers
+/// of SQLite and DuckDB name their engines, so both are provided wherever this is called.
+pub fn lend(move job: Job, conn: view Conn) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } fails { qdx.core.QdxError } {
     match conn {
         .Pg(driver) => provide { qdx.core.DatabaseDriver.Pg(driver) } { perform(move job)? },
         .Mongo(driver) => provide { qdx.core.DatabaseDriver.Mongo(driver) } { perform(move job)? },
+        .Sqlite(driver) => provide { qdx.core.DatabaseDriver.Sqlite(driver) } { perform(move job)? },
+        .Redis(driver) => provide { qdx.core.DatabaseDriver.Redis(driver) } { perform(move job)? },
+        .Clickhouse(driver) => provide { qdx.core.DatabaseDriver.Clickhouse(driver) } { perform(move job)? },
+        .Mysql(driver) => provide { qdx.core.DatabaseDriver.Mysql(driver) } { perform(move job)? },
+        .Duckdb(driver) => provide { qdx.core.DatabaseDriver.Duckdb(driver) } { perform(move job)? },
         .Remote(driver) => provide { qdx.core.DatabaseDriver.HttpRemote(driver) } { perform(move job)? },
     }
 }
 
 /// The schema of the connection: every namespace with the objects it holds.
-pub fn schema_tree(conn: view Conn) -> qdx.core.SchemaTree needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+pub fn schema_tree(conn: view Conn) -> qdx.core.SchemaTree needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } fails { qdx.core.QdxError } {
     let reply = lend(.Schema, conn)?
     match move reply {
         .Schema(tree) => tree,
@@ -142,7 +198,7 @@ pub fn schema_tree(conn: view Conn) -> qdx.core.SchemaTree needs { std.sys.Fs, s
 }
 
 /// The columns, keys and indexes of one object.
-pub fn object_schema(conn: view Conn, ns: str, name: str) -> qdx.core.ObjectSchema needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+pub fn object_schema(conn: view Conn, ns: str, name: str) -> qdx.core.ObjectSchema needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } fails { qdx.core.QdxError } {
     let reply = lend(.Describe(ns.clone(), name.clone()), conn)?
     match move reply {
         .Object(schema) => schema,
@@ -151,7 +207,7 @@ pub fn object_schema(conn: view Conn, ns: str, name: str) -> qdx.core.ObjectSche
 }
 
 /// The first rows or documents of one object that match the filter of `request`.
-pub fn browse(conn: view Conn, request: qdx.core.BrowseRequest, policy: qdx.core.ExecutionPolicy) -> qdx.core.QueryResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+pub fn browse(conn: view Conn, request: qdx.core.BrowseRequest, policy: qdx.core.ExecutionPolicy) -> qdx.core.QueryResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } fails { qdx.core.QdxError } {
     let reply = lend(.Browse(request.clone(), policy), conn)?
     match move reply {
         .Rows(result) => result,
@@ -160,7 +216,7 @@ pub fn browse(conn: view Conn, request: qdx.core.BrowseRequest, policy: qdx.core
 }
 
 /// Runs one or more statements under `policy`, one result per statement.
-pub fn query(conn: view Conn, text: str, policy: qdx.core.ExecutionPolicy) -> Vec<qdx.core.QueryResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+pub fn query(conn: view Conn, text: str, policy: qdx.core.ExecutionPolicy) -> Vec<qdx.core.QueryResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } fails { qdx.core.QdxError } {
     let reply = lend(.Query(text.clone(), policy), conn)?
     match move reply {
         .Results(results) => results,
@@ -169,7 +225,7 @@ pub fn query(conn: view Conn, text: str, policy: qdx.core.ExecutionPolicy) -> Ve
 }
 
 /// The execution plan of one statement, from running it when `analyze` is true.
-pub fn explain(conn: view Conn, text: str, analyze: bool, policy: qdx.core.ExecutionPolicy) -> qdx.core.ExplainPlan needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+pub fn explain(conn: view Conn, text: str, analyze: bool, policy: qdx.core.ExecutionPolicy) -> qdx.core.ExplainPlan needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } fails { qdx.core.QdxError } {
     let reply = lend(.Explain(text.clone(), analyze, policy), conn)?
     match move reply {
         .Plan(plan) => plan,
@@ -178,7 +234,7 @@ pub fn explain(conn: view Conn, text: str, analyze: bool, policy: qdx.core.Execu
 }
 
 /// Applies the staged cell edits `edits` in one batch under `policy`.
-pub fn apply_edits(conn: view Conn, edits: Vec<qdx.core.StagedEdit>, policy: qdx.core.ExecutionPolicy) -> qdx.core.MutationResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+pub fn apply_edits(conn: view Conn, edits: Vec<qdx.core.StagedEdit>, policy: qdx.core.ExecutionPolicy) -> qdx.core.MutationResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } fails { qdx.core.QdxError } {
     let reply = lend(.Apply(edits.clone(), policy), conn)?
     match move reply {
         .Mutation(result) => result,
@@ -187,7 +243,7 @@ pub fn apply_edits(conn: view Conn, edits: Vec<qdx.core.StagedEdit>, policy: qdx
 }
 
 /// One round trip to the server of the connection: what it is, and how long that took.
-pub fn health(conn: view Conn) -> qdx.core.ConnectionHealth needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
+pub fn health(conn: view Conn) -> qdx.core.ConnectionHealth needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } fails { qdx.core.QdxError } {
     let reply = lend(.Health, conn)?
     match move reply {
         .Health(health) => health,
@@ -218,13 +274,12 @@ pub fn App.open(interactive: bool) -> App needs { std.sys.Env, std.sys.Fs } fail
         registry: qdx.core.DriverRegistry.new<Factory>(),
         interactive: interactive,
     }
-    app.registry.register(.Postgres)
-    app.registry.register(.Mongo)
+    register_all_drivers(mut app.registry)
     app
 }
 
 /// Runs the command `command` names.
-pub fn App.run(mut app: App, command: qdx.cli.CliCommand) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
+pub fn App.run(mut app: App, command: qdx.cli.CliCommand) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
     match command {
         .Connections(cmd) => app.connections(cmd)?,
         .Schema(args) => app.schema(args)?,
@@ -343,7 +398,7 @@ pub fn App.sync_every(mut app: App) -> Vec<qdx.core.RemoteSyncResult> needs { st
 
 /// The connection of `profile`, for `database` when that is not the profile's own. The
 /// credential never leaves the secret store for longer than the call that opens the connection.
-pub fn App.connect(mut app: App, profile: qdx.core.ConnectionProfile, database: Option<str>) -> Conn needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+pub fn App.connect(mut app: App, profile: qdx.core.ConnectionProfile, database: Option<str>) -> Conn needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore } fails { qdx.core.QdxError } {
     if profile.is_remote() {
         return open_remote(mut app, profile, database)?
     }
@@ -351,14 +406,19 @@ pub fn App.connect(mut app: App, profile: qdx.core.ConnectionProfile, database: 
 }
 
 /// The connection of the profile `name`, for `database`.
-pub fn App.connect_named(mut app: App, name: str, database: Option<str>) -> Conn needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+pub fn App.connect_named(mut app: App, name: str, database: Option<str>) -> Conn needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore } fails { qdx.core.QdxError } {
     let profile = app.profile(name)?
     app.connect(profile, database)?
 }
 
 /// Opens the local connection of `profile` out of `store`. A driver this build does not speak
 /// to is refused by the registry before a credential is read.
-pub fn open_local(mut store: qdx.core.ProfileStore, registry: qdx.core.DriverRegistry<Factory>, profile: qdx.core.ConnectionProfile, database: Option<str>) -> Conn needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+///
+/// The network drivers take the stored URI as it is; the file-based ones, SQLite and DuckDB,
+/// are handed its exposed text, since a `sqlite://` or `duckdb://` URI names a file and carries
+/// no credential. Redis, ClickHouse and MySQL keep a copy of the URI for redaction, which is
+/// theirs to hold: the one opened here is wiped before this returns.
+pub fn open_local(mut store: qdx.core.ProfileStore, registry: qdx.core.DriverRegistry<Factory>, profile: qdx.core.ConnectionProfile, database: Option<str>) -> Conn needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore } fails { qdx.core.QdxError } {
     let _ = qdx.core.DriverRegistry.get(registry, profile.driver)?
     let stored = store.resolve_secret(profile.name.clone())?
     let secret = if database is .Some(wanted) && !is_own_database(profile.database.clone(), wanted) {
@@ -372,12 +432,16 @@ pub fn open_local(mut store: qdx.core.ProfileStore, registry: qdx.core.DriverReg
     match profile.driver {
         .Postgres => .Pg(qdx.pg.PgDriver.open(profile.tls_mode, secret)?),
         .Mongo => .Mongo(qdx.mongo.MongoDriver.open(profile.tls_mode, secret, profile.database)?),
-        .Redis | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => fail unsupported(profile.driver),
+        .Redis => .Redis(qdx.redis.RedisDriver.open(profile, move secret.clone())?),
+        .Sqlite => .Sqlite(qdx.sqlite.SqliteDriver.open(profile, qdx.crypto.SecretString.expose(secret))?),
+        .Clickhouse => .Clickhouse(qdx.clickhouse.ClickhouseDriver.open(profile, move secret.clone())?),
+        .Mysql | .Mariadb => .Mysql(qdx.mysql.MysqlDriver.open(profile.driver, profile, move secret.clone())?),
+        .Duckdb => .Duckdb(qdx.duckdb.DuckdbDriver.open(profile, qdx.crypto.SecretString.expose(secret))?),
     }
 }
 
 /// The local connection of the profile `name` of `store`, for `database`.
-pub fn open_profile_of(mut store: qdx.core.ProfileStore, registry: qdx.core.DriverRegistry<Factory>, name: str, database: Option<str>) -> Conn needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+pub fn open_profile_of(mut store: qdx.core.ProfileStore, registry: qdx.core.DriverRegistry<Factory>, name: str, database: Option<str>) -> Conn needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore } fails { qdx.core.QdxError } {
     let profile = store.get_profile(name)?
     open_local(mut store, registry, profile, database)?
 }
@@ -393,7 +457,7 @@ pub fn is_own_database(own: Option<str>, wanted: str) -> bool {
 
 /// The refusal of a driver this build does not link.
 pub fn unsupported(kind: qdx.core.DriverKind) -> qdx.core.QdxError {
-    .InvalidInput("unsupported driver '${qdx.core.DriverKind.label(kind)}': this build connects to postgres and mongo")
+    .InvalidInput("unsupported driver '${qdx.core.DriverKind.label(kind)}': this build connects to postgres, mongo, redis, sqlite, clickhouse, mysql, mariadb and duckdb")
 }
 
 /// The proxy for the federated profile `profile`: every operation is forwarded to one
@@ -528,7 +592,7 @@ pub fn format_dbeaver_import_report(report: qdx.core.DbeaverImportReport) -> str
 }
 
 /// `qdx schema <connection> [object]`: the whole schema, or one table or collection.
-pub fn App.schema(mut app: App, args: qdx.cli.SchemaArgs) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+pub fn App.schema(mut app: App, args: qdx.cli.SchemaArgs) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore } fails { qdx.core.QdxError } {
     let profile = app.profile(args.profile.clone())?
     let conn = app.connect(profile.clone(), args.database.clone())?
     defer Conn.close(move conn)
@@ -554,7 +618,7 @@ pub fn App.schema(mut app: App, args: qdx.cli.SchemaArgs) -> () needs { std.sys.
 /// readonly such a statement is refused at once, before a prompt is printed, a line is read or
 /// a connection is opened. With no terminal to type at, it is refused before anything is
 /// printed.
-pub fn App.query(mut app: App, args: qdx.cli.QueryArgs) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
+pub fn App.query(mut app: App, args: qdx.cli.QueryArgs) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
     let profile = app.profile(args.profile.clone())?
     let text = if args.query is .Some(statement) { statement.clone() } else { read_stdin()? }
     let policy = qdx.core.ExecutionPolicy.for_profile(profile, args.allow_write, args.limit, args.timeout_ms)
@@ -588,7 +652,7 @@ pub fn App.query(mut app: App, args: qdx.cli.QueryArgs) -> () needs { std.sys.En
 
 /// `qdx export <connection> <object>`: a table or a collection as CSV, JSON or JSON lines, to
 /// stdout or to the file `--output` names.
-pub fn App.export(mut app: App, args: qdx.cli.ExportArgs) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+pub fn App.export(mut app: App, args: qdx.cli.ExportArgs) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore } fails { qdx.core.QdxError } {
     let profile = app.profile(args.profile.clone())?
     let conn = app.connect(profile.clone(), .None)?
     defer Conn.close(move conn)
@@ -604,7 +668,7 @@ pub fn App.export(mut app: App, args: qdx.cli.ExportArgs) -> () needs { std.sys.
 }
 
 /// `qdx draft ...`: the queries an agent left for review.
-pub fn App.drafts(mut app: App, command: qdx.cli.DraftCommand) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
+pub fn App.drafts(mut app: App, command: qdx.cli.DraftCommand) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
     let drafts = qdx.core.DraftStore.with_dir(app.store.config_dir())
     match command {
         .List(args) => print(qdx.cli.format_drafts(drafts.list(!args.all)?, args.format))?,
@@ -630,7 +694,7 @@ pub fn App.drafts(mut app: App, command: qdx.cli.DraftCommand) -> () needs { std
 /// A profile locked to readonly runs no draft at all, and says so before anything is shown.
 /// With no terminal to confirm at, nothing is shown or asked either: the draft is refused
 /// unless `--yes` was given.
-pub fn App.run_draft(mut app: App, drafts: qdx.core.DraftStore, args: qdx.cli.DraftRunArgs) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
+pub fn App.run_draft(mut app: App, drafts: qdx.core.DraftStore, args: qdx.cli.DraftRunArgs) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
     let draft = drafts.get(args.id.clone())?
     let profile = app.profile(draft.connection.clone())?
     if profile.readonly {
@@ -814,7 +878,7 @@ pub fn App.remote_hosts(mut app: App, command: qdx.cli.RemotesCommand) -> () nee
 }
 
 /// `qdx mcp`: the MCP server over stdio, or the entry a coding agent starts it from.
-pub fn App.mcp(mut app: App, command: qdx.cli.McpCommand) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
+pub fn App.mcp(mut app: App, command: qdx.cli.McpCommand) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
     match command {
         .Install(args) => app.install_mcp(args)?,
         .Run(args) => {
@@ -830,7 +894,7 @@ pub fn App.mcp(mut app: App, command: qdx.cli.McpCommand) -> () needs { std.sys.
 
 /// Serves line-delimited JSON-RPC 2.0 on stdin and stdout until the input ends. Stdout carries
 /// nothing but responses, so a client can parse it.
-pub fn App.mcp_stdio(mut app: App, move config: qdx.mcp.McpServerConfig) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
+pub fn App.mcp_stdio(mut app: App, move config: qdx.mcp.McpServerConfig) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
     let server = qdx.mcp.McpServer.new(app.store.clone(), move config)
     let reader = qdx.mcp.StdioReader.new()
     loop {
@@ -849,7 +913,7 @@ pub fn App.mcp_stdio(mut app: App, move config: qdx.mcp.McpServerConfig) -> () n
 
 /// Lends the driver a waiting MCP tool needs and gives its reply, as the text for stdio. A
 /// connection that cannot be opened is answered as an internal error, never left hanging.
-pub fn App.finish_tool(mut app: App, move pending: qdx.mcp.PendingTool) -> str needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+pub fn App.finish_tool(mut app: App, move pending: qdx.mcp.PendingTool) -> str needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore } fails { qdx.core.QdxError } {
     let name = qdx.mcp.PendingTool.connection(pending).to_owned()
     let opened = try { app.connect_named(name, .None)? }
     match move opened {
@@ -880,7 +944,7 @@ pub fn rpc_internal_error(move message: str) -> str {
 
 /// Serves the Streamable HTTP endpoint of the MCP server until the process is asked to stop.
 /// Every request carries the bearer token the secret store holds for the daemon.
-pub fn App.mcp_http(mut app: App, args: qdx.cli.McpArgs, move config: qdx.mcp.McpServerConfig) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
+pub fn App.mcp_http(mut app: App, args: qdx.cli.McpArgs, move config: qdx.mcp.McpServerConfig) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
     let addr = socket_addr(args.bind.clone())?
     let tls: Option<qdx.tls.TlsServerConfig> = if args.tls { .Some(qdx.mcp.daemon_tls(app.store.config_dir(), addr, [])?) } else { .None }
     let token = mcp_token()?
@@ -909,7 +973,7 @@ pub fn App.mcp_http(mut app: App, args: qdx.cli.McpArgs, move config: qdx.mcp.Mc
 
 /// Answers one connection of the MCP daemon: what needs no driver is answered where it stands,
 /// and a tool that waits for one gets it lent.
-pub fn App.answer_mcp_http(mut app: App, mut failures: qdx.mcp.AuthFailureTracker, mut server: qdx.mcp.McpServer, move exchange: qdx.mcp.HttpExchange, token: Option<qdx.crypto.SecretString>) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
+pub fn App.answer_mcp_http(mut app: App, mut failures: qdx.mcp.AuthFailureTracker, mut server: qdx.mcp.McpServer, move exchange: qdx.mcp.HttpExchange, token: Option<qdx.crypto.SecretString>) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
     let served = qdx.mcp.handle_http_request(mut failures, mut server, exchange.request, exchange.peer, token)
     match move served {
         .Response(response) => qdx.mcp.HttpExchange.respond(move exchange, move response),
@@ -919,7 +983,7 @@ pub fn App.answer_mcp_http(mut app: App, mut failures: qdx.mcp.AuthFailureTracke
 
 /// Lends the driver a waiting MCP tool needs and answers its HTTP connection. A connection that
 /// cannot be opened is the answer, so the client is never left waiting.
-pub fn App.lend_http_tool(mut app: App, move exchange: qdx.mcp.HttpExchange, move pending: qdx.mcp.PendingTool) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+pub fn App.lend_http_tool(mut app: App, move exchange: qdx.mcp.HttpExchange, move pending: qdx.mcp.PendingTool) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore } fails { qdx.core.QdxError } {
     let name = qdx.mcp.PendingTool.connection(pending).to_owned()
     let opened = try { app.connect_named(name, .None)? }
     match move opened {
@@ -1029,7 +1093,7 @@ pub fn App.install_mcp(mut app: App, args: qdx.cli.McpInstallArgs) -> () needs {
 }
 
 /// `qdx serve ...`: the remote API.
-pub fn App.serve_command(mut app: App, command: qdx.cli.ServeCommand) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+pub fn App.serve_command(mut app: App, command: qdx.cli.ServeCommand) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore } fails { qdx.core.QdxError } {
     match command {
         .Init(args) => {
             let template = qdx.remote.starter_server_yaml()
@@ -1057,7 +1121,7 @@ pub fn App.serve_command(mut app: App, command: qdx.cli.ServeCommand) -> () need
 
 /// `qdx serve`: the remote API over the connections a file names, or over the local profiles.
 /// `--check` judges the configuration, prints what it came to and listens nowhere.
-pub fn App.serve(mut app: App, args: qdx.cli.ServeArgs) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+pub fn App.serve(mut app: App, args: qdx.cli.ServeArgs) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore } fails { qdx.core.QdxError } {
     if args.config is .Some(path) {
         let document = qdx.remote.load_server_yaml(path.clone())?
         if args.check {
@@ -1112,7 +1176,7 @@ pub fn report_check(checked: qdx.remote.ConfigCheck) -> () needs { std.sys.Stdio
 }
 
 /// Serves the remote API over the profiles of `store` until `SIGINT` or `SIGTERM`.
-pub fn App.serve_store(mut app: App, move store: qdx.core.ProfileStore, move config: qdx.remote.RemoteServerConfig) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+pub fn App.serve_store(mut app: App, move store: qdx.core.ProfileStore, move config: qdx.remote.RemoteServerConfig) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore } fails { qdx.core.QdxError } {
     let bind = std.sys.SocketAddr.text(config.bind)
     let scheme = if config.tls is .Disabled { "http" } else { "https" }
     let server = qdx.remote.RemoteApiServer.new(store.clone(), config.clone())?
@@ -1137,7 +1201,7 @@ pub fn App.serve_store(mut app: App, move store: qdx.core.ProfileStore, move con
 
 /// Answers one connection of the remote API: what needs no driver is answered where it stands,
 /// and a request that waits for one gets it lent.
-pub fn App.answer_api(mut app: App, mut store: qdx.core.ProfileStore, mut server: qdx.remote.RemoteApiServer, move exchange: qdx.remote.RemoteExchange) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+pub fn App.answer_api(mut app: App, mut store: qdx.core.ProfileStore, mut server: qdx.remote.RemoteApiServer, move exchange: qdx.remote.RemoteExchange) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore } fails { qdx.core.QdxError } {
     let served = qdx.remote.RemoteApiServer.handle(mut server, exchange.request, .Some(exchange.peer))
     match move served {
         .Response(response) => qdx.remote.RemoteExchange.respond(move exchange, move response),
@@ -1148,7 +1212,7 @@ pub fn App.answer_api(mut app: App, mut store: qdx.core.ProfileStore, mut server
 /// Lends the driver a waiting request needs and answers its connection. The request has
 /// already checked everything but the driver: the connection exists, is exposed and allowed to
 /// the key, and its statement passed the policy. A connection that cannot be opened is the answer.
-pub fn App.lend_api_request(mut app: App, mut store: qdx.core.ProfileStore, move exchange: qdx.remote.RemoteExchange, move pending: qdx.remote.PendingRequest) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+pub fn App.lend_api_request(mut app: App, mut store: qdx.core.ProfileStore, move exchange: qdx.remote.RemoteExchange, move pending: qdx.remote.PendingRequest) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore } fails { qdx.core.QdxError } {
     let name = qdx.remote.PendingRequest.connection(pending).to_owned()
     let database = qdx.remote.PendingRequest.database(pending)
     let opened = try { open_profile_of(mut store, app.registry, name, database)? }
@@ -1335,7 +1399,7 @@ pub fn desktop_launch_state(mut app: App) -> qdx.ui.UiState needs { std.sys.Fs, 
 /// provided by `main` on the no-argument branch alone, so a headless command, the MCP server
 /// and the remote API never hold it: they start as fast as before and touch nothing of the
 /// desktop.
-pub fn launch_desktop() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier, ui.WindowHost } fails { qdx.core.QdxError } {
+pub fn launch_desktop() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore, qdx.core.QueryClassifier, ui.WindowHost } fails { qdx.core.QdxError } {
     let app = App.open(false)?
     let state = desktop_launch_state(mut app)?
     let host = UiHost.new(move app)
@@ -1349,7 +1413,7 @@ pub fn launch_desktop() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, st
 
 /// The desktop, as `main` runs it. A failure before the window opens is reported the way the
 /// CLI reports one and becomes the status `qdx.cli.exit_code_for_error` gives.
-pub fn desktop() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier, ui.WindowHost } {
+pub fn desktop() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore, qdx.core.QueryClassifier, ui.WindowHost } {
     try {
         launch_desktop()?
     } catch {
@@ -1365,11 +1429,11 @@ pub fn desktop() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.C
 pub fn main() -> u8 {
     let args = provide { std.sys.Host } { std.os.args() }
     if desktop_requested(args) {
-        provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.keychain.Security, qdx.tls.OpensslTls, qdx.core.SecretStore.OsKeychain(qdx.core.OsKeychainStore.new()), qdx.core.QueryClassifier.Policy, ui.WindowHost } {
+        provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.keychain.Security, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore.OsKeychain(qdx.core.OsKeychainStore.new()), qdx.core.QueryClassifier.Policy, ui.WindowHost } {
             desktop()
         }
     } else {
-        provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.keychain.Security, qdx.tls.OpensslTls, qdx.core.SecretStore.OsKeychain(qdx.core.OsKeychainStore.new()), qdx.core.QueryClassifier.Policy } {
+        provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.keychain.Security, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore.OsKeychain(qdx.core.OsKeychainStore.new()), qdx.core.QueryClassifier.Policy } {
             run()
         }
     }
@@ -1377,7 +1441,7 @@ pub fn main() -> u8 {
 
 /// Reads the command line and runs the command it names. A failure is reported the way the CLI
 /// reports one and becomes the status `qdx.cli.exit_code_for_error` gives.
-pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } {
+pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore, qdx.core.QueryClassifier } {
     try {
         dispatch()?
     } catch {
@@ -1387,7 +1451,7 @@ pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
 
 /// Reads the arguments and runs the command they name. Help and the version are printed without
 /// a store being opened.
-pub fn dispatch() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
+pub fn dispatch() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.os.Libc, std.sys.Signals, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
     let parsed = qdx.cli.parse_args(std.os.args())?
     match parsed {
         .Help(text) => {

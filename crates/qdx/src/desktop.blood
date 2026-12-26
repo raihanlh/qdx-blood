@@ -65,7 +65,7 @@ pub struct RunOutcome {
 /// takes it out when `remove` is set.
 ///
 /// Nothing here fails: what cannot be done is said in the state, and the window draws that.
-pub fn execute_ui_effects(mut app: App, mut s: qdx.ui.UiState, move effect: qdx.ui.Effect) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } {
+pub fn execute_ui_effects(mut app: App, mut s: qdx.ui.UiState, move effect: qdx.ui.Effect) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore, qdx.core.QueryClassifier } {
     match move effect {
         .None => ()
         .Run { tab_id, query, explain } => run_tab_query(mut app, mut s, tab_id, move query, explain),
@@ -96,7 +96,7 @@ pub fn UiHost.new(move app: App) -> UiHost {
 
 /// What the window loop calls for a message: `effect` is carried out, and then the state is
 /// served, so that what the message changed is on the screen with what it asked for.
-pub fn UiHost.carry_out(mut host: UiHost, mut s: qdx.ui.UiState, move effect: qdx.ui.Effect) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } {
+pub fn UiHost.carry_out(mut host: UiHost, mut s: qdx.ui.UiState, move effect: qdx.ui.Effect) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore, qdx.core.QueryClassifier } {
     execute_ui_effects(mut host.app, mut s, move effect)
     UiHost.serve(mut host, mut s)
 }
@@ -111,7 +111,7 @@ pub fn UiHost.carry_out(mut host: UiHost, mut s: qdx.ui.UiState, move effect: qd
 /// same for it; it is asked for again when it is opened anew, or when an edit on its
 /// connection was applied. So a server that cannot be reached holds the window for one attempt
 /// and no longer.
-pub fn UiHost.serve(mut host: UiHost, mut s: qdx.ui.UiState) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } {
+pub fn UiHost.serve(mut host: UiHost, mut s: qdx.ui.UiState) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore } {
     let shown: Option<str> = if qdx.ui.UiState.selected(s) is .Some(c) { .Some(c.name.clone()) } else { .None }
     if shown is .Some(name) {
         let fresh = if host.shown is .Some(last) { last != name } else { true }
@@ -161,7 +161,7 @@ priv fn run_asked(s: qdx.ui.UiState, id: u64) -> Option<RunAsked> {
 /// asked for, so `Restore` brings back its `:param` placeholders, and into the query history
 /// of the connection with the statement that ran. A draft that ran is marked run, and the tab
 /// that reviewed it becomes a plain query tab.
-fn run_tab_query(mut app: App, mut s: qdx.ui.UiState, tab_id: u64, move query: str, explain: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } {
+fn run_tab_query(mut app: App, mut s: qdx.ui.UiState, tab_id: u64, move query: str, explain: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore, qdx.core.QueryClassifier } {
     let asked = run_asked(s, tab_id)
     let .Some(asked) = asked else { return }
     let limits = (s.settings.general.default_row_limit, s.settings.general.default_timeout_ms)
@@ -183,7 +183,7 @@ fn run_tab_query(mut app: App, mut s: qdx.ui.UiState, tab_id: u64, move query: s
 /// Judged twice, on both texts: a value can put nothing into a statement that the person was
 /// not asked about, so a run whose text is riskier than the text the workbench judged, or that
 /// asks for a confirmation the other did not, is refused before a connection is opened.
-fn run_on_connection(mut app: App, connection: str, database: Option<str>, asked: str, text: str, plan_only: bool, locked: bool, limits: (u64, u64)) -> RunOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
+fn run_on_connection(mut app: App, connection: str, database: Option<str>, asked: str, text: str, plan_only: bool, locked: bool, limits: (u64, u64)) -> RunOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore, qdx.core.QueryClassifier } fails { qdx.core.QdxError } {
     let profile = app.profile(connection.clone())?
     let given = qdx.core.classify_query(profile.driver, asked, profile.env)
     let judged = qdx.core.classify_query(profile.driver, text.clone(), profile.env)
@@ -323,7 +323,7 @@ priv fn elapsed_ms_since(started: u64) -> u64 needs { std.sys.Clock } {
 /// connection are made to ask for their rows again, since what they show may have changed. An
 /// edit on a connection locked to readonly runs nowhere, and the open tab of the connection
 /// says so.
-fn apply_staged_edits(mut app: App, mut s: qdx.ui.UiState, connection: str, database: Option<str>, move edits: Vec<qdx.core.StagedEdit>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore, qdx.core.QueryClassifier } {
+fn apply_staged_edits(mut app: App, mut s: qdx.ui.UiState, connection: str, database: Option<str>, move edits: Vec<qdx.core.StagedEdit>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore, qdx.core.QueryClassifier } {
     let timeout_ms = s.settings.general.default_timeout_ms
     let locked = connection_locked(s, connection.clone())
     let driver: Option<qdx.core.DriverKind> = if qdx.ui.UiState.connection(s, connection.clone()) is .Some(c) { .Some(c.driver) } else { .None }
@@ -351,7 +351,7 @@ fn apply_staged_edits(mut app: App, mut s: qdx.ui.UiState, connection: str, data
 /// the profile with what the batch changed. `locked` is the lock of the connection as the
 /// workbench holds it: an edit on a connection locked either way runs nowhere, and no
 /// connection is opened for it.
-fn apply_on_connection(mut app: App, connection: str, database: Option<str>, edits: Vec<qdx.core.StagedEdit>, timeout_ms: u64, locked: bool) -> (qdx.core.ConnectionProfile, qdx.core.MutationResult) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } fails { qdx.core.QdxError } {
+fn apply_on_connection(mut app: App, connection: str, database: Option<str>, edits: Vec<qdx.core.StagedEdit>, timeout_ms: u64, locked: bool) -> (qdx.core.ConnectionProfile, qdx.core.MutationResult) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore } fails { qdx.core.QdxError } {
     let profile = app.profile(connection.clone())?
     if profile.readonly || locked {
         fail .ReadOnlyViolation("connection '$connection' is locked to readonly, so the staged edits were not applied")
@@ -404,7 +404,7 @@ fn refresh_drafts(mut app: App, mut s: qdx.ui.UiState) needs { std.sys.Fs } {
 /// what one round trip said about the server and how long it took. A schema that cannot be
 /// loaded leaves an empty tree, which says it was asked for, and the reason goes to the open
 /// tab when it is on that connection.
-fn load_schema(mut app: App, mut s: qdx.ui.UiState, connection: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } {
+fn load_schema(mut app: App, mut s: qdx.ui.UiState, connection: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore } {
     let loaded = try {
         let profile = app.profile(connection.clone())?
         let conn = app.connect(profile, .None)?
@@ -438,7 +438,7 @@ priv struct BrowseAsked {
 /// its row cap. The filter is whatever the driver reads, a `WHERE` predicate, a document
 /// filter or a key glob; the driver refuses what it will not run, and the refusal is the error
 /// of the tab.
-fn browse_tab(mut app: App, mut s: qdx.ui.UiState, tab_id: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.core.SecretStore } {
+fn browse_tab(mut app: App, mut s: qdx.ui.UiState, tab_id: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore } {
     let timeout_ms = s.settings.general.default_timeout_ms
     let asked: Option<BrowseAsked> = if qdx.ui.UiState.tab(s, tab_id) is .Some(tab) {
         if tab.kind is .Browse(b) {

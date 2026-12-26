@@ -1,14 +1,29 @@
 /// The root binary's own tests: the status and the text of `run` for the arguments it is
-/// given, the refusal of a driver this build does not speak to, the MCP loop over stdio, the
-/// text the commands print that `qdx.cli` lays out no other way, and the two guards in front
-/// of a statement that changes data: the readonly lock of a profile, and the terminal a
-/// confirmation is typed at.
+/// given, the eight factories this build registers and the refusal of a kind with none, the
+/// live in-memory SQLite and DuckDB databases through the root's own `open_local`, `query`,
+/// `schema_tree`, `object_schema`, `browse`, `explain`, `apply_edits` and `health`, the same
+/// two through the command path, the MCP loop over stdio, the text the commands print that
+/// `qdx.cli` lays out no other way, and the two guards in front of a statement that changes
+/// data: the readonly lock of a profile, and the terminal a confirmation is typed at.
 namespace qdx
 
 priv const INITIALIZE: str = r#"{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}"#
 priv const TOOLS_LIST: str = r#"{"jsonrpc": "2.0", "id": 2, "method": "tools/list"}"#
 
-/// An app over stores that touch no disk and no keychain.
+/// Tables with a foreign key between them and a view over both, written in what SQLite and
+/// DuckDB both read: what the live tests seed an in-memory database with.
+priv const LIVE_SEED: str = "
+CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), total REAL);
+CREATE VIEW big_orders AS
+    SELECT o.id, o.total, u.name AS user_name
+    FROM orders o JOIN users u ON u.id = o.user_id
+    WHERE o.total > 100;
+INSERT INTO users (id, name) VALUES (1, 'Ada'), (2, 'Grace');
+INSERT INTO orders (id, user_id, total) VALUES (10, 1, 250.5), (11, 1, 20.0), (12, 2, 300.0);
+"
+
+/// An app over stores that touch no disk and no keychain, with every driver registered.
 priv fn test_app() -> App {
     let app = App {
         store: qdx.core.ProfileStore.in_memory(),
@@ -16,9 +31,75 @@ priv fn test_app() -> App {
         registry: qdx.core.DriverRegistry.new<Factory>(),
         interactive: false,
     }
-    app.registry.register(.Postgres)
-    app.registry.register(.Mongo)
+    register_all_drivers(mut app.registry)
     app
+}
+
+/// An app over the stores of `config_dir`, with every driver registered: what a command runs
+/// with, where the query history a run is kept in has a directory to go to.
+priv fn live_app(config_dir: str) -> App {
+    let app = App {
+        store: qdx.core.ProfileStore.with_path(std.path.join(config_dir, "connections.toml")),
+        remotes: qdx.core.RemoteHostStore.with_path(std.path.join(config_dir, "remotes.yaml")),
+        registry: qdx.core.DriverRegistry.new<Factory>(),
+        interactive: false,
+    }
+    register_all_drivers(mut app.registry)
+    app
+}
+
+/// A policy that may change the database, and one that may only read.
+priv fn write_policy() -> qdx.core.ExecutionPolicy {
+    qdx.core.ExecutionPolicy { readonly: false, max_rows: 100, timeout_ms: 5_000 }
+}
+
+priv fn read_policy() -> qdx.core.ExecutionPolicy {
+    qdx.core.ExecutionPolicy { readonly: true, max_rows: 100, timeout_ms: 5_000 }
+}
+
+/// True when the rows of the tabular `result` are exactly `want`, cell by cell.
+priv fn rows_are(result: qdx.core.QueryResult, want: Vec<Vec<qdx.core.DataValue>>) -> bool {
+    let got = qdx.core.QueryResult.as_tabular(result)
+    let .Some(tab) = got else { return false }
+    if tab.rows.len() != want.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if tab.rows[i].len() != want[i].len() {
+            return false
+        }
+        for j in 0..want[i].len() {
+            if !qdx.core.DataValue.eq(tab.rows[i][j].clone(), want[i][j].clone()) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// The names of the containers of every namespace of `tree`, each as `name:kind`.
+priv fn containers_of(tree: qdx.core.SchemaTree) -> Vec<str> {
+    let out: Vec<str> = []
+    for ns in tree.namespaces {
+        for container in ns.containers {
+            out.push("${ns.name}.${container.name}:${qdx.core.ContainerKind.label(container.kind)}")
+        }
+    }
+    out
+}
+
+/// The edits of a user's name on the row of `id`: one staged cell edit on `users`.
+priv fn rename_user(id: i64, move name: str) -> qdx.core.StagedEdit {
+    let key: Vec<(str, qdx.core.DataValue)> = [("id", .Int(id))]
+    qdx.core.StagedEdit { id: std.Uuid.nil(), r#namespace: "main", container: "users", primary_key: key, column: "name", old_value: .Null, new_value: .String(name) }
+}
+
+/// The first rows of the big orders, newest first: what a browse with a filter brings back.
+priv fn big_orders_first() -> Vec<Vec<qdx.core.DataValue>> {
+    let out: Vec<Vec<qdx.core.DataValue>> = []
+    out.push(std.slice.to_vec([.Int(12), .Int(2), .Float(300.0)]))
+    out.push(std.slice.to_vec([.Int(10), .Int(1), .Float(250.5)]))
+    out
 }
 
 /// A PostgreSQL profile called `name` on the loopback's port 1, where nothing listens: a run
@@ -49,7 +130,7 @@ test "the status of a failure is 0, 1, 2 or 3 by its kind, and it is reported on
 test "qdx --version prints the version, and an unknown command is a usage error" {
     let mem = qdx.core.MemorySecretStore.new()
     defer qdx.core.MemorySecretStore.release(move mem)
-    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
         provide { std.sys.Env.Test, std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
             std.sys.Env.Test.push_arg("--version")
             std.sys.Stdio.Capture.clear_stdout()
@@ -84,14 +165,36 @@ test "qdx --version prints the version, and an unknown command is a usage error"
     }
 }
 
-test "a profile of a driver this build does not speak to is refused before a credential is read" {
+test "every driver this build links has a factory, and a kind with none is refused before a credential is read" {
     let mem = qdx.core.MemorySecretStore.new()
     defer qdx.core.MemorySecretStore.release(move mem)
-    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
         provide { qdx.core.SecretStore.Memory(mem) } {
             let app = test_app()
-            assert Factory.Postgres.kind() == .Postgres && Factory.Mongo.kind() == .Mongo
-            assert Factory.Postgres.capabilities().contains(.SQL) && Factory.Mongo.capabilities().contains(.DOCUMENT)
+            assert qdx.core.DriverRegistry.len(app.registry) == 8
+            // What each package offers before any connection is open: its kind and what a
+            // driver of it can do, from the factory and from the registry alike.
+            let relational = "SQL | EXPLAIN | TRANSACTIONS | SCHEMA_STRICT | FOREIGN_KEYS"
+            let offered: Vec<(Factory, qdx.core.DriverKind, str)> = [
+                (.Postgres, .Postgres, relational.clone()),
+                (.Mongo, .Mongo, "DOCUMENT | EXPLAIN"),
+                (.Sqlite, .Sqlite, relational.clone()),
+                (.Redis, .Redis, "KEY_VALUE"),
+                (.Clickhouse, .Clickhouse, "SQL | EXPLAIN | SCHEMA_STRICT"),
+                (.Mysql, .Mysql, relational.clone()),
+                (.Mariadb, .Mariadb, relational.clone()),
+                (.Duckdb, .Duckdb, relational),
+            ]
+            for (factory, kind, label) in offered {
+                assert qdx.core.DriverFactory.kind(factory) == kind
+                assert qdx.core.DriverCapabilities.label(qdx.core.DriverFactory.capabilities(factory)) == label
+                assert qdx.core.DriverRegistry.has(app.registry, kind)
+                assert qdx.core.DriverCapabilities.label(qdx.core.DriverRegistry.get(app.registry, kind)?.capabilities()) == label
+            }
+            // MySQL and MariaDB are one package with two flavors: the same capabilities under two kinds.
+            assert Factory.Mysql != Factory.Mariadb
+
+            // A registry with no factory for a kind refuses it before a credential is read.
             let profile = qdx.core.ConnectionProfile {
                 name: "cache",
                 driver: .Redis,
@@ -106,8 +209,10 @@ test "a profile of a driver this build does not speak to is refused before a cre
                 created_at: "",
                 updated_at: "",
             }
+            let partial = qdx.core.DriverRegistry.new<Factory>()
+            partial.register(.Postgres)
             // No credential is stored for the profile: reading one would fail another way.
-            let opened = try { open_local(mut app.store, app.registry, profile, .None)? }
+            let opened = try { open_local(mut app.store, partial, profile, .None)? }
             match move opened {
                 .Ok(conn) => {
                     Conn.close(move conn)
@@ -115,7 +220,28 @@ test "a profile of a driver this build does not speak to is refused before a cre
                 },
                 .Err(e) => assert qdx.core.QdxError.display(e) == "invalid input: unsupported driver 'redis'",
             }
-            assert unsupported(.Sqlite).exit_code() == qdx.cli.EXIT_USAGE_ERROR
+            assert unsupported(.Clickhouse).exit_code() == qdx.cli.EXIT_USAGE_ERROR
+            assert qdx.core.QdxError.display(unsupported(.Clickhouse)) == "invalid input: unsupported driver 'clickhouse': this build connects to postgres, mongo, redis, sqlite, clickhouse, mysql, mariadb and duckdb"
+
+            // The network drivers are built from their URI alone and reach their server on the
+            // first call: each opens here, where nothing listens, and closes with nothing open.
+            let endpoints: Vec<(qdx.core.DriverKind, str)> = [
+                (.Redis, "redis://127.0.0.1:1/0"),
+                (.Clickhouse, "clickhouse://127.0.0.1:1"),
+                (.Mysql, "mysql://127.0.0.1:1/shop"),
+                (.Mariadb, "mariadb://127.0.0.1:1/shop"),
+            ]
+            for (kind, uri) in endpoints {
+                let _ = app.store.add_profile(qdx.core.AddProfileRequest { name: "endpoint", driver: kind, uri: qdx.crypto.SecretString.new(uri), env: .Local, readonly: .Some(true), replace: true })?
+                let conn = open_profile_of(mut app.store, app.registry, "endpoint", .None)?
+                let variant = if conn is .Redis(_) { "redis" } else if conn is .Clickhouse(_) { "clickhouse" } else if conn is .Mysql(_) { "mysql" } else { "other" }
+                // MySQL and MariaDB are held by the one variant that speaks both flavors.
+                let expected = if kind == .Mariadb { "mysql" } else { qdx.core.DriverKind.label(kind) }
+                assert variant == expected && variant != "other"
+                Conn.close(move conn)
+            }
+            // A file-based profile opened for its own database again opens the same file.
+            assert is_own_database(.Some(":memory:"), ":memory:") && !is_own_database(.Some(":memory:"), "main")
         }
     }
 }
@@ -123,7 +249,7 @@ test "a profile of a driver this build does not speak to is refused before a cre
 test "connections list over an empty config dir says so, and a missing profile is not found" {
     let mem = qdx.core.MemorySecretStore.new()
     defer qdx.core.MemorySecretStore.release(move mem)
-    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
         let dir = std.test.TempDir.with_prefix("qdx-root")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { std.sys.Env.Test, std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
@@ -172,7 +298,7 @@ test "connections list over an empty config dir says so, and a missing profile i
 test "qdx with no argument is the desktop workbench, opened over the local profiles, the settings and the waiting drafts" {
     let mem = qdx.core.MemorySecretStore.new()
     defer qdx.core.MemorySecretStore.release(move mem)
-    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
         let dir = std.test.TempDir.with_prefix("qdx-root-desktop")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { std.sys.Env.Test, std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
@@ -208,7 +334,7 @@ test "qdx with no argument is the desktop workbench, opened over the local profi
                 registry: qdx.core.DriverRegistry.new<Factory>(),
                 interactive: false,
             }
-            app.registry.register(.Postgres)
+            register_all_drivers(mut app.registry)
             let state = desktop_launch_state(mut app)?
             assert state.connections.len() == 2 && state.connections[0].name == "local-pg" && state.connections[1].name == "prod-pg"
             assert state.connections[0].env is .Local && !state.connections[0].readonly && state.connections[0].tls_mode == .Require
@@ -247,7 +373,7 @@ test "qdx with no argument is the desktop workbench, opened over the local profi
 test "an API key is minted with its raw form shown once, then listed without it" {
     let mem = qdx.core.MemorySecretStore.new()
     defer qdx.core.MemorySecretStore.release(move mem)
-    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
         let dir = std.test.TempDir.with_prefix("qdx-root-keys")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { std.sys.Env.Test, std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
@@ -290,7 +416,7 @@ test "an API key is minted with its raw form shown once, then listed without it"
 test "the MCP loop answers initialize and tools/list over stdio with fifteen tools" {
     let mem = qdx.core.MemorySecretStore.new()
     defer qdx.core.MemorySecretStore.release(move mem)
-    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
         provide { std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
             let app = test_app()
             // Line endings may be CRLF or LF, the last line may have none, and a notification gets no answer.
@@ -312,7 +438,7 @@ test "the MCP loop answers initialize and tools/list over stdio with fifteen too
 test "a waiting MCP tool whose connection cannot be opened is answered, never left hanging" {
     let mem = qdx.core.MemorySecretStore.new()
     defer qdx.core.MemorySecretStore.release(move mem)
-    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
         provide { std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
             let app = test_app()
             // A profile nothing listens behind: port 1 of the loopback refuses every connection.
@@ -408,7 +534,7 @@ priv fn occurrences(text: str, part: str) -> u64 {
 test "a readonly profile refuses a statement that changes data before anything is asked of the operator" {
     let mem = qdx.core.MemorySecretStore.new()
     defer qdx.core.MemorySecretStore.release(move mem)
-    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
         provide { std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
             let app = test_app()
             unreachable_profile(mut app.store, "locked", .Local, true)?
@@ -456,7 +582,7 @@ test "a readonly profile refuses a statement that changes data before anything i
 test "a confirmation is asked only at a terminal; without one nothing is printed and nothing is read" {
     let mem = qdx.core.MemorySecretStore.new()
     defer qdx.core.MemorySecretStore.release(move mem)
-    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
         provide { std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
             let app = test_app()
             unreachable_profile(mut app.store, "open", .Local, false)?
@@ -529,7 +655,7 @@ test "a confirmation is asked only at a terminal; without one nothing is printed
 test "a query with --explain is planned, and --analyze is refused on a readonly profile before anything is opened" {
     let mem = qdx.core.MemorySecretStore.new()
     defer qdx.core.MemorySecretStore.release(move mem)
-    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
         provide { std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
             let app = test_app()
             unreachable_profile(mut app.store, "locked", .Local, true)?
@@ -556,7 +682,7 @@ test "a query with --explain is planned, and --analyze is refused on a readonly 
 test "remote hosts are exported as a manifest, imported back without their keys, and tested" {
     let mem = qdx.core.MemorySecretStore.new()
     defer qdx.core.MemorySecretStore.release(move mem)
-    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
         provide { std.sys.Stdio.Capture, std.sys.Env.Test, qdx.core.SecretStore.Memory(mem) } {
             let dir = std.test.TempDir.with_prefix("qdx-remotes-cli")?
             defer std.test.TempDir.close_quiet(move dir)
@@ -608,7 +734,7 @@ test "remote hosts are exported as a manifest, imported back without their keys,
 test "serve healthcheck reports a host that answers, and ends with a failure for one that does not" {
     let mem = qdx.core.MemorySecretStore.new()
     defer qdx.core.MemorySecretStore.release(move mem)
-    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
         provide { std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem) } {
             // Nothing listens on the loopback's port 1: the probe is the failure of the command.
             std.sys.Stdio.Capture.clear_stdout()
@@ -617,6 +743,182 @@ test "serve healthcheck reports a host that answers, and ends with a failure for
             let status = try { app.serve_command(.Healthcheck(qdx.cli.ServeHealthcheckArgs { url: "http://127.0.0.1:1/healthz", timeout_ms: 500 }))?; 0u8 } catch { e => exit_with_error(e) }
             assert status == 1 && std.sys.Stdio.Capture.stdout_text()? == ""
             assert std.sys.Stdio.Capture.stderr_text()?.starts_with("error: connection error: healthcheck request failed: ")
+        }
+    }
+}
+
+test "a live in-memory SQLite database is opened, seeded, browsed, described, planned, edited and closed through the root's own helpers" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
+        provide { std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
+            let app = test_app()
+            let profile = app.store.add_profile(qdx.core.AddProfileRequest { name: "mem-sqlite", driver: .Sqlite, uri: qdx.crypto.SecretString.new("sqlite://:memory:"), env: .Local, readonly: .Some(false) })?
+            assert profile.host == "local" && profile.database is .Some(path) && path == ":memory:" && profile.tls_mode == .Disable && !profile.readonly
+            // The registry says the kind can be opened, the stored URI names the file, and the
+            // connection is the SQLite one. An in-memory database lives as long as this
+            // connection, so everything below runs on it.
+            let conn = open_local(mut app.store, app.registry, profile, .None)?
+            defer Conn.close(move conn)
+            assert conn is .Sqlite(_)
+            let round_trip = health(conn)?
+            assert round_trip.driver_version.starts_with("SQLite 3.") && round_trip.latency_ms < 5_000
+            // Seeded under a write policy: each of the five statements reports what it changed.
+            let seeded = query(conn, LIVE_SEED, write_policy())?
+            assert seeded.len() == 5
+            for r in seeded {
+                assert r.result is .Mutation(_) && r.warnings.is_empty()
+            }
+            // The schema tree, the structure of two of its objects, and a filtered page of one.
+            let tree = schema_tree(conn)?
+            assert tree.namespaces.len() == 1 && tree.namespaces[0].name == "main" && tree.namespaces[0].kind == qdx.core.NamespaceKind.Schema
+            assert containers_of(tree) == ["main.big_orders:view", "main.orders:table", "main.users:table"]
+            let users = object_schema(conn, "main", "users")?
+            assert users.kind == qdx.core.ContainerKind.Table && users.primary_key == ["id"] && users.fields.len() == 2 && users.fields[0].data_type == "INTEGER" && users.fields[1].data_type == "TEXT"
+            let orders = object_schema(conn, "main", "orders")?
+            assert orders.foreign_keys.len() == 1 && orders.foreign_keys[0].column == "user_id" && orders.foreign_keys[0].referenced_table == "users"
+            let page = browse(conn, qdx.core.BrowseRequest { r#namespace: "main", container: "orders", filter: .Some("WHERE total > 100"), order_by: .Some("id DESC"), limit: 10 }, read_policy())?
+            assert rows_are(page, big_orders_first()) && page.warnings.is_empty()
+            // A plan is outlined and never run; SQLite cannot measure one, and says so.
+            let plan = explain(conn, "SELECT o.id FROM orders o JOIN users u ON u.id = o.user_id WHERE u.name = 'Ada'", false, read_policy())?
+            assert plan.root.operation == "QUERY PLAN" && plan.root.children.len() == 2 && plan.total_cost is .None && plan.execution_time_ms is .None
+            match try explain(conn, "SELECT * FROM orders", true, read_policy()) {
+                .Err(e) => assert e is .InvalidInput(_),
+                .Ok(_) => assert false,
+            }
+            // A staged edit applies under the write policy; a readonly policy changes nothing.
+            let renamed = apply_edits(conn, [rename_user(2, "Grete")], write_policy())?
+            assert renamed.affected_rows == 1
+            let names = query(conn, "SELECT name FROM users ORDER BY id", read_policy())?
+            assert names.len() == 1 && rows_are(names.get(0)?, [[.String("Ada")], [.String("Grete")]])
+            match try query(conn, "DELETE FROM orders WHERE id = 10", read_policy()) {
+                .Err(e) => assert e is .ReadOnlyViolation(_),
+                .Ok(_) => assert false,
+            }
+            // What reaches outside the database is refused under the write policy too, before the engine hears of it.
+            match try query(conn, "ATTACH DATABASE ':memory:' AS other", write_policy()) {
+                .Err(e) => assert e is .ReadOnlyViolation(_) | .PolicyBlocked(_),
+                .Ok(_) => assert false,
+            }
+
+            // The command path over a profile of a config directory. Each run opens the
+            // in-memory database afresh, so a run shows what an empty database answers, and the
+            // history of what ran is kept in that directory.
+            let dir = std.test.TempDir.with_prefix("qdx-root-sqlite")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let cli = live_app(std.test.TempDir.path(dir))
+            let _ = cli.store.add_profile(qdx.core.AddProfileRequest { name: "scratch-sqlite", driver: .Sqlite, uri: qdx.crypto.SecretString.new("sqlite://:memory:"), env: .Local, readonly: .Some(false) })?
+            std.sys.Stdio.Capture.clear_stdout()
+            cli.query(qdx.cli.QueryArgs { profile: "scratch-sqlite", query: .Some("SELECT 1 AS one, 'x' AS letter"), format: .Jsonl })?
+            assert std.sys.Stdio.Capture.stdout_text()? == "{\"one\":1,\"letter\":\"x\"}\n"
+            // A change is refused under the readonly policy a run has without `--allow-write`,
+            // at the driver; with it, the same run writes a table and a row into it.
+            let refused = try { cli.query(qdx.cli.QueryArgs { profile: "scratch-sqlite", query: .Some("INSERT INTO users (id, name) VALUES (3, 'Linus')"), format: .Jsonl })?; "none" } catch { e => qdx.core.QdxError.display(e) }
+            assert refused.starts_with("operation blocked by readonly policy")
+            std.sys.Stdio.Capture.clear_stdout()
+            cli.query(qdx.cli.QueryArgs { profile: "scratch-sqlite", query: .Some("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes VALUES (1, 'first')"), format: .Jsonl, allow_write: true })?
+            let written = std.sys.Stdio.Capture.stdout_text()?
+            assert written.lines().len() == 2 && written.contains("\"affected_rows\":1")
+            // `qdx query --explain` prints the plan instead of running anything, and `qdx schema`
+            // prints the one, empty schema of a fresh database.
+            std.sys.Stdio.Capture.clear_stdout()
+            cli.query(qdx.cli.QueryArgs { profile: "scratch-sqlite", query: .Some("SELECT 1"), explain: true })?
+            let shown = std.sys.Stdio.Capture.stdout_text()?
+            assert shown.starts_with("-> ") && !shown.contains("row(s)")
+            std.sys.Stdio.Capture.clear_stdout()
+            cli.schema(qdx.cli.SchemaArgs { profile: "scratch-sqlite", format: .Json })?
+            let schema = std.sys.Stdio.Capture.stdout_text()?
+            assert schema.contains("\"name\": \"main\"") && schema.contains("\"containers\": []")
+            // A profile locked to readonly opens the same database, and reads it.
+            let locked = cli.store.add_profile(qdx.core.AddProfileRequest { name: "locked-sqlite", driver: .Sqlite, uri: qdx.crypto.SecretString.new("sqlite://:memory:"), env: .Local, readonly: .Some(true) })?
+            let locked_conn = open_profile_of(mut cli.store, cli.registry, "locked-sqlite", .Some("main"))?
+            defer Conn.close(move locked_conn)
+            assert locked.readonly && qdx.core.DriverRegistry.get(cli.registry, locked.driver)?.kind() == .Sqlite
+            let one = query(locked_conn, "SELECT 2 + 2", read_policy())?
+            assert rows_are(one.get(0)?, [[.Int(4)]])
+        }
+    }
+}
+
+test "a live in-memory DuckDB database is opened, seeded, browsed, described, planned, edited and closed through the root's own helpers" {
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
+        provide { std.sys.Stdio.Capture, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy } {
+            let app = test_app()
+            let profile = app.store.add_profile(qdx.core.AddProfileRequest { name: "mem-duckdb", driver: .Duckdb, uri: qdx.crypto.SecretString.new("duckdb://:memory:"), env: .Local, readonly: .Some(false) })?
+            assert profile.host == "local" && profile.database is .Some(path) && path == ":memory:" && profile.tls_mode == .Disable && !profile.readonly
+            let conn = open_local(mut app.store, app.registry, profile, .None)?
+            defer Conn.close(move conn)
+            assert conn is .Duckdb(_) && !(conn is .Sqlite(_))
+            let round_trip = health(conn)?
+            assert round_trip.driver_version.starts_with("DuckDB v") && round_trip.latency_ms < 5_000
+            let seeded = query(conn, LIVE_SEED, write_policy())?
+            assert seeded.len() == 5
+            for r in seeded {
+                assert r.result is .Mutation(_) && r.warnings.is_empty()
+            }
+            // DuckDB keeps the row count of every table, so the tree and the objects say how
+            // big they are; SQLite does not.
+            let tree = schema_tree(conn)?
+            assert tree.namespaces.len() == 1 && tree.namespaces[0].name == "main"
+            assert containers_of(tree) == ["main.big_orders:view", "main.orders:table", "main.users:table"]
+            assert qdx.core.SchemaTree.find_container(tree, "main", "orders") is .Some(orders_node) && orders_node.estimated_rows == .Some(3)
+            let users = object_schema(conn, "main", "users")?
+            assert users.primary_key == ["id"] && users.estimated_rows == .Some(2) && users.fields.len() == 2 && users.fields[0].data_type == "INTEGER" && users.fields[1].data_type == "VARCHAR"
+            let orders = object_schema(conn, "main", "orders")?
+            assert orders.foreign_keys.len() == 1 && orders.foreign_keys[0].column == "user_id" && orders.foreign_keys[0].referenced_table == "users"
+            let page = browse(conn, qdx.core.BrowseRequest { r#namespace: "main", container: "orders", filter: .Some("WHERE total > 100"), order_by: .Some("id DESC"), limit: 10 }, read_policy())?
+            assert rows_are(page, big_orders_first()) && page.warnings.is_empty()
+            // A plan is estimated without running the statement, and measured by running it.
+            let plan = explain(conn, "SELECT o.id FROM orders o JOIN users u ON u.id = o.user_id WHERE u.name = 'Ada'", false, read_policy())?
+            assert plan.total_cost is .None && plan.execution_time_ms is .None && plan.root.children.len() >= 1 && plan.raw_json is .List { .. }
+            let measured = explain(conn, "SELECT * FROM orders", true, read_policy())?
+            assert measured.execution_time_ms is .Some(_) && measured.raw_json is .Object { .. }
+            let renamed = apply_edits(conn, [rename_user(2, "Grete")], write_policy())?
+            assert renamed.affected_rows == 1
+            let names = query(conn, "SELECT name FROM users ORDER BY id", read_policy())?
+            assert names.len() == 1 && rows_are(names.get(0)?, [[.String("Ada")], [.String("Grete")]])
+            match try query(conn, "DELETE FROM orders WHERE id = 10", read_policy()) {
+                .Err(e) => assert e is .ReadOnlyViolation(_),
+                .Ok(_) => assert false,
+            }
+            // What reaches a file is refused under the write policy too, before the engine hears of it.
+            match try query(conn, "SELECT * FROM read_csv('/etc/passwd')", write_policy()) {
+                .Err(e) => assert qdx.core.QdxError.display(e).contains("read_csv"),
+                .Ok(_) => assert false,
+            }
+
+            // The command path, over a profile of a config directory: a fresh database per run.
+            let dir = std.test.TempDir.with_prefix("qdx-root-duckdb")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let cli = live_app(std.test.TempDir.path(dir))
+            let _ = cli.store.add_profile(qdx.core.AddProfileRequest { name: "scratch-duckdb", driver: .Duckdb, uri: qdx.crypto.SecretString.new("duckdb://:memory:"), env: .Local, readonly: .Some(false) })?
+            std.sys.Stdio.Capture.clear_stdout()
+            cli.query(qdx.cli.QueryArgs { profile: "scratch-duckdb", query: .Some("SELECT 1 AS one, 'x' AS letter"), format: .Jsonl })?
+            assert std.sys.Stdio.Capture.stdout_text()? == "{\"one\":1,\"letter\":\"x\"}\n"
+            let refused = try { cli.query(qdx.cli.QueryArgs { profile: "scratch-duckdb", query: .Some("INSERT INTO users (id, name) VALUES (3, 'Linus')"), format: .Jsonl })?; "none" } catch { e => qdx.core.QdxError.display(e) }
+            assert refused.starts_with("operation blocked by readonly policy")
+            std.sys.Stdio.Capture.clear_stdout()
+            cli.query(qdx.cli.QueryArgs { profile: "scratch-duckdb", query: .Some("CREATE TABLE notes (id INTEGER PRIMARY KEY, body VARCHAR); INSERT INTO notes VALUES (1, 'first')"), format: .Jsonl, allow_write: true })?
+            let written = std.sys.Stdio.Capture.stdout_text()?
+            assert written.lines().len() == 2 && written.contains("\"affected_rows\":1")
+            // `--analyze` runs the statement for its plan; a profile locked to readonly refuses
+            // it before a connection is opened, and prints nothing.
+            std.sys.Stdio.Capture.clear_stdout()
+            cli.query(qdx.cli.QueryArgs { profile: "scratch-duckdb", query: .Some("SELECT 42 AS answer"), explain: true, analyze: true })?
+            let measured_text = std.sys.Stdio.Capture.stdout_text()?
+            assert measured_text.starts_with("-> ") && measured_text.contains("Execution time: ")
+            let _ = cli.store.add_profile(qdx.core.AddProfileRequest { name: "locked-duckdb", driver: .Duckdb, uri: qdx.crypto.SecretString.new("duckdb://:memory:"), env: .Local, readonly: .Some(true) })?
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let status = try { cli.query(qdx.cli.QueryArgs { profile: "locked-duckdb", query: .Some("SELECT 42 AS answer"), explain: true, analyze: true })?; 0u8 } catch { e => exit_with_error(e) }
+            assert status == 3 && std.sys.Stdio.Capture.stdout_text()? == ""
+            assert std.sys.Stdio.Capture.stderr_text()? == "error: operation blocked by readonly policy: connection 'locked-duckdb' is readonly; EXPLAIN ANALYZE runs the statement, so it is not permitted\n"
+            std.sys.Stdio.Capture.clear_stdout()
+            cli.schema(qdx.cli.SchemaArgs { profile: "scratch-duckdb", format: .Json })?
+            let schema = std.sys.Stdio.Capture.stdout_text()?
+            assert schema.contains("\"name\": \"main\"") && schema.contains("\"containers\": []")
         }
     }
 }
