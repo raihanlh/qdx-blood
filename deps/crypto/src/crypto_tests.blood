@@ -90,6 +90,14 @@ test "random_bytes returns the requested length, never all zeros, and differs be
     }
 }
 
+test "md5 matches the RFC 1321 vectors for empty string, abc and message digest" {
+    provide { Openssl } {
+        assert md5_hex("") == "d41d8cd98f00b204e9800998ecf8427e"
+        assert md5_hex("abc") == "900150983cd24fb0d6963f7d28e17f72"
+        assert md5_hex("message digest") == "f96b697d7cb7938d525a2f31aaf161d0"
+    }
+}
+
 test "sha256 matches the NIST vectors for abc, the empty string and the 56-byte message" {
     provide { Openssl } {
         assert std.enc.hex_str(sha256("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"

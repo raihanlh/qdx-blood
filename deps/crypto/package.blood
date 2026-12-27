@@ -11,6 +11,7 @@ Package {
         symbols: [
             "qdx_crypto_rand_bytes",
             "qdx_crypto_ct_eq",
+            "qdx_crypto_md5",
             "qdx_crypto_sha256",
             "qdx_crypto_aes256_gcm_seal",
             "qdx_crypto_aes256_gcm_open",

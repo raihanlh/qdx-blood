@@ -111,6 +111,19 @@ pub fn random_bytes(len: u64) -> Vec<u8> needs { Openssl } fails { Error } {
     out
 }
 
+/// The MD5 digest of `data`, used only for PostgreSQL `AuthenticationMD5Password` (code 5).
+pub fn md5(data: [u8]) -> [u8; 16] needs { Openssl } {
+    let out: [u8; 16] = [0; 16]
+    let rc = Openssl.md5(data, mut out)
+    assert rc == C_OK
+    out
+}
+
+/// The MD5 digest of `data` as 32 lowercase hex digits.
+pub fn md5_hex(data: [u8]) -> str needs { Openssl } {
+    std.enc.hex_str(md5(data))
+}
+
 /// The SHA-256 of `data`.
 pub fn sha256(data: [u8]) -> [u8; 32] needs { Openssl } {
     let out: [u8; 32] = [0; 32]

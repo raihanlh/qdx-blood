@@ -1310,7 +1310,11 @@ test "backend messages are decoded from their frames, and a short one is refused
         _ => assert false,
     }
     match decode_backend('R', joined([be32(5), filled(1, 4)]))? {
-        .AuthenticationOther { code } => assert code == 5,
+        .AuthenticationMd5Password { salt } => assert salt == [1, 1, 1, 1],
+        _ => assert false,
+    }
+    match decode_backend('R', joined([be32(7), filled(1, 4)]))? {
+        .AuthenticationOther { code } => assert code == 7,
         _ => assert false,
     }
     match decode_backend('I', sb(""))? {
@@ -1388,6 +1392,7 @@ priv fn kind_of(move msg: PgBackendMsg) -> str {
         .AuthenticationSasl { mechanisms } => "AuthenticationSasl ${std.text.join(mechanisms, "+")}"
         .AuthenticationSaslContinue { data } => "AuthenticationSaslContinue ${lossy_text(data)}"
         .AuthenticationSaslFinal { data } => "AuthenticationSaslFinal ${lossy_text(data)}"
+        .AuthenticationMd5Password { .. } => "AuthenticationMd5Password"
         .AuthenticationOther { code } => "AuthenticationOther $code"
         .ParameterDescription { param_oids } => "ParameterDescription ${param_oids.len()}"
         .EmptyQueryResponse => "EmptyQueryResponse"
@@ -1889,17 +1894,25 @@ test "a session logs in by SCRAM-SHA-256, and refuses a server that cannot prove
             .Err(.Auth(text)) => assert text == "the server did not prove it knows the password",
             other => assert false,
         }
-        // A server that only offers a mechanism this driver does not speak, or asks for MD5.
+        // A server that only offers a mechanism this driver does not speak, or asks for GSSAPI.
         let plus_only = joined([frame('R', joined([be32(10), cstr("SCRAM-SHA-256-PLUS"), nul()])), ready()])
         match try login_sent(plus_only, login) {
             .Err(.Auth(text)) => assert text == "the server offers no SCRAM-SHA-256",
             other => assert false,
         }
-        let md5 = joined([frame('R', joined([be32(5), filled(1, 4)])), ready()])
-        match try login_sent(md5, login) {
-            .Err(.AuthUnsupported { method }) => assert method == 5,
+        let gss = joined([frame('R', joined([be32(7), filled(1, 4)])), ready()])
+        match try login_sent(gss, login) {
+            .Err(.AuthUnsupported { method }) => assert method == 7,
             other => assert false,
         }
+        // MD5 password authentication (code 5) answers with `md5` + hex(md5(hex(md5(pw||user))||salt)).
+        assert pg_md5_password("postgres", "secret", [1, 2, 3, 4]) == "md5bb41a296aab6baccb36ff243a562abff"
+        let md5_salt: [u8; 4] = [1, 2, 3, 4]
+        let md5_login = PgLogin { user: "postgres", password: "secret", database: "app", application_name: "qdx", scram_nonce: .None }
+        let md5_script = joined([frame('R', joined([be32(5), md5_salt.to_vec()])), frame('R', be32(0)), logged_in_tail()])
+        let md5_sent = login_sent(md5_script, md5_login)?
+        assert md5_sent.contains("md5bb41a296aab6baccb36ff243a562abff")
+        assert !md5_sent.contains("secret")
         // A refused login is the server's error, formatted and passed on.
         let refused = joined([server_error("28P01", "password authentication failed for user \"app\"", "", "")])
         match try login_sent(refused, login) {

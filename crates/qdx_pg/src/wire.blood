@@ -275,11 +275,13 @@ priv fn tag_and_nul(code: u8) -> Vec<u8> {
 pub enum PgBackendMsg {
     AuthenticationOk
     AuthenticationCleartextPassword
+    /// The 4-byte salt for legacy PostgreSQL MD5 password authentication (code 5).
+    AuthenticationMd5Password { salt: [u8; 4] }
     /// The SASL mechanisms the server offers, by name.
     AuthenticationSasl { mechanisms: Vec<str> }
     AuthenticationSaslContinue { data: Vec<u8> }
     AuthenticationSaslFinal { data: Vec<u8> }
-    /// Any other authentication request (`MD5`, GSS, SSPI, ...), which this driver refuses by
+    /// Any other authentication request (GSS, SSPI, ...), which this driver refuses by
     /// its code rather than answer with the password.
     AuthenticationOther { code: u32 }
     /// The types of a prepared statement's parameters, by OID.
@@ -425,6 +427,12 @@ pub fn decode_backend(tag: u8, body: [u8]) -> PgBackendMsg fails { WireError } {
         }
         if code == 3 {
             return .AuthenticationCleartextPassword
+        }
+        if code == 5 {
+            let raw = MsgReader.take(mut r, 4, "the salt of an MD5 authentication request")?
+            let salt: [u8; 4] = [0; 4]
+            std.slice.copy_bytes(mut salt, raw)
+            return .AuthenticationMd5Password { salt }
         }
         if code == 10 {
             let mechanisms: Vec<str> = []
@@ -1184,9 +1192,23 @@ pub struct PgLogin {
 /// Sends the `StartupMessage` of `login` and authenticates, until the server is ready for a
 /// query. The session asks for UTF-8 text, which is what the decoders read.
 ///
-/// Three authentications are spoken: none, a cleartext password, and SCRAM-SHA-256, which is
-/// what a current server asks for by default. Anything else (`MD5`, GSS, SSPI) is refused by
-/// its code: this driver holds no MD5, and never answers a method it does not know.
+/// Computes PostgreSQL's MD5 password challenge response:
+/// `"md5" + hex(md5(hex(md5(password || user)) || salt))`.
+pub fn pg_md5_password(user: str, password: str, salt: [u8; 4]) -> str needs { qdx.crypto.Openssl } {
+    let first_in = str_bytes(password)
+    first_in.append_move(str_bytes(user))
+    let inner = qdx.crypto.md5_hex(first_in.view_of())
+    let second_in = str_bytes(inner)
+    for b in salt {
+        second_in.push_byte(b)
+    }
+    let outer = qdx.crypto.md5_hex(second_in.view_of())
+    "md5$outer"
+}
+
+/// Four authentications are spoken: none, a cleartext password, MD5 (code 5, used by older
+/// servers and managed RDS instances), and SCRAM-SHA-256. Anything else (GSS, SSPI) is refused
+/// by its code.
 pub fn PgSession.startup(mut s: PgSession, login: PgLogin, d: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, qdx.crypto.Openssl, qdx.tls.OpensslTls } fails { WireError } {
     let params: Vec<StartupParam> = [
         StartupParam { name: "user", value: login.user.clone() },
@@ -1211,6 +1233,10 @@ pub fn PgSession.startup(mut s: PgSession, login: PgLogin, d: Deadline) needs { 
             }
             .AuthenticationCleartextPassword => {
                 let password = encode_password(login.password)
+                session_write(mut s, password.view_of(), d)?
+            }
+            .AuthenticationMd5Password { salt } => {
+                let password = encode_password(pg_md5_password(login.user, login.password, salt))
                 session_write(mut s, password.view_of(), d)?
             }
             .AuthenticationSasl { mechanisms } => scram_authenticate(mut s, login.user, login.password, login.scram_nonce, mechanisms, d)?,

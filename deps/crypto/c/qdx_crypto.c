@@ -42,6 +42,7 @@ enum {
     QDX_CRYPTO_E_CERT = -7
 };
 
+#define QDX_CRYPTO_MD5_LEN 16
 #define QDX_CRYPTO_SHA256_LEN 32
 #define QDX_CRYPTO_GCM_TAG_LEN 16
 #define QDX_CRYPTO_AES_BLOCK_LEN 16
@@ -84,6 +85,21 @@ int qdx_crypto_ct_eq(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_
         return 0;
     }
     return CRYPTO_memcmp(a, b, a_len) == 0 ? 1 : 0;
+}
+
+/* Writes the MD5 digest of `data` (16 bytes) to `out`. Used solely for PostgreSQL MD5 password authentication (code 5). */
+int qdx_crypto_md5(const uint8_t *data, size_t len, uint8_t *out, size_t out_cap)
+{
+    static const uint8_t empty = 0;
+    unsigned int out_len = 0;
+
+    if (out == NULL || out_cap < QDX_CRYPTO_MD5_LEN || (data == NULL && len != 0)) {
+        return QDX_CRYPTO_E_ARG;
+    }
+    if (!EVP_Digest(len == 0 ? &empty : data, len, out, &out_len, EVP_md5(), NULL)) {
+        return QDX_CRYPTO_E_DIGEST;
+    }
+    return out_len == QDX_CRYPTO_MD5_LEN ? QDX_CRYPTO_OK : QDX_CRYPTO_E_DIGEST;
 }
 
 /* Writes the SHA-256 of `data` (32 bytes) to `out`. */

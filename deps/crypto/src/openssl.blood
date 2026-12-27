@@ -9,6 +9,7 @@ namespace qdx.crypto
 pub shareable extern service Openssl {
     priv fn rand_bytes(mut out: [u8]) -> i32 = "qdx_crypto_rand_bytes"
     priv fn ct_eq(a: [u8], b: [u8]) -> i32 = "qdx_crypto_ct_eq"
+    priv fn md5(data: [u8], mut out: [u8]) -> i32 = "qdx_crypto_md5"
     priv fn sha256(data: [u8], mut out: [u8]) -> i32 = "qdx_crypto_sha256"
     priv fn aes256_gcm_seal(key: [u8], nonce: [u8], aad: [u8], plain: [u8], mut out: [u8]) -> i32 = "qdx_crypto_aes256_gcm_seal"
     priv fn aes256_gcm_open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8], mut out: [u8]) -> i32 = "qdx_crypto_aes256_gcm_open"
