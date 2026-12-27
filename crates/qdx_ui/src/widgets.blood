@@ -10,6 +10,14 @@
 /// for itself whether a query is safe.
 namespace qdx.ui
 
+/// The height of the top title bar, in points. Clears macOS native window traffic lights
+/// in a `NSWindowStyleMaskFullSizeContentView` window.
+pub const TITLE_BAR_HEIGHT: f32 = 38.0
+
+/// Horizontal clearance on the leading edge of the title bar for macOS traffic-light
+/// buttons (close / minimize / zoom), in points.
+pub const TRAFFIC_LIGHT_INSET: f32 = 82.0
+
 /// The height of the tab strip, in points.
 pub const TAB_STRIP_HEIGHT: f32 = 36.0
 

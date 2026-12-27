@@ -529,13 +529,20 @@ test "the workbench draws its three zones in a windowless window and in the coun
     let sh = ui.Window.headless(.Dark)
     let kind = w.step_with(empty, mut sh, ui.OutlineText {}, wb_draw)
     assert !(kind is ui.engine.FrameKind.Idle) && sh.core.fb.quads.len() > 0 && sh.core.fb.runs.len() > 0
-    // The three zones side by side, each as wide as its pane opens, and the status bar under them.
+    // The title bar sits on top, clearing the macOS traffic lights; the three zones sit side by
+    // side beneath it, each as wide as its pane opens, and the status bar under them.
+    let titlebar = wb_rect(w, wb_root().child("shell").child("titlebar"))
+    let title_text = wb_rect(w, wb_root().child("shell").child("titlebar").child("title"))
+    let leading_inset: f32 = if std.os.target() is .MacOs { TRAFFIC_LIGHT_INSET } else { 12.0 }
     let sidebar = wb_rect(w, wb_sidebar())
     let center = wb_rect(w, wb_main().child("center"))
     let inspector = wb_rect(w, wb_inspector())
     let status = wb_rect(w, wb_root().child("shell").child("status"))
+    assert wb_near(titlebar.y, 0.0) && wb_near(titlebar.h, TITLE_BAR_HEIGHT)
+    assert title_text.x >= leading_inset
     assert wb_near(sidebar.w, SIDEBAR_WIDTH) && wb_near(inspector.w, INSPECTOR_WIDTH)
     assert wb_near(sidebar.x + sidebar.w, center.x) && wb_near(center.x + center.w, inspector.x)
+    assert wb_near(sidebar.y, TITLE_BAR_HEIGHT)
     assert wb_near(sidebar.y, center.y) && wb_near(center.y, inspector.y)
     assert wb_near(sidebar.y + sidebar.h, inspector.y + inspector.h) && wb_near(sidebar.y + sidebar.h, status.y)
     assert wb_near(status.h, STATUS_BAR_HEIGHT)

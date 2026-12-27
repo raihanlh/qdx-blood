@@ -68,10 +68,32 @@ priv fn open_sheet(mut v: ui.View<Msg>, pal: Palette, s: UiState) {
     }
 }
 
-/// The workbench window, drawn from `s`: the sidebar, the query pane and the inspector side by
-/// side, each in its place only while it is toggled on; the status bar under them; the staged
-/// bar floating over the bottom; the confirmation over everything while one is open; and over
-/// that again the sheet that is open, if one is.
+/// The top chrome strip of the workbench: clears macOS native traffic-light buttons in a
+/// full-size content view window and holds the app title, command palette trigger, and pane
+/// toggles.
+priv fn title_bar(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
+    let leading: f32 = if std.os.target() is .MacOs { TRAFFIC_LIGHT_INSET } else { 12.0 }
+    let bar = v.style(Palette.panel(p, p.chrome))
+    let title = v.style(Palette.text(p, TEXT_BODY, ui.FACE_SEMIBOLD))
+    let palette_btn = v.style(Palette.compact_button(p, p.well, p.text_muted))
+    let btn = v.style(Palette.compact_button(p, p.table_head, p.text_muted))
+    let sidebar_btn = v.style(Palette.segment(p, s.sidebar_visible))
+    let inspector_btn = v.style(Palette.segment(p, s.inspector_visible))
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: TITLE_BAR_HEIGHT }, gap: 8.0, pad: ui.Insets { left: leading, top: 0.0, right: 10.0, bottom: 0.0 }, align: .Center, justify: .SpaceBetween, style: bar }) { mut v =>
+        v.text("title", DESKTOP_TITLE, title)
+        v.button_styled("palette", "Command palette… ⌘K", palette_btn, Msg.Action(Action.CommandPalette))
+        v.row("controls", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            v.button_styled("sidebar", "Sidebar", sidebar_btn, Msg.Action(Action.ToggleSidebar))
+            v.button_styled("settings", "Settings", btn, Msg.Action(Action.OpenSettings))
+            v.button_styled("inspector", "Inspector", inspector_btn, Msg.Action(Action.ToggleInspector))
+        }
+    }
+}
+
+/// The workbench window, drawn from `s`: the title bar on top; the sidebar, the query pane and
+/// the inspector side by side, each in its place only while it is toggled on; the status bar
+/// under them; the staged bar floating over the bottom; the confirmation over everything while
+/// one is open; and over that again the sheet that is open, if one is.
 ///
 /// The keys of a sheet are bound inside the sheet, never at this root: a sheet's backdrop
 /// covers the whole window and bars what is bound behind it, which is what keeps the chords of
@@ -82,6 +104,7 @@ pub fn workbench_draw(s: UiState, mut v: ui.View<Msg>) {
     let root = v.style(Palette.surface(pal, pal.canvas))
     v.stack("workbench", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         v.col("shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            title_bar(mut v, "titlebar", pal, s)
             v.row("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 if s.sidebar_visible {
                     sidebar(mut v, "sidebar", pal, s)
