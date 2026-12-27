@@ -93,9 +93,9 @@ pub fn staged_bar(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
     let target = staged_target(s)
     let layer = v.style(ui.Style { blocks_input: false, ..ui.Style.plain() })
     let bar = v.style(ui.Style { shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.30, ..ui.Style.plain().with_bg(p.popover).with_border(1.0, p.border).with_radius(RADIUS_LARGE) })
-    let summary = v.style(Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM))
+    let summary = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM))
     let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
-    let plain = v.style(Palette.compact_button(p, p.button, p.text))
+    let plain = v.style(Palette.ghost_button(p, p.text_muted))
     let primary = v.style(Palette.compact_button(p, p.primary, p.on_accent))
     let danger = v.style(Palette.compact_button(p, p.danger.fill, p.on_accent))
     let note = v.style(ui.Style { text_trim: .Cap, ..Palette.ink_text(p, p.danger.ink, TEXT_SMALL, ui.FACE_REGULAR) })
@@ -104,8 +104,8 @@ pub fn staged_bar(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
             if s.staged_preview_open {
                 staged_preview_card(mut v, "preview", p, staged_preview(s))
             }
-            v.row("bar", ui.Box { w: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 6.0), style: bar }) { mut v =>
-                v.rect("mark", ui.Box.fixed(8.0, 8.0).with_style(v.style(Palette.dot(p, .Warning))))
+            v.row("bar", ui.Box { w: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 7.0), style: bar }) { mut v =>
+                ui_icon(mut v, "mark", .Info, 13.0, p.warning.ink)
                 v.text("count", staged_count_label(count), summary)
                 v.text("target", "on $target", quiet)
                 v.button_styled("preview", preview_label(staged_driver(s)), plain, Msg.StagedPreview)

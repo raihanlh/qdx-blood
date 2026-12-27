@@ -142,24 +142,41 @@ pub fn ResizableState.on_grip(s: ResizableState, at: f32, tolerance: f32) -> boo
     distance >= -tolerance && distance <= tolerance
 }
 
-/// The tab strip: one tab per title, the tab `active` lifted out of the strip, a close button
-/// on each, and a `+` at the end.
+/// A crisp 1-point horizontal hairline divider between stacked panes or rows.
+pub fn h_divider<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style.plain().with_bg(color)) })
+}
+
+/// A crisp 1-point vertical hairline divider between side-by-side panes or cells.
+pub fn v_divider<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style.plain().with_bg(color)) })
+}
+
+/// The tab strip: one tab per title, matching `gpui-kit`'s tab bar on `tab_strip` (`#1c1c1c`)
+/// with the active tab lifted to `canvas` (`#262626`) with crisp `#f5f5f5` text, subtle close
+/// `×`, and ghost `+` button at the end.
 ///
 /// Pressing a tab sends `pick(ix)`, its close button `close(ix)` and the `+` the message `add`,
-/// each `ix` counted from the first tab.
+/// each `ix` counted from the first tab. Keeps `"title"` and `"close"` direct children of
+/// `index(ix)` and `"add"` a direct child of `key`.
 pub fn tab_bar<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, titles: [str], active: u64, pick: u64 -> Msg, close: u64 -> Msg, move add: Msg) {
-    let strip = v.style(Palette.panel(p, p.tab_strip))
-    let cross = v.style(Palette.quiet_text(p, TEXT_BODY, ui.FACE_REGULAR))
-    let plus = v.style(Palette.plain_button(p))
+    let strip = v.style(Palette.surface(p, p.tab_strip))
+    let plus = v.style(Palette.ghost_button(p, p.text_muted))
+    let cross_style = v.style(ui.Style.plain().with_color(p.text_muted).with_hover_color(p.text_strong).with_font(ui.Font.sized(TEXT_BODY, ui.FACE_REGULAR)).with_pad_xy(3.0, 0.0).with_radius(4.0))
     v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: TAB_STRIP_HEIGHT }, gap: 2.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: strip }) { mut v =>
         for ix in 0..titles.len() {
             let is_active = ix == active
             let fill = if is_active { p.tab_active } else { p.tab_strip }
-            let tab = v.style(ui.Style.plain().with_bg(fill).with_hover_bg(if is_active { p.tab_active } else { p.hover }).with_radius(RADIUS))
-            let title = v.style(if is_active { Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM) } else { Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR) })
-            v.row_ix(ix, ui.Box { h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: tab }) { mut v =>
+            let tab_style = if is_active {
+                ui.Style.plain().with_bg(fill).with_border(1.0, p.accent).with_radius(RADIUS)
+            } else {
+                ui.Style.plain().with_bg(fill).with_hover_bg(p.hover).with_radius(RADIUS)
+            }
+            let tab = v.style(tab_style)
+            let title = v.style(if is_active { Palette.ink_text(p, p.text_strong, TEXT_SMALL, ui.FACE_MEDIUM) } else { Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR) })
+            v.row_ix(ix, ui.Box { h: .Fixed { pt: TAB_STRIP_HEIGHT - 6.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(11.0, 0.0), style: tab }) { mut v =>
                 v.text("title", titles[ix], title)
-                v.text("close", "×", cross)
+                v.text("close", "×", cross_style)
                 v.on_click(close(ix))
             }
             v.on_click(pick(ix))
@@ -182,14 +199,14 @@ pub struct StatusModel {
 
 /// One line under the workbench. On the left, the open connection with the dot of its
 /// environment and whether it is locked to readonly; on the right, the rows the open tab shows
-/// and the latency of the last round trip.
+/// and the latency of the last round trip. Matches `gpui-kit` `StatusBar`.
 pub fn status_bar<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, m: StatusModel) {
-    let bar = v.style(Palette.panel(p, p.chrome))
+    let bar = v.style(ui.Style.plain().with_bg(p.chrome).with_border(1.0, p.border_soft))
     let body = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_REGULAR))
     let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
     let locked = v.style(Palette.ink_text(p, p.warning.ink, TEXT_SMALL, ui.FACE_MEDIUM))
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: STATUS_BAR_HEIGHT }, pad: ui.Insets.xy(10.0, 0.0), align: .Center, justify: .SpaceBetween, style: bar }) { mut v =>
-        v.row("connection", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: STATUS_BAR_HEIGHT }, pad: ui.Insets.xy(12.0, 0.0), align: .Center, justify: .SpaceBetween, style: bar }) { mut v =>
+        v.row("connection", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             if m.connection is .Some(c) {
                 let env = Palette.environment(p, c.env)
                 v.rect("env", ui.Box.fixed(8.0, 8.0).with_style(v.style(ui.Style.plain().with_bg(env.fill).with_corners(.Circle))))
@@ -207,18 +224,21 @@ pub fn status_bar<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, m: StatusModel
             if m.row_count is .Some(count) {
                 let noun = if count == 1 { "row" } else { "rows" }
                 let text = if m.truncated { "$count $noun shown · truncated" } else { "$count $noun" }
-                v.text("rows", text, quiet)
+                v.text("rows", text, body)
             }
             if m.latency_ms is .Some(ms) {
-                v.text("latency", "$ms ms", quiet)
+                v.text("latency", "$ms ms", body)
+            } else {
+                v.text("latency-none", "—", quiet)
             }
         }
     }
 }
 
-/// The pill that says how a query was judged: `Safe Read`, `Mutating` or `⚠ Destructive`.
+/// The bordered tinted pill that says how a query was judged: `Safe Read`, `Mutating` or
+/// `⚠ Destructive`, matching `qdx` Rust's `query-risk-badge`.
 pub fn risk_badge<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, risk: qdx.core.QueryRiskLevel) {
-    v.text(key, qdx.core.QueryRiskLevel.label(risk), v.style(Palette.pill(p, risk_tone(risk))))
+    v.text(key, qdx.core.QueryRiskLevel.label(risk), v.style(Palette.risk_pill(p, risk)))
 }
 
 /// How many rows of `t` a grid lays out: all of them, or as many as keep it within
@@ -247,27 +267,25 @@ pub fn grid_note(t: qdx.core.TabularResult, shown: u64) -> Option<str> {
     .None
 }
 
-/// The grid of a result: a header that stays put, with the name, the type and the key mark of
-/// every column, and rows that scroll beneath it.
-///
-/// The row `selected` is highlighted; pressing a row sends `pick(ix)`, counted from the first
-/// row. A `NULL`, and a cell a row does not have, is written `NULL` in the quiet color. What
-/// does not fit `MAX_GRID_CELLS` is left out and said so, and so is a result the policy cut off.
+/// The grid of a result: a header that stays put on `#2b2b2b`, with the name, the type and a
+/// subtle `PK` badge of every column, and striped rows separated by crisp 1px hairlines that
+/// scroll beneath it. Mirrors `gpui-kit`'s `DataTable` styling from `results_grid.rs`.
 pub fn data_table<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, t: qdx.core.TabularResult, selected: Option<u64>, pick: u64 -> Msg) {
-    let frame = v.style(ui.Style.plain().with_bg(p.table).with_border(1.0, p.border))
-    let head = v.style(ui.Style.plain().with_bg(p.table_head).with_border(1.0, p.border))
+    let frame = v.style(Palette.surface(p, p.table))
+    let head = v.style(Palette.surface(p, p.table_head))
     let name = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM))
     let kind = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
-    let key_mark = v.style(Palette.pill(p, .Accent))
+    let key_mark = v.style(Palette.pk_badge(p))
     let empty = v.style(Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM))
+    let empty_hint = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
     let note = v.style(Palette.ink_text(p, p.warning.ink, TEXT_SMALL, ui.FACE_REGULAR))
-    let note_ground = v.style(Palette.surface(p, p.well))
+    let note_ground = v.style(Palette.surface(p, p.card))
     let shown = rows_shown(t)
     v.col(key, ui.Box { w: .Fill, h: .Fill, style: frame }) { mut v =>
         v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: ROW_HEIGHT }, align: .Center, style: head }) { mut v =>
             for j in 0..t.columns.len() {
                 let col = t.columns[j]
-                v.row_ix(j, ui.Box { w: .Fixed { pt: COLUMN_WIDTH }, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.row_ix(j, ui.Box { w: .Fixed { pt: COLUMN_WIDTH }, h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
                     v.text("name", col.name, name)
                     v.text("kind", col.data_type, kind)
                     if col.is_primary_key {
@@ -276,19 +294,25 @@ pub fn data_table<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, t: qdx.core.Ta
                 }
             }
         }
+        h_divider(mut v, "head-rule", p.table_row_border)
         v.scroll("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             for ix in 0..shown {
                 let row = t.rows[ix]
                 let is_selected = selected is .Some(at) && at == ix
-                let fill = if is_selected { p.selection } else if ix % 2 == 1 { p.table_alt } else { p.table }
+                let fill = if is_selected { p.table_active } else if ix % 2 == 1 { p.table_alt } else { p.table }
                 let ink = if is_selected { p.text_strong } else { p.text }
                 let cell = v.style(ui.Style { text_trim: .Cap, ..Palette.ink_text(p, ink, TEXT_SMALL, ui.FACE_MONO) })
                 let null = v.style(ui.Style { text_trim: .Cap, ..Palette.quiet_text(p, TEXT_SMALL, ui.FACE_MONO) })
                 let clip = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
-                let ground = v.style(ui.Style.plain().with_bg(fill).with_hover_bg(p.table_hover))
+                let row_style = if is_selected {
+                    ui.Style.plain().with_bg(fill).with_border(1.0, p.table_active_border)
+                } else {
+                    ui.Style.plain().with_bg(fill).with_hover_bg(p.table_hover).with_border(1.0, p.table_row_border)
+                }
+                let ground = v.style(row_style)
                 v.row_ix(ix, ui.Box { w: .Fill, h: .Fixed { pt: ROW_HEIGHT }, align: .Center, style: ground }) { mut v =>
                     for j in 0..t.columns.len() {
-                        v.col_ix(j, ui.Box { w: .Fixed { pt: COLUMN_WIDTH }, pad: ui.Insets.xy(8.0, 0.0), align: .Center, style: clip }) { mut v =>
+                        v.col_ix(j, ui.Box { w: .Fixed { pt: COLUMN_WIDTH }, h: .Fill, pad: ui.Insets.xy(10.0, 0.0), justify: .Center, style: clip }) { mut v =>
                             let value: Option<view qdx.core.DataValue> = row.get_view(j)
                             if value is .None || value is .Some(.Null) {
                                 v.text("value", "NULL", null)
@@ -301,13 +325,15 @@ pub fn data_table<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, t: qdx.core.Ta
                 v.on_click(pick(ix))
             }
             if t.rows.is_empty() {
-                v.row("empty", ui.Box { w: .Fill, pad: ui.Insets.all(24.0), justify: .Center }) { mut v =>
+                v.col("empty", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.all(32.0), align: .Center, justify: .Center }) { mut v =>
                     v.text("title", "No rows returned", empty)
+                    v.text("hint", "Adjust the filter or run a query to populate this grid.", empty_hint)
                 }
             }
         }
         if grid_note(t, shown) is .Some(text) {
-            v.row("note-row", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 4.0), style: note_ground }) { mut v =>
+            h_divider(mut v, "note-rule", p.border_soft)
+            v.row("note-row", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 5.0), style: note_ground }) { mut v =>
                 v.text("note", text, note)
             }
         }
@@ -317,7 +343,7 @@ pub fn data_table<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, t: qdx.core.Ta
 /// A pane with nothing in it yet: a line that says what is missing, and a quieter one that
 /// says what to do about it.
 pub fn empty_state<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, title: str, hint: str) {
-    let ground = v.style(Palette.panel(p, p.canvas))
+    let ground = v.style(Palette.surface(p, p.canvas))
     let title_style = v.style(Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM))
     let hint_style = v.style(ui.Style { text_align: .Some(ui.TextAlign.Center), ..Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR) })
     v.col(key, ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .Center, pad: ui.Insets.all(24.0), style: ground }) { mut v =>
@@ -410,12 +436,13 @@ pub fn sheet_card_id(sheet: str) -> ui.Id {
 /// `heading.child("close")`.
 pub fn sheet_heading(mut v: ui.View<Msg>, p: Palette, title: str, move close: Msg) {
     let heading = v.style(Palette.text(p, TEXT_TITLE, ui.FACE_SEMIBOLD))
-    let cross = v.style(Palette.compact_button(p, p.button, p.text))
-    v.row("heading", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+    let cross = v.style(Palette.ghost_button(p, p.text_muted))
+    v.row("heading", ui.Box { w: .Fill, gap: 8.0, align: .Center, pad: ui.Insets { bottom: 6.0 } }) { mut v =>
         v.text("title", title, heading)
         v.spacer("gap", .Fill, .Hug)
         v.button_styled("close", "×", cross, move close)
     }
+    h_divider(mut v, "heading-rule", p.border_soft)
 }
 
 /// The label before a row of choices: a column of `CHOICE_LABEL_WIDTH` with `label` in the

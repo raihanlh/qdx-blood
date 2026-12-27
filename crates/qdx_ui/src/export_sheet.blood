@@ -84,6 +84,7 @@ pub fn export_sheet(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
                 if sheet.error is .Some(reason) {
                     v.text_box("error", reason, .Fill, .Hug, refusal)
                 }
+                h_divider(mut v, "buttons-rule", p.border_soft)
                 v.row("buttons", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
                     v.button_styled("cancel", "Cancel", plain, Msg.SheetClosed)
                     v.spacer("gap", .Fill, .Hug)

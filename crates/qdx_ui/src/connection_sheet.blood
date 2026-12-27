@@ -89,17 +89,17 @@ pub fn connection_sheet(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
     let warning = v.style(Palette.ink_text(p, p.warning.ink, TEXT_SMALL, ui.FACE_REGULAR))
     let mono = v.style(ui.Style { text_trim: .Cap, ..Palette.text(p, TEXT_SMALL, ui.FACE_MONO) })
     let refusal = v.style(ui.Style { text_trim: .Cap, ..Palette.ink_text(p, p.danger.ink, TEXT_SMALL, ui.FACE_REGULAR) })
-    let plain = v.style(Palette.plain_button(p))
+    let plain = v.style(Palette.outline_button(p, p.button, p.text))
     let save = v.style(Palette.primary_button(p))
     let well = v.style(Palette.well(p))
     let scrim = v.style(Palette.scrim(p))
-    let card = v.style(Palette.dialog(p))
+    let card = v.style(ui.Style { pad: ui.Insets.all(16.0), ..Palette.dialog(p) })
     // The sheet is a modal: its scrim covers the window and takes every press on it, so what
     // is beneath it cannot be reached and nothing typed here is thrown away by a stray click.
     v.stack(key, ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
         sheet_escape(mut v)
-        v.col("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
-            v.col("card", ui.Box { w: .Fixed { pt: SHEET_WIDTH }, max_h: SHEET_MAX_HEIGHT, gap: 12.0, style: card }) { mut v =>
+        v.col("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(20.0) }) { mut v =>
+            v.col("card", ui.Box { w: .Fixed { pt: SHEET_WIDTH }, max_h: SHEET_MAX_HEIGHT, gap: 8.0, style: card }) { mut v =>
                 v.describe_dialog()
                 sheet_heading(mut v, p, ConnectionSheet.title(sheet), Msg.SheetClosed)
                 v.text_box("intro", intro, .Fill, .Hug, quiet)
@@ -112,8 +112,13 @@ pub fn connection_sheet(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
                         v.grid("catalog", ui.Box { w: .Fill, gap: 6.0 }, [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]) { mut v =>
                             for entry in qdx.core.driver_catalog() {
                                 if entry.driver_kind is .Some(kind) {
-                                    v.col(entry.id.clone(), ui.Box { w: .Fill }) { mut v =>
-                                        segment(mut v, "segment", p, entry.label.clone(), sheet.driver == kind, Msg.ConnectionDriver(kind))
+                                    let selected = sheet.driver == kind
+                                    let chip_bg = if selected { p.card } else { p.well }
+                                    let chip_border = if selected { p.accent } else { p.border }
+                                    let chip = v.style(ui.Style.plain().with_bg(chip_bg).with_border(1.0, chip_border).with_hover_bg(p.hover).with_radius(RADIUS).with_pad_xy(8.0, 5.0))
+                                    v.row(entry.id.clone(), ui.Box { w: .Fill, gap: 6.0, align: .Center, style: chip }) { mut v =>
+                                        driver_icon(mut v, "logo", kind, 13.0, if selected { p.accent } else { p.text_muted })
+                                        segment(mut v, "segment", p, entry.label.clone(), selected, Msg.ConnectionDriver(kind))
                                     }
                                 }
                             }
@@ -165,6 +170,7 @@ pub fn connection_sheet(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
                 if sheet.error is .Some(reason) {
                     v.text_box("error", reason, .Fill, .Hug, refusal)
                 }
+                h_divider(mut v, "buttons-rule", p.border_soft)
                 v.row("buttons", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
                     if !editing {
                         v.button_styled("import", "Import from DBeaver…", plain, Msg.OpenDbeaverImport)

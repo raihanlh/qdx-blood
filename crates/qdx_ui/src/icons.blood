@@ -1,0 +1,365 @@
+/// Crisp vector icons drawn on `ui.View.canvas_static` in a 24x24 viewBox, ported directly
+/// from `qdx` Rust's Lucide icons and `assets/drivers/*.svg` logos.
+///
+/// Zero external asset files, zero heap allocations, Retina-sharp at any scale, and identical
+/// on desktop and headless tests.
+namespace qdx.ui
+
+/// Which Lucide-style icon to stroke inside a square canvas.
+@derive(Copy, Eq, Show)
+pub enum UiIcon {
+    Search
+    Plus
+    Close
+    Refresh
+    Lock
+    LockOpen
+    Sun
+    Moon
+    PanelLeft
+    PanelRight
+    Settings
+    Table
+    Braces
+    Database
+    Terminal
+    Sparkles
+    Play
+    ChevronRight
+    ChevronDown
+    ChevronUp
+    ChevronsUpDown
+    ArrowUpRight
+    Download
+    Info
+    TriangleAlert
+    Bookmark
+    Code
+    ViewEye
+    MatView
+    Waves
+}
+
+/// Scales a point from a 24x24 viewBox into `size` points.
+priv fn pt(x: f32, y: f32, size: f32) -> ui.canvas.Pt {
+    let s = size / 24.0
+    ui.canvas.Pt.new(x * s, y * s)
+}
+
+/// A round-capped stroke of `ink` at `width` in 24x24 viewBox units, scaled to `size`.
+priv fn stroke_of(ink: ui.Color, width: f32, size: f32) -> ui.canvas.StrokeStyle {
+    let w = width * (size / 24.0)
+    ui.canvas.StrokeStyle { width: if w < 1.0 { 1.0 } else { w }, ink: ink, caps: 1u32 }
+}
+
+/// Draws `line` in 24x24 coordinates.
+priv fn ln(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, size: f32, st: ui.canvas.StrokeStyle) {
+    c.line(pt(x0, y0, size), pt(x1, y1, size), st)
+}
+
+/// Draws a full circle outline centered at `(cx, cy)` with radius `r` in 24x24 coordinates.
+priv fn circle(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, size: f32, st: ui.canvas.StrokeStyle) {
+    let s = size / 24.0
+    c.arc(pt(cx, cy, size), r * s, 0.0, 6.2831853, st)
+}
+
+/// Draws an open or closed rounded rectangle in 24x24 coordinates.
+priv fn rect_outline(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32, size: f32, st: ui.canvas.StrokeStyle) {
+    let x2 = x + w
+    let y2 = y + h
+    ln(mut c, x + r, y, x2 - r, y, size, st)
+    ln(mut c, x2, y + r, x2, y2 - r, size, st)
+    ln(mut c, x2 - r, y2, x + r, y2, size, st)
+    ln(mut c, x, y2 - r, x, y + r, size, st)
+    if r > 0.0 {
+        c.quad_bezier(pt(x2 - r, y, size), pt(x2, y, size), pt(x2, y + r, size), st)
+        c.quad_bezier(pt(x2, y2 - r, size), pt(x2, y2, size), pt(x2 - r, y2, size), st)
+        c.quad_bezier(pt(x + r, y2, size), pt(x, y2, size), pt(x, y2 - r, size), st)
+        c.quad_bezier(pt(x, y + r, size), pt(x, y, size), pt(x + r, y, size), st)
+    }
+}
+
+/// Draws a horizontal ellipse approximation centered at `(cx, cy)` with radii `(rx, ry)`.
+priv fn ellipse(mut c: ui.canvas.Ctx, cx: f32, cy: f32, rx: f32, ry: f32, size: f32, st: ui.canvas.StrokeStyle) {
+    let k: f32 = 0.5522848
+    let kx = rx * k
+    let ky = ry * k
+    c.cubic_bezier(pt(cx, cy - ry, size), pt(cx + kx, cy - ry, size), pt(cx + rx, cy - ky, size), pt(cx + rx, cy, size), st)
+    c.cubic_bezier(pt(cx + rx, cy, size), pt(cx + rx, cy + ky, size), pt(cx + kx, cy + ry, size), pt(cx, cy + ry, size), st)
+    c.cubic_bezier(pt(cx, cy + ry, size), pt(cx - kx, cy + ry, size), pt(cx - rx, cy + ky, size), pt(cx - rx, cy, size), st)
+    c.cubic_bezier(pt(cx - rx, cy, size), pt(cx - rx, cy - ky, size), pt(cx - kx, cy - ry, size), pt(cx, cy - ry, size), st)
+}
+
+/// Paints `icon` into `c` at `size` points with `ink`.
+pub fn paint_ui_icon(mut c: ui.canvas.Ctx, icon: UiIcon, size: f32, ink: ui.Color) {
+    let st = stroke_of(ink, 1.9, size)
+    let thin = stroke_of(ink, 1.6, size)
+    match icon {
+        .Search => {
+            circle(mut c, 11.0, 11.0, 7.0, size, st)
+            ln(mut c, 20.5, 20.5, 16.2, 16.2, size, st)
+        }
+        .Plus => {
+            ln(mut c, 12.0, 5.0, 12.0, 19.0, size, st)
+            ln(mut c, 5.0, 12.0, 19.0, 12.0, size, st)
+        }
+        .Close => {
+            ln(mut c, 18.0, 6.0, 6.0, 18.0, size, st)
+            ln(mut c, 6.0, 6.0, 18.0, 18.0, size, st)
+        }
+        .Refresh => {
+            let s = size / 24.0
+            c.arc(pt(12.0, 12.0, size), 7.5 * s, 0.35, 5.35, st)
+            ln(mut c, 16.5, 4.5, 19.2, 8.2, size, st)
+            ln(mut c, 19.2, 8.2, 15.0, 8.8, size, st)
+        }
+        .Lock => {
+            rect_outline(mut c, 4.5, 11.0, 15.0, 10.0, 2.0, size, st)
+            let s = size / 24.0
+            c.arc(pt(12.0, 8.0, size), 4.0 * s, 3.1415927, 6.2831853, st)
+            ln(mut c, 8.0, 8.0, 8.0, 11.0, size, st)
+            ln(mut c, 16.0, 8.0, 16.0, 11.0, size, st)
+        }
+        .LockOpen => {
+            rect_outline(mut c, 4.5, 11.0, 15.0, 10.0, 2.0, size, st)
+            let s = size / 24.0
+            c.arc(pt(12.0, 7.2, size), 4.0 * s, 3.1415927, 5.80, st)
+            ln(mut c, 8.0, 7.2, 8.0, 11.0, size, st)
+        }
+        .Sun => {
+            circle(mut c, 12.0, 12.0, 4.0, size, st)
+            ln(mut c, 12.0, 2.5, 12.0, 4.5, size, thin)
+            ln(mut c, 12.0, 19.5, 12.0, 21.5, size, thin)
+            ln(mut c, 2.5, 12.0, 4.5, 12.0, size, thin)
+            ln(mut c, 19.5, 12.0, 21.5, 12.0, size, thin)
+            ln(mut c, 5.2, 5.2, 6.7, 6.7, size, thin)
+            ln(mut c, 17.3, 17.3, 18.8, 18.8, size, thin)
+            ln(mut c, 5.2, 18.8, 6.7, 17.3, size, thin)
+            ln(mut c, 17.3, 6.7, 18.8, 5.2, size, thin)
+        }
+        .Moon => {
+            c.cubic_bezier(pt(14.5, 3.5, size), pt(7.0, 4.2, size), pt(3.2, 12.0, size), pt(8.2, 17.8, size), st)
+            c.cubic_bezier(pt(8.2, 17.8, size), pt(12.6, 22.0, size), pt(19.6, 19.4, size), pt(20.6, 14.0, size), st)
+            c.cubic_bezier(pt(20.6, 14.0, size), pt(15.6, 15.2, size), pt(11.4, 10.6, size), pt(14.5, 3.5, size), st)
+        }
+        .PanelLeft => {
+            rect_outline(mut c, 3.0, 3.5, 18.0, 17.0, 2.5, size, st)
+            ln(mut c, 9.5, 3.5, 9.5, 20.5, size, st)
+        }
+        .PanelRight => {
+            rect_outline(mut c, 3.0, 3.5, 18.0, 17.0, 2.5, size, st)
+            ln(mut c, 14.5, 3.5, 14.5, 20.5, size, st)
+        }
+        .Settings => {
+            ln(mut c, 20.0, 7.0, 14.0, 7.0, size, thin)
+            ln(mut c, 8.0, 7.0, 4.0, 7.0, size, thin)
+            circle(mut c, 11.0, 7.0, 2.8, size, st)
+            ln(mut c, 20.0, 17.0, 16.0, 17.0, size, thin)
+            ln(mut c, 10.0, 17.0, 4.0, 17.0, size, thin)
+            circle(mut c, 13.0, 17.0, 2.8, size, st)
+        }
+        .Table => {
+            rect_outline(mut c, 3.0, 4.0, 18.0, 16.0, 2.0, size, st)
+            ln(mut c, 3.0, 9.5, 21.0, 9.5, size, thin)
+            ln(mut c, 3.0, 14.8, 21.0, 14.8, size, thin)
+            ln(mut c, 10.5, 9.5, 10.5, 20.0, size, thin)
+        }
+        .MatView => {
+            rect_outline(mut c, 3.0, 4.0, 18.0, 16.0, 2.0, size, st)
+            ln(mut c, 3.0, 9.5, 21.0, 9.5, size, thin)
+            ln(mut c, 8.0, 14.5, 16.0, 14.5, size, thin)
+        }
+        .ViewEye => {
+            c.quad_bezier(pt(2.5, 12.0, size), pt(12.0, 3.2, size), pt(21.5, 12.0, size), st)
+            c.quad_bezier(pt(2.5, 12.0, size), pt(12.0, 20.8, size), pt(21.5, 12.0, size), st)
+            circle(mut c, 12.0, 12.0, 3.0, size, st)
+        }
+        .Braces => {
+            c.quad_bezier(pt(8.5, 4.0, size), pt(6.0, 4.0, size), pt(6.0, 7.5, size), st)
+            ln(mut c, 6.0, 7.5, 6.0, 9.8, size, st)
+            c.quad_bezier(pt(6.0, 9.8, size), pt(6.0, 12.0, size), pt(3.8, 12.0, size), st)
+            c.quad_bezier(pt(3.8, 12.0, size), pt(6.0, 12.0, size), pt(6.0, 14.2, size), st)
+            ln(mut c, 6.0, 14.2, 6.0, 16.5, size, st)
+            c.quad_bezier(pt(6.0, 16.5, size), pt(6.0, 20.0, size), pt(8.5, 20.0, size), st)
+
+            c.quad_bezier(pt(15.5, 4.0, size), pt(18.0, 4.0, size), pt(18.0, 7.5, size), st)
+            ln(mut c, 18.0, 7.5, 18.0, 9.8, size, st)
+            c.quad_bezier(pt(18.0, 9.8, size), pt(18.0, 12.0, size), pt(20.2, 12.0, size), st)
+            c.quad_bezier(pt(20.2, 12.0, size), pt(18.0, 12.0, size), pt(18.0, 14.2, size), st)
+            ln(mut c, 18.0, 14.2, 18.0, 16.5, size, st)
+            c.quad_bezier(pt(18.0, 16.5, size), pt(18.0, 20.0, size), pt(15.5, 20.0, size), st)
+        }
+        .Database => {
+            ellipse(mut c, 12.0, 6.0, 7.5, 3.0, size, st)
+            ln(mut c, 4.5, 6.0, 4.5, 18.0, size, st)
+            ln(mut c, 19.5, 6.0, 19.5, 18.0, size, st)
+            c.cubic_bezier(pt(4.5, 12.0, size), pt(4.5, 15.0, size), pt(19.5, 15.0, size), pt(19.5, 12.0, size), st)
+            c.cubic_bezier(pt(4.5, 18.0, size), pt(4.5, 21.0, size), pt(19.5, 21.0, size), pt(19.5, 18.0, size), st)
+        }
+        .Terminal => {
+            ln(mut c, 4.5, 16.5, 10.5, 11.5, size, st)
+            ln(mut c, 10.5, 11.5, 4.5, 6.5, size, st)
+            ln(mut c, 12.0, 18.5, 19.5, 18.5, size, st)
+        }
+        .Sparkles => {
+            c.quad_bezier(pt(11.0, 3.5, size), pt(11.2, 11.8, size), pt(19.0, 12.0, size), st)
+            c.quad_bezier(pt(19.0, 12.0, size), pt(11.2, 12.2, size), pt(11.0, 20.5, size), st)
+            c.quad_bezier(pt(11.0, 20.5, size), pt(10.8, 12.2, size), pt(3.0, 12.0, size), st)
+            c.quad_bezier(pt(3.0, 12.0, size), pt(10.8, 11.8, size), pt(11.0, 3.5, size), st)
+            ln(mut c, 19.0, 3.5, 19.0, 7.5, size, thin)
+            ln(mut c, 17.0, 5.5, 21.0, 5.5, size, thin)
+        }
+        .Play => {
+            c.tri_solid(pt(7.0, 4.5, size), pt(7.0, 19.5, size), pt(19.5, 12.0, size), ink, 0u32)
+        }
+        .ChevronRight => {
+            ln(mut c, 9.0, 6.0, 15.0, 12.0, size, st)
+            ln(mut c, 15.0, 12.0, 9.0, 18.0, size, st)
+        }
+        .ChevronDown => {
+            ln(mut c, 6.0, 9.0, 12.0, 15.0, size, st)
+            ln(mut c, 12.0, 15.0, 18.0, 9.0, size, st)
+        }
+        .ChevronUp => {
+            ln(mut c, 6.0, 15.0, 12.0, 9.0, size, st)
+            ln(mut c, 12.0, 9.0, 18.0, 15.0, size, st)
+        }
+        .ChevronsUpDown => {
+            ln(mut c, 7.5, 14.5, 12.0, 19.0, size, thin)
+            ln(mut c, 12.0, 19.0, 16.5, 14.5, size, thin)
+            ln(mut c, 7.5, 9.5, 12.0, 5.0, size, thin)
+            ln(mut c, 12.0, 5.0, 16.5, 9.5, size, thin)
+        }
+        .ArrowUpRight => {
+            ln(mut c, 7.0, 17.0, 17.0, 7.0, size, st)
+            ln(mut c, 8.0, 7.0, 17.0, 7.0, size, st)
+            ln(mut c, 17.0, 7.0, 17.0, 16.0, size, st)
+        }
+        .Download => {
+            ln(mut c, 12.0, 3.5, 12.0, 15.0, size, st)
+            ln(mut c, 7.5, 10.5, 12.0, 15.0, size, st)
+            ln(mut c, 12.0, 15.0, 16.5, 10.5, size, st)
+            ln(mut c, 4.0, 19.5, 20.0, 19.5, size, st)
+        }
+        .Info => {
+            circle(mut c, 12.0, 12.0, 9.0, size, st)
+            ln(mut c, 12.0, 11.5, 12.0, 16.5, size, st)
+            ln(mut c, 12.0, 7.5, 12.0, 8.2, size, st)
+        }
+        .TriangleAlert => {
+            ln(mut c, 12.0, 3.5, 21.0, 19.5, size, st)
+            ln(mut c, 21.0, 19.5, 3.0, 19.5, size, st)
+            ln(mut c, 3.0, 19.5, 12.0, 3.5, size, st)
+            ln(mut c, 12.0, 9.5, 12.0, 13.8, size, st)
+            ln(mut c, 12.0, 16.4, 12.0, 17.0, size, st)
+        }
+        .Bookmark => {
+            ln(mut c, 6.0, 4.0, 18.0, 4.0, size, st)
+            ln(mut c, 18.0, 4.0, 18.0, 20.5, size, st)
+            ln(mut c, 18.0, 20.5, 12.0, 16.0, size, st)
+            ln(mut c, 12.0, 16.0, 6.0, 20.5, size, st)
+            ln(mut c, 6.0, 20.5, 6.0, 4.0, size, st)
+        }
+        .Code => {
+            ln(mut c, 8.5, 7.0, 3.5, 12.0, size, st)
+            ln(mut c, 3.5, 12.0, 8.5, 17.0, size, st)
+            ln(mut c, 15.5, 7.0, 20.5, 12.0, size, st)
+            ln(mut c, 20.5, 12.0, 15.5, 17.0, size, st)
+        }
+        .Waves => {
+            c.quad_bezier(pt(3.0, 8.5, size), pt(7.5, 5.0, size), pt(12.0, 8.5, size), st)
+            c.quad_bezier(pt(12.0, 8.5, size), pt(16.5, 12.0, size), pt(21.0, 8.5, size), st)
+            c.quad_bezier(pt(3.0, 15.5, size), pt(7.5, 12.0, size), pt(12.0, 15.5, size), st)
+            c.quad_bezier(pt(12.0, 15.5, size), pt(16.5, 19.0, size), pt(21.0, 15.5, size), st)
+        }
+    }
+}
+
+/// Paints the official vector logo of `driver`, matching `qdx/crates/qdx-ui/assets/drivers/*.svg`.
+pub fn paint_driver_icon(mut c: ui.canvas.Ctx, driver: qdx.core.DriverKind, size: f32, ink: ui.Color) {
+    let st = stroke_of(ink, 1.85, size)
+    match driver {
+        .Postgres => {
+            ellipse(mut c, 12.0, 6.0, 7.0, 3.0, size, st)
+            ln(mut c, 5.0, 6.0, 5.0, 18.0, size, st)
+            ln(mut c, 19.0, 6.0, 19.0, 18.0, size, st)
+            c.cubic_bezier(pt(5.0, 12.0, size), pt(5.0, 15.0, size), pt(19.0, 15.0, size), pt(19.0, 12.0, size), st)
+            c.cubic_bezier(pt(5.0, 18.0, size), pt(5.0, 21.0, size), pt(19.0, 21.0, size), pt(19.0, 18.0, size), st)
+        }
+        .Mongo => {
+            c.cubic_bezier(pt(12.0, 2.5, size), pt(8.5, 6.5, size), pt(6.5, 10.0, size), pt(6.8, 13.5, size), st)
+            c.cubic_bezier(pt(6.8, 13.5, size), pt(7.0, 17.2, size), pt(9.5, 18.5, size), pt(12.0, 18.5, size), st)
+            c.cubic_bezier(pt(12.0, 18.5, size), pt(14.5, 18.5, size), pt(17.0, 17.2, size), pt(17.2, 13.5, size), st)
+            c.cubic_bezier(pt(17.2, 13.5, size), pt(17.5, 10.0, size), pt(15.5, 6.5, size), pt(12.0, 2.5, size), st)
+            ln(mut c, 12.0, 10.0, 12.0, 21.0, size, st)
+        }
+        .Redis => {
+            ln(mut c, 12.0, 4.0, 3.5, 8.5, size, st)
+            ln(mut c, 3.5, 8.5, 12.0, 13.0, size, st)
+            ln(mut c, 12.0, 13.0, 20.5, 8.5, size, st)
+            ln(mut c, 20.5, 8.5, 12.0, 4.0, size, st)
+            ln(mut c, 3.5, 12.5, 12.0, 17.0, size, st)
+            ln(mut c, 12.0, 17.0, 20.5, 12.5, size, st)
+            ln(mut c, 3.5, 16.5, 12.0, 21.0, size, st)
+            ln(mut c, 12.0, 21.0, 20.5, 16.5, size, st)
+        }
+        .Sqlite => {
+            rect_outline(mut c, 4.0, 4.0, 16.0, 16.0, 3.0, size, st)
+            ln(mut c, 8.0, 9.0, 16.0, 9.0, size, st)
+            ln(mut c, 8.0, 13.0, 13.0, 13.0, size, st)
+            ln(mut c, 8.0, 17.0, 11.0, 17.0, size, st)
+        }
+        .Clickhouse => {
+            ln(mut c, 5.0, 5.0, 5.0, 19.0, size, st)
+            ln(mut c, 9.0, 5.0, 9.0, 19.0, size, st)
+            ln(mut c, 13.0, 5.0, 13.0, 19.0, size, st)
+            ln(mut c, 17.0, 7.0, 17.0, 17.0, size, st)
+            ln(mut c, 21.0, 10.0, 21.0, 14.0, size, st)
+        }
+        .Mysql => {
+            c.cubic_bezier(pt(4.0, 17.0, size), pt(6.5, 11.0, size), pt(9.5, 7.5, size), pt(13.5, 7.0, size), st)
+            c.cubic_bezier(pt(13.5, 7.0, size), pt(16.0, 6.6, size), pt(18.5, 8.0, size), pt(19.5, 10.5, size), st)
+            c.cubic_bezier(pt(19.5, 10.5, size), pt(17.5, 11.0, size), pt(16.0, 12.5, size), pt(15.5, 14.5, size), st)
+            c.cubic_bezier(pt(15.5, 14.5, size), pt(15.0, 16.5, size), pt(13.0, 18.0, size), pt(10.0, 18.0, size), st)
+            circle(mut c, 15.0, 9.6, 0.9, size, st)
+        }
+        .Mariadb => {
+            c.cubic_bezier(pt(4.0, 15.0, size), pt(6.0, 11.0, size), pt(10.0, 8.0, size), pt(15.0, 8.0, size), st)
+            c.cubic_bezier(pt(15.0, 8.0, size), pt(17.0, 8.0, size), pt(19.0, 9.0, size), pt(20.0, 11.0, size), st)
+            c.cubic_bezier(pt(20.0, 11.0, size), pt(18.0, 12.0, size), pt(17.0, 13.5, size), pt(16.5, 15.5, size), st)
+            c.cubic_bezier(pt(16.5, 15.5, size), pt(15.5, 18.0, size), pt(13.0, 19.0, size), pt(10.0, 19.0, size), st)
+            c.quad_bezier(pt(13.0, 11.0, size), pt(15.0, 11.2, size), pt(16.0, 13.0, size), st)
+        }
+        .Duckdb => {
+            circle(mut c, 12.0, 12.0, 8.0, size, st)
+            circle(mut c, 10.5, 12.0, 3.0, size, st)
+            ln(mut c, 15.5, 11.2, 18.7, 11.2, size, st)
+            ln(mut c, 15.5, 12.8, 18.7, 12.8, size, st)
+        }
+    }
+}
+
+/// Renders a crisp Lucide-style icon into `v`.
+pub fn ui_icon<Msg>(mut v: ui.View<Msg>, key: str, icon: UiIcon, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        paint_ui_icon(mut c, icon, size, ink)
+    })
+}
+
+/// Renders the official vector logo of `driver` into `v`.
+pub fn driver_icon<Msg>(mut v: ui.View<Msg>, key: str, driver: qdx.core.DriverKind, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut c =>
+        paint_driver_icon(mut c, driver, size, ink)
+    })
+}
+
+/// The vector icon for a schema container kind, matching `qdx` Rust.
+pub fn container_icon(kind: qdx.core.ContainerKind) -> UiIcon {
+    match kind {
+        .Table => .Table
+        .View => .ViewEye
+        .MaterializedView => .MatView
+        .Collection => .Braces
+        .KeyPrefix => .Waves
+    }
+}

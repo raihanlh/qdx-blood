@@ -56,6 +56,10 @@ pub struct ConnectionSummary {
     pub latency_ms: Option<u64> = .None
     /// What the server said it is, once it answered.
     pub driver_version: Option<str> = .None
+    /// Databases discovered on the server when `show_all_databases` is enabled.
+    pub databases: Vec<str> = []
+    /// Why the last schema introspection failed, when one did.
+    pub schema_error: Option<str> = .None
 }
 
 /// The connection of `profile`, as the workbench lists it: not yet asked anything, so it has
@@ -469,6 +473,10 @@ pub enum Msg {
     ToggleSwitcher
     /// The connection `name` was picked in the switcher.
     PickConnection(str)
+    /// The database switcher was pressed: it opens, or closes.
+    ToggleDbSwitcher
+    /// The database `name` was picked in the database switcher.
+    PickDatabase(str)
     /// The readonly lock of the connection the sidebar shows was pressed.
     ToggleReadonly
     /// `text` was typed into the filter over the schema tree.
@@ -621,6 +629,10 @@ pub enum Msg {
     SettingNumber { which: SettingsNumber, text: str }
     /// `Save` was pressed: the settings as the sheet holds them are kept, and asked to be saved.
     SettingsSave
+    /// Toggle between dark and light theme modes.
+    ToggleTheme
+    /// Open Settings directly to `category` (used by the title bar MCP / API indicators).
+    OpenSettingsAt(SettingsCategory)
     /// `Add` was pressed for the coding agent `client`: the MCP server's entry is asked to be
     /// written into its configuration.
     McpClientInstall(McpClient)
@@ -679,6 +691,8 @@ pub struct UiState {
     pub selected_connection: Option<str> = .None
     /// True while the connection switcher lists the connections.
     pub switcher_open: bool = false
+    /// True while the database switcher lists databases on the selected connection.
+    pub db_switcher_open: bool = false
     /// The text of the filter over the schema tree.
     pub sidebar_filter: str = ""
     /// The namespaces of the schema tree that are closed, each as `namespace_key` writes it.
@@ -767,8 +781,44 @@ pub fn UiState.selected(s: UiState) -> Option<view ConnectionSummary> {
 /// the switcher. A name no connection has leaves the sidebar as it was.
 pub fn UiState.pick_connection(mut s: UiState, move name: str) {
     s.switcher_open = false
+    s.db_switcher_open = false
     if UiState.connection(s, name) is .Some(_) {
         s.selected_connection = .Some(move name)
+    }
+}
+
+/// Switches the active database of the selected connection and drops its cached schema tree
+/// so the host re-introspects the chosen database.
+pub fn UiState.pick_database(mut s: UiState, move database: str) {
+    s.db_switcher_open = false
+    let selected: Option<str> = if UiState.selected(s) is .Some(c) { .Some(c.name.clone()) } else { .None }
+    let .Some(conn_name) = selected else { return }
+    for c in mut s.connections {
+        if c.name == conn_name {
+            c.database = .Some(database.clone())
+            c.schema_error = .None
+        }
+    }
+    s.schemas.retain { held => held.connection != conn_name }
+}
+
+/// Records the databases discovered on `connection`.
+pub fn UiState.set_databases(mut s: UiState, connection: str, move databases: Vec<str>) {
+    for c in mut s.connections {
+        if c.name == connection {
+            c.databases = move databases
+            return
+        }
+    }
+}
+
+/// Records (or clears) the last schema introspection error on `connection`.
+pub fn UiState.set_schema_error(mut s: UiState, connection: str, move error: Option<str>) {
+    for c in mut s.connections {
+        if c.name == connection {
+            c.schema_error = move error
+            return
+        }
     }
 }
 
@@ -1777,6 +1827,8 @@ pub fn sheet_message(msg: Msg) -> bool {
         Msg.PaletteAccept => true
         Msg.PaletteRun(_) => true
         Msg.SettingsShow(_) => true
+        Msg.OpenSettingsAt(_) => true
+        Msg.ToggleTheme => true
         Msg.SettingPressed(_) => true
         Msg.SettingNumber { which: _, text: _ } => true
         Msg.SettingsSave => true
@@ -3173,10 +3225,25 @@ pub fn UiState.update(mut s: UiState, move msg: Msg) -> Effect {
         // The sidebar.
         Msg.ToggleSwitcher => {
             s.switcher_open = !s.switcher_open && !s.connections.is_empty()
+            if s.switcher_open {
+                s.db_switcher_open = false
+            }
             .None
         }
         Msg.PickConnection(name) => {
             UiState.pick_connection(mut s, move name)
+            .None
+        }
+        Msg.ToggleDbSwitcher => {
+            let can_open = if UiState.selected(s) is .Some(c) { c.show_all_databases && !c.databases.is_empty() } else { false }
+            s.db_switcher_open = !s.db_switcher_open && can_open
+            if s.db_switcher_open {
+                s.switcher_open = false
+            }
+            .None
+        }
+        Msg.PickDatabase(db) => {
+            UiState.pick_database(mut s, move db)
             .None
         }
         Msg.ToggleReadonly => {
@@ -3437,6 +3504,15 @@ pub fn UiState.update(mut s: UiState, move msg: Msg) -> Effect {
             .None
         }
         Msg.SettingsSave => UiState.save_settings(mut s),
+        Msg.ToggleTheme => {
+            s.theme = ThemeMode.toggle(s.theme)
+            .None
+        }
+        Msg.OpenSettingsAt(category) => {
+            UiState.open_settings(mut s)
+            s.settings_category = category
+            .None
+        }
         Msg.McpClientInstall(client) => {
             if s.settings_open {
                 .InstallMcpClient { client: client, remove: false }

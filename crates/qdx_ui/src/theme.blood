@@ -99,12 +99,16 @@ pub struct Palette {
     pub chrome: ui.Color
     /// The strip the tabs are on.
     pub tab_strip: ui.Color
+    /// The recessed track behind a segmented switch (`tab_bar.segmented.background`).
+    pub segmented_well: ui.Color
     /// The schema tree and the connection list.
     pub sidebar: ui.Color
     /// The main canvas a pane is drawn on.
     pub canvas: ui.Color
     /// A recessed editor.
     pub well: ui.Color
+    /// The subtle active line highlight inside the editor.
+    pub editor_active_line: ui.Color
     /// A group box or a card.
     pub card: ui.Color
     /// What floats above the canvas: a dialog, a menu.
@@ -121,6 +125,12 @@ pub struct Palette {
     pub hover: ui.Color
     /// The row of a grid the pointer is over.
     pub table_hover: ui.Color
+    /// The subtle tinted row selection matching `table.active.background`.
+    pub table_active: ui.Color
+    /// The crisp border on an active table row matching `table.active.border`.
+    pub table_active_border: ui.Color
+    /// The row divider inside a grid matching `table.row.border`.
+    pub table_row_border: ui.Color
     /// The row or the item that is selected.
     pub selection: ui.Color
     /// The tab that is open.
@@ -164,9 +174,11 @@ pub fn Palette.dark() -> Palette {
     Palette {
         chrome: rgb(0x1c1c1c),
         tab_strip: rgb(0x1c1c1c),
+        segmented_well: rgb(0x1a1a1a),
         sidebar: rgb(0x1f1f1f),
         canvas: rgb(0x262626),
         well: rgb(0x1c1c1c),
+        editor_active_line: rgb(0x2b2e29),
         card: rgb(0x202020),
         popover: rgb(0x2c2c2c),
         muted: rgb(0x303030),
@@ -175,6 +187,9 @@ pub fn Palette.dark() -> Palette {
         table_head: rgb(0x2b2b2b),
         hover: rgb(0x2c2c2c),
         table_hover: rgb(0x313131),
+        table_active: rgba(0x097bed, 0.16),
+        table_active_border: rgb(0x2a85e4),
+        table_row_border: rgb(0x333333),
         selection: rgb(0x3f6ea6),
         tab_active: rgb(0x262626),
         border: rgb(0x363636),
@@ -203,9 +218,11 @@ pub fn Palette.light() -> Palette {
     Palette {
         chrome: rgb(0xf0f0f0),
         tab_strip: rgb(0xf2f2f2),
+        segmented_well: rgb(0xebebeb),
         sidebar: rgb(0xf5f5f5),
         canvas: rgb(0xffffff),
         well: rgb(0xfafafa),
+        editor_active_line: rgb(0xf0f3f7),
         card: rgb(0xf7f7f7),
         popover: rgb(0xffffff),
         muted: rgb(0xefefef),
@@ -214,6 +231,9 @@ pub fn Palette.light() -> Palette {
         table_head: rgb(0xf5f5f5),
         hover: rgb(0xededed),
         table_hover: rgb(0xf0f4f8),
+        table_active: rgba(0x097bed, 0.10),
+        table_active_border: rgb(0x097bed),
+        table_row_border: rgb(0xe6e6e6),
         selection: rgb(0xb7d8fb),
         tab_active: rgb(0xffffff),
         border: rgb(0xe0e0e0),
@@ -372,12 +392,92 @@ pub fn Palette.compact_button(p: Palette, fill: ui.Color, ink: ui.Color) -> ui.S
 }
 
 /// One segment of a segmented switch, lit while it is the one chosen and quiet otherwise.
+/// Mirrors `gpui-kit`'s segmented `TabBar` inside a `segmented_well` track.
 pub fn Palette.segment(p: Palette, chosen: bool) -> ui.Style {
     if chosen {
-        Palette.compact_button(p, p.selection, p.text_strong)
+        ui.Style.plain()
+            .with_bg(p.canvas)
+            .with_border(1.0, p.border)
+            .with_color(p.text_strong)
+            .with_font(ui.Font.sized(TEXT_SMALL, ui.FACE_MEDIUM))
+            .with_radius(RADIUS - 1.0)
+            .with_pad_xy(8.0, 3.0)
     } else {
-        Palette.compact_button(p, p.table_head, p.text_muted)
+        ui.Style.plain()
+            .with_bg(p.segmented_well)
+            .with_hover_bg(p.hover)
+            .with_color(p.text_muted)
+            .with_hover_color(p.text)
+            .with_font(ui.Font.sized(TEXT_SMALL, ui.FACE_REGULAR))
+            .with_radius(RADIUS - 1.0)
+            .with_pad_xy(8.0, 3.0)
     }
+}
+
+/// The recessed rounded container around a segmented tab switch, matching `tab_bar.segmented.background`.
+pub fn Palette.segmented_track(p: Palette) -> ui.Style {
+    ui.Style.plain()
+        .with_bg(p.segmented_well)
+        .with_border(1.0, p.border_soft)
+        .with_radius(RADIUS)
+        .with_pad_all(2.0)
+}
+
+/// A subtle ghost button (transparent at rest, tinted on hover), matching `Button::ghost()`.
+pub fn Palette.ghost_button(p: Palette, ink: ui.Color) -> ui.Style {
+    ui.Style.plain()
+        .with_hover_bg(p.hover)
+        .with_pressed_bg(p.muted)
+        .with_color(ink)
+        .with_hover_color(p.text_strong)
+        .with_pressed_color(p.text_strong)
+        .with_font(ui.Font.sized(TEXT_SMALL, ui.FACE_MEDIUM))
+        .with_radius(RADIUS)
+        .with_pad_xy(7.0, 4.0)
+}
+
+/// A bordered outline button matching `Button::outline()` in `gpui-kit`.
+pub fn Palette.outline_button(p: Palette, fill: ui.Color, ink: ui.Color) -> ui.Style {
+    ui.Style.plain()
+        .with_bg(fill)
+        .with_hover_bg(p.hover)
+        .with_pressed_bg(p.muted)
+        .with_border(1.0, p.border)
+        .with_color(ink)
+        .with_hover_color(p.text_strong)
+        .with_font(ui.Font.sized(TEXT_SMALL, ui.FACE_MEDIUM))
+        .with_radius(RADIUS)
+        .with_pad_xy(8.0, 3.0)
+}
+
+/// A bordered rounded card matching `gpui-kit` `group_box` cards (`#202020` + `1px` `#363636`).
+pub fn Palette.card_box(p: Palette) -> ui.Style {
+    ui.Style.plain()
+        .with_bg(p.card)
+        .with_border(1.0, p.border)
+        .with_radius(RADIUS)
+}
+
+/// A subtle rounded pill with border and translucent fill, matching `qdx` Rust's risk badge.
+pub fn Palette.risk_pill(p: Palette, risk: qdx.core.QueryRiskLevel) -> ui.Style {
+    let sem = Palette.risk(p, risk)
+    ui.Style.plain()
+        .with_bg(ui.Color.over_srgb(p.card, sem.fill, 0.16))
+        .with_border(1.0, ui.Color.over_srgb(p.card, sem.fill, 0.32))
+        .with_color(sem.ink)
+        .with_font(ui.Font.sized(TEXT_SMALL, ui.FACE_MEDIUM))
+        .with_radius(RADIUS)
+        .with_pad_xy(7.0, 2.0)
+}
+
+/// The subtle `PK` badge matching `results_grid.rs` (`bg: muted`, `fg: primary/accent`).
+pub fn Palette.pk_badge(p: Palette) -> ui.Style {
+    ui.Style.plain()
+        .with_bg(p.muted)
+        .with_color(p.accent)
+        .with_font(ui.Font.sized(10.0, ui.FACE_MEDIUM))
+        .with_radius(4.0)
+        .with_pad_xy(4.0, 1.0)
 }
 
 /// A row of a list or a tree, which lightens under the pointer.

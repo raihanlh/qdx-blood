@@ -50,14 +50,17 @@ pub fn candidate_detail(c: qdx.core.DbeaverConnectionCandidate) -> str {
 /// catalog is one this build opens, so a connection of any of the eight is checked.
 priv fn candidate_row(mut v: ui.View<Msg>, p: Palette, ix: u64, c: qdx.core.DbeaverConnectionCandidate, checked: bool) {
     let supported = c.driver_kind is .Some(_)
-    let ground = v.style(ui.Style.plain().with_bg(if checked { p.selection } else { p.table }).with_hover_bg(if supported { p.table_hover } else { p.table }).with_radius(RADIUS))
+    let ground = v.style(ui.Style.plain().with_bg(if checked { p.table_active } else { p.card }).with_border(1.0, if checked { p.table_active_border } else { p.border }).with_hover_bg(if supported { p.table_hover } else { p.card }).with_radius(RADIUS))
     let mark = v.style(Palette.ink_text(p, if supported { p.success.ink } else { p.text_faint }, TEXT_BODY, ui.FACE_MEDIUM))
     let name = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM))
     let quiet = v.style(ui.Style { text_trim: .Cap, ..Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR) })
     let env = v.style(Palette.pill(p, environment_tone(c.env)))
     let detail = candidate_detail(c)
-    v.row_at("candidate", ix, ui.Box { w: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 4.0), style: ground }) { mut v =>
+    v.row_at("candidate", ix, ui.Box { w: .Fill, h: .Fixed { pt: CANDIDATE_ROW_HEIGHT.to_f32() - 2.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 2.0), style: ground }) { mut v =>
         v.text("check", if checked { "☑" } else { "☐" }, mark)
+        if c.driver_kind is .Some(kind) {
+            driver_icon(mut v, "logo", kind, 14.0, if supported { p.text } else { p.text_faint })
+        }
         v.col("text", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
             v.text("name", c.suggested_profile_name, name)
             v.text("detail", detail, quiet)
@@ -130,6 +133,7 @@ pub fn dbeaver_import_sheet(mut v: ui.View<Msg>, key: str, p: Palette, s: UiStat
                 if sheet.error is .Some(reason) {
                     v.text_box("error", reason, .Fill, .Hug, refusal)
                 }
+                h_divider(mut v, "buttons-rule", p.border_soft)
                 v.row("buttons", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
                     v.button_styled("cancel", "Cancel", plain, Msg.SheetClosed)
                     v.spacer("gap", .Fill, .Hug)

@@ -119,6 +119,7 @@ pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock
 /// What a caller wants done on a live connection.
 priv enum Job {
     Schema
+    Databases
     Describe(str, str)
     Browse(qdx.core.BrowseRequest, qdx.core.ExecutionPolicy)
     Query(str, qdx.core.ExecutionPolicy)
@@ -143,6 +144,7 @@ priv enum Reply {
     /// The reply of an MCP tool, as the text written to stdio.
     Text(str)
     Schema(qdx.core.SchemaTree)
+    Databases(Vec<str>)
     Object(qdx.core.ObjectSchema)
     Rows(qdx.core.QueryResult)
     Results(Vec<qdx.core.QueryResult>)
@@ -155,6 +157,7 @@ priv enum Reply {
 priv fn perform(move job: Job) -> Reply needs { qdx.core.DatabaseDriver, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, qdx.tls.OpensslTls } fails { qdx.core.QdxError } {
     match move job {
         .Schema => .Schema(qdx.core.DatabaseDriver.introspect_schema()?),
+        .Databases => .Databases(qdx.core.DatabaseDriver.list_databases()?),
         .Describe(ns, name) => .Object(qdx.core.DatabaseDriver.describe_object(ns, name)?),
         .Browse(request, policy) => .Rows(qdx.core.DatabaseDriver.browse_object(request, policy)?),
         .Query(query, policy) => .Results(qdx.core.DatabaseDriver.execute_query(query, policy)?),
@@ -193,6 +196,15 @@ pub fn schema_tree(conn: view Conn) -> qdx.core.SchemaTree needs { std.sys.Fs, s
     let reply = lend(.Schema, conn)?
     match move reply {
         .Schema(tree) => tree,
+        _ => fail .Other("the driver answered another job"),
+    }
+}
+
+/// The databases the server of the connection exposes.
+pub fn list_databases(conn: view Conn) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } fails { qdx.core.QdxError } {
+    let reply = lend(.Databases, conn)?
+    match move reply {
+        .Databases(dbs) => dbs,
         _ => fail .Other("the driver answered another job"),
     }
 }

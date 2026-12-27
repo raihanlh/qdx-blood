@@ -121,13 +121,12 @@ pub fn results_grid(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
     }
 }
 
-/// The switch over the results, with the Table / JSON switch on its right when there are rows
-/// to show either way. With `statements` results of one run, `Result 1` to `Result n` take the
-/// place of `Results`, the one `shown` lit; pressing another makes the tab show it.
+/// The switch over the results on `card` (`#202020`) with a 1px bottom hairline divider,
+/// keeping every sub-tab button a direct child of `head`.
 priv fn results_head(mut v: ui.View<Msg>, key: str, p: Palette, shown: ResultsView, runs: u64, rows: Option<u64>, as_json: bool, statements: u64, statement: u64) {
     let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
     let history = if runs == 0 { "History" } else { "History ($runs)" }
-    v.row(key, ui.Box { w: .Fill, gap: 4.0, align: .Center, pad: ui.Insets.xy(10.0, 4.0), style: v.style(Palette.surface(p, p.table_head)) }) { mut v =>
+    v.row(key, ui.Box { w: .Fill, gap: 4.0, align: .Center, pad: ui.Insets.xy(12.0, 5.0), style: v.style(Palette.surface(p, p.card)) }) { mut v =>
         if statements > 1 {
             for ix in 0..statements {
                 let number = ix + 1
@@ -145,6 +144,7 @@ priv fn results_head(mut v: ui.View<Msg>, key: str, p: Palette, shown: ResultsVi
             v.text("count", "$count rows", quiet)
         }
     }
+    h_divider(mut v, "head-rule", p.border)
 }
 
 /// The results of a tab as its state leaves them: a line while the server is waited for; the
@@ -206,44 +206,53 @@ priv fn error_state(mut v: ui.View<Msg>, key: str, p: Palette, message: str) {
     }
 }
 
-/// The error of the last run, over the rows an earlier one brought back.
+/// The error of the last run, over the rows an earlier one brought back, matching
+/// `query_pane.rs`'s danger banner (`opacity(0.14)` fill, `opacity(0.35)` bottom rule).
 priv fn error_banner(mut v: ui.View<Msg>, key: str, p: Palette, message: str) {
     let ink = v.style(ui.Style { text_trim: .Cap, ..Palette.ink_text(p, p.danger.ink, TEXT_SMALL, ui.FACE_MONO) })
-    let ground = v.style(Palette.surface(p, Palette.pill_ground(p, .Danger)))
-    v.row(key, ui.Box { w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 4.0), style: ground }) { mut v =>
-        v.rect("mark", ui.Box.fixed(6.0, 6.0).with_style(v.style(Palette.dot(p, .Danger))))
+    let ground = v.style(Palette.surface(p, ui.Color.over_srgb(p.canvas, p.danger.fill, 0.14)))
+    v.row(key, ui.Box { w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(12.0, 6.0), style: ground }) { mut v =>
+        ui_icon(mut v, "mark", .TriangleAlert, 12.0, p.danger.ink)
         v.text("message", "Last run failed: $message", ink)
     }
+    h_divider(mut v, "error-rule", ui.Color.over_srgb(p.canvas, p.danger.fill, 0.35))
 }
 
-/// The rows of `t` as JSON documents, each under its number, the selected one highlighted.
-/// Pressing a document selects its row, counted from the first.
+/// The rows of `t` as rounded bordered JSON document cards matching `results_grid.rs`:
+/// `group_box` (`#202020`) background, `1px` border (`#363636`), header strip `"Document #N"`
+/// separated by a hairline divider, and indented monospace JSON body.
 pub fn json_documents(mut v: ui.View<Msg>, key: str, p: Palette, t: qdx.core.TabularResult, selected: Option<u64>) {
-    let head = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM))
+    let head = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_MEDIUM))
     let json = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MONO))
     let note = v.style(Palette.ink_text(p, p.warning.ink, TEXT_SMALL, ui.FACE_REGULAR))
     let shown = std.num.min(t.rows.len(), MAX_JSON_DOCUMENTS)
-    v.scroll(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+    v.scroll(key, ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(12.0), style: v.style(Palette.surface(p, p.canvas)) }) { mut v =>
         for ix in 0..shown {
             let is_selected = selected is .Some(at) && at == ix
-            let ground = v.style(ui.Style.plain().with_bg(if is_selected { p.selection } else { p.table }).with_hover_bg(p.table_hover))
+            let card_style = if is_selected {
+                ui.Style.plain().with_bg(p.table_active).with_border(1.0, p.table_active_border).with_radius(RADIUS)
+            } else {
+                Palette.card_box(p)
+            }
+            let ground = v.style(card_style)
             let number = ix + 1
-            v.row_at("document", ix, ui.Box { w: .Fill, gap: 4.0, align: .Start, pad: ui.Insets.xy(10.0, 6.0), style: ground }) { mut v =>
+            v.col_at("document", ix, ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.all(12.0), style: ground }) { mut v =>
                 v.text("head", "Document #$number", head)
+                h_divider(mut v, "rule", p.border)
                 v.text("json", capped(json_pretty(row_document(t, ix)), MAX_SHOWN_BYTES), json)
             }
             v.on_click(Msg.SelectRow(ix))
         }
         if t.rows.len() > shown {
-            v.row("note-row", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 4.0), style: v.style(Palette.surface(p, p.well)) }) { mut v =>
+            v.row("note-row", ui.Box { w: .Fill, pad: ui.Insets.xy(12.0, 6.0), style: v.style(Palette.card_box(p)) }) { mut v =>
                 v.text("note", "Showing the first $shown of ${t.rows.len()} documents", note)
             }
         }
     }
 }
 
-/// The runs of the tab, the latest first: how each was judged, what ran, what it brought
-/// back, and `Restore` to put its query back into the editor.
+/// The runs of the tab as rounded bordered cards matching `query_pane.rs`: risk badge,
+/// truncated mono query, facts, and outline `Restore` button.
 pub fn history_list(mut v: ui.View<Msg>, key: str, p: Palette, history: Vec<TabHistoryEntry>) {
     if history.is_empty() {
         empty_state(mut v, key, p, "No query history yet", "Queries run in this tab appear here, the latest first, ready to go back into the editor.")
@@ -251,12 +260,12 @@ pub fn history_list(mut v: ui.View<Msg>, key: str, p: Palette, history: Vec<TabH
     }
     let query = v.style(ui.Style { text_trim: .Cap, ..Palette.text(p, TEXT_SMALL, ui.FACE_MONO) })
     let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
-    let restore = v.style(Palette.compact_button(p, p.button, p.text))
-    v.scroll(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+    let restore = v.style(Palette.outline_button(p, p.button, p.text))
+    let card = v.style(Palette.card_box(p))
+    v.scroll(key, ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(12.0), style: v.style(Palette.surface(p, p.canvas)) }) { mut v =>
         for ix in 0..history.len() {
             let entry = history[ix]
-            let ground = v.style(ui.Style.plain().with_bg(p.table).with_hover_bg(p.table_hover))
-            v.row_at("run", ix, ui.Box { w: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 4.0), style: ground }) { mut v =>
+            v.row_at("run", ix, ui.Box { w: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 8.0), style: card }) { mut v =>
                 risk_badge(mut v, "risk", p, entry.risk)
                 v.col("text", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                     v.text("query", capped(first_line(entry.query), 160), query)
@@ -268,8 +277,7 @@ pub fn history_list(mut v: ui.View<Msg>, key: str, p: Palette, history: Vec<TabH
     }
 }
 
-/// The execution plan of the last explain: its cost and, under `EXPLAIN ANALYZE`, how long
-/// running the statement took, then the plan a node to a line, each level one step further in.
+/// The execution plan of the last explain as indented bordered cards matching `results_grid.rs`.
 pub fn explain_plan(mut v: ui.View<Msg>, key: str, p: Palette, plan: Option<qdx.core.ExplainPlan>) {
     if plan is .None {
         empty_state(mut v, key, p, "No explain plan", "Press ⇧⌘E to plan the query instead of running it.")
@@ -277,8 +285,8 @@ pub fn explain_plan(mut v: ui.View<Msg>, key: str, p: Palette, plan: Option<qdx.
     }
     let title = v.style(Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM))
     let facts = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
-    v.scroll(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        v.col("summary", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+    v.scroll(key, ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.all(12.0), style: v.style(Palette.surface(p, p.canvas)) }) { mut v =>
+        v.col("summary", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets { bottom: 4.0 } }) { mut v =>
             v.text("title", "Execution plan", title)
             if plan is .Some(held) {
                 if held.execution_time_ms is .Some(ms) {
@@ -295,13 +303,12 @@ pub fn explain_plan(mut v: ui.View<Msg>, key: str, p: Palette, plan: Option<qdx.
     }
 }
 
-/// One node of the plan on a line of its own, its children under it, each a step further in.
-/// Returns the number the node after it takes.
+/// One node of the plan inside a rounded bordered card, indented by `depth * 16pt`.
 priv fn plan_node(mut v: ui.View<Msg>, p: Palette, node: qdx.core.ExplainNode, depth: u64, serial: u64) -> u64 {
-    let operation = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MONO))
+    let operation = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM))
     let facts = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_MONO))
-    let pad = ui.Insets { left: 12.0 + 14.0 * depth.to_f32(), top: 2.0, right: 10.0, bottom: 2.0 }
-    v.row_at("node", serial, ui.Box { w: .Fill, gap: 8.0, align: .Start, pad: pad }) { mut v =>
+    let card = v.style(Palette.card_box(p))
+    v.row_at("node", serial, ui.Box { w: .Fill, gap: 8.0, align: .Center, pad: ui.Insets { left: 10.0 + 16.0 * depth.to_f32(), top: 7.0, right: 10.0, bottom: 7.0 }, style: card }) { mut v =>
         v.text("operation", node.operation, operation)
         v.col("facts", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
             v.text("facts", plan_facts(node), facts)

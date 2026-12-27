@@ -87,6 +87,8 @@ pub struct UiHost {
     pub app: App
     /// The connection the sidebar showed when the window was last served.
     pub shown: Option<str> = .None
+    /// The database of `shown` when the window was last served.
+    pub shown_database: Option<str> = .None
 }
 
 /// A host over `app`.
@@ -113,16 +115,24 @@ pub fn UiHost.carry_out(mut host: UiHost, mut s: qdx.ui.UiState, move effect: qd
 /// and no longer.
 pub fn UiHost.serve(mut host: UiHost, mut s: qdx.ui.UiState) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore } {
     let shown: Option<str> = if qdx.ui.UiState.selected(s) is .Some(c) { .Some(c.name.clone()) } else { .None }
+    let shown_db: Option<str> = if qdx.ui.UiState.selected(s) is .Some(c) { c.database.clone() } else { .None }
     if shown is .Some(name) {
-        let fresh = if host.shown is .Some(last) { last != name } else { true }
+        let same_conn = if host.shown is .Some(last) { last == name } else { false }
+        let same_db = host.shown_database == shown_db
+        let fresh = !same_conn || !same_db
         if fresh {
-            forget_failed_schema(mut s, name.clone())
+            if same_conn && !same_db {
+                s.schemas.retain { held => held.connection != name }
+            } else {
+                forget_failed_schema(mut s, name.clone())
+            }
         }
         if qdx.ui.UiState.schema_tree(s, name.clone()) is .None {
-            load_schema(mut host.app, mut s, name.clone())
+            load_schema(mut host.app, mut s, name.clone(), shown_db.clone())
         }
     }
     host.shown = shown
+    host.shown_database = shown_db
     let open = unasked_browse_tab(s)
     if open is .Some(tab_id) {
         browse_tab(mut host.app, mut s, tab_id)
@@ -404,23 +414,38 @@ fn refresh_drafts(mut app: App, mut s: qdx.ui.UiState) needs { std.sys.Fs } {
 /// what one round trip said about the server and how long it took. A schema that cannot be
 /// loaded leaves an empty tree, which says it was asked for, and the reason goes to the open
 /// tab when it is on that connection.
-fn load_schema(mut app: App, mut s: qdx.ui.UiState, connection: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore } {
+fn load_schema(mut app: App, mut s: qdx.ui.UiState, connection: str, database: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore } {
     let loaded = try {
         let profile = app.profile(connection.clone())?
-        let conn = app.connect(profile, .None)?
+        let show_all = profile.show_all_databases
+        let conn = app.connect(profile, database)?
         defer Conn.close(move conn)
         let round_trip = health(conn)?
         let tree = schema_tree(conn)?
-        (round_trip, tree)
+        let dbs: Vec<str> = if show_all {
+            match try list_databases(conn) {
+                .Ok(list) => list,
+                .Err(_) => [],
+            }
+        } else {
+            []
+        }
+        (round_trip, tree, dbs)
     }
     match move loaded {
-        .Ok((round_trip, tree)) => {
+        .Ok((round_trip, tree, dbs)) => {
             note_round_trip(mut s, connection.clone(), round_trip.latency_ms, .Some(round_trip.driver_version.clone()))
+            qdx.ui.UiState.set_schema_error(mut s, connection.clone(), .None)
+            if !dbs.is_empty() {
+                qdx.ui.UiState.set_databases(mut s, connection.clone(), move dbs)
+            }
             qdx.ui.UiState.set_schema_tree(mut s, connection, move tree)
         },
         .Err(e) => {
+            let reason = qdx.core.QdxError.display(e)
+            qdx.ui.UiState.set_schema_error(mut s, connection.clone(), .Some(reason.clone()))
             qdx.ui.UiState.set_schema_tree(mut s, connection.clone(), qdx.core.SchemaTree {})
-            say_on_tab_of(mut s, connection, "the schema of the connection could not be loaded: ${qdx.core.QdxError.display(e)}")
+            say_on_tab_of(mut s, connection, "the schema of the connection could not be loaded: $reason")
         },
     }
 }
