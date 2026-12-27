@@ -929,7 +929,15 @@ pub fn App.finish_tool(mut app: App, move pending: qdx.mcp.PendingTool) -> str n
     let name = qdx.mcp.PendingTool.connection(pending).to_owned()
     let opened = try { app.connect_named(name, .None)? }
     match move opened {
-        .Err(e) => rpc_internal_error("could not reach the connection: ${qdx.core.QdxError.display(e)}"),
+        .Err(e) => {
+            let text = qdx.core.QdxError.display(e)
+            if qdx.mcp.PendingTool.tool(pending) == "diagnose_connection" {
+                qdx.mcp.PendingTool.finish_connect_error(move pending, text)
+            } else {
+                let _ = qdx.mcp.PendingTool.finish_connect_error(move pending, "could not reach the connection: $text")
+                rpc_internal_error("could not reach the connection: $text")
+            }
+        },
         .Ok(conn) => {
             defer Conn.close(move conn)
             let reply = lend(.Tool(move pending), conn)?
@@ -999,7 +1007,15 @@ pub fn App.lend_http_tool(mut app: App, move exchange: qdx.mcp.HttpExchange, mov
     let name = qdx.mcp.PendingTool.connection(pending).to_owned()
     let opened = try { app.connect_named(name, .None)? }
     match move opened {
-        .Err(e) => qdx.mcp.HttpExchange.respond(move exchange, qdx.mcp.HttpResponse.error(502, "could not reach the connection: ${qdx.core.QdxError.display(e)}")),
+        .Err(e) => {
+            let text = qdx.core.QdxError.display(e)
+            if qdx.mcp.PendingTool.tool(pending) == "diagnose_connection" {
+                let body = qdx.mcp.PendingTool.finish_connect_error(move pending, text)
+                qdx.mcp.HttpExchange.respond(move exchange, qdx.mcp.HttpResponse.json(200, body))
+            } else {
+                qdx.mcp.HttpExchange.respond(move exchange, qdx.mcp.HttpResponse.error(502, "could not reach the connection: $text"))
+            }
+        },
         .Ok(conn) => {
             defer Conn.close(move conn)
             let _ = lend(.ToolOnHttp(move exchange, move pending), conn)?

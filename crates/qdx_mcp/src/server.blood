@@ -1,4 +1,4 @@
-/// The MCP server of `qdx`: the fifteen safe tools it exposes over JSON-RPC 2.0, the three
+/// The MCP server of `qdx`: the seventeen safe tools it exposes over JSON-RPC 2.0, the three
 /// resources it reads, and the dispatcher that answers one request.
 ///
 /// Nothing here can change a database, read a credential or write a file outside the `qdx`
@@ -65,6 +65,12 @@ pub const DEFAULT_LIST_LIMIT: u64 = 25
 
 /// Most saved queries or history entries one call lists.
 pub const MAX_LIST_LIMIT: u64 = 200
+
+/// Most recent error or query entries a `diagnose_connection` report carries.
+const MAX_DIAGNOSTIC_ITEMS: u64 = 10
+
+/// Health-check round-trip latency (ms) flagged as an issue by `diagnose_connection`.
+const HIGH_LATENCY_MS: u64 = 1000
 
 /// The resource listing every profile a session may use.
 pub const CONNECTIONS_RESOURCE_URI: str = "qdx://connections"
@@ -218,6 +224,7 @@ priv enum ToolJob {
     Sample(str, str, u64)
     Count(str, str, Option<str>)
     SchemaResource(str, str, str)
+    Diagnose(qdx.core.SanitizedProfile, Vec<qdx.core.McpActivityEntry>, Vec<qdx.core.QueryHistoryRecord>)
 }
 
 /// One request as it was addressed: the id to answer to, the tool it named, and when it
@@ -278,6 +285,7 @@ priv enum ArgProblem {
     Blank(str)
     NotString(str)
     NotCount(str)
+    NotBool(str)
     NotStringMap(str)
     Unsupported(str, str)
 }
@@ -288,6 +296,7 @@ fn arg_problem_text(problem: ArgProblem) -> str {
         .Blank(field) => "'$field' must not be empty",
         .NotString(field) => "'$field' must be a string",
         .NotCount(field) => "'$field' must be a whole number of 0 or more",
+        .NotBool(field) => "'$field' must be a boolean",
         .NotStringMap(field) => "every value of '$field' must be a string",
         .Unsupported(field, value) => "unsupported $field '${echoed(value)}'; expected json, jsonl, csv, or markdown",
     }
@@ -525,6 +534,19 @@ fn run_tool(mut server: McpServer, call: Call, args: std.json.Value) -> ToolStep
         let limit = opt_count_arg(args, "limit")?
         let outcome = try { list_query_history(mut server, connection.clone(), limit)? }
         return .Done(settled(server.activity, name, connection, call.started_ns, move outcome))
+    }
+    if name == "list_activity_log" {
+        let tool = opt_str_arg(args, "tool")?
+        let connection = opt_str_arg(args, "connection")?
+        let errors_only = opt_bool_arg(args, "errors_only")?
+        let limit = opt_count_arg(args, "limit")?
+        let outcome = try { list_activity_log(mut server, tool, connection.clone(), errors_only, limit)? }
+        return .Done(settled(server.activity, name, connection, call.started_ns, move outcome))
+    }
+    if name == "diagnose_connection" {
+        let connection = str_arg(args, "connection")?
+        let prepared = try { prepare_diagnose(mut server, call, connection.clone())? }
+        return waited(server, call, .Some(connection), move prepared)
     }
     if name == "draft_query" {
         let connection = str_arg(args, "connection")?
@@ -852,6 +874,20 @@ fn opt_count_arg(args: std.json.Value, key: str) -> Option<u64> fails { ArgProbl
     .None
 }
 
+/// The boolean at `key`, when it is absent or `null`: none. Anything else is a refusal.
+fn opt_bool_arg(args: std.json.Value, key: str) -> Option<bool> fails { ArgProblem } {
+    if args.get_view(key) is .Some(found) {
+        if found is .Null {
+            return .None
+        }
+        if found is .Bool { value } {
+            return .Some(value)
+        }
+        fail .NotBool(key.clone())
+    }
+    .None
+}
+
 /// The named `:param` bindings at `key`: an object whose every value is a string, in the order
 /// it was written. Absent or `null` means none.
 fn opt_params_arg(args: std.json.Value, key: str) -> Vec<(str, str)> fails { ArgProblem } {
@@ -900,6 +936,37 @@ fn prepare_health(mut server: McpServer, call: Call, connection: str) -> Pending
     let profile = ensure_allowed(mut server, connection.clone())?
     let policy = policy_for(server, profile, .None, .None)
     Call.pending(call, connection.clone(), .Some(connection.clone()), policy, .Health, server.activity)
+}
+
+fn prepare_diagnose(mut server: McpServer, call: Call, connection: str) -> PendingTool needs { qdx.core.SecretStore, std.sys.Fs } fails { qdx.core.QdxError } {
+    let profile = ensure_allowed(mut server, connection.clone())?
+    let sanitized = qdx.core.ConnectionProfile.sanitized(profile.clone())
+    let recent_errors: Vec<qdx.core.McpActivityEntry> = []
+    if server.activity is .Some(store) {
+        for entry in qdx.core.ActivityLogStore.list(store, qdx.core.MAX_ACTIVITY_ENTRIES)? {
+            if !entry.ok && activity_entry_allowed(server, entry) && activity_entry_matches_connection(entry, connection.clone()) {
+                recent_errors.push(entry.clone())
+                if recent_errors.len() == MAX_DIAGNOSTIC_ITEMS {
+                    break
+                }
+            }
+        }
+    }
+    let recent_queries: Vec<qdx.core.QueryHistoryRecord> = []
+    for entry in server.history.list(.Some(connection.clone()), qdx.core.MAX_ACTIVITY_ENTRIES)? {
+        if is_confirmed_read(entry) && McpServer.allows(server, entry.connection.clone()) {
+            let shown = entry.clone()
+            if shown.is_safe_read is .None {
+                shown.query = qdx.core.redact_sql_literals(shown.query.clone())
+            }
+            recent_queries.push(shown)
+            if recent_queries.len() == MAX_DIAGNOSTIC_ITEMS {
+                break
+            }
+        }
+    }
+    let policy = policy_for(server, profile, .None, .None)
+    Call.pending(call, connection.clone(), .Some(connection.clone()), policy, .Diagnose(sanitized, recent_errors, recent_queries), server.activity)
 }
 
 fn prepare_schema(mut server: McpServer, call: Call, connection: str) -> PendingTool needs { qdx.core.SecretStore, std.sys.Fs } fails { qdx.core.QdxError } {
@@ -1054,6 +1121,112 @@ fn list_query_history(mut server: McpServer, connection: Option<str>, limit: Opt
     ToolReply.ok(pretty(json_array(move items)))
 }
 
+/// `list_activity_log`: returns recent sanitized MCP tool and resource invocations, scoped to
+/// the session's allowlist so disallowed or unknown targets never leak.
+fn list_activity_log(mut server: McpServer, tool: Option<str>, connection: Option<str>, errors_only: Option<bool>, limit: Option<u64>) -> ToolReply needs { qdx.core.SecretStore, std.sys.Fs } fails { qdx.core.QdxError } {
+    if connection is .Some(name) {
+        let _ = ensure_allowed(mut server, name.clone())?
+    }
+    let tool_filter: Option<str> = if tool is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+    } else {
+        .None
+    }
+    let only_errors = errors_only ?? false
+    let cap = std.num.clamp(limit ?? DEFAULT_LIST_LIMIT, 1, MAX_LIST_LIMIT)
+    let items: Vec<std.json.Value> = []
+    if server.activity is .Some(store) {
+        for entry in qdx.core.ActivityLogStore.list(store, qdx.core.MAX_ACTIVITY_ENTRIES)? {
+            if !activity_entry_allowed(server, entry) {
+                continue
+            }
+            if only_errors && entry.ok {
+                continue
+            }
+            if tool_filter is .Some(wanted) {
+                if entry.tool != wanted {
+                    continue
+                }
+            }
+            if connection is .Some(wanted_conn) {
+                if !activity_entry_matches_connection(entry, wanted_conn.clone()) {
+                    continue
+                }
+            }
+            items.push(activity_json(entry))
+            if items.len() == cap {
+                break
+            }
+        }
+    }
+    ToolReply.ok(pretty(json_array(move items)))
+}
+
+/// Who owns an activity entry: a named connection, shared/global state, or unknown (hidden
+/// under a restricted allowlist).
+priv enum ActivityTargetOwner {
+    Connection(str)
+    Shared
+    Unknown
+}
+
+fn activity_entry_target_owner(entry: qdx.core.McpActivityEntry) -> ActivityTargetOwner {
+    if entry.tool == "read_resource" {
+        if entry.target is .Some(uri) {
+            if uri == CONNECTIONS_RESOURCE_URI || uri == DRAFTS_RESOURCE_URI {
+                return .Shared
+            }
+            if uri.starts_with(SCHEMA_RESOURCE_PREFIX) {
+                let rest = uri[SCHEMA_RESOURCE_PREFIX.len()..].clone()
+                let split = try std.text.split_once(rest, "/")
+                if split is .Ok(pair) {
+                    if !pair.before.is_empty() && !pair.after.is_empty() {
+                        return .Connection(pair.before)
+                    }
+                }
+            }
+        }
+        return .Unknown
+    }
+    if entry.target is .Some(target) {
+        if entry.tool == "describe_object" || entry.tool == "get_object_stats" || entry.tool == "sample_rows" || entry.tool == "count_rows" {
+            let split = try std.text.split_once(target, ":")
+            if split is .Ok(pair) {
+                if !pair.before.is_empty() {
+                    return .Connection(pair.before)
+                }
+            }
+            return .Unknown
+        }
+        return .Connection(target.clone())
+    }
+    if entry.tool == "list_connections" || entry.tool == "format_query" || entry.tool == "list_saved_queries" || entry.tool == "list_query_history" || entry.tool == "list_activity_log" {
+        return .Shared
+    }
+    .Unknown
+}
+
+/// Fails closed under a connection allowlist so entries targeting disallowed or unknown targets
+/// are never leaked to restricted MCP clients.
+fn activity_entry_allowed(server: McpServer, entry: qdx.core.McpActivityEntry) -> bool {
+    if server.config.connections.is_empty() {
+        return true
+    }
+    match activity_entry_target_owner(entry) {
+        .Connection(conn) => McpServer.allows(server, conn),
+        .Shared => true,
+        .Unknown => false,
+    }
+}
+
+fn activity_entry_matches_connection(entry: qdx.core.McpActivityEntry, connection: str) -> bool {
+    match activity_entry_target_owner(entry) {
+        .Connection(conn) => conn == connection,
+        _ => false,
+    }
+}
+
 /// `draft_query`: files the query for a person to review. The store judges its risk itself.
 fn draft_query(mut server: McpServer, connection: str, move title: str, move query: str, move rationale: str, move params: Vec<(str, str)>) -> ToolReply needs { qdx.core.SecretStore, qdx.core.QueryClassifier, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { qdx.core.QdxError } {
     let profile = ensure_allowed(mut server, connection.clone())?
@@ -1084,6 +1257,30 @@ pub fn PendingTool.finish(move pending: PendingTool) -> str needs { qdx.core.Dat
         return ""
     }
     rpc_result(move id, tool_result_json(reply))
+}
+
+/// Completes a waiting `diagnose_connection` tool when opening the connection failed, returning
+/// the full diagnostic report with `health.ok = false`. For any other tool, records the failure
+/// and returns a JSON-RPC internal error preserving the request `id`.
+pub fn PendingTool.finish_connect_error(move pending: PendingTool, error_text: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let PendingTool { id, has_id, tool, target, job, activity, started_ns, .. } = move pending
+    match move job {
+        .Diagnose(profile, recent_errors, recent_queries) => {
+            let reply = ToolReply.ok(pretty(diagnostic_report_json(profile, .None, .Some(error_text.clone()), recent_errors, recent_queries)))
+            let logged = settled(activity, tool, target, started_ns, .Ok(reply))
+            if !has_id {
+                return ""
+            }
+            rpc_result(move id, tool_result_json(logged))
+        },
+        _ => {
+            let _ = record(activity, tool, target, false, started_ns, .Some(error_text.clone()))
+            if !has_id {
+                return ""
+            }
+            rpc_error(move id, INTERNAL_ERROR, error_text.clone())
+        },
+    }
 }
 
 /// What the waiting tool does with the driver it was given.
@@ -1134,6 +1331,13 @@ fn run_job(move job: ToolJob, policy: qdx.core.ExecutionPolicy) -> ToolReply nee
         .SchemaResource(uri, ns, name) => {
             let schema = qdx.core.DatabaseDriver.describe_object(ns, name)?
             resource_reply(uri, ToolReply.ok(pretty(object_schema_json(schema))))
+        },
+        .Diagnose(profile, recent_errors, recent_queries) => {
+            let checked = try { qdx.core.DatabaseDriver.health_check()? }
+            match move checked {
+                .Ok(health) => ToolReply.ok(pretty(diagnostic_report_json(profile, .Some(health), .None, recent_errors, recent_queries))),
+                .Err(e) => ToolReply.ok(pretty(diagnostic_report_json(profile, .None, .Some(qdx.core.QdxError.display(e)), recent_errors, recent_queries))),
+            }
         },
     }
 }
@@ -1233,7 +1437,7 @@ fn initialize_result() -> std.json.Value {
     out.finish()
 }
 
-/// What `tools/list` answers: the fifteen tools, each with its JSON Schema.
+/// What `tools/list` answers: the seventeen tools, each with its JSON Schema.
 fn tools_result() -> std.json.Value {
     let tools: Vec<std.json.Value> = []
     for def in tool_definitions() {
@@ -1292,7 +1496,7 @@ pub struct ToolDef {
 
 /// Every tool the server exposes, in the order `tools/list` shows them.
 ///
-/// There are exactly fifteen, and every one reads. `run_query` and `export_query_result` run a
+/// There are exactly seventeen, and every one reads. `run_query` and `export_query_result` run a
 /// statement under the readonly policy; `draft_query` writes a local draft and executes
 /// nothing. Nothing that applies an edit, stages a write, reads a credential or names a file
 /// path is among them, and nothing outside this list can be called.
@@ -1312,6 +1516,8 @@ pub fn tool_definitions() -> Vec<ToolDef> {
     tools.push(ToolDef { name: "export_query_result", description: "Run a read-only query and return its rows formatted as json, jsonl, csv or markdown, in memory. Nothing is written to disk.", schema: SCHEMA_EXPORT })
     tools.push(ToolDef { name: "list_saved_queries", description: "List the queries a person saved, with their default parameters. Private notes are left out.", schema: SCHEMA_FILTER })
     tools.push(ToolDef { name: "list_query_history", description: "List recent queries that ran on the permitted connections. Only statements verified to be reads are shown, with literals redacted.", schema: SCHEMA_FILTER })
+    tools.push(ToolDef { name: "list_activity_log", description: "List recent sanitized MCP tool and resource activity entries (optionally filtered by tool, connection, or errors only) for troubleshooting.", schema: SCHEMA_ACTIVITY })
+    tools.push(ToolDef { name: "diagnose_connection", description: "Run a read-only troubleshooting report for a connection: sanitized profile metadata, live health check (capturing failures), recent MCP error entries, recent redacted read-only queries, and detected issues.", schema: SCHEMA_CONNECTION })
     tools.push(ToolDef { name: "draft_query", description: "File a query as a draft for a person to review and run in qdx. The draft is classified by risk and never executed here.", schema: SCHEMA_DRAFT })
     tools
 }
@@ -1337,6 +1543,8 @@ const SCHEMA_FORMAT: str = r#"{"type":"object","properties":{"driver":{"type":"s
 const SCHEMA_EXPORT: str = r#"{"type":"object","properties":{"connection":{"type":"string","description":"Name of a configured qdx connection profile"},"query":{"type":"string","description":"Read-only SQL or MongoDB query to run and format in memory"},"format":{"type":"string","description":"Output format: json, jsonl, csv or markdown"},"params":{"type":"object","description":"Optional named :param bindings, a string per name","additionalProperties":{"type":"string"}},"max_rows":{"type":"integer","description":"Row cap (default 100, maximum 1000)"}},"required":["connection","query","format"],"additionalProperties":false}"#
 
 const SCHEMA_FILTER: str = r#"{"type":"object","properties":{"connection":{"type":"string","description":"Optional connection profile name filter"},"limit":{"type":"integer","description":"Most entries to return (default 25, maximum 200)"}},"additionalProperties":false}"#
+
+const SCHEMA_ACTIVITY: str = r#"{"type":"object","properties":{"tool":{"type":"string","description":"Optional exact tool name filter (e.g. 'run_query', 'read_resource')"},"connection":{"type":"string","description":"Optional connection profile name filter"},"errors_only":{"type":"boolean","description":"When true, return only failed invocations"},"limit":{"type":"integer","description":"Most entries to return (default 25, maximum 200)"}},"additionalProperties":false}"#
 
 const SCHEMA_DRAFT: str = r#"{"type":"object","properties":{"connection":{"type":"string","description":"Target connection profile name"},"title":{"type":"string","description":"Short human-readable title for the draft"},"query":{"type":"string","description":"Proposed SQL or MongoDB command for human inspection; it is not run"},"rationale":{"type":"string","description":"What the query does and why it is proposed"},"params":{"type":"object","description":"Optional named :param bindings, a string per name","additionalProperties":{"type":"string"}}},"required":["connection","title","query","rationale"],"additionalProperties":false}"#
 
@@ -1684,5 +1892,53 @@ fn history_json(e: qdx.core.QueryHistoryRecord) -> std.json.Value {
     if e.is_safe_read is .Some(flag) {
         out.push("is_safe_read", jbool(flag))
     }
+    out.finish()
+}
+
+fn activity_json(e: qdx.core.McpActivityEntry) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", jstr(e.id))
+    out.push("timestamp", jstr(e.timestamp))
+    out.push("tool", jstr(e.tool))
+    out.push("target", jopt_str(e.target))
+    out.push("ok", jbool(e.ok))
+    out.push("latency_ms", std.json.Value.from_u64(e.latency_ms))
+    out.push("note", jopt_str(e.note))
+    out.finish()
+}
+
+fn diagnostic_report_json(profile: qdx.core.SanitizedProfile, health: Option<qdx.core.ConnectionHealth>, health_error: Option<str>, recent_errors: Vec<qdx.core.McpActivityEntry>, recent_queries: Vec<qdx.core.QueryHistoryRecord>) -> std.json.Value {
+    let health_obj = std.json.object()
+    let issues: Vec<std.json.Value> = []
+    if health is .Some(h) {
+        health_obj.push("ok", jbool(true))
+        health_obj.push("driver_version", jstr(h.driver_version))
+        health_obj.push("latency_ms", std.json.Value.from_u64(h.latency_ms))
+        if h.latency_ms >= HIGH_LATENCY_MS {
+            issues.push(jstr("high health-check latency: ${h.latency_ms}ms"))
+        }
+    } else {
+        let detail = if health_error is .Some(text) { text.clone() } else { "unknown error".clone() }
+        health_obj.push("ok", jbool(false))
+        health_obj.push("error", jstr(detail.clone()))
+        issues.push(jstr("health check failed: $detail"))
+    }
+    if !recent_errors.is_empty() {
+        issues.push(jstr("${recent_errors.len()} recent MCP error(s) recorded for this connection"))
+    }
+    let error_items: Vec<std.json.Value> = []
+    for err in recent_errors {
+        error_items.push(activity_json(err))
+    }
+    let query_items: Vec<std.json.Value> = []
+    for query in recent_queries {
+        query_items.push(history_json(query))
+    }
+    let out = std.json.object()
+    out.push("profile", profile_json(profile))
+    out.push("health", health_obj.finish())
+    out.push("recent_errors", json_array(move error_items))
+    out.push("recent_queries", json_array(move query_items))
+    out.push("issues", json_array(move issues))
     out.finish()
 }

@@ -413,7 +413,7 @@ test "an API key is minted with its raw form shown once, then listed without it"
     }
 }
 
-test "the MCP loop answers initialize and tools/list over stdio with fifteen tools" {
+test "the MCP loop answers initialize and tools/list over stdio with seventeen tools" {
     let mem = qdx.core.MemorySecretStore.new()
     defer qdx.core.MemorySecretStore.release(move mem)
     provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine } {
@@ -430,7 +430,7 @@ test "the MCP loop answers initialize and tools/list over stdio with fifteen too
             assert lines.len() == 2
             assert lines[0].contains("\"id\":1") && lines[0].contains("\"protocolVersion\":\"${qdx.mcp.PROTOCOL_VERSION}\"") && lines[0].contains("\"name\":\"${qdx.mcp.SERVER_NAME}\"")
             assert lines[1].contains("\"id\":2") && lines[1].contains("\"tools\":[")
-            assert occurrences(lines[1], "\"inputSchema\"") == 15 && occurrences(lines[1], "\"name\":\"run_query\"") == 1
+            assert occurrences(lines[1], "\"inputSchema\"") == 17 && occurrences(lines[1], "\"name\":\"run_query\"") == 1
         }
     }
 }

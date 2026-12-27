@@ -1,6 +1,6 @@
 /// `qdx.mcp`: the MCP server of `qdx`, for Claude Code, Codex, Cursor and Antigravity.
 ///
-/// It holds the fifteen safe tools an agent may call over JSON-RPC 2.0, the three resources
+/// It holds the seventeen safe tools an agent may call over JSON-RPC 2.0, the three resources
 /// it may read, the self-signed certificate of its Streamable HTTP transport, and the
 /// installer that writes a client's entry for it. Nothing here can change a database, read a
 /// credential or write a file outside the `qdx` config directory: a tool that runs a query

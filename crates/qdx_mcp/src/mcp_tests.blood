@@ -6,8 +6,8 @@
 /// that waits for one under the stub. The providers are wired as a program root does.
 namespace qdx.mcp
 
-/// The fifteen tools the server exposes, in the order `tools/list` shows them.
-priv const SAFE_TOOLS: [str; 15] = ["list_connections", "test_connection", "list_schemas", "describe_object", "suggest_joins", "get_object_stats", "run_query", "explain_query", "sample_rows", "count_rows", "format_query", "export_query_result", "list_saved_queries", "list_query_history", "draft_query"]
+/// The seventeen tools the server exposes, in the order `tools/list` shows them.
+priv const SAFE_TOOLS: [str; 17] = ["list_connections", "test_connection", "list_schemas", "describe_object", "suggest_joins", "get_object_stats", "run_query", "explain_query", "sample_rows", "count_rows", "format_query", "export_query_result", "list_saved_queries", "list_query_history", "list_activity_log", "diagnose_connection", "draft_query"]
 
 /// The connection a stub driver is given: a version string and the kind it reports.
 priv struct StubConn {
@@ -322,7 +322,7 @@ priv fn file_mode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError
     st.mode.to_u32() & 0o777
 }
 
-test "initialize, tools/list and resources/list answer the protocol: fifteen read-only tools and three resources" {
+test "initialize, tools/list and resources/list answer the protocol: seventeen read-only tools and three resources" {
     let conn = StubConn { version: "stub 1.0", kind: .Postgres }
     let mem = qdx.core.MemorySecretStore.new()
     defer qdx.core.MemorySecretStore.release(move mem)
@@ -339,7 +339,7 @@ test "initialize, tools/list and resources/list answer the protocol: fifteen rea
         let tools = field(field(init.clone(), "capabilities"), "tools")
         let resources = field(field(init.clone(), "capabilities"), "resources")
         assert tools.get_view("listChanged") is .Some(.Bool { value: false }) && resources.get_view("listChanged") is .Some(.Bool { value: false })
-        // tools/list: exactly the fifteen safe tools, each with a closed object schema.
+        // tools/list: exactly the seventeen safe tools, each with a closed object schema.
         let listed = result_of(round_trip(mut server, rpc(2, "tools/list", "{}")))?
         let names = names_under(listed.clone(), "tools", "name")
         assert names.len() == SAFE_TOOLS.len() && tool_definitions().len() == SAFE_TOOLS.len()
@@ -1665,6 +1665,98 @@ test "list_schemas names no sibling database of a profile that may not browse ot
         // A Redis batch is formatted as one command per line, in memory.
         let batch = text_of(result_of(round_trip(mut server, call("format_query", r#"{"driver": "redis", "query": "GET   a\r\n  LRANGE b 0 9"}"#)))?)
         assert batch == "GET a\nLRANGE b 0 9"
+    }
+}
+
+test "list_activity_log filters entries and isolates disallowed connections" {
+    let conn = StubConn { version: "stub 1.0", kind: .Postgres }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy, qdx.core.DatabaseDriver.McpStub(conn) } {
+        let dir = std.test.TempDir.with_prefix("qdx-mcp-activity-tool")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let manifest = std.path.join(root.clone(), "connections.toml")
+        let store = qdx.core.ProfileStore.with_path(manifest.clone())
+        add_profiles(mut store)?
+        let activity = qdx.core.ActivityLogStore.with_dir(root.clone())
+        activity.append("list_connections", .None, true, 1, .None)?
+        activity.append("run_query", .Some("local-pg"), true, 12, .None)?
+        activity.append("describe_object", .Some("local-pg:users"), false, 5, .Some("permission denied"))?
+        activity.append("run_query", .Some("prod-pg"), false, 40, .Some("prod secret context"))?
+        activity.append("read_resource", .Some("qdx://schema/prod-pg/secrets"), false, 3, .Some("blocked"))?
+        activity.append("read_resource", .Some("qdx://nope"), false, 1, .Some("unknown resource"))?
+        activity.append("read_resource", .Some("qdx://connections"), true, 2, .None)?
+
+        let restricted_cfg = McpServerConfig { connections: ["local-pg"], ..McpServerConfig.default() }
+        let restricted = McpServer.new(store, restricted_cfg)
+        let out = text_of(result_of(round_trip(mut restricted, call("list_activity_log", "{}")))?)
+        assert out.contains("local-pg") && out.contains("local-pg:users")
+        assert out.contains("list_connections") && out.contains("qdx://connections")
+        assert !out.contains("prod-pg") && !out.contains("prod secret context") && !out.contains("qdx://nope")
+
+        // A disallowed connection filter is rejected.
+        let blocked = result_of(round_trip(mut restricted, call("list_activity_log", r#"{"connection": "prod-pg"}"#)))?
+        assert is_error(blocked.clone()) && text_of(blocked).contains("not enabled")
+
+        // Non-boolean errors_only is rejected as invalid params.
+        assert error_code(round_trip(mut restricted, call("list_activity_log", r#"{"errors_only": "yes"}"#)))? == .Some(INVALID_PARAMS)
+
+        // Filtering by tool + connection + errors_only matches `connection:object` entries.
+        let errs = text_of(result_of(round_trip(mut restricted, call("list_activity_log", r#"{"tool": "describe_object", "connection": "local-pg", "errors_only": true, "limit": 5}"#)))?)
+        assert errs.contains("permission denied") && !errs.contains("\"ok\": true")
+
+        // Unrestricted server sees prod and unknown resource errors too.
+        let open = McpServer.new(qdx.core.ProfileStore.with_path(manifest), McpServerConfig.default())
+        let all_errs = text_of(result_of(round_trip(mut open, call("list_activity_log", r#"{"errors_only": true, "limit": 10}"#)))?)
+        assert all_errs.contains("prod-pg") && all_errs.contains("qdx://nope")
+    }
+}
+
+test "diagnose_connection reports healthy checks, connection failures, errors, and redacted reads" {
+    let conn = StubConn { version: "stub 16.4", kind: .Postgres }
+    let mem = qdx.core.MemorySecretStore.new()
+    defer qdx.core.MemorySecretStore.release(move mem)
+    provide { std.sys.Host, qdx.core.SecretStore.Memory(mem), qdx.core.QueryClassifier.Policy, qdx.core.DatabaseDriver.McpStub(conn) } {
+        let dir = std.test.TempDir.with_prefix("qdx-mcp-diagnose-tool")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let manifest = std.path.join(root.clone(), "connections.toml")
+        let store = qdx.core.ProfileStore.with_path(manifest.clone())
+        add_profiles(mut store)?
+        let history = qdx.core.HistoryStore.with_dir(root.clone())
+        history.record("local-pg", .Postgres, "SELECT 'secret'", 1, 4)?
+        history.record("local-pg", .Postgres, "DELETE FROM users", 0, 2)?
+        let activity = qdx.core.ActivityLogStore.with_dir(root.clone())
+        activity.append("run_query", .Some("local-pg"), false, 15, .Some("connection refused"))?
+        activity.append("run_query", .Some("prod-pg"), false, 15, .Some("other error"))?
+
+        // Live health check succeeds and still surfaces recent errors and redacted read-only history.
+        let server = McpServer.new(store, McpServerConfig.default())
+        let pending = waiting(McpServer.handle(mut server, call("diagnose_connection", r#"{"connection": "local-pg"}"#)))
+        let body = text_of(result_of(PendingTool.finish(move pending))?)
+        let report = std.json.Value.parse(body.clone())?
+        let health = field(report.clone(), "health")
+        assert health.get_view("ok") is .Some(.Bool { value: true })
+        assert text_at(health, "driver_version") == "stub 16.4"
+        assert text_at(field(report.clone(), "profile"), "name") == "local-pg"
+        assert body.contains("connection refused") && !body.contains("other error")
+        assert !body.contains("DELETE FROM users") && !body.contains("'secret'")
+        assert field(report.clone(), "issues").len() == 1
+
+        // Unreachable connection completed via finish_connect_error reports health.ok = false.
+        let pending_fail = waiting(McpServer.handle(mut server, call("diagnose_connection", r#"{"connection": "local-pg"}"#)))
+        let fail_body = text_of(result_of(PendingTool.finish_connect_error(move pending_fail, "tcp connect refused"))?)
+        let fail_report = std.json.Value.parse(fail_body)?
+        let fail_health = field(fail_report.clone(), "health")
+        assert fail_health.get_view("ok") is .Some(.Bool { value: false })
+        assert text_at(fail_health, "error") == "tcp connect refused"
+        assert field(fail_report, "issues").len() == 2
+
+        // Disallowed connection is refused before asking for a driver.
+        let restricted = McpServer.new(qdx.core.ProfileStore.with_path(manifest), McpServerConfig { connections: ["prod-pg"], ..McpServerConfig.default() })
+        let refused = result_of(round_trip(mut restricted, call("diagnose_connection", r#"{"connection": "local-pg"}"#)))?
+        assert is_error(refused.clone()) && text_of(refused).contains("not enabled")
     }
 }
 
