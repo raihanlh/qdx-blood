@@ -1421,20 +1421,51 @@ pub fn desktop() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.C
     }
 }
 
+/// Path to the local encrypted credential vault (`<config_dir>/vault.enc`), or `.None`
+/// when no config directory can be resolved (e.g. `HOME` and `QDX_CONFIG_DIR` both unset).
+priv fn default_vault_path() -> Option<str> needs { std.sys.Env } {
+    try {
+        let dir = qdx.core.default_config_dir()?
+        .Some("$dir/vault.enc")
+    } catch {
+        _ => .None
+    }
+}
+
 /// The program. The services are wired here, once; the status is the exit code.
 ///
 /// `qdx` with no argument at all is the desktop workbench, and only on that branch is the
 /// window host provided: every command, the MCP server and the remote API run without it, on
 /// the same headless path as before a desktop existed.
+///
+/// `SecretStore.Vault` is stacked over `SecretStore.OsKeychain` so every profile URI and token
+/// shares the single encrypted `vault.enc` file backed by one keychain item
+/// (`vault-master-key-v1`), cached in memory for the life of the process.
 pub fn main() -> u8 {
     let args = provide { std.sys.Host } { std.os.args() }
     if desktop_requested(args) {
         provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.keychain.Security, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore.OsKeychain(qdx.core.OsKeychainStore.new()), qdx.core.QueryClassifier.Policy, ui.WindowHost } {
-            desktop()
+            if default_vault_path() is .Some(vault_path) {
+                let vault = qdx.core.VaultSecretStore.new(vault_path)
+                defer qdx.core.VaultSecretStore.release(move vault)
+                provide { qdx.core.SecretStore.Vault(vault) } {
+                    desktop()
+                }
+            } else {
+                desktop()
+            }
         }
     } else {
         provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.keychain.Security, qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine, qdx.core.SecretStore.OsKeychain(qdx.core.OsKeychainStore.new()), qdx.core.QueryClassifier.Policy } {
-            run()
+            if default_vault_path() is .Some(vault_path) {
+                let vault = qdx.core.VaultSecretStore.new(vault_path)
+                defer qdx.core.VaultSecretStore.release(move vault)
+                provide { qdx.core.SecretStore.Vault(vault) } {
+                    run()
+                }
+            } else {
+                run()
+            }
         }
     }
 }

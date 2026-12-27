@@ -314,6 +314,7 @@ test "SecretStore.Vault keeps every secret in one encrypted file under a single 
         defer MemorySecretStore.release(move mem)
         let vault_path = std.test.TempDir.join(dir, "vault.enc")?
         let vault = VaultSecretStore.new(vault_path.clone())
+        defer VaultSecretStore.release(move vault)
         provide { SecretStore.Memory(mem), SecretStore.Vault(vault) } {
             assert stored_secret("prof-a")? is .None
             SecretStore.set_secret("prof-a", qdx.crypto.SecretString.new("postgres://u:pw_a@host/db"))?
@@ -338,6 +339,7 @@ test "SecretStore.Vault keeps every secret in one encrypted file under a single 
 
         // A store that has never had the secrets in memory reads them from the file alone.
         let again = VaultSecretStore.new(vault_path.clone())
+        defer VaultSecretStore.release(move again)
         provide { SecretStore.Memory(mem), SecretStore.Vault(again) } {
             assert stored_secret("prof-a")? == .Some("postgres://u:pw_a@host/db")
             assert stored_secret("prof-b")? == .Some("mongodb://u:pw_b@host/db")
@@ -360,7 +362,9 @@ test "SecretStore.Vault refuses a vault file that was tampered with" {
         let mem = MemorySecretStore.new()
         defer MemorySecretStore.release(move mem)
         let vault_path = std.test.TempDir.join(dir, "vault.enc")?
-        provide { SecretStore.Memory(mem), SecretStore.Vault(VaultSecretStore.new(vault_path.clone())) } {
+        let vault = VaultSecretStore.new(vault_path.clone())
+        defer VaultSecretStore.release(move vault)
+        provide { SecretStore.Memory(mem), SecretStore.Vault(vault) } {
             SecretStore.set_secret("prof-a", qdx.crypto.SecretString.new("secret-val"))?
         }
         // Flip the last byte of the authentication tag: the file no longer authenticates.
@@ -368,7 +372,9 @@ test "SecretStore.Vault refuses a vault file that was tampered with" {
         let last = raw.len() - 1
         raw[last] = raw[last] ^ 0xff
         let _ = try { std.sys.Fs.write(vault_path, raw)? } catch { e => fail io_error(e) }
-        provide { SecretStore.Memory(mem), SecretStore.Vault(VaultSecretStore.new(vault_path.clone())) } {
+        let tampered_vault = VaultSecretStore.new(vault_path.clone())
+        defer VaultSecretStore.release(move tampered_vault)
+        provide { SecretStore.Memory(mem), SecretStore.Vault(tampered_vault) } {
             let tampered = try { stored_secret("prof-a")?; "" } catch { e => QdxError.display(e) }
             assert tampered == "OS keychain error: failed decrypting vault (master key mismatch or corrupted ciphertext)"
         }
@@ -384,25 +390,33 @@ test "SecretStore.Vault fails loudly when a vault exists but its master key is g
         let orphan = MemorySecretStore.new()
         defer MemorySecretStore.release(move orphan)
         let vault_path = std.test.TempDir.join(dir, "vault.enc")?
-        provide { SecretStore.Memory(mem), SecretStore.Vault(VaultSecretStore.new(vault_path.clone())) } {
+        let vault = VaultSecretStore.new(vault_path.clone())
+        defer VaultSecretStore.release(move vault)
+        provide { SecretStore.Memory(mem), SecretStore.Vault(vault) } {
             SecretStore.set_secret("prof-a", qdx.crypto.SecretString.new("secret-val"))?
         }
         let before = std.sys.Fs.read(vault_path)?
         // A keychain without the master key must not report a deletion that never happened.
-        provide { SecretStore.Memory(orphan), SecretStore.Vault(VaultSecretStore.new(vault_path.clone())) } {
+        let orphan_vault = VaultSecretStore.new(vault_path.clone())
+        defer VaultSecretStore.release(move orphan_vault)
+        provide { SecretStore.Memory(orphan), SecretStore.Vault(orphan_vault) } {
             let refused = try { SecretStore.delete_secret("prof-a")?; "" } catch { e => QdxError.display(e) }
             assert refused == "OS keychain error: encrypted vault '$vault_path' exists, but master key 'vault-master-key-v1' was not found in the keychain"
             let unreadable = try { stored_secret("prof-a")?; "" } catch { e => QdxError.display(e) }
             assert unreadable.contains("master key 'vault-master-key-v1' was not found")
             // Without a vault file there is nothing to decrypt, so deletion still succeeds.
-            provide { SecretStore.Memory(orphan), SecretStore.Vault(VaultSecretStore.new(std.test.TempDir.join(dir, "missing.enc")?)) } {
+            let missing_vault = VaultSecretStore.new(std.test.TempDir.join(dir, "missing.enc")?)
+            defer VaultSecretStore.release(move missing_vault)
+            provide { SecretStore.Memory(orphan), SecretStore.Vault(missing_vault) } {
                 SecretStore.delete_secret("prof-a")?
                 assert stored_secret("prof-a")? is .None
             }
         }
         // The vault is left untouched, so the secret is still there for the real key.
         assert std.sys.Fs.read(vault_path)? == before
-        provide { SecretStore.Memory(mem), SecretStore.Vault(VaultSecretStore.new(vault_path.clone())) } {
+        let again = VaultSecretStore.new(vault_path.clone())
+        defer VaultSecretStore.release(move again)
+        provide { SecretStore.Memory(mem), SecretStore.Vault(again) } {
             assert stored_secret("prof-a")? == .Some("secret-val")
         }
     }
@@ -421,14 +435,18 @@ test "SecretStore.Vault moves a legacy keychain entry into the vault on first re
             assert stored_secret("legacy-prof")? == .Some("postgres://u:legacy_pw@h/d")
         }
         assert !io_exists(vault_path)?
-        provide { SecretStore.Memory(mem), SecretStore.Vault(VaultSecretStore.new(vault_path.clone())) } {
+        let v1 = VaultSecretStore.new(vault_path.clone())
+        defer VaultSecretStore.release(move v1)
+        provide { SecretStore.Memory(mem), SecretStore.Vault(v1) } {
             assert stored_secret("legacy-prof")? == .Some("postgres://u:legacy_pw@h/d")
         }
         // It now lives in the vault, and the keychain holds the master key and nothing else.
         assert io_exists(vault_path)?
         assert MemorySecretStore.get(mem, "legacy-prof")? is .None
         assert MemorySecretStore.get(mem, VAULT_MASTER_KEY_ACCOUNT)? is .Some(_)
-        provide { SecretStore.Memory(mem), SecretStore.Vault(VaultSecretStore.new(vault_path.clone())) } {
+        let v2 = VaultSecretStore.new(vault_path.clone())
+        defer VaultSecretStore.release(move v2)
+        provide { SecretStore.Memory(mem), SecretStore.Vault(v2) } {
             assert stored_secret("legacy-prof")? == .Some("postgres://u:legacy_pw@h/d")
         }
         // The keychain layers refuse a key that cannot name an entry, empty or with a NUL.
@@ -438,6 +456,67 @@ test "SecretStore.Vault moves a legacy keychain entry into the vault on first re
             let nul = try { SecretStore.set_secret("remote\x00:api_key", qdx.crypto.SecretString.new("x"))?; "" } catch { e => QdxError.display(e) }
             assert nul.starts_with("OS keychain error: ")
         }
+    }
+}
+
+priv struct MasterKeyCounter {
+    priv gets: Shared<Mutex<u64>>
+}
+
+priv layer SecretStore.CountMasterGets(counter: MasterKeyCounter): SecretStore needs { SecretStore } {
+    fn set_secret(key: str, value: qdx.crypto.SecretString) fails { QdxError } {
+        SecretStore.set_secret(key, value)?
+    }
+
+    fn get_secret(key: str) -> Option<qdx.crypto.SecretString> fails { QdxError } {
+        if key == VAULT_MASTER_KEY_ACCOUNT {
+            counter.gets.with_mutex { mut n =>
+                n = n + 1
+            }
+        }
+        SecretStore.get_secret(key)?
+    }
+
+    fn delete_secret(key: str) fails { QdxError } {
+        SecretStore.delete_secret(key)?
+    }
+}
+
+test "SecretStore.Vault caches the master key so the keychain is read at most once" {
+    provide { std.sys.Host, qdx.crypto.Openssl } {
+        let dir = scratch_dir()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mem = MemorySecretStore.new()
+        defer MemorySecretStore.release(move mem)
+        let vault_path = std.test.TempDir.join(dir, "vault.enc")?
+
+        let c1 = MasterKeyCounter { gets: Shared.new_mutex(0) }
+        defer Shared.release_mutex(move c1.gets)
+        let v1 = VaultSecretStore.new(vault_path.clone())
+        defer VaultSecretStore.release(move v1)
+        provide { SecretStore.Memory(mem), SecretStore.CountMasterGets(c1), SecretStore.Vault(v1) } {
+            SecretStore.set_secret("p1", qdx.crypto.SecretString.new("s1"))?
+            SecretStore.set_secret("p2", qdx.crypto.SecretString.new("s2"))?
+            assert stored_secret("p1")? == .Some("s1")
+            assert stored_secret("p2")? == .Some("s2")
+            SecretStore.delete_secret("p1")?
+        }
+        let first_reads = c1.gets.with_mutex { n => n }
+        assert first_reads <= 1
+
+        let c2 = MasterKeyCounter { gets: Shared.new_mutex(0) }
+        defer Shared.release_mutex(move c2.gets)
+        let v2 = VaultSecretStore.new(vault_path.clone())
+        defer VaultSecretStore.release(move v2)
+        provide { SecretStore.Memory(mem), SecretStore.CountMasterGets(c2), SecretStore.Vault(v2) } {
+            assert stored_secret("p2")? == .Some("s2")
+            assert stored_secret("p2")? == .Some("s2")
+            SecretStore.set_secret("p3", qdx.crypto.SecretString.new("s3"))?
+            assert stored_secret("p3")? == .Some("s3")
+            SecretStore.delete_secret("p3")?
+        }
+        let second_reads = c2.gets.with_mutex { n => n }
+        assert second_reads == 1
     }
 }
 

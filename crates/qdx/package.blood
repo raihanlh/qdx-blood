@@ -23,7 +23,7 @@
 /// package declares an empty `ffi`. The root wires the services once, in `main`:
 /// `provide { std.sys.Host, std.os.Libc, qdx.crypto.Openssl, qdx.keychain.Security,
 /// qdx.tls.OpensslTls, qdx.sqlite.Engine, qdx.duckdb.Engine,
-/// qdx.core.SecretStore.OsKeychain(..), qdx.core.QueryClassifier.Policy }`.
+/// qdx.core.SecretStore.OsKeychain(..), qdx.core.SecretStore.Vault(..), qdx.core.QueryClassifier.Policy }`.
 /// The window host of the desktop, `ui.WindowHost`, is an extern service, which only a root can
 /// provide: `main` provides it on its no-argument branch alone, so that a headless command, the
 /// MCP server and the remote API run without it. This package compiles no C of its own.
