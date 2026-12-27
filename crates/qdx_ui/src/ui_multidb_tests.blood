@@ -61,7 +61,7 @@ priv fn md_root() -> ui.Id {
 }
 
 priv fn md_sidebar() -> ui.Id {
-    md_root().child("shell").child("main").child("sidebar")
+    md_root().child("shell").child("main").child("sidebar").child("inner")
 }
 
 priv fn md_pane() -> ui.Id {
@@ -73,7 +73,7 @@ priv fn md_tree() -> ui.Id {
 }
 
 priv fn md_filter() -> ui.Id {
-    md_sidebar().child("filter-row").child("filter")
+    md_sidebar().child("filter-row").child("box").child("filter")
 }
 
 priv fn md_results() -> ui.Id {
@@ -435,7 +435,7 @@ test "the sheet of a connection offers every driver of the catalog, asks a file-
     assert b.s.connection.show_all_databases
     md_tap(mut w, mut b, mut sh, card.child("show-all"))
     assert !b.s.connection.show_all_databases
-    md_tap(mut w, mut b, mut sh, card.child("env").child("choices").child("prod"))
+    md_tap(mut w, mut b, mut sh, card.child("env").child("choices").child("envs").child("prod"))
     assert b.s.connection.env is .Prod && b.s.connection.readonly && b.s.connection.tls_mode == .VerifyFull && !b.s.connection.tls_chosen
 
     // A file-based driver saved as production is readonly too, and its TLS is disabled
@@ -602,25 +602,24 @@ test "the browse tab filters its object through the inline filter, which asks fo
     assert md_browse_filter(b) is .None
     assert workbench_update(mut b.s, Msg.BrowseApply) is .None && md_asked(b) == 2
 
-    // The templates of the driver are chips under the bar: pressing one opens a query tab on
-    // the same connection with the template in its editor, in place of anything.
-    UiState.select_tab(mut b.s, browse_id)
+    // The templates of the driver are chips on a query tab: pressing one replaces the editor.
+    UiState.select_tab(mut b.s, query_id)
     md_frame(mut w, b, mut sh)
     let templates = md_pane().child("templates")
     assert md_text(w, templates.child("template0")) is .Some("Multi-table JOIN")
     assert w.rect_of(templates.child("template2")) is .Some(_) && w.rect_of(templates.child("template3")) is .None
     md_tap(mut w, mut b, mut sh, templates.child("template2"))
-    assert b.s.tabs.len() == 3 && b.s.active_tab is .Some(open) && open != browse_id && open != query_id
-    assert b.s.tabs[2].connection == "local" && b.s.tabs[2].driver == .Postgres
+    assert b.s.tabs.len() == 2 && b.s.active_tab is .Some(open) && open == query_id
+    assert b.s.tabs[1].connection == "local" && b.s.tabs[1].driver == .Postgres
     assert md_query(b) == "SELECT COUNT(*) AS total_users FROM public.users;\nSELECT status, COUNT(*) AS count FROM public.orders GROUP BY status;"
     // On a tab with an editor the template takes the editor's place.
-    let _ = ActiveTab.set_query_text(mut b.s.tabs[2].kind, "SELECT 1")
+    let _ = ActiveTab.set_query_text(mut b.s.tabs[1].kind, "SELECT 1")
     md_frame(mut w, b, mut sh)
     md_tap(mut w, mut b, mut sh, templates.child("template0"))
-    assert b.s.tabs.len() == 3 && md_query(b).starts_with("SELECT u.id, u.email")
+    assert b.s.tabs.len() == 2 && md_query(b).starts_with("SELECT u.id, u.email")
     // A template number the driver does not have opens nothing.
     let _ = workbench_update(mut b.s, Msg.UseTemplate(9))
-    assert b.s.tabs.len() == 3
+    assert b.s.tabs.len() == 2
 }
 
 test "every driver's templates are reads that run on a locked connection, and each driver names its filter and its object its own way" {
@@ -814,30 +813,31 @@ test "the sidebar lists a Redis keyspace as a numbered keyspace of key prefixes,
     md_tap(mut w, mut b, mut sh, ns.index(0).child("header"))
     assert w.rect_of(prefix.index(2)) is .Some(_)
 
-    // The switcher names the driver of the connection it shows.
+    // The switcher names the connection; the metadata row beneath it names the driver.
     let pill = md_sidebar().child("switcher-row").child("switcher")
-    assert md_text(w, pill.child("name")) is .Some("cache") && md_text(w, pill.child("driver")) is .Some("Redis")
+    assert md_text(w, pill.child("name")) is .Some("cache") && md_text(w, md_sidebar().child("meta-row").child("version")) is .Some("Redis")
 
-    // The browse tab of every key: its bar names the keyspace and the prefix apart, the
-    // filter asks for a key glob, and the templates are the Redis commands. Pressing a
-    // template opens a query tab on the same connection with the command in its editor.
+    // The browse tab of every key: its bar names the keyspace and the prefix apart, and its
+    // filter asks for a key glob; query templates appear on query tabs, not browse tabs.
     let bar = md_pane().child("browse")
     assert md_text(w, bar.child("head").child("object")) is .Some("db 0 ?? *")
     assert w.rect_of(bar.child("filter-row").child("filter")) is .Some(_)
+    assert w.rect_of(md_pane().child("templates")) is .None
+    md_tap(mut w, mut b, mut sh, bar.child("head").child("open-in-query"))
+    assert b.s.tabs.len() == 2 && b.s.active_tab is .Some(open) && open != browse_id && b.s.tabs[1].connection == "cache" && b.s.tabs[1].driver == .Redis
     let templates = md_pane().child("templates")
     assert md_text(w, templates.child("template0")) is .Some("Server and keyspace")
     assert md_text(w, templates.child("template1")) is .Some("Find keys by pattern")
     assert md_text(w, templates.child("template3")) is .Some("Hash, list, set, sorted set")
     assert w.rect_of(templates.child("template4")) is .None
     md_tap(mut w, mut b, mut sh, templates.child("template1"))
-    assert b.s.tabs.len() == 2 && b.s.active_tab is .Some(open) && open != browse_id && b.s.tabs[1].connection == "cache" && b.s.tabs[1].driver == .Redis
     assert md_query(b) == "SCAN 0 MATCH :pattern COUNT 100"
     // Pressing a prefix opens it in a browse tab of its own, and `Open in query` writes the
     // SCAN that lists its keys.
     md_tap(mut w, mut b, mut sh, ns.index(0).child("container").index(1))
     assert b.s.tabs.len() == 3 && b.s.active_tab is .Some(open) && open == 3 && b.s.tabs[2].title == "db 0 · user"
     assert md_text(w, bar.child("head").child("object")) is .Some("db 0 ?? user")
-    md_tap(mut w, mut b, mut sh, md_pane().child("toolbar").child("open-in-query"))
+    md_tap(mut w, mut b, mut sh, bar.child("head").child("open-in-query"))
     assert b.s.tabs.len() == 4 && b.s.active_tab is .Some(open) && open == 4 && md_query(b) == "SCAN 0 MATCH user:* COUNT 100"
     // A keyspace offers no join hints.
     assert w.rect_of(md_pane().child("hints")) is .None
@@ -848,7 +848,7 @@ test "the sidebar lists a Redis keyspace as a numbered keyspace of key prefixes,
     assert md_text(w, list.index(1).child("name")) is .Some("app")
     md_tap(mut w, mut b, mut sh, list.index(1))
     assert b.s.selected_connection is .Some(shown) && shown == "app"
-    assert md_text(w, pill.child("driver")) is .Some("MongoDB") && md_text(w, tree.child("none").child("title")) is .Some("No schema loaded")
+    assert md_text(w, md_sidebar().child("meta-row").child("version")) is .Some("MongoDB") && md_text(w, tree.child("none").child("title")) is .Some("No schema loaded")
     assert md_text(w, tree.child("none").child("hint")) is .Some("The databases and collections of this connection were not introspected.")
 }
 

@@ -125,6 +125,10 @@ pub struct Palette {
     pub hover: ui.Color
     /// The row of a grid the pointer is over.
     pub table_hover: ui.Color
+    /// The active/selected row of a list or palette (`list.active.background`).
+    pub list_active: ui.Color
+    /// The border of an active/selected row of a list or palette (`list.active.border`).
+    pub list_active_border: ui.Color
     /// The subtle tinted row selection matching `table.active.background`.
     pub table_active: ui.Color
     /// The crisp border on an active table row matching `table.active.border`.
@@ -187,6 +191,8 @@ pub fn Palette.dark() -> Palette {
         table_head: rgb(0x2b2b2b),
         hover: rgb(0x2c2c2c),
         table_hover: rgb(0x313131),
+        list_active: rgb(0x383838),
+        list_active_border: rgb(0x4c4c4c),
         table_active: rgba(0x097bed, 0.16),
         table_active_border: rgb(0x2a85e4),
         table_row_border: rgb(0x333333),
@@ -231,6 +237,8 @@ pub fn Palette.light() -> Palette {
         table_head: rgb(0xf5f5f5),
         hover: rgb(0xededed),
         table_hover: rgb(0xf0f4f8),
+        list_active: rgb(0xe8e8e8),
+        list_active_border: rgb(0xcfcfcf),
         table_active: rgba(0x097bed, 0.10),
         table_active_border: rgb(0x097bed),
         table_row_border: rgb(0xe6e6e6),
@@ -342,7 +350,10 @@ pub fn Palette.well(p: Palette) -> ui.Style {
 
 /// A field a person types into.
 pub fn Palette.field(p: Palette) -> ui.Style {
-    ui.Style.plain().with_bg(p.well).with_border(1.0, p.input_border).with_radius(RADIUS).with_pad_xy(10.0, 6.0)
+    ui.Style {
+        caret_ink: .Some(p.text),
+        ..ui.Style.plain().with_bg(p.well).with_color(p.text).with_border(1.0, p.input_border).with_radius(RADIUS).with_pad_xy(10.0, 6.0)
+    }
 }
 
 /// A button of `fill` with `ink` text. It lightens under the pointer and darkens while it is
@@ -426,6 +437,7 @@ pub fn Palette.segmented_track(p: Palette) -> ui.Style {
 /// A subtle ghost button (transparent at rest, tinted on hover), matching `Button::ghost()`.
 pub fn Palette.ghost_button(p: Palette, ink: ui.Color) -> ui.Style {
     ui.Style.plain()
+        .with_bg(rgba(0x000000, 0.0))
         .with_hover_bg(p.hover)
         .with_pressed_bg(p.muted)
         .with_color(ink)

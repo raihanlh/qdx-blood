@@ -50,7 +50,7 @@ priv fn sh_title(sheet: str) -> ui.Id {
 }
 
 priv fn sh_sidebar() -> ui.Id {
-    sh_root().child("shell").child("main").child("sidebar")
+    sh_root().child("shell").child("main").child("sidebar").child("inner")
 }
 
 /// The rect of `id` as the last frame presented it. Fails the test when nothing was.
@@ -450,7 +450,7 @@ test "the sheet of a connection saves a new connection and changes one, and turn
     let drivers = card.child("driver").child("choices").child("catalog")
     assert sh_text(w, drivers.child("postgres").child("segment")) is .Some("PostgreSQL")
     assert sh_text(w, drivers.child("mongo").child("segment")) is .Some("MongoDB")
-    assert sh_text(w, card.child("env").child("choices").child("local").child("label")) is .Some("Local")
+    assert sh_text(w, card.child("env").child("choices").child("envs").child("local").child("label")) is .Some("Local")
 
     // Save with nothing typed says what is missing and stays.
     sh_tap(mut w, mut b, mut sh, card.child("buttons").child("save"))
@@ -462,14 +462,14 @@ test "the sheet of a connection saves a new connection and changes one, and turn
     sh_paste(mut w, mut b, card.child("name").child("field"), 0, "prod-mongo")
     sh_tap(mut w, mut b, mut sh, drivers.child("mongo").child("segment"))
     assert b.s.connection.name == "prod-mongo" && b.s.connection.driver == .Mongo && w.rect_of(card.child("error")) is .None
-    sh_tap(mut w, mut b, mut sh, card.child("env").child("choices").child("prod"))
+    sh_tap(mut w, mut b, mut sh, card.child("env").child("choices").child("envs").child("prod"))
     assert b.s.connection.env is .Prod && b.s.connection.readonly && b.s.connection.tls_mode == .VerifyFull && !b.s.connection.tls_chosen
     assert w.rect_of(card.child("env").child("choices").child("note")) is .Some(_)
-    assert sh_text(w, card.child("env").child("choices").child("prod").child("label")) is .Some("Production")
+    assert sh_text(w, card.child("env").child("choices").child("envs").child("prod").child("label")) is .Some("Production")
 
     // Back to staging, the lock stays on, since a change of environment never loosens it; the
     // TLS mode follows the environment for as long as it was not picked by hand.
-    sh_tap(mut w, mut b, mut sh, card.child("env").child("choices").child("staging"))
+    sh_tap(mut w, mut b, mut sh, card.child("env").child("choices").child("envs").child("staging"))
     assert b.s.connection.env is .Staging && b.s.connection.readonly && b.s.connection.tls_mode == .Require
     assert w.rect_of(card.child("env").child("choices").child("note")) is .None
     // Only the switch turns it off, and it turns it back on.
@@ -482,7 +482,7 @@ test "the sheet of a connection saves a new connection and changes one, and turn
     sh_tap(mut w, mut b, mut sh, card.child("tls").child("choices").child("modes").child("prefer"))
     assert b.s.connection.tls_mode == .Prefer && b.s.connection.tls_chosen
     assert sh_text(w, card.child("tls").child("choices").child("hint")) is .Some(hint) && hint == tls_hint(.Prefer)
-    sh_tap(mut w, mut b, mut sh, card.child("env").child("choices").child("prod"))
+    sh_tap(mut w, mut b, mut sh, card.child("env").child("choices").child("envs").child("prod"))
     assert b.s.connection.env is .Prod && b.s.connection.tls_mode == .Prefer
 
     // A URI of another driver is refused with the reason of qdx.core. The sheet repeats the
@@ -523,8 +523,8 @@ test "the sheet of a connection saves a new connection and changes one, and turn
     sh_tap(mut w, mut b, mut sh, sh_sidebar().child("switcher-row").child("switcher"))
     assert b.s.switcher_open
     let list = sh_sidebar().child("connections").child("connection")
-    assert w.rect_of(list.index(0).child("edit")) is .Some(_) && w.rect_of(list.index(1).child("edit")) is .Some(_)
-    sh_tap(mut w, mut b, mut sh, list.index(0).child("edit"))
+    assert w.rect_of(list.index(0).child("edit-box").child("edit")) is .Some(_) && w.rect_of(list.index(1).child("edit-box").child("edit")) is .Some(_)
+    sh_tap(mut w, mut b, mut sh, list.index(0).child("edit-box").child("edit"))
     assert b.s.connection_sheet_open
     sh_frame(mut w, b, mut sh)
     assert sh_text(w, sh_title("connection-sheet")) is .Some("Edit Connection")
@@ -764,7 +764,7 @@ test "the command palette lists actions, connections, objects and drafts, narrow
     assert b.s.palette_open && b.s.palette_query.is_empty() && b.s.palette_cursor == 0
     assert UiState.palette(b.s).len() == MAX_PALETTE_ENTRIES
     assert sh_text(w, entry.index(0).child("label")) is .Some("New Query Tab") && sh_text(w, entry.index(0).child("hint")) is .Some("Action")
-    assert sh_text(w, entry.index(0).child("chord")) is .Some("???t")
+    assert sh_text(w, entry.index(0).child("chord-box").child("chord")) is .Some("???t")
     assert sh_text(w, entry.index(7).child("label")) is .Some("New Connection???")
     assert sh_text(w, entry.index(8).child("label")) is .Some("Import Connections from DBeaver???")
     assert sh_text(w, entry.index(9).child("label")) is .Some("Export Results???")

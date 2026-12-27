@@ -47,7 +47,7 @@ priv fn env_segment(mut v: ui.View<Msg>, key: str, p: Palette, env: qdx.core.Env
     let ground = v.style(Palette.segment(p, chosen))
     let dot = v.style(Palette.dot(p, environment_tone(env)))
     let text = v.style(if chosen { Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM) } else { Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR) })
-    v.row(key, ui.Box { gap: 6.0, align: .Center, style: ground }) { mut v =>
+    v.row(key, ui.Box { w: .Hug, gap: 6.0, align: .Center, style: ground }) { mut v =>
         v.rect("dot", ui.Box.fixed(8.0, 8.0).with_style(dot))
         v.text("label", env_short_label(env), text)
     }
@@ -113,13 +113,16 @@ pub fn connection_sheet(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
                             for entry in qdx.core.driver_catalog() {
                                 if entry.driver_kind is .Some(kind) {
                                     let selected = sheet.driver == kind
-                                    let chip_bg = if selected { p.card } else { p.well }
+                                    let chip_bg = if selected { p.list_active } else { p.well }
                                     let chip_border = if selected { p.accent } else { p.border }
+                                    let chip_ink = if selected { p.text_strong } else { p.text_muted }
                                     let chip = v.style(ui.Style.plain().with_bg(chip_bg).with_border(1.0, chip_border).with_hover_bg(p.hover).with_radius(RADIUS).with_pad_xy(8.0, 5.0))
+                                    let label_style = v.style(Palette.ink_text(p, chip_ink, TEXT_SMALL, if selected { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }))
                                     v.row(entry.id.clone(), ui.Box { w: .Fill, gap: 6.0, align: .Center, style: chip }) { mut v =>
                                         driver_icon(mut v, "logo", kind, 13.0, if selected { p.accent } else { p.text_muted })
-                                        segment(mut v, "segment", p, entry.label.clone(), selected, Msg.ConnectionDriver(kind))
+                                        v.text("segment", entry.label.clone(), label_style)
                                     }
+                                    v.on_click(Msg.ConnectionDriver(kind))
                                 }
                             }
                         }
@@ -128,10 +131,12 @@ pub fn connection_sheet(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
                 }
                 v.row("env", ui.Box { w: .Fill, gap: 12.0, align: .Start }) { mut v =>
                     choice_label(mut v, p, "Environment")
-                    v.col("choices", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-                        env_segment(mut v, "local", p, .Local, sheet.env)
-                        env_segment(mut v, "staging", p, .Staging, sheet.env)
-                        env_segment(mut v, "prod", p, .Prod, sheet.env)
+                    v.col("choices", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                        v.row("envs", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                            env_segment(mut v, "local", p, .Local, sheet.env)
+                            env_segment(mut v, "staging", p, .Staging, sheet.env)
+                            env_segment(mut v, "prod", p, .Prod, sheet.env)
+                        }
                         if sheet.env is .Prod {
                             v.text("note", "A production connection is readonly until the switch below says otherwise.", warning)
                         }

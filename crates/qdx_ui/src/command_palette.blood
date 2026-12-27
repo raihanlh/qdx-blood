@@ -47,16 +47,28 @@ pub fn palette_field_id() -> ui.Id {
 /// the keys it is bound to when it is an action. The row the palette marks is lifted out of
 /// the list. Pressing the row runs its command.
 priv fn palette_entry_row(mut v: ui.View<Msg>, p: Palette, ix: u64, entry: PaletteEntry, marked: bool) {
-    let ground = v.style(ui.Style.plain().with_bg(if marked { p.hover } else { p.popover }).with_hover_bg(p.hover).with_radius(RADIUS))
+    let ground = v.style(if marked {
+        ui.Style.plain().with_bg(p.list_active).with_border(1.0, p.list_active_border).with_radius(RADIUS)
+    } else {
+        ui.Style.plain().with_bg(p.popover).with_hover_bg(p.hover).with_radius(RADIUS)
+    })
     let label = v.style(if marked { Palette.ink_text(p, p.text_strong, TEXT_SMALL, ui.FACE_MEDIUM) } else { Palette.text(p, TEXT_SMALL, ui.FACE_REGULAR) })
     let hint = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
-    let chord = v.style(if marked { Palette.outline_button(p, p.muted, p.text_strong) } else { Palette.outline_button(p, p.card, p.text_muted) })
+    let chord_style = v.style(ui.Style.plain()
+        .with_bg(if marked { p.card } else { p.muted })
+        .with_border(1.0, if marked { p.list_active_border } else { p.input_border })
+        .with_color(if marked { p.text_strong } else { p.text_muted })
+        .with_font(ui.Font.sized(10.0, ui.FACE_MONO))
+        .with_radius(4.0)
+        .with_pad_xy(5.0, 2.0))
     v.row_at("entry", ix, ui.Box { w: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 6.0), style: ground }) { mut v =>
         v.text("label", entry.label, label)
         v.spacer("gap", .Fill, .Hug)
         v.text("hint", entry.hint, hint)
         if !entry.chord.is_empty() {
-            v.text("chord", entry.chord, chord)
+            v.row("chord-box", ui.Box { w: .Hug, align: .Center, justify: .Center, style: chord_style }) { mut v =>
+                v.text("chord", entry.chord, v.style(Palette.ink_text(p, if marked { p.text_strong } else { p.text_muted }, 10.0, ui.FACE_MONO)))
+            }
         }
     }
     v.on_click(Msg.PaletteRun(entry.command.clone()))

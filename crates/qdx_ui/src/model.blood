@@ -479,6 +479,9 @@ pub enum Msg {
     PickDatabase(str)
     /// The readonly lock of the connection the sidebar shows was pressed.
     ToggleReadonly
+    /// The refresh button of the sidebar was pressed: forget the cached schema so the host
+    /// introspects the selected connection again.
+    RefreshSchema
     /// `text` was typed into the filter over the schema tree.
     FilterChanged(str)
     /// The namespace `name` of the schema tree was pressed: it opens, or closes.
@@ -3248,6 +3251,18 @@ pub fn UiState.update(mut s: UiState, move msg: Msg) -> Effect {
         }
         Msg.ToggleReadonly => {
             UiState.toggle_readonly(mut s)
+            .None
+        }
+        Msg.RefreshSchema => {
+            if UiState.selected(s) is .Some(c) {
+                let name = c.name.clone()
+                s.schemas.retain { held => held.connection != name }
+                for ix in 0..s.connections.len() {
+                    if s.connections[ix].name == name {
+                        s.connections[ix].schema_error = .None
+                    }
+                }
+            }
             .None
         }
         Msg.FilterChanged(text) => {

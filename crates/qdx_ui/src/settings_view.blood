@@ -35,7 +35,11 @@ priv fn remote_port_typed(move text: str) -> Msg {
 
 /// One page on the list, the chosen one lifted out of it. Pressing it shows the page.
 priv fn page_row(mut v: ui.View<Msg>, p: Palette, ix: u64, category: SettingsCategory, chosen: bool) {
-    let ground = v.style(ui.Style.plain().with_bg(if chosen { p.hover } else { p.popover }).with_hover_bg(p.hover).with_radius(RADIUS))
+    let ground = v.style(if chosen {
+        ui.Style.plain().with_bg(p.list_active).with_border(1.0, p.list_active_border).with_radius(RADIUS)
+    } else {
+        ui.Style.plain().with_bg(p.popover).with_hover_bg(p.hover).with_radius(RADIUS)
+    })
     let text = v.style(if chosen { Palette.ink_text(p, p.text_strong, TEXT_SMALL, ui.FACE_MEDIUM) } else { Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR) })
     v.row_at("category", ix, ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 6.0), style: ground }) { mut v =>
         v.text("label", SettingsCategory.label(category), text)

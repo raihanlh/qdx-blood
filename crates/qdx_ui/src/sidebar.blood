@@ -122,10 +122,9 @@ pub fn browse_object_label(driver: qdx.core.DriverKind, r#namespace: str, contai
 /// What the filter over the schema tree asks for, by what the connection holds.
 pub fn filter_placeholder(driver: qdx.core.DriverKind) -> str {
     match driver {
-        .Postgres => "Filter tables and views…"
         .Mongo => "Filter collections…"
         .Redis => "Filter key prefixes…"
-        .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => "Filter tables…"
+        .Postgres | .Sqlite | .Clickhouse | .Duckdb | .Mysql | .Mariadb => "Filter tables…"
     }
 }
 
@@ -158,102 +157,141 @@ pub fn caret_glyph(open: bool) -> str {
 }
 
 /// The sidebar, as wide as its pane is dragged. Mirrors `qdx` Rust's left sidebar:
-/// `tab_strip` header with `"Connections"` and `+` button, connection switcher pill with
-/// driver SVG vector logo and env dot, compact readonly lock row, search filter input,
-/// schema tree with crisp vector icons, and bottom MCP Drafts section separated by 1px
-/// hairline dividers.
+/// 36pt `tab_strip` header with `"Connections"`, Refresh and `+` buttons; connection switcher
+/// pill paired inline with a Lock/LockOpen icon button; metadata row (`driver · env`, `All DBs`
+/// chip); database switcher pill; search filter box with magnifying glass icon; and schema tree
+/// with crisp Folder icons.
 pub fn sidebar(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
-    let ground = v.style(ui.Style.plain().with_bg(p.sidebar).with_border(1.0, p.border_soft))
+    let ground = v.style(Palette.surface(p, p.sidebar))
     let head_bg = v.style(Palette.surface(p, p.tab_strip))
     let heading = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_SEMIBOLD))
-    let add = v.style(Palette.ghost_button(p, p.text_muted))
+    let icon_btn = v.style(ui.Style.plain().with_hover_bg(p.hover).with_pressed_bg(p.muted).with_radius(RADIUS))
     let add_outline = v.style(Palette.outline_button(p, p.card, p.text))
-    v.col(key, ui.Box { w: .Fixed { pt: s.sidebar.size }, h: .Fill, style: ground }) { mut v =>
-        v.row("head", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(12.0, 7.0), style: head_bg }) { mut v =>
-            v.text("title", "Connections", heading)
-            v.button_styled("add", "+", add, Msg.Action(Action.NewConnection))
-        }
-        h_divider(mut v, "head-rule", p.border_soft)
-        if UiState.selected(s) is .Some(c) {
-            switcher(mut v, "switcher-row", p, c, s.switcher_open)
-            if s.switcher_open {
-                connection_list(mut v, "connections", p, s)
+    v.row(key, ui.Box { w: .Fixed { pt: s.sidebar.size }, h: .Fill, style: ground }) { mut v =>
+        v.col("inner", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            h_divider(mut v, "top-rule", p.border_soft)
+            v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: TAB_STRIP_HEIGHT }, gap: 4.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: head_bg }) { mut v =>
+                v.text("title", "Connections", heading)
+                v.spacer("gap", .Fill, .Hug)
+                v.row("refresh", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: icon_btn }) { mut v =>
+                    ui_icon(mut v, "icon", .Refresh, 12.0, p.text_muted)
+                }
+                v.on_click(Msg.RefreshSchema)
+                v.row("add", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: icon_btn }) { mut v =>
+                    ui_icon(mut v, "icon", .Plus, 13.0, p.text_muted)
+                }
+                v.on_click(Msg.Action(Action.NewConnection))
             }
-            if c.show_all_databases && !c.databases.is_empty() {
-                db_switcher(mut v, "db-switcher-row", p, c, s.db_switcher_open)
-                if s.db_switcher_open {
-                    db_list(mut v, "databases", p, c)
+            h_divider(mut v, "head-rule", p.border)
+            if UiState.selected(s) is .Some(c) {
+                switcher(mut v, "switcher-row", p, c, s.switcher_open)
+                if s.switcher_open {
+                    connection_list(mut v, "connections", p, s)
+                }
+                meta_row(mut v, "meta-row", p, c)
+                if c.show_all_databases && !c.databases.is_empty() {
+                    db_switcher(mut v, "db-switcher-row", p, c, s.db_switcher_open)
+                    if s.db_switcher_open {
+                        db_list(mut v, "databases", p, c)
+                    }
+                }
+                h_divider(mut v, "meta-rule", p.border_soft)
+                filter_row(mut v, "filter-row", p, s, c.driver)
+                schema_tree(mut v, "tree", p, s, c)
+            } else {
+                empty_state_on(mut v, "none", p, p.sidebar, "No connections", "Add one to browse its tables, collections or keys.")
+                v.row("new-row", ui.Box { w: .Fill, pad: ui.Insets.xy(12.0, 10.0), justify: .Center }) { mut v =>
+                    v.button_styled("new", "New connection…", add_outline, Msg.Action(Action.NewConnection))
                 }
             }
-            lock_row(mut v, "lock-row", p, c)
-            h_divider(mut v, "meta-rule", p.border_soft)
-            filter_row(mut v, "filter-row", p, s, c.driver)
-            schema_tree(mut v, "tree", p, s, c)
-        } else {
-            empty_state(mut v, "none", p, "No connections", "Add one to browse its tables, collections or keys.")
-            v.row("new-row", ui.Box { w: .Fill, pad: ui.Insets.xy(12.0, 10.0), justify: .Center }) { mut v =>
-                v.button_styled("new", "New connection…", add_outline, Msg.Action(Action.NewConnection))
+            if !s.drafts.is_empty() {
+                h_divider(mut v, "drafts-rule", p.border_soft)
+                draft_list(mut v, "drafts", p, s)
             }
         }
-        if !s.drafts.is_empty() {
-            h_divider(mut v, "drafts-rule", p.border_soft)
-            draft_list(mut v, "drafts", p, s)
-        }
+        v_divider(mut v, "edge-rule", p.border_soft)
     }
 }
 
-/// The pill of the connection switcher: driver SVG logo, environment dot, connection name,
-/// driver label, environment label, and chevrons mark, matching `connection-switcher-pill` in
-/// `qdx` Rust.
+/// The switcher row matching `qdx` Rust: `[pg ● inapass-dev   ↕]` paired inline with a
+/// compact `28×28` Lock / LockOpen icon button.
 priv fn switcher(mut v: ui.View<Msg>, key: str, p: Palette, c: ConnectionSummary, open: bool) {
     let name = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM))
-    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
-    let driver = v.style(ui.Style { text_trim: .Cap, ..Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR) })
-    let pill = v.style(Palette.outline_button(p, p.card, p.text))
+    let pill = v.style(ui.Style.plain().with_bg(p.card).with_hover_bg(p.hover).with_border(1.0, p.border).with_radius(RADIUS).with_pad_xy(8.0, 0.0))
     let dot = v.style(Palette.dot(p, environment_tone(c.env)))
-    v.row(key, ui.Box { w: .Fill, pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 4.0 } }) { mut v =>
-        v.row("switcher", ui.Box { w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 5.0), style: pill }) { mut v =>
+    let lock_style = if c.readonly {
+        ui.Style.plain().with_bg(ui.Color.over_srgb(p.sidebar, p.warning.fill, 0.14)).with_border(1.0, ui.Color.over_srgb(p.sidebar, p.warning.fill, 0.35)).with_hover_bg(ui.Color.over_srgb(p.sidebar, p.warning.fill, 0.22)).with_radius(RADIUS)
+    } else {
+        ui.Style.plain().with_hover_bg(p.hover).with_pressed_bg(p.muted).with_radius(RADIUS)
+    }
+    v.row(key, ui.Box { w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 4.0 } }) { mut v =>
+        v.row("switcher", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 7.0, align: .Center, style: pill }) { mut v =>
             driver_icon(mut v, "logo", c.driver, 13.0, p.text)
             v.rect("env", ui.Box.fixed(7.0, 7.0).with_style(dot))
-            v.text("name", c.name, name)
-            v.text_box("driver", qdx.core.DriverKind.display_name(c.driver), .Fill, .Hug, driver)
-            v.text("env", qdx.core.EnvironmentTag.label(c.env), quiet)
+            v.text_box("name", c.name, .Fill, .Hug, name)
             ui_icon(mut v, "caret", if open { .ChevronUp } else { .ChevronsUpDown }, 12.0, p.text_muted)
         }
         // On the row, once it is closed: inside it the press would be taken by the leaf that fills it.
         v.on_click(Msg.ToggleSwitcher)
+        v.row("lock", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: v.style(lock_style) }) { mut v =>
+            ui_icon(mut v, "icon", if c.readonly { .Lock } else { .LockOpen }, 13.0, if c.readonly { p.warning.ink } else { p.text_muted })
+        }
+        v.on_click(Msg.ToggleReadonly)
+    }
+}
+
+/// The metadata row directly under the switcher pill, matching `qdx` Rust:
+/// `PostgreSQL 17...   [All DBs] [local]`.
+priv fn meta_row(mut v: ui.View<Msg>, key: str, p: Palette, c: ConnectionSummary) {
+    let version = if c.driver_version is .Some(ver) { ver.clone() } else { qdx.core.DriverKind.display_name(c.driver) }
+    let muted = v.style(ui.Style { text_trim: .Cap, ..Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR) })
+    let chip = v.style(ui.Style.plain().with_bg(p.sidebar).with_border(1.0, p.border).with_radius(RADIUS).with_pad_xy(6.0, 2.0))
+    let chip_text = v.style(Palette.text(p, 10.0, ui.FACE_MEDIUM))
+    let env_pill = v.style(ui.Style.plain().with_bg(p.muted).with_color(if c.readonly { p.warning.ink } else { p.text_muted }).with_font(ui.Font.sized(10.0, ui.FACE_MEDIUM)).with_radius(4.0).with_pad_xy(6.0, 2.0))
+    let env_label = if c.readonly { "${qdx.core.EnvironmentTag.label(c.env)} · RO" } else { qdx.core.EnvironmentTag.label(c.env) }
+    v.row(key, ui.Box { w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets { left: 10.0, top: 2.0, right: 10.0, bottom: 6.0 } }) { mut v =>
+        v.text_box("version", version, .Fill, .Hug, muted)
+        if c.show_all_databases {
+            v.row("all-dbs", ui.Box { w: .Hug, gap: 4.0, align: .Center, style: chip }) { mut v =>
+                ui_icon(mut v, "db", .Database, 10.0, p.accent)
+                v.text("label", "All DBs", chip_text)
+            }
+        }
+        v.text("env", env_label, env_pill)
     }
 }
 
 /// Every connection, the one the sidebar shows lifted out of the list. Pressing one makes it
 /// the shown connection; `Edit` at the end of a row opens that connection in its sheet.
 priv fn connection_list(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
-    let name = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM))
-    let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
-    let locked = v.style(Palette.ink_text(p, p.warning.ink, TEXT_SMALL, ui.FACE_MEDIUM))
-    let edit = v.style(Palette.ghost_button(p, p.text_muted))
+    let name = v.style(ui.Style { text_trim: .Cap, ..Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM) })
+    let quiet = v.style(Palette.ink_text(p, p.text_faint, 10.0, ui.FACE_REGULAR))
+    let edit = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(5.0, 2.0), ..Palette.ghost_button(p, p.text_muted) })
     let current: Option<str> = if UiState.selected(s) is .Some(c) { .Some(c.name.clone()) } else { .None }
     v.col(key, ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
         for ix in 0..s.connections.len() {
             let c = s.connections[ix]
             let chosen = current is .Some(picked) && picked == c.name
             let row_style = if chosen {
-                ui.Style.plain().with_bg(p.hover).with_border(1.0, p.border).with_radius(RADIUS)
+                ui.Style.plain().with_bg(p.list_active).with_border(1.0, p.list_active_border).with_radius(RADIUS)
             } else {
                 Palette.list_row(p, p.sidebar)
             }
             let ground = v.style(row_style)
             let dot = v.style(Palette.dot(p, environment_tone(c.env)))
-            v.row_at("connection", ix, ui.Box { w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 5.0), style: ground }) { mut v =>
+            v.row_at("connection", ix, ui.Box { w: .Fill, gap: 5.0, align: .Center, pad: ui.Insets.xy(7.0, 5.0), style: ground }) { mut v =>
                 driver_icon(mut v, "logo", c.driver, 12.0, p.text_muted)
-                v.rect("env", ui.Box.fixed(7.0, 7.0).with_style(dot))
-                v.text("name", c.name, name)
+                v.rect("env", ui.Box.fixed(6.0, 6.0).with_style(dot))
+                v.text_box("name", c.name, .Fill, .Hug, name)
                 v.text("env", qdx.core.EnvironmentTag.label(c.env), quiet)
                 if c.readonly {
-                    v.text("mode", "· readonly", locked)
+                    v.row("mode", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, align: .Center, justify: .Center }) { mut v =>
+                        ui_icon(mut v, "lock", .Lock, 11.0, p.warning.ink)
+                    }
                 }
-                v.spacer("gap", .Fill, .Hug)
-                v.button_styled("edit", "Edit", edit, Msg.EditConnection(c.name.clone()))
+                v.row("edit-box", ui.Box { w: .Hug, align: .Center }) { mut v =>
+                    v.button_styled("edit", "Edit", edit, Msg.EditConnection(c.name.clone()))
+                }
             }
             v.on_click(Msg.PickConnection(c.name.clone()))
         }
@@ -264,10 +302,10 @@ priv fn connection_list(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
 priv fn db_switcher(mut v: ui.View<Msg>, key: str, p: Palette, c: ConnectionSummary, open: bool) {
     let name = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM))
     let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
-    let pill = v.style(Palette.outline_button(p, p.card, p.text))
+    let pill = v.style(ui.Style.plain().with_bg(p.card).with_hover_bg(p.hover).with_border(1.0, p.border).with_radius(RADIUS).with_pad_xy(8.0, 0.0))
     let active = if c.database is .Some(db) { db.clone() } else { "default" }
-    v.row(key, ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 2.0) }) { mut v =>
-        v.row("db-switcher", ui.Box { w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 4.0), style: pill }) { mut v =>
+    v.row(key, ui.Box { w: .Fill, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 8.0 } }) { mut v =>
+        v.row("db-switcher", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, gap: 6.0, align: .Center, style: pill }) { mut v =>
             ui_icon(mut v, "db", .Database, 12.0, p.accent)
             v.text_box("name", active, .Fill, .Hug, name)
             v.text("count", "${c.databases.len()} DBs", quiet)
@@ -299,37 +337,20 @@ priv fn db_list(mut v: ui.View<Msg>, key: str, p: Palette, c: ConnectionSummary)
     }
 }
 
-/// The readonly lock of the connection, styled cleanly while keeping exact key `"lock"` and
-/// label text for existing tests.
-priv fn lock_row(mut v: ui.View<Msg>, key: str, p: Palette, c: ConnectionSummary) {
-    let style = if c.readonly {
-        ui.Style.plain()
-            .with_bg(ui.Color.over_srgb(p.sidebar, p.warning.fill, 0.14))
-            .with_border(1.0, ui.Color.over_srgb(p.sidebar, p.warning.fill, 0.35))
-            .with_hover_bg(ui.Color.over_srgb(p.sidebar, p.warning.fill, 0.22))
-            .with_color(p.warning.ink)
-            .with_font(ui.Font.sized(TEXT_SMALL, ui.FACE_MEDIUM))
-            .with_radius(RADIUS)
-            .with_pad_xy(8.0, 3.0)
-    } else {
-        Palette.ghost_button(p, p.text_muted)
-    }
-    let label = if c.readonly { "Readonly locked (click to unlock)" } else { "Read/write unlocked (click to lock)" }
-    v.row(key, ui.Box { w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets { left: 10.0, top: 2.0, right: 10.0, bottom: 7.0 } }) { mut v =>
-        ui_icon(mut v, "icon", if c.readonly { .Lock } else { .LockOpen }, 12.0, if c.readonly { p.warning.ink } else { p.text_muted })
-        v.button_styled("lock", label, v.style(style), Msg.ToggleReadonly)
-    }
-}
-
 priv fn filter_changed(move text: str) -> Msg {
     Msg.FilterChanged(move text)
 }
 
-/// The filter over the schema tree, asking for what the connection holds.
+/// The filter over the schema tree with a magnifying glass prefix icon inside a recessed
+/// well, matching `sidebar-schema-filter` in `qdx` Rust.
 priv fn filter_row(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState, driver: qdx.core.DriverKind) {
-    let spec = ui.FieldSpec { h: .Fixed { pt: 28.0 }, font: .Some(ui.Font.sized(TEXT_SMALL, ui.FACE_REGULAR)), style: v.style(Palette.field(p)) }
-    v.row(key, ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
-        v.field("filter", filter_placeholder(driver), s.sidebar_filter, spec, filter_changed)
+    let well = v.style(ui.Style.plain().with_bg(p.well).with_border(1.0, p.border).with_radius(RADIUS).with_pad_xy(8.0, 0.0))
+    let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, font: .Some(ui.Font.sized(TEXT_SMALL, ui.FACE_REGULAR)), style: v.style(ui.Style { caret_ink: .Some(p.text), ..ui.Style.plain().with_bg(p.well).with_color(p.text).with_pad_xy(0.0, 4.0) }) }
+    v.row(key, ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+        v.row("box", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center, style: well }) { mut v =>
+            ui_icon(mut v, "icon", .Search, 12.0, p.text_muted)
+            v.field("filter", filter_placeholder(driver), s.sidebar_filter, spec, filter_changed)
+        }
     }
 }
 
@@ -367,7 +388,7 @@ priv fn schema_tree(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState, c: Co
             v.col_at("namespace", i, ui.Box { w: .Fill }) { mut v =>
                 v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: TREE_ROW_HEIGHT }, gap: 6.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: ground }) { mut v =>
                     ui_icon(mut v, "caret", if ns.open { .ChevronDown } else { .ChevronRight }, 11.0, p.text_muted)
-                    ui_icon(mut v, "db", .Database, 12.0, p.text_muted)
+                    ui_icon(mut v, "folder", .Folder, 13.0, p.text_muted)
                     v.text("name", namespace_display_name(driver, ns.name), name)
                     v.text("kind", namespace_label(driver, ns.kind), faint)
                     v.spacer("gap", .Fill, .Hug)
@@ -378,11 +399,19 @@ priv fn schema_tree(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState, c: Co
                     for j in 0..ns.containers.len() {
                         let c = ns.containers[j]
                         let row_ground = v.style(Palette.list_row(p, p.sidebar))
-                        v.row_at("container", j, ui.Box { w: .Fill, h: .Fixed { pt: TREE_ROW_HEIGHT }, gap: 6.0, align: .Center, pad: ui.Insets.xy(22.0, 0.0), style: row_ground }) { mut v =>
-                            v.text("glyph", container_glyph(c.kind), quiet)
-                            v.text("name", c.name, body)
-                            v.spacer("gap", .Fill, .Hug)
-                            v.text("kind", container_kind_label(c.kind, c.name.clone()), faint)
+                        let cname = v.style(ui.Style { text_trim: .Cap, ..Palette.text(p, TEXT_BODY, ui.FACE_REGULAR) })
+                        v.row_at("container", j, ui.Box { w: .Fill, h: .Fixed { pt: TREE_ROW_HEIGHT }, gap: 6.0, align: .Center, pad: ui.Insets { left: 22.0, top: 0.0, right: 8.0, bottom: 0.0 }, style: row_ground }) { mut v =>
+                            match c.kind {
+                                .KeyPrefix => v.text("glyph", container_glyph(c.kind), quiet)
+                                .Collection => ui_icon(mut v, "glyph", .Braces, 12.0, p.text_muted)
+                                .View => ui_icon(mut v, "glyph", .ViewEye, 12.0, p.text_muted)
+                                .MaterializedView => ui_icon(mut v, "glyph", .MatView, 12.0, p.text_muted)
+                                .Table => ui_icon(mut v, "glyph", .Table, 12.0, p.text_muted)
+                            }
+                            v.text_box("name", c.name, .Fill, .Hug, cname)
+                            if !(c.kind is .Table) {
+                                v.text("kind", container_kind_label(c.kind, c.name.clone()), faint)
+                            }
                         }
                         v.on_click(Msg.OpenContainer { r#namespace: ns.name.clone(), container: c.name.clone() })
                     }

@@ -153,34 +153,34 @@ pub fn v_divider<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color) {
 }
 
 /// The tab strip: one tab per title, matching `gpui-kit`'s tab bar on `tab_strip` (`#1c1c1c`)
-/// with the active tab lifted to `canvas` (`#262626`) with crisp `#f5f5f5` text, subtle close
-/// `×`, and ghost `+` button at the end.
+/// with compact hugging tabs, active tab lifted to `canvas` (`#262626`) with crisp `#f5f5f5`
+/// text, subtle close `×`, and ghost `+` pinned to the right edge.
 ///
-/// Pressing a tab sends `pick(ix)`, its close button `close(ix)` and the `+` the message `add`,
-/// each `ix` counted from the first tab. Keeps `"title"` and `"close"` direct children of
-/// `index(ix)` and `"add"` a direct child of `key`.
+/// Keeps `"title"` and `"close"` direct children of `index(ix)` and `"add"` a direct child
+/// of `key`.
 pub fn tab_bar<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, titles: [str], active: u64, pick: u64 -> Msg, close: u64 -> Msg, move add: Msg) {
     let strip = v.style(Palette.surface(p, p.tab_strip))
-    let plus = v.style(Palette.ghost_button(p, p.text_muted))
+    let plus = v.style(ui.Style.plain().with_bg(p.tab_strip).with_hover_bg(p.hover).with_pressed_bg(p.muted).with_color(p.text_muted).with_hover_color(p.text_strong).with_font(ui.Font.sized(15.0, ui.FACE_REGULAR)).with_radius(RADIUS).with_pad_xy(6.0, 2.0))
     let cross_style = v.style(ui.Style.plain().with_color(p.text_muted).with_hover_color(p.text_strong).with_font(ui.Font.sized(TEXT_BODY, ui.FACE_REGULAR)).with_pad_xy(3.0, 0.0).with_radius(4.0))
     v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: TAB_STRIP_HEIGHT }, gap: 2.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: strip }) { mut v =>
         for ix in 0..titles.len() {
             let is_active = ix == active
             let fill = if is_active { p.tab_active } else { p.tab_strip }
             let tab_style = if is_active {
-                ui.Style.plain().with_bg(fill).with_border(1.0, p.accent).with_radius(RADIUS)
+                ui.Style.plain().with_bg(fill).with_border(1.0, p.border).with_radius(RADIUS)
             } else {
                 ui.Style.plain().with_bg(fill).with_hover_bg(p.hover).with_radius(RADIUS)
             }
             let tab = v.style(tab_style)
             let title = v.style(if is_active { Palette.ink_text(p, p.text_strong, TEXT_SMALL, ui.FACE_MEDIUM) } else { Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR) })
-            v.row_ix(ix, ui.Box { h: .Fixed { pt: TAB_STRIP_HEIGHT - 6.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(11.0, 0.0), style: tab }) { mut v =>
+            v.row_ix(ix, ui.Box { w: .Hug, h: .Fixed { pt: TAB_STRIP_HEIGHT - 8.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(11.0, 0.0), style: tab }) { mut v =>
                 v.text("title", titles[ix], title)
                 v.text("close", "×", cross_style)
                 v.on_click(close(ix))
             }
             v.on_click(pick(ix))
         }
+        v.spacer("gap", .Fill, .Hug)
         v.button_styled("add", "+", plus, add)
     }
 }
@@ -199,14 +199,15 @@ pub struct StatusModel {
 
 /// One line under the workbench. On the left, the open connection with the dot of its
 /// environment and whether it is locked to readonly; on the right, the rows the open tab shows
-/// and the latency of the last round trip. Matches `gpui-kit` `StatusBar`.
+/// and the latency of the last round trip. Matches `gpui-kit` `StatusBar` without vertical
+/// borders that clip text.
 pub fn status_bar<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, m: StatusModel) {
-    let bar = v.style(ui.Style.plain().with_bg(p.chrome).with_border(1.0, p.border_soft))
+    let bar = v.style(Palette.surface(p, p.chrome))
     let body = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_REGULAR))
     let quiet = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
     let locked = v.style(Palette.ink_text(p, p.warning.ink, TEXT_SMALL, ui.FACE_MEDIUM))
     v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: STATUS_BAR_HEIGHT }, pad: ui.Insets.xy(12.0, 0.0), align: .Center, justify: .SpaceBetween, style: bar }) { mut v =>
-        v.row("connection", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.row("connection", ui.Box { w: .Hug, h: .Fill, gap: 8.0, align: .Center }) { mut v =>
             if m.connection is .Some(c) {
                 let env = Palette.environment(p, c.env)
                 v.rect("env", ui.Box.fixed(8.0, 8.0).with_style(v.style(ui.Style.plain().with_bg(env.fill).with_corners(.Circle))))
@@ -220,11 +221,14 @@ pub fn status_bar<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, m: StatusModel
                 v.text("none", "No active connection", quiet)
             }
         }
-        v.row("facts", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.spacer("gap", .Fill, .Hug)
+        v.row("facts", ui.Box { w: .Hug, h: .Fill, gap: 12.0, align: .Center }) { mut v =>
             if m.row_count is .Some(count) {
                 let noun = if count == 1 { "row" } else { "rows" }
                 let text = if m.truncated { "$count $noun shown · truncated" } else { "$count $noun" }
                 v.text("rows", text, body)
+            } else {
+                v.text("rows-none", "0 rows", quiet)
             }
             if m.latency_ms is .Some(ms) {
                 v.text("latency", "$ms ms", body)
@@ -340,10 +344,10 @@ pub fn data_table<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, t: qdx.core.Ta
     }
 }
 
-/// A pane with nothing in it yet: a line that says what is missing, and a quieter one that
-/// says what to do about it.
-pub fn empty_state<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, title: str, hint: str) {
-    let ground = v.style(Palette.surface(p, p.canvas))
+/// A pane with nothing in it yet, painted on `bg`: a line that says what is missing, and a
+/// quieter one that says what to do about it.
+pub fn empty_state_on<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, bg: ui.Color, title: str, hint: str) {
+    let ground = v.style(Palette.surface(p, bg))
     let title_style = v.style(Palette.text(p, TEXT_BODY, ui.FACE_MEDIUM))
     let hint_style = v.style(ui.Style { text_align: .Some(ui.TextAlign.Center), ..Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR) })
     v.col(key, ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .Center, pad: ui.Insets.all(24.0), style: ground }) { mut v =>
@@ -352,6 +356,11 @@ pub fn empty_state<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, title: str, h
             v.text("hint", hint, hint_style)
         }
     }
+}
+
+/// A pane with nothing in it yet on the canvas background.
+pub fn empty_state<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, title: str, hint: str) {
+    empty_state_on(mut v, key, p, p.canvas, title, hint)
 }
 
 /// The confirmation of a run that changes data or destroys something: what was found in the

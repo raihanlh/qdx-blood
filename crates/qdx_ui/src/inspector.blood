@@ -18,24 +18,29 @@ priv fn cell_draft(move text: str) -> Msg {
 /// bar with `"Inspector"` label, segmented `[Row | Schema]` switch in a `#1a1a1a` well, and
 /// close `×` icon button.
 pub fn inspector(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
-    let ground = v.style(ui.Style.plain().with_bg(p.sidebar).with_border(1.0, p.border_soft))
+    let ground = v.style(Palette.surface(p, p.sidebar))
     let head_bg = v.style(Palette.surface(p, p.tab_strip))
     let title = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_SEMIBOLD))
-    let cross = v.style(Palette.ghost_button(p, p.text_muted))
-    v.col(key, ui.Box { w: .Fixed { pt: s.inspector.size }, h: .Fill, style: ground }) { mut v =>
-        v.row("head", ui.Box { w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 6.0), style: head_bg }) { mut v =>
-            v.text("title", "Inspector", title)
-            v.spacer("gap", .Fill, .Hug)
-            segment(mut v, "row", p, "Row", s.inspector_section == .Row, Msg.ShowInspector(.Row))
-            segment(mut v, "schema", p, "Schema", s.inspector_section == .Schema, Msg.ShowInspector(.Schema))
-            v.button_styled("close", "×", cross, Msg.Action(Action.ToggleInspector))
-        }
-        h_divider(mut v, "head-rule", p.border_soft)
-        v.scroll("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            if s.inspector_section == .Schema {
-                schema_section(mut v, "schema", p, s)
-            } else {
-                row_section(mut v, "row", p, s)
+    let track = v.style(Palette.segmented_track(p))
+    v.row(key, ui.Box { w: .Fixed { pt: s.inspector.size }, h: .Fill, style: ground }) { mut v =>
+        v_divider(mut v, "edge-rule", p.border_soft)
+        v.col("inner", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            h_divider(mut v, "top-rule", p.border_soft)
+            v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: TAB_STRIP_HEIGHT }, gap: 6.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: head_bg }) { mut v =>
+                v.text("title", "Inspector", title)
+                v.spacer("gap", .Fill, .Hug)
+                v.row("track", ui.Box { w: .Hug, gap: 2.0, align: .Center, style: track }) { mut v =>
+                    segment(mut v, "row", p, "Row", s.inspector_section == .Row, Msg.ShowInspector(.Row))
+                    segment(mut v, "schema", p, "Schema", s.inspector_section == .Schema, Msg.ShowInspector(.Schema))
+                }
+            }
+            h_divider(mut v, "head-rule", p.border)
+            v.scroll("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                if s.inspector_section == .Schema {
+                    schema_section(mut v, "schema", p, s)
+                } else {
+                    row_section(mut v, "row", p, s)
+                }
             }
         }
     }
@@ -116,7 +121,7 @@ priv fn row_section(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
             }
         }
     }
-    empty_state(mut v, key, p, "No row selected", "Select a row in the grid to inspect its fields.")
+    empty_state_on(mut v, key, p, p.sidebar, "No row selected", "Select any row in the grid to inspect or edit fields.")
 }
 
 /// The columns of the primary key of `schema`, and none without a schema.
@@ -241,5 +246,5 @@ priv fn schema_section(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
             return
         }
     }
-    empty_state(mut v, key, p, "No object metadata", "Browse a table or collection to see its columns, foreign keys and indexes.")
+    empty_state_on(mut v, key, p, p.sidebar, "No object metadata", "Browse a table or collection to see its columns, foreign keys and indexes.")
 }

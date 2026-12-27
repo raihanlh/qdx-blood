@@ -38,6 +38,7 @@ pub enum UiIcon {
     ViewEye
     MatView
     Waves
+    Folder
 }
 
 /// Scales a point from a 24x24 viewBox into `size` points.
@@ -271,6 +272,14 @@ pub fn paint_ui_icon(mut c: ui.canvas.Ctx, icon: UiIcon, size: f32, ink: ui.Colo
             c.quad_bezier(pt(12.0, 8.5, size), pt(16.5, 12.0, size), pt(21.0, 8.5, size), st)
             c.quad_bezier(pt(3.0, 15.5, size), pt(7.5, 12.0, size), pt(12.0, 15.5, size), st)
             c.quad_bezier(pt(12.0, 15.5, size), pt(16.5, 19.0, size), pt(21.0, 15.5, size), st)
+        }
+        .Folder => {
+            ln(mut c, 3.0, 6.5, 9.2, 6.5, size, st)
+            ln(mut c, 9.2, 6.5, 11.2, 9.0, size, st)
+            ln(mut c, 11.2, 9.0, 21.0, 9.0, size, st)
+            ln(mut c, 21.0, 9.0, 21.0, 18.5, size, st)
+            ln(mut c, 21.0, 18.5, 3.0, 18.5, size, st)
+            ln(mut c, 3.0, 18.5, 3.0, 6.5, size, st)
         }
     }
 }

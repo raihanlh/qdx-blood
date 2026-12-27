@@ -64,7 +64,7 @@ priv fn wb_main() -> ui.Id {
 }
 
 priv fn wb_sidebar() -> ui.Id {
-    wb_main().child("sidebar")
+    wb_main().child("sidebar").child("inner")
 }
 
 priv fn wb_pane() -> ui.Id {
@@ -72,7 +72,7 @@ priv fn wb_pane() -> ui.Id {
 }
 
 priv fn wb_inspector() -> ui.Id {
-    wb_main().child("inspector")
+    wb_main().child("inspector").child("inner")
 }
 
 priv fn wb_strip() -> ui.Id {
@@ -88,7 +88,7 @@ priv fn wb_tree() -> ui.Id {
 }
 
 priv fn wb_filter() -> ui.Id {
-    wb_sidebar().child("filter-row").child("filter")
+    wb_sidebar().child("filter-row").child("box").child("filter")
 }
 
 priv fn wb_results() -> ui.Id {
@@ -532,11 +532,11 @@ test "the workbench draws its three zones in a windowless window and in the coun
     // The title bar sits on top, clearing the macOS traffic lights; the three zones sit side by
     // side beneath it, each as wide as its pane opens, and the status bar under them.
     let titlebar = wb_rect(w, wb_root().child("shell").child("titlebar"))
-    let title_text = wb_rect(w, wb_root().child("shell").child("titlebar").child("title"))
+    let title_text = wb_rect(w, wb_root().child("shell").child("titlebar").child("left").child("title"))
     let leading_inset: f32 = if std.os.target() is .MacOs { TRAFFIC_LIGHT_INSET } else { 12.0 }
-    let sidebar = wb_rect(w, wb_sidebar())
+    let sidebar = wb_rect(w, wb_main().child("sidebar"))
     let center = wb_rect(w, wb_main().child("center"))
-    let inspector = wb_rect(w, wb_inspector())
+    let inspector = wb_rect(w, wb_main().child("inspector"))
     let status = wb_rect(w, wb_root().child("shell").child("status"))
     assert wb_near(titlebar.y, 0.0) && wb_near(titlebar.h, TITLE_BAR_HEIGHT)
     assert title_text.x >= leading_inset
@@ -966,19 +966,18 @@ test "the sidebar switches connection, turns the readonly lock, folds a namespac
     assert b.s.tabs.len() == 3 && b.s.tabs[2].connection == "prod-primary" && b.s.active_tab is .Some(open) && open == 3
 
     // The lock belongs to the connection the sidebar shows.
-    let lock = wb_sidebar().child("lock-row").child("lock")
-    assert wb_text(w, lock) is .Some("Read/write unlocked (click to lock)")
+    let lock = wb_sidebar().child("switcher-row").child("lock")
+    assert UiState.connection(b.s, "prod-primary") is .Some(unlocked) && !unlocked.readonly
     wb_tap(mut w, mut b, mut sh, lock)
     assert UiState.connection(b.s, "prod-primary") is .Some(locked) && locked.readonly
-    assert wb_text(w, lock) is .Some("Readonly locked (click to unlock)")
     assert wb_text(w, wb_root().child("shell").child("status").child("connection").child("mode")) is .Some("?? readonly")
     // The other connection is locked or unlocked on its own.
     wb_tap(mut w, mut b, mut sh, pill)
     wb_tap(mut w, mut b, mut sh, list.index(0))
-    assert wb_text(w, lock) is .Some("Read/write unlocked (click to lock)")
-    // A locked connection is marked in the switcher's list too.
+    assert UiState.connection(b.s, "local") is .Some(other) && !other.readonly
+    // A locked connection is marked with a lock icon in the switcher's list too.
     wb_tap(mut w, mut b, mut sh, pill)
-    assert wb_text(w, list.index(1).child("mode")) is .Some("?? readonly") && w.rect_of(list.index(0).child("mode")) is .None
+    assert w.rect_of(list.index(1).child("mode")) is .Some(_) && w.rect_of(list.index(0).child("mode")) is .None
 }
 
 test "the staged edit bar counts the edits staged from the inspector, previews them, discards them and hands them over only once confirmed" {
@@ -1174,7 +1173,7 @@ test "the query pane reviews a draft, follows a hint into a query, restores a ru
     UiState.select_tab(mut b.s, browse_id)
     wb_frame(mut w, b, mut sh)
     assert wb_text(w, wb_pane().child("browse").child("head").child("object")) is .Some("public.users")
-    wb_tap(mut w, mut b, mut sh, wb_pane().child("toolbar").child("open-in-query"))
+    wb_tap(mut w, mut b, mut sh, wb_pane().child("browse").child("head").child("open-in-query"))
     assert b.s.tabs.len() == 7 && b.s.active_tab is .Some(open) && open == 8 && b.s.tabs[6].connection == "local"
     assert wb_query(b) == "SELECT *\nFROM \"public\".\"users\"\nLIMIT 100;"
 
@@ -1276,6 +1275,6 @@ test "the joins a hint offers, the queries it opens, and the cell values the ins
     assert nullability(qdx.core.FieldInfo { name: "a", data_type: "int4", nullable: true }) == "nullable"
     assert index_label(wb_orders_schema().indexes[1]) == "orders_user_id_idx (user_id)"
     assert foreign_key_label(wb_orders_schema().foreign_keys[0]) == "user_id → public.users.id"
-    assert filter_placeholder(.Postgres) == "Filter tables and views…" && filter_placeholder(.Mongo) == "Filter collections…"
+    assert filter_placeholder(.Postgres) == "Filter tables…" && filter_placeholder(.Mongo) == "Filter collections…"
     assert caret_glyph(true) == "▴" && container_glyph(.Collection) == "❖" && namespace_kind_label(.Database) == "database"
 }

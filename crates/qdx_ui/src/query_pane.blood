@@ -307,6 +307,7 @@ pub fn target_label(name: str, database: Option<str>, env: qdx.core.EnvironmentT
 pub fn query_pane(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
     let canvas = v.style(Palette.surface(p, p.canvas))
     v.col(key, ui.Box { w: .Fill, h: .Fill, style: canvas }) { mut v =>
+        h_divider(mut v, "top-rule", p.border_soft)
         draw_tab_strip(mut v, "tabs", p, s)
         h_divider(mut v, "tabs-rule", p.border)
         if UiState.active(s) is .Some(tab) {
@@ -314,23 +315,30 @@ pub fn query_pane(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
                 draft_banner(mut v, "draft", p, d)
                 h_divider(mut v, "draft-rule", p.border)
             }
-            toolbar(mut v, "toolbar", p, s)
-            h_divider(mut v, "toolbar-rule", p.border)
             if tab.kind is .Browse(b) {
-                browse_bar(mut v, "browse", p, tab.driver, b)
+                browse_bar(mut v, "browse", p, tab.driver, tab.database, b)
                 h_divider(mut v, "browse-rule", p.border)
-            }
-            hints_row(mut v, "hints", p, UiState.hints(s))
-            templates_row(mut v, "templates", p, tab.driver)
-            if ActiveTab.editor(tab.kind) is .Some(q) {
-                params_strip(mut v, "params", p, q)
-                query_editor(mut v, "editor", p, q, s.editor.size)
+                hints_row(mut v, "hints", p, UiState.hints(s))
+            } else {
+                toolbar(mut v, "toolbar", p, s)
+                h_divider(mut v, "toolbar-rule", p.border)
+                hints_row(mut v, "hints", p, UiState.hints(s))
+                templates_row(mut v, "templates", p, tab.driver)
+                if ActiveTab.editor(tab.kind) is .Some(q) {
+                    params_strip(mut v, "params", p, q)
+                    query_editor(mut v, "editor", p, q, s.editor.size)
+                }
             }
             results_grid(mut v, "results", p, s)
         } else {
-            empty_state(mut v, "empty", p, "Select a table or open a query tab", "Pick an object in the sidebar, or press ⌘T to start querying.")
-            v.row("start", ui.Box { w: .Fill, justify: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 16.0 } }) { mut v =>
-                v.button_styled("new", "New query tab", v.style(Palette.outline_button(p, p.card, p.text)), Msg.NewTab)
+            empty_state(mut v, "empty", p, "Select a table or open a query tab", "Pick an object in the sidebar or press ⌘T to start querying.")
+            let cta = v.style(ui.Style.plain().with_bg(p.card).with_hover_bg(p.hover).with_border(1.0, p.border).with_radius(RADIUS).with_pad_xy(12.0, 0.0))
+            v.row("start", ui.Box { w: .Fill, justify: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 14.0 } }) { mut v =>
+                v.row("new", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center, style: cta }) { mut v =>
+                    ui_icon(mut v, "icon", .Terminal, 12.0, p.text_muted)
+                    v.text("label", "New query tab", v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM)))
+                }
+                v.on_click(Msg.NewTab)
             }
         }
     }
@@ -456,18 +464,27 @@ priv fn browse_filter_changed(move text: str) -> Msg {
 }
 
 /// Two-line Postman-style browse header matching `query_pane.rs`:
-/// Row 1: object breadcrumb with database icon.
-/// Row 2: full-width recessed filter input with magnifying glass + primary blue `Filter` button.
-priv fn browse_bar(mut v: ui.View<Msg>, key: str, p: Palette, driver: qdx.core.DriverKind, b: BrowseTabState) {
+/// Row 1: optional database badge > object breadcrumb + `Open in query` ghost action.
+/// Row 2: full-width recessed filter input + primary blue `Filter` button.
+priv fn browse_bar(mut v: ui.View<Msg>, key: str, p: Palette, driver: qdx.core.DriverKind, database: Option<str>, b: BrowseTabState) {
     let name = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM))
-    let hint = v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let db_pill = v.style(ui.Style.plain().with_bg(p.muted).with_border(1.0, p.border).with_radius(RADIUS).with_pad_xy(6.0, 2.0))
+    let db_text = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_REGULAR))
+    let open_btn = v.style(Palette.ghost_button(p, p.text_muted))
     let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, font: .Some(ui.Font.sized(TEXT_SMALL, ui.FACE_MONO)), style: v.style(Palette.field(p)) }
     let filter = v.style(ui.Style { font: ui.Font.sized(TEXT_SMALL, ui.FACE_MEDIUM), pad: ui.Insets.xy(12.0, 5.0), ..Palette.button(p, p.primary, p.on_accent) })
     v.col(key, ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(12.0, 8.0), style: v.style(Palette.surface(p, p.card)) }) { mut v =>
-        v.row("head", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            ui_icon(mut v, "db-icon", .Database, 12.0, p.accent)
+        v.row("head", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            if database is .Some(db) {
+                v.row("db", ui.Box { w: .Hug, gap: 4.0, align: .Center, style: db_pill }) { mut v =>
+                    ui_icon(mut v, "icon", .Database, 11.0, p.accent)
+                    v.text("name", db, db_text)
+                }
+                ui_icon(mut v, "sep", .ChevronRight, 11.0, p.text_muted)
+            }
             v.text("object", browse_object_label(driver, b.namespace, b.container), name)
-            v.text("hint", "The rows of the object, as the sidebar opened it, that match the filter.", hint)
+            v.spacer("gap", .Fill, .Hug)
+            v.button_styled("open-in-query", "Open in query", open_btn, Msg.OpenInQuery)
         }
         v.row("filter-row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
             v.field("filter", browse_filter_placeholder(driver), b.filter, spec, browse_filter_changed)
@@ -493,7 +510,7 @@ pub fn query_editor(mut v: ui.View<Msg>, key: str, p: Palette, q: QueryTabState,
     let active_row = v.style(Palette.surface(p, p.editor_active_line))
     let code = v.style(ui.Style { text_trim: .Cap, ..Palette.text(p, TEXT_BODY, ui.FACE_MONO) })
     let compact = v.style(Palette.ghost_button(p, p.text_muted))
-    let entry = ui.FieldSpec { w: .Fill, h: .Fixed { pt: EDITOR_LINE_HEIGHT }, font: .Some(ui.Font.sized(TEXT_BODY, ui.FACE_MONO)), style: v.style(ui.Style.plain().with_bg(p.editor_active_line).with_pad_xy(4.0, 0.0)) }
+    let entry = ui.FieldSpec { w: .Fill, h: .Fixed { pt: EDITOR_LINE_HEIGHT }, font: .Some(ui.Font.sized(TEXT_BODY, ui.FACE_MONO)), style: v.style(ui.Style { caret_ink: .Some(p.text), ..ui.Style.plain().with_bg(p.editor_active_line).with_color(p.text).with_pad_xy(4.0, 0.0) }) }
     let lines = split_lines(q.query_text)
     let caret = QueryTabState.caret(q)
     v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: height }, style: well }) { mut v =>

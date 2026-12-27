@@ -45,6 +45,9 @@ pub fn status_of(s: UiState) -> StatusModel {
             truncated: truncated,
         }
     }
+    if UiState.selected(s) is .Some(c) {
+        return StatusModel { connection: .Some(c.to_owned()), latency_ms: c.latency_ms }
+    }
     StatusModel {}
 }
 
@@ -69,54 +72,56 @@ priv fn open_sheet(mut v: ui.View<Msg>, pal: Palette, s: UiState) {
 }
 
 /// The top chrome strip of the workbench: mirrors `qdx` Rust's `TitleBar` with macOS traffic
-/// light clearance, the app title on the left, the centered outlined command-palette search
-/// pill, and right-aligned `MCP` / `API` status dots, theme toggle, sidebar toggle, settings,
-/// and inspector toggle. Keeps `"title"`, `"palette"` and `"controls"` direct children of
-/// `key` at exact `TITLE_BAR_HEIGHT`.
+/// light clearance, the app title on the left, a compact centered outlined command-palette
+/// search pill, and a tight right-aligned cluster of `MCP` / `API` status dots and 24×24
+/// icon buttons. Every child explicitly sets `w: .Hug` or `w: .Fixed` so nothing stretches.
 priv fn title_bar(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
     let leading: f32 = if std.os.target() is .MacOs { TRAFFIC_LIGHT_INSET } else { 12.0 }
-    let bar = v.style(ui.Style.plain().with_bg(p.chrome).with_border(1.0, p.border_soft))
+    let bar = v.style(Palette.surface(p, p.chrome))
     let title = v.style(Palette.text(p, TEXT_BODY, ui.FACE_SEMIBOLD))
-    let palette_btn = v.style(Palette.outline_button(p, p.well, p.text_muted))
-    let ghost = v.style(Palette.ghost_button(p, p.text_muted))
-    let ghost_active = v.style(ui.Style.plain().with_bg(p.hover).with_hover_bg(p.muted).with_color(p.text_strong).with_radius(RADIUS).with_pad_xy(6.0, 4.0))
+    let palette_btn = v.style(ui.Style.plain().with_bg(p.well).with_hover_bg(p.hover).with_border(1.0, p.border).with_radius(RADIUS).with_pad_xy(10.0, 0.0))
+    let chip_btn = v.style(ui.Style.plain().with_hover_bg(p.hover).with_pressed_bg(p.muted).with_radius(RADIUS).with_pad_xy(6.0, 0.0))
+    let icon_btn = v.style(ui.Style.plain().with_hover_bg(p.hover).with_pressed_bg(p.muted).with_radius(RADIUS))
+    let icon_btn_on = v.style(ui.Style.plain().with_bg(p.muted).with_hover_bg(p.hover).with_radius(RADIUS))
     let mcp_dot = v.style(Palette.dot(p, if s.settings.mcp.enabled { .Success } else { .Danger }))
     let api_dot = v.style(Palette.dot(p, if s.settings.remote_api.enabled { .Success } else { .Neutral }))
     let mcp_label = v.style(Palette.text(p, TEXT_SMALL, ui.FACE_MEDIUM))
     let is_dark = s.theme is .Dark
     let icon_ink = p.text_muted
     let icon_active_ink = p.text_strong
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: TITLE_BAR_HEIGHT }, gap: 8.0, pad: ui.Insets { left: leading, top: 0.0, right: 10.0, bottom: 0.0 }, align: .Center, justify: .SpaceBetween, style: bar }) { mut v =>
-        v.text("title", DESKTOP_TITLE, title)
-        v.row("palette", ui.Box { gap: 6.0, align: .Center, style: palette_btn }) { mut v =>
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: TITLE_BAR_HEIGHT }, gap: 8.0, align: .Center, style: bar }) { mut v =>
+        v.row("left", ui.Box { w: .Fill, pad: ui.Insets { left: leading, top: 0.0, right: 0.0, bottom: 0.0 }, align: .Center }) { mut v =>
+            v.text("title", DESKTOP_TITLE, title)
+        }
+        v.row("palette", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, gap: 6.0, align: .Center, style: palette_btn }) { mut v =>
             ui_icon(mut v, "icon", .Search, 12.0, p.text_muted)
             v.text("label", "Command palette… ⌘K", v.style(Palette.quiet_text(p, TEXT_SMALL, ui.FACE_MEDIUM)))
         }
         v.on_click(Msg.Action(Action.CommandPalette))
-        v.row("controls", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-            v.row("mcp", ui.Box { gap: 5.0, align: .Center, style: ghost }) { mut v =>
-                v.rect("dot", ui.Box.fixed(7.0, 7.0).with_style(mcp_dot))
+        v.row("controls", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: 2.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 0.0 }, align: .Center, justify: .End }) { mut v =>
+            v.row("mcp", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, gap: 5.0, align: .Center, style: chip_btn }) { mut v =>
+                v.rect("dot", ui.Box.fixed(6.0, 6.0).with_style(mcp_dot))
                 v.text("label", "MCP", mcp_label)
             }
             v.on_click(Msg.OpenSettingsAt(.Mcp))
-            v.row("api", ui.Box { gap: 5.0, align: .Center, style: ghost }) { mut v =>
-                v.rect("dot", ui.Box.fixed(7.0, 7.0).with_style(api_dot))
+            v.row("api", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, gap: 5.0, align: .Center, style: chip_btn }) { mut v =>
+                v.rect("dot", ui.Box.fixed(6.0, 6.0).with_style(api_dot))
                 v.text("label", "API", mcp_label)
             }
             v.on_click(Msg.OpenSettingsAt(.RemoteAccess))
-            v.row("theme", ui.Box { align: .Center, justify: .Center, style: ghost }) { mut v =>
+            v.row("theme", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: icon_btn }) { mut v =>
                 ui_icon(mut v, "icon", if is_dark { .Sun } else { .Moon }, 13.0, icon_ink)
             }
             v.on_click(Msg.ToggleTheme)
-            v.row("sidebar", ui.Box { align: .Center, justify: .Center, style: if s.sidebar_visible { ghost_active } else { ghost } }) { mut v =>
+            v.row("sidebar", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: if s.sidebar_visible { icon_btn_on } else { icon_btn } }) { mut v =>
                 ui_icon(mut v, "icon", .PanelLeft, 13.0, if s.sidebar_visible { icon_active_ink } else { icon_ink })
             }
             v.on_click(Msg.Action(Action.ToggleSidebar))
-            v.row("settings", ui.Box { align: .Center, justify: .Center, style: ghost }) { mut v =>
+            v.row("settings", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: icon_btn }) { mut v =>
                 ui_icon(mut v, "icon", .Settings, 13.0, icon_ink)
             }
             v.on_click(Msg.Action(Action.OpenSettings))
-            v.row("inspector", ui.Box { align: .Center, justify: .Center, style: if s.inspector_visible { ghost_active } else { ghost } }) { mut v =>
+            v.row("inspector", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: if s.inspector_visible { icon_btn_on } else { icon_btn } }) { mut v =>
                 ui_icon(mut v, "icon", .PanelRight, 13.0, if s.inspector_visible { icon_active_ink } else { icon_ink })
             }
             v.on_click(Msg.Action(Action.ToggleInspector))

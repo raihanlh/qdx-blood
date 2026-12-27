@@ -48,9 +48,9 @@ pub fn export_sheet(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
                 v.describe_dialog()
                 sheet_heading(mut v, p, "Export Results", Msg.SheetClosed)
                 v.text("intro", "Writes $facts of the open tab to a file.", quiet)
-                v.row("format", ui.Box { w: .Fill, gap: 12.0, align: .Start }) { mut v =>
+                v.row("format", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
                     choice_label(mut v, p, "Format")
-                    v.col("choices", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    v.row("choices", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
                         segment(mut v, "csv", p, export_format_label(.Csv), options.format == .Csv, Msg.ExportFormat(.Csv))
                         segment(mut v, "json", p, export_format_label(.Json), options.format == .Json, Msg.ExportFormat(.Json))
                         segment(mut v, "jsonl", p, export_format_label(.Jsonl), options.format == .Jsonl, Msg.ExportFormat(.Jsonl))
@@ -60,18 +60,18 @@ pub fn export_sheet(mut v: ui.View<Msg>, key: str, p: Palette, s: UiState) {
                     }
                 }
                 if options.format is .Csv {
-                    v.row("delimiter", ui.Box { w: .Fill, gap: 12.0, align: .Start }) { mut v =>
+                    v.row("delimiter", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
                         choice_label(mut v, p, "Delimiter")
-                        v.col("choices", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        v.row("choices", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
                             segment(mut v, "comma", p, export_delimiter_label(.Comma), options.delimiter == .Comma, Msg.ExportDelimiter(.Comma))
                             segment(mut v, "semicolon", p, export_delimiter_label(.Semicolon), options.delimiter == .Semicolon, Msg.ExportDelimiter(.Semicolon))
                             segment(mut v, "pipe", p, export_delimiter_label(.Pipe), options.delimiter == .Pipe, Msg.ExportDelimiter(.Pipe))
                             segment(mut v, "tab", p, export_delimiter_label(.Tab), options.delimiter == .Tab, Msg.ExportDelimiter(.Tab))
                         }
                     }
-                    v.row("null", ui.Box { w: .Fill, gap: 12.0, align: .Start }) { mut v =>
+                    v.row("null", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
                         choice_label(mut v, p, "NULL as")
-                        v.col("choices", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        v.row("choices", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
                             segment(mut v, "empty", p, export_null_label(.Empty), options.null_repr == .Empty, Msg.ExportNull(.Empty))
                             segment(mut v, "upper", p, export_null_label(.UpperNull), options.null_repr == .UpperNull, Msg.ExportNull(.UpperNull))
                             segment(mut v, "lower", p, export_null_label(.LowerNull), options.null_repr == .LowerNull, Msg.ExportNull(.LowerNull))
