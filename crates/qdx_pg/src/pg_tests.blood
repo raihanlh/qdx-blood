@@ -1216,14 +1216,13 @@ test "frontend messages are framed the way protocol version 3 says" {
     let missing = PgParam { oid: 0, bytes: .None }
     let execute = encode_execute([seven, missing], [FORMAT_TEXT])
     let expected = joined([
-        hx("4200000019"),
+        hx("4200000017"),
         nul(),
         nul(),
-        be16(2),
         be16(0),
+        be16(2),
         be32(1),
         sb("7"),
-        be16(0),
         be32(0xFFFFFFFF),
         be16(1),
         be16(0),
@@ -1233,7 +1232,21 @@ test "frontend messages are framed the way protocol version 3 says" {
         hx("5300000004"),
     ])
     assert execute == expected
-    assert encode_execute([], [FORMAT_BINARY, FORMAT_TEXT]).len() > 0
+    let zero_params = encode_execute([], [FORMAT_BINARY, FORMAT_TEXT])
+    assert zero_params == joined([
+        hx("4200000010"),
+        nul(),
+        nul(),
+        be16(0),
+        be16(0),
+        be16(2),
+        be16(1),
+        be16(0),
+        hx("4500000009"),
+        nul(),
+        be32(0),
+        hx("5300000004"),
+    ])
     assert str_bytes("é") == hx("c3a9") && lossy_text(hx("c3a9ff")) == "é\u{FFFD}"
 }
 
@@ -2356,5 +2369,30 @@ test "describe, count, joins, browse, explain and staged edits each run as one b
         assert occurrences(sent, "ROLLBACK") == 9 && occurrences(sent, "COMMIT") == 1
         assert occurrences(sent, "SET LOCAL statement_timeout = '2500ms'") == 4 && occurrences(sent, "SET LOCAL lock_timeout = '2500ms'") == 1
         assert PgDriver.idle(driver) == 1 && PgDriver.evicted(driver) == 0
+    }
+}
+
+test "run_statement decodes DataRow bytes in the format requested by Bind, not Describe's text default" {
+    provide { std.sys.Host, qdx.crypto.Openssl, qdx.tls.OpensslTls } {
+        // Real PostgreSQL Describe('S') reports format 0 (text) for every column before Bind;
+        // DataRow actually sends INT4 as 4 binary bytes because result_formats requested binary.
+        let answer = joined([
+            reset_session_answer(),
+            done("BEGIN"),
+            done("SET TRANSACTION"),
+            done("SET"),
+            done("DECLARE CURSOR"),
+            query_answer([field("ok", OID_INT4, FORMAT_TEXT)], [[.Some(hx("00000001"))]], "FETCH 1"),
+            done("CLOSE CURSOR"),
+            done("ROLLBACK"),
+        ])
+        let driver = PgDriver.scripted(answer)
+        defer PgDriver.close(move driver)
+        let policy = qdx.core.ExecutionPolicy { readonly: true, max_rows: 10, timeout_ms: 5_000 }
+        let results = provide { qdx.core.DatabaseDriver.Pg(driver) } {
+            qdx.core.DatabaseDriver.execute_query("SELECT 1 AS ok", policy)?
+        }
+        assert results.len() == 1
+        assert qdx.core.DataValue.eq(single_cell(results[0]), .Int(1))
     }
 }

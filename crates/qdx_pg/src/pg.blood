@@ -723,12 +723,19 @@ fn run_statement(move s: PgSession, sql: str, params: Vec<PgParam>, max_rows: u6
     }
     fetched.columns = column_metas(info.fields)
     let formats = result_formats(info.fields)
+    // Describe('S') always reports format 0 (text) before Bind chooses the result formats;
+    // DataRow cells actually arrive in the format requested in `formats`.
+    let bound_fields: Vec<PgFieldDesc> = []
+    for i in 0..info.fields.len() {
+        let f = info.fields[i]
+        bound_fields.push(PgFieldDesc { name: f.name.clone(), type_oid: f.type_oid, type_mod: f.type_mod, format: formats[i] })
+    }
     let started = try PgSession.start_execute(mut s, params, formats, d)
     match move started {
         .Err(e) => return (s, .Rows(fetched), .Some(call_failure(e, secret))),
         .Ok(_) => ()
     }
-    let (s, fetched, failure) = drain_rows(move s, info.fields, move fetched, mut budget, d, secret)
+    let (s, fetched, failure) = drain_rows(move s, bound_fields, move fetched, mut budget, d, secret)
     if fetched.columns.is_empty() {
         let tag = fetched.tag.clone()
         return (s, .Affected { affected: tag_count(tag), tag }, failure)

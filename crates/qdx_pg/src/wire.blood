@@ -242,9 +242,10 @@ pub fn encode_execute(params: Vec<PgParam>, result_formats: Vec<u16>) -> Vec<u8>
     let bind = std.bytes.Bytes.with_capacity(64)
     bind.push_byte(0)
     bind.push_byte(0)
+    // Zero parameter format codes tells PostgreSQL every parameter uses the default text format.
+    bind.push_u16_be(0)
     bind.push_u16_be(params.len().to_u16())
     for p in params {
-        bind.push_u16_be(0)
         if p.bytes is .Some(bytes) {
             bind.push_u32_be(bytes.len().to_u32())
             bind.push_bytes(bytes)
