@@ -8,6 +8,7 @@ This repository is a Blood 0.0.21 rewrite of `../qdx` (READ-ONLY reference — n
 3. Always run `blood --json check && blood test` before finishing any task and fix every error.
 4. Keep dependencies minimal: implement only the exact subsets `qdx` actually uses.
 5. Never touch `../qdx`.
+6. When rebuilding/reinstalling `~/.local/bin/qdx-blood` on macOS, always use `./scripts/install-local.sh` (never overwrite it with an unsigned/ad-hoc `blood build` output). It signs with `qdx-local` / `--identifier com.qdx.blood` (override via `QDX_CODESIGN_IDENTITY`) so the login Keychain ACL survives rebuilds without re-prompting.
 
 ## Mandatory Security Invariants (Ported from `qdx/AGENTS.md`)
 1. **SQL Parsing & Read-Only Enforcement:**
