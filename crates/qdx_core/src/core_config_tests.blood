@@ -124,9 +124,9 @@ test "sanitize_uri decodes a query key before judging it and leaves every other 
     assert certs.contains("ssl-ca=***") && certs.contains("ssl-cert=***") && certs.contains("server-cert=***") && certs.contains("client-key-password=***") && certs.contains("Server-Cert=***")
     assert certs.contains("sslmode=required")
 
-    let mongo = sanitize_uri("mongodb+srv://alice:leaked-pw@cluster0.abc123.mongodb.net/app?authSource=admin&authMechanism=MONGODB-AWS&authMechanismProperties=AWS_SESSION_TOKEN:leaked-session-token&tls=true&tlsCAFile=ca.pem&tlsCertificateKeyFile=leaked-client.pem&tlsCertificateKeyFilePassword=leaked-tls-pw&retryWrites=true")
+    let mongo = sanitize_uri("mongodb+srv://alice:leaked-pw@cluster0.abc123.example.com/app?authSource=admin&authMechanism=MONGODB-AWS&authMechanismProperties=AWS_SESSION_TOKEN:leaked-session-token&tls=true&tlsCAFile=ca.pem&tlsCertificateKeyFile=leaked-client.pem&tlsCertificateKeyFilePassword=leaked-tls-pw&retryWrites=true")
     assert !mongo.contains("leaked")
-    assert mongo.contains("alice:***@cluster0.abc123.mongodb.net/app")
+    assert mongo.contains("alice:***@cluster0.abc123.example.com/app")
     assert mongo.contains("authSource=admin") && mongo.contains("authMechanism=MONGODB-AWS")
     // `authMechanismProperties` embeds the AWS session token, so its whole value goes.
     assert mongo.contains("authMechanismProperties=***") && mongo.contains("tls=true") && mongo.contains("tlsCAFile=ca.pem")
@@ -734,8 +734,8 @@ test "parse_connection_uri reads the non-secret half of a URI and the TLS mode i
     assert pg.host == "db.internal" && pg.port == .Some(5432) && pg.database == .Some("app")
     assert pg.username == .Some("alice") && pg.tls_mode == .Some(.VerifyFull)
     assert pg == ParsedUriMetadata { host: "db.internal", port: .Some(5432), database: .Some("app"), username: .Some("alice"), tls_mode: .Some(.VerifyFull) }
-    let srv = parse_connection_uri(.Mongo, "mongodb+srv://alice:pw@cluster0.abc123.mongodb.net/app?tls=false&replicaSet=rs0")?
-    assert srv.host == "cluster0.abc123.mongodb.net" && srv.port is .None && srv.tls_mode == .Some(.Disable)
+    let srv = parse_connection_uri(.Mongo, "mongodb+srv://alice:pw@cluster0.abc123.example.com/app?tls=false&replicaSet=rs0")?
+    assert srv.host == "cluster0.abc123.example.com" && srv.port is .None && srv.tls_mode == .Some(.Disable)
     assert parse_connection_uri(.Mongo, "mongodb://h/db?tls=true")?.tls_mode == .Some(.Require)
     assert parse_connection_uri(.Mongo, "mongodb://h/db?ssl=false")?.tls_mode == .Some(.Disable)
     let rediss = parse_connection_uri(.Redis, "rediss://:pw@cache.internal:6379/2?protocol=resp2#insecure")?

@@ -579,9 +579,9 @@ test "parse_mongo_uri reads hosts, ports, credentials, the database and the opti
     assert plain.tls.is_none() && plain.auth_source.is_none() && plain.replica_set.is_none()
     assert plain.options.is_empty()
 
-    let atlas = parse_mongo_uri("mongodb+srv://app_user:Sec%40ret@cluster0-abcd.azure.mongodb.net/myDB?retryWrites=true&w=majority&authSource=admin&replicaSet=cluster0-shard-0")?
+    let atlas = parse_mongo_uri("mongodb+srv://app_user:Sec%40ret@cluster0-abcd.azure.example.com/myDB?retryWrites=true&w=majority&authSource=admin&replicaSet=cluster0-shard-0")?
     assert atlas.is_srv
-    assert hosts_text(atlas.hosts) == "cluster0-abcd.azure.mongodb.net:27017"
+    assert hosts_text(atlas.hosts) == "cluster0-abcd.azure.example.com:27017"
     assert is_str(atlas.username, "app_user") && is_str(atlas.password, "Sec@ret")
     assert is_str(atlas.database, "myDB")
     assert is_str(atlas.auth_source, "admin") && is_str(atlas.replica_set, "cluster0-shard-0")
